@@ -103,7 +103,7 @@ class SavedStackContext:
             recovering it from the frame top; ``None`` for direct layouts.
         sp_slot_bias: Bias added to the value read from ``sp_slot_offset`` to
             recover the real task SP.
-        fill_word: Initial stack fill word used to recognize untouched slots.
+        fill_word: Initial stack fill word that identifies untouched slots.
         initial_registers: Eight fixed register values written by the port's
             initial-context builder, or ``None`` when no such proof exists.
         context_in_tcb: Whether the saved context lives in the TCB rather than

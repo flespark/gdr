@@ -216,6 +216,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
+    { name = "vale" },
 ]
 
 [package.metadata]
@@ -230,6 +231,7 @@ dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-cov", specifier = ">=6" },
     { name = "ruff", specifier = ">=0.11" },
+    { name = "vale", specifier = ">=3.28.1.0" },
 ]
 
 [[package]]
@@ -570,6 +572,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5", size = 113555, upload-time = "2026-07-02T08:40:05.92Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8", size = 45571, upload-time = "2026-07-02T08:40:04.659Z" },
+]
+
+[[package]]
+name = "vale"
+version = "3.28.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/59/3e0223bffde56e581c31c58bfdf891c25ba46053f7da4b1c93a174015dd4/vale-3.28.1.0.tar.gz", hash = "sha256:6dcaa00f54e58d13038e560ba048257ce79f940044e2c5324973425bb81f6753", size = 5915, upload-time = "2026-11-23T08:49:37.394Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b7/7d/774ae234a45889669948d55f547a22534d92c1ce08815738f5c8ea909c4b/vale-3.28.1.0-py3-none-any.whl", hash = "sha256:f5bc23262cf106bf9b58a2f5c2d78632f6f2d82c3561b42531d2f1457b7a053f", size = 6382, upload-time = "2026-11-23T08:49:36.497Z" },
 ]
 
 [[package]]

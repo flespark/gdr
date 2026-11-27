@@ -586,9 +586,9 @@ static void gdr_timer_command_task(void *argument)
 }
 #endif
 
-/* Reason: the ready marker used to fire after a 20 ms delay, before every
- * extra waiter had entered its stable blocked/suspended state. Stretch the
- * delay so QEMU's boot wait sees a deterministic object graph. */
+/* Delay the ready marker until every extra waiter has entered its stable
+ * blocked/suspended state; without this wait, QEMU boot readiness observes
+ * an incomplete object graph. */
 static void gdr_ready_task(void *argument)
 {
     (void)argument;
@@ -846,12 +846,11 @@ int main(void)
 #endif
 #endif
 
-/* Reason: gdr_static_event_group must be genuinely static whenever static
- * allocation exists -- on static-dynamic the mixed-allocation branch used to
- * fall through to a dynamic create, so no object in that variant ever
- * carried ucStaticallyAllocated == 1 (the member itself only exists under
- * this double-on config).  static-dynamic keeps gdr_event_group dynamic, so
- * both values are live on the same lane. */
+/* gdr_static_event_group must use static creation whenever static allocation
+ * is enabled: ucStaticallyAllocated exists only under static-dynamic, and
+ * without static creation here no object in that variant carries
+ * ucStaticallyAllocated == 1. Keeping gdr_event_group dynamic puts both
+ * values live on the same lane. */
 #if (configSUPPORT_STATIC_ALLOCATION == 1)
     gdr_static_event_group =
         xEventGroupCreateStatic(&gdr_static_event_group_buf);

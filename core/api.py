@@ -87,8 +87,8 @@ def pack_envelope(
         gdr_version: GDR release version that produced the envelope.
         generation: Session-generation counter; a client drops responses
             that raced a newer stop or objfile event (see ``core.api``).
-        warnings: Capability notes the text renderers used to print as
-            ``info`` lines; plugins surface them the same way.
+        warnings: Capability notes corresponding to text-renderer ``info``
+            lines; plugins display them as non-fatal hints.
         elapsed_ms: Wall time of the verb, so a client can self-throttle.
     """
     envelope: dict[str, object] = {

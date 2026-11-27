@@ -308,8 +308,9 @@ def detect_config() -> FreeRtosConfig:
         cfg.stack_word_bytes = stack_bytes if stack_bytes is not None else 4
     else:
         # NOTE: get_arch_info raises outside GDB (unit tests mock it); on
-        # a live target an unreadable probe bubbles to the guard.  The
-        # fallback keeps the previously probed width (default 4).
+        # a live target an unreadable probe bubbles to the guard. When the
+        # probe returns None or another width, cfg.stack_word_bytes keeps
+        # its existing value (default 4).
         stack_arch = get_arch_info()
         if stack_arch is not None and stack_arch.ptrsize in (4, 8):
             cfg.stack_word_bytes = stack_arch.ptrsize
@@ -372,9 +373,9 @@ class FreeRtosLayout:
     version: tuple[int, int, int] | None = None
 
 
-# FreeRTOS ucQueueType values (queue.h).  Used to summarize a queue's kind in
-# the pretty-printed fold and to render the ``Type`` cell of the queue-family
-# tables/details.
+# FreeRTOS ucQueueType values (queue.h) for summarizing a queue's kind in
+# the pretty-printed fold and rendering the ``Type`` cell of queue-family
+# tables and details.
 _QUEUE_TYPE_NAMES: dict[int, str] = {
     0: "queue",
     1: "mutex",
@@ -404,8 +405,8 @@ def queue_type_label(kind: str, type_code: int | None, inferred: bool) -> str:
     return f"{base}?" if inferred else base
 
 
-# Semantic kind -> layout struct key used to cast a discovered address back
-# to a native gdb.Value.  Semaphores and mutexes are QueueDefinition structs;
+# Semantic kind -> layout struct key for casting a discovered address back
+# to a native gdb.Value. Semaphores and mutexes are QueueDefinition structs;
 # owned by layout.py because it maps semantic kind to the ABI struct.
 STRUCT_BY_KIND: dict[str, str] = {
     "task": "struct tskTaskControlBlock",

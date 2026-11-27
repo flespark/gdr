@@ -101,8 +101,8 @@ const LAYOUT_KEY = 'gdr.panel.layout';
 /**
  * The panel layout kept in the workspace's memento.
  *
- * A stored value that no longer decodes (an older shape, a hand edit) reads as
- * no layout: the panel then starts from the defaults rather than failing.
+ * An undecodable stored value (such as an older schema or hand edit) reads as
+ * no layout so the panel starts from defaults rather than failing.
  */
 export function workspaceLayoutStore(store: vscode.Memento): LayoutStore {
 	return {
@@ -397,9 +397,9 @@ async function handleTrackerEvent(event: TrackerEvent, deps: TrackerDeps): Promi
 			sessions.delete(session.id);
 			return;
 		case 'started': {
-			// NOTE: a session GDR cannot host gets a tab that says why. Without
-			// this the types are never subscribed to and the user sees nothing at
-			// all, which the README used to promise was a refusal with a reason.
+			// NOTE: a session GDR cannot host gets a tab stating why (see
+			// vscode/README.md). Without this check, unsupported adapter types
+			// are never subscribed to and the user sees nothing at all.
 			const refused = unsupportedReason(session.type);
 			if (refused !== null) {
 				panel.sessionStarted(session.id, session.name);

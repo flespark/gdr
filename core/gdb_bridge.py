@@ -1116,7 +1116,7 @@ def _current_cwd() -> str:
 
 
 def source_roots() -> tuple[str, ...]:
-    """Ordered workspace/cwd roots used to turn DWARF paths into relative paths."""
+    """Return ordered workspace/cwd roots for shortening DWARF paths."""
     elf_path = loaded_object_path()
     cwd = _current_cwd()
     key = (elf_path, cwd)

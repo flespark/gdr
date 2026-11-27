@@ -40,8 +40,8 @@ repos:
         # NOTE: pin Node 24 LTS so nodeenv never resolves an unstable 27.x alpha.
         language_version: "24.19.0"
         args: ["--disable=MD013", "--"]
-        # Scraped upstream GDB manual; reference only, never edit by hand.
-        exclude: ^docs/gdb_python_reference\.md$
+        # Scraped upstream GDB manual and vendored upstream CNB skills.
+        exclude: ^(docs/gdb_python_reference\.md|\.agents/skills/cnb-)
 
   - repo: local
     hooks:
@@ -50,4 +50,15 @@ repos:
         entry: uv run --no-sync pyright
         language: system
         types: [python]
+        pass_filenames: false
+      - id: vale
+        name: vale
+        entry: uv run --no-sync vale
+        language: system
+        files: \.(md|py|ts|c|h|S)$
+        require_serial: true
+      - id: docs-gate
+        name: docs-gate
+        entry: python3 ci/checks/docs_gate.py
+        language: system
         pass_filenames: false

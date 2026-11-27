@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""Deterministic documentation gate for GDR.
+
+Verifies document size budgets, Markdown relative links and heading anchors,
+backticked repository paths in live reference documents, CHANGELOG user-facing
+scope hygiene, and optional auto-generated documentation checks using only the
+Python 3.10+ standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import unquote
+
+ALL_CHECKS: tuple[str, ...] = (
+    "budgets",
+    "links",
+    "paths",
+    "changelog",
+    "generated",
+)
+
+DEFAULT_BUDGETS_REL: str = "docs/budgets.json"
+DEFAULT_GENERATED_REL: str = "docs/generated.json"
+
+EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".mypy_cache",
+        ".pi",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "env",
+        "node_modules",
+        "plans",
+        "ref",
+        "tmp",
+        "venv",
+    }
+)
+
+EXCLUDED_REL_PREFIXES: tuple[str, ...] = (
+    "ci/.cache",
+    "openspec/changes",
+    "vscode/dist",
+    "vscode/resources/gdr",
+)
+
+EXCLUDED_REL_FILES: frozenset[str] = frozenset(
+    {
+        "docs/gdb_python_reference.md",
+    }
+)
+
+EXTERNAL_LINK_SCHEMES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "mailto:",
+    "conversation://",
+    "file://",
+    "ftp://",
+    "tel:",
+    "data:",
+)
+
+KNOWN_REPO_PREFIXES: tuple[str, ...] = (
+    "core/",
+    "rtthread/",
+    "freertos/",
+    "tests/",
+    "ci/",
+    "docs/",
+    "vscode/",
+    ".github/",
+    ".agents/",
+    ".vale/",
+)
+
+EXPLICIT_ROOT_FILES: frozenset[str] = frozenset(
+    {
+        ".cnb.yml",
+        ".pre-commit-config.yaml",
+        ".vale.ini",
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "README.md",
+        "README.zh-CN.md",
+        "gdr.py",
+        "pyproject.toml",
+    }
+)
+
+GENERATED_OR_IGNORED_PATH_PREFIXES: tuple[str, ...] = (
+    "ci/.cache",
+    "dist",
+    "vscode/dist",
+    "vscode/resources/gdr",
+)
+
+PATHS_SKIP_FILES: frozenset[str] = frozenset(
+    {
+        "docs/AGENTS.md",
+        "docs/gdb_python_reference.md",
+    }
+)
+
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_ATX_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$")
+_SETEXT_UNDERLINE_RE = re.compile(r"^\s{0,3}(=+|-+)[ \t]*$")
+_HTML_ANCHOR_RE = re.compile(
+    r"""<a\b[^>]*\b(?:id|name)\s*=\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_REF_LINK_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\n]+)>|([^\s]+))")
+_INLINE_LINK_MD_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->")
+_PLACEHOLDER_CHARS_RE = re.compile(r"[*?{}<>\[\]]|\.\.\.")
+_VSIX_ARTIFACT_RE = re.compile(r"^vscode/[^/]+\.vsix$")
+_CI_LANE_COORD_RE = re.compile(
+    r"^(?:freertos|rtthread)/"
+    r"(?:microbit|mps2-an\d+|cortex-a9|rv32|rv64|qemu-virt-rv(?:32|64))/"
+    r"(?:\d+\.\d+\.\d+(?:/[a-z0-9_-]+)?|[a-z0-9_-]+)$"
+)
+_CHANGELOG_SECTION_RE = re.compile(r"^##\s+\[([^\]]+)\]")
+
+_CHANGELOG_NOISE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "fixture path or internal CI directory reference",
+        re.compile(
+            r"\b(?:ci/fixture|ci/checks|ci/testing|ci/test\.py|"
+            r"tests/unit|tests/integration)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "CI pipeline or pre-commit hook change",
+        re.compile(
+            r"\b(?:pre-commit|github\s+actions|cnb\s+pipeline|ci\s+pipeline|"
+            r"ci\s+workflow|ci\s+lane|workflow_dispatch)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "internal linter, gate, or test-fix note",
+        re.compile(
+            r"\b(?:unit\s+tests?|integration\s+tests?|pytest|ruff|pyright|"
+            r"markdownlint|vale|docs_gate|flak(?:e|y|iness)|"
+            r"test[- ]?fix(?:es)?|fixture\s+patch(?:es)?|test\s+harness)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class Violation:
+    """One deterministic documentation gate failure."""
+
+    path: str
+    line: int
+    rule: str
+    message: str
+
+    def format(self) -> str:
+        """Render the violation in ``path:line: [rule] message`` format."""
+        return f"{self.path}:{self.line}: [{self.rule}] {self.message}"
+
+
+@dataclass(frozen=True)
+class GateReport:
+    """Summary of a completed gate run."""
+
+    checks_run: tuple[str, ...]
+    violations: tuple[Violation, ...]
+    files_scanned: int
+    generated_status: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """Return ``True`` when no violations were recorded."""
+        return not self.violations
+
+
+def _is_excluded_rel(rel_posix: str) -> bool:
+    if rel_posix in EXCLUDED_REL_FILES:
+        return True
+    return any(
+        rel_posix == prefix or rel_posix.startswith(prefix + "/")
+        for prefix in EXCLUDED_REL_PREFIXES
+    )
+
+
+def iter_markdown_files(root: Path) -> list[Path]:
+    """Return sorted repository Markdown files under *root*, skipping ignored trees."""
+    results: list[Path] = []
+    root_resolved = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root_resolved):
+        current_dir = Path(dirpath)
+        rel_dir = current_dir.relative_to(root_resolved)
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname in EXCLUDED_DIR_NAMES:
+                continue
+            rel_sub = (rel_dir / dirname).as_posix()
+            if _is_excluded_rel(rel_sub):
+                continue
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if not filename.lower().endswith(".md"):
+                continue
+            rel_file = (rel_dir / filename).as_posix()
+            if _is_excluded_rel(rel_file):
+                continue
+            results.append(current_dir / filename)
+    results.sort()
+    return results
+
+
+def _iter_non_fenced_lines(text: str) -> Iterator[tuple[int, str]]:
+    """Yield ``(1-based lineno, line)`` outside fenced code blocks."""
+    fence_char = ""
+    fence_len = 0
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if fence_char:
+            stripped = line.lstrip()
+            if (
+                stripped.startswith(fence_char * fence_len)
+                and stripped.strip(fence_char).strip() == ""
+            ):
+                fence_char = ""
+                fence_len = 0
+            continue
+        match = _FENCE_OPEN_RE.match(line)
+        if match is not None:
+            marker, info = match.group(1), match.group(2)
+            # NOTE: CommonMark forbids backticks in a backtick fence info string;
+            # such lines are inline code spans rather than code fence openers.
+            if marker[0] == "`" and "`" in info:
+                yield lineno, line
+                continue
+            fence_char = marker[0]
+            fence_len = len(marker)
+            continue
+        yield lineno, line
+
+
+def _split_inline_code(line: str) -> list[tuple[bool, str]]:
+    """Split *line* into ``(is_code_span, segment)`` segments."""
+    segments: list[tuple[bool, str]] = []
+    plain_start = 0
+    pos = 0
+    length = len(line)
+    while pos < length:
+        if line[pos] != "`":
+            pos += 1
+            continue
+        run_end = pos
+        while run_end < length and line[run_end] == "`":
+            run_end += 1
+        tick_count = run_end - pos
+        search = run_end
+        closing_start = -1
+        while search < length:
+            next_tick = line.find("`", search)
+            if next_tick == -1:
+                break
+            close_end = next_tick
+            while close_end < length and line[close_end] == "`":
+                close_end += 1
+            if close_end - next_tick == tick_count:
+                closing_start = next_tick
+                break
+            search = close_end
+        if closing_start == -1:
+            pos = run_end
+            continue
+        if pos > plain_start:
+            segments.append((False, line[plain_start:pos]))
+        content = line[run_end:closing_start]
+        if (
+            len(content) >= 2
+            and content.startswith(" ")
+            and content.endswith(" ")
+            and content.strip(" ")
+        ):
+            content = content[1:-1]
+        segments.append((True, content))
+        pos = closing_start + tick_count
+        plain_start = pos
+    if plain_start < length:
+        segments.append((False, line[plain_start:]))
+    return segments
+
+
+def _mask_inline_code(line: str) -> str:
+    """Replace inline code spans with underscores of equal length."""
+    parts: list[str] = []
+    for is_code, segment in _split_inline_code(line):
+        if is_code:
+            parts.append("_" * (len(segment) + 2))
+        else:
+            parts.append(segment)
+    return "".join(parts)
+
+
+def _strip_html_comments_by_line(
+    lines: Iterable[tuple[int, str]],
+) -> Iterator[tuple[int, str]]:
+    """Strip single-line and multi-line HTML comments while preserving line numbers."""
+    in_comment = False
+    for lineno, line in lines:
+        current = line
+        if in_comment:
+            end_idx = current.find("-->")
+            if end_idx == -1:
+                continue
+            current = current[end_idx + 3 :]
+            in_comment = False
+        current = _HTML_COMMENT_RE.sub("", current)
+        start_idx = current.find("<!--")
+        if start_idx != -1:
+            current = current[:start_idx]
+            in_comment = True
+        yield lineno, current
+
+
+def slugify_github_heading(raw_heading: str) -> str:
+    """Compute a GitHub-style Markdown anchor slug for *raw_heading*."""
+    text = _INLINE_LINK_MD_RE.sub(r"\1", raw_heading)
+    text = _HTML_TAG_RE.sub("", text)
+    text = text.replace("`", "").replace("*", "").replace("~", "")
+    text = text.strip().lower()
+    kept = [
+        ch
+        for ch in text
+        if ch in (" ", "-", "_") or unicodedata.category(ch)[0] in ("L", "M", "N")
+    ]
+    return "".join(kept).replace(" ", "-")
+
+
+def extract_heading_anchors(text: str) -> set[str]:
+    """Return all GitHub-style heading and explicit HTML anchor ids in *text*."""
+    anchors: set[str] = set()
+    seen_slugs: set[str] = set()
+    prev_lineno = -1
+    prev_line = ""
+
+    def _register_heading(raw: str) -> None:
+        base = slugify_github_heading(raw)
+        if not base:
+            return
+        candidate = base
+        suffix = 1
+        while candidate in seen_slugs:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        seen_slugs.add(candidate)
+        anchors.add(candidate)
+
+    for lineno, line in _iter_non_fenced_lines(text):
+        for anchor_match in _HTML_ANCHOR_RE.finditer(line):
+            anchors.add(anchor_match.group(1).strip().lower())
+
+        atx = _ATX_HEADING_RE.match(line)
+        if atx is not None:
+            _register_heading(atx.group(2))
+            prev_lineno = -1
+            prev_line = ""
+            continue
+
+        if (
+            prev_lineno == lineno - 1
+            and prev_line.strip()
+            and not prev_line.lstrip().startswith(("-", "*", "+", ">", "|"))
+            and _SETEXT_UNDERLINE_RE.match(line) is not None
+        ):
+            _register_heading(prev_line.strip())
+            prev_lineno = -1
+            prev_line = ""
+            continue
+
+        prev_lineno = lineno
+        prev_line = line
+
+    return anchors
+
+
+def _parse_link_destination(raw_dest: str) -> str:
+    dest = raw_dest.strip()
+    if not dest:
+        return ""
+    if dest.startswith("<"):
+        close = dest.find(">")
+        if close != -1:
+            return dest[1:close].strip()
+    return dest.split(None, 1)[0]
+
+
+def _extract_links_from_line(line: str) -> list[str]:
+    """Return raw link destinations from inline and reference definitions on *line*."""
+    masked = _mask_inline_code(line)
+    targets: list[str] = []
+
+    ref_match = _REF_LINK_DEF_RE.match(masked)
+    if ref_match is not None:
+        ref_target = ref_match.group(2) or ref_match.group(3) or ""
+        if ref_target:
+            targets.append(ref_target)
+        return targets
+
+    pos = 0
+    length = len(masked)
+    while pos < length:
+        bracket_open = masked.find("[", pos)
+        if bracket_open == -1:
+            break
+        depth = 0
+        cursor = bracket_open
+        bracket_close = -1
+        while cursor < length:
+            ch = masked[cursor]
+            if ch == "\\" and cursor + 1 < length:
+                cursor += 2
+                continue
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    bracket_close = cursor
+                    break
+            cursor += 1
+        if bracket_close == -1:
+            break
+        if bracket_close + 1 >= length or masked[bracket_close + 1] != "(":
+            pos = bracket_close + 1
+            continue
+
+        paren_start = bracket_close + 2
+        paren_depth = 1
+        p_cursor = paren_start
+        while p_cursor < length and paren_depth > 0:
+            ch = masked[p_cursor]
+            if ch == "\\" and p_cursor + 1 < length:
+                p_cursor += 2
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+            p_cursor += 1
+        if paren_depth != 0:
+            pos = paren_start
+            continue
+        raw_dest = line[paren_start : p_cursor - 1]
+        dest = _parse_link_destination(raw_dest)
+        if dest:
+            targets.append(dest)
+        pos = p_cursor
+    return targets
+
+
+def check_budgets(root: Path, budgets_path: Path) -> list[Violation]:
+    """Verify budgeted hub documents against ``max_words`` ceilings."""
+    violations: list[Violation] = []
+    root_resolved = root.resolve()
+    try:
+        budgets_rel = budgets_path.resolve().relative_to(root_resolved).as_posix()
+    except ValueError:
+        budgets_rel = budgets_path.as_posix()
+
+    if not budgets_path.is_file():
+        return [
+            Violation(
+                budgets_rel,
+                1,
+                "budgets",
+                "budgets manifest is missing",
+            )
+        ]
+
+    try:
+        manifest = json.loads(budgets_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [
+            Violation(
+                budgets_rel,
+                1,
+                "budgets",
+                f"invalid budgets manifest JSON: {exc}",
+            )
+        ]
+
+    documents = manifest.get("documents") if isinstance(manifest, dict) else None
+    if not isinstance(documents, dict):
+        return [
+            Violation(
+                budgets_rel,
+                1,
+                "budgets",
+                "budgets manifest must define a 'documents' object",
+            )
+        ]
+
+    for rel_path, spec in documents.items():
+        if not isinstance(rel_path, str) or not isinstance(spec, dict):
+            violations.append(
+                Violation(
+                    budgets_rel,
+                    1,
+                    "budgets",
+                    f"invalid budget entry for {rel_path!r}",
+                )
+            )
+            continue
+
+        optional = bool(spec.get("optional", False))
+        doc_path = root_resolved / rel_path
+        if not doc_path.is_file():
+            if not optional:
+                violations.append(
+                    Violation(
+                        rel_path,
+                        1,
+                        "budgets",
+                        "budgeted document is missing at HEAD",
+                    )
+                )
+            continue
+
+        text = doc_path.read_text(encoding="utf-8")
+        word_count = len(text.split())
+
+        max_words = spec.get("max_words")
+        if (
+            isinstance(max_words, bool)
+            or not isinstance(max_words, int)
+            or max_words <= 0
+        ):
+            violations.append(
+                Violation(
+                    budgets_rel,
+                    1,
+                    "budgets",
+                    f"budget entry for '{rel_path}' must define a positive integer 'max_words'",
+                )
+            )
+            continue
+        if word_count > max_words:
+            violations.append(
+                Violation(
+                    rel_path,
+                    1,
+                    "budgets",
+                    f"word count {word_count} exceeds budget {max_words}; "
+                    "relocate child detail to its owning child doc and link it, "
+                    "then condense filler prose without dropping technical propositions",
+                )
+            )
+
+    return violations
+
+
+def check_links(root: Path, md_files: Sequence[Path]) -> list[Violation]:
+    """Verify every relative Markdown link path and ``#anchor`` resolves at HEAD."""
+    violations: list[Violation] = []
+    root_resolved = root.resolve()
+    anchor_cache: dict[Path, set[str]] = {}
+
+    def _get_anchors(target_file: Path) -> set[str]:
+        cached = anchor_cache.get(target_file)
+        if cached is not None:
+            return cached
+        anchors = extract_heading_anchors(target_file.read_text(encoding="utf-8"))
+        anchor_cache[target_file] = anchors
+        return anchors
+
+    for md_file in md_files:
+        rel_md = md_file.resolve().relative_to(root_resolved).as_posix()
+        text = md_file.read_text(encoding="utf-8")
+        lines = _strip_html_comments_by_line(_iter_non_fenced_lines(text))
+
+        for lineno, line in lines:
+            for target in _extract_links_from_line(line):
+                lower = target.lower()
+                if lower.startswith(EXTERNAL_LINK_SCHEMES):
+                    continue
+
+                if "#" in target:
+                    raw_path, raw_fragment = target.split("#", 1)
+                else:
+                    raw_path, raw_fragment = target, None
+
+                path_part = unquote(raw_path.split("?", 1)[0])
+                fragment = (
+                    unquote(raw_fragment).lower() if raw_fragment is not None else None
+                )
+
+                if path_part == "":
+                    resolved_target = md_file.resolve()
+                elif path_part.startswith("/"):
+                    resolved_target = (root_resolved / path_part.lstrip("/")).resolve()
+                else:
+                    resolved_target = (md_file.parent / path_part).resolve()
+
+                try:
+                    target_rel = resolved_target.relative_to(root_resolved).as_posix()
+                    inside_root = True
+                except ValueError:
+                    target_rel = resolved_target.as_posix()
+                    inside_root = False
+
+                if not inside_root or not resolved_target.exists():
+                    violations.append(
+                        Violation(
+                            rel_md,
+                            lineno,
+                            "links",
+                            f"broken relative link '{target}' (missing '{target_rel}')",
+                        )
+                    )
+                    continue
+
+                if (
+                    fragment
+                    and resolved_target.is_file()
+                    and resolved_target.suffix.lower() == ".md"
+                ):
+                    anchors = _get_anchors(resolved_target)
+                    if fragment not in anchors:
+                        violations.append(
+                            Violation(
+                                rel_md,
+                                lineno,
+                                "links",
+                                f"broken anchor '#{raw_fragment}' in '{target_rel}'",
+                            )
+                        )
+
+    return violations
+
+
+def _iter_paths_check_files(root: Path, md_files: Sequence[Path]) -> list[Path]:
+    """Select live reference documents subject to backticked repo-path verification."""
+    root_resolved = root.resolve()
+    selected: list[Path] = []
+    for md_file in md_files:
+        rel = md_file.resolve().relative_to(root_resolved).as_posix()
+        if rel in PATHS_SKIP_FILES:
+            continue
+        if (
+            rel in ("AGENTS.md", "ci/README.md")
+            or rel.startswith("docs/")
+            or (rel.startswith("ci/fixture/") and rel.endswith("/README.md"))
+        ):
+            selected.append(md_file)
+    return selected
+
+
+def _is_checked_repo_path(span: str) -> bool:
+    if not span or any(ch.isspace() for ch in span):
+        return False
+    if _PLACEHOLDER_CHARS_RE.search(span):
+        return False
+    if _VSIX_ARTIFACT_RE.match(span):
+        return False
+    if _CI_LANE_COORD_RE.match(span):
+        return False
+    if any(
+        span == prefix or span.startswith(f"{prefix}/")
+        for prefix in GENERATED_OR_IGNORED_PATH_PREFIXES
+    ):
+        return False
+    return span in EXPLICIT_ROOT_FILES or span.startswith(KNOWN_REPO_PREFIXES)
+
+
+def check_paths(root: Path, md_files: Sequence[Path]) -> list[Violation]:
+    """Verify concrete backticked repo-relative paths exist at HEAD."""
+    violations: list[Violation] = []
+    root_resolved = root.resolve()
+
+    for md_file in _iter_paths_check_files(root_resolved, md_files):
+        rel_md = md_file.resolve().relative_to(root_resolved).as_posix()
+        text = md_file.read_text(encoding="utf-8")
+        lines = _strip_html_comments_by_line(_iter_non_fenced_lines(text))
+
+        for lineno, line in lines:
+            for is_code, segment in _split_inline_code(line):
+                if not is_code:
+                    continue
+                candidate = segment.strip()
+                if "#" in candidate:
+                    candidate = candidate.split("#", 1)[0]
+                if not _is_checked_repo_path(candidate):
+                    continue
+                target = root_resolved / candidate.rstrip("/")
+                if not target.exists():
+                    violations.append(
+                        Violation(
+                            rel_md,
+                            lineno,
+                            "paths",
+                            f"backticked repo path '{candidate}' does not exist at HEAD",
+                        )
+                    )
+
+    return violations
+
+
+def check_changelog(root: Path) -> list[Violation]:
+    """Flag internal CI, fixture, or test-fix entries in ``CHANGELOG.md``."""
+    changelog_path = root.resolve() / "CHANGELOG.md"
+    if not changelog_path.is_file():
+        return []
+
+    violations: list[Violation] = []
+    text = changelog_path.read_text(encoding="utf-8")
+    in_section = False
+
+    for lineno, line in _iter_non_fenced_lines(text):
+        section_match = _CHANGELOG_SECTION_RE.match(line)
+        if section_match is not None:
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if line.lstrip().startswith("<!--"):
+            continue
+        for reason, pattern in _CHANGELOG_NOISE_PATTERNS:
+            match = pattern.search(line)
+            if match is not None:
+                violations.append(
+                    Violation(
+                        "CHANGELOG.md",
+                        lineno,
+                        "changelog",
+                        f"non-user-facing entry ({reason}: '{match.group(0)}'); "
+                        "keep CHANGELOG.md restricted to user-visible changes",
+                    )
+                )
+                break
+
+    return violations
+
+
+def check_generated(root: Path) -> tuple[list[Violation], str]:
+    """Run configured auto-generated documentation freshness checks when present."""
+    root_resolved = root.resolve()
+    manifest_path = root_resolved / DEFAULT_GENERATED_REL
+    violations: list[Violation] = []
+
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return (
+                [
+                    Violation(
+                        DEFAULT_GENERATED_REL,
+                        1,
+                        "generated",
+                        f"invalid generated-docs manifest JSON: {exc}",
+                    )
+                ],
+                "error",
+            )
+        generators = manifest.get("generators") if isinstance(manifest, dict) else None
+        if not isinstance(generators, list):
+            return (
+                [
+                    Violation(
+                        DEFAULT_GENERATED_REL,
+                        1,
+                        "generated",
+                        "manifest must define a 'generators' list",
+                    )
+                ],
+                "error",
+            )
+        for entry in generators:
+            if not isinstance(entry, dict):
+                violations.append(
+                    Violation(
+                        DEFAULT_GENERATED_REL,
+                        1,
+                        "generated",
+                        f"invalid generator entry: {entry!r}",
+                    )
+                )
+                continue
+            name = str(entry.get("name", "unnamed"))
+            command = entry.get("command")
+            outputs = entry.get("outputs", [])
+            if isinstance(outputs, list):
+                violations.extend(
+                    Violation(
+                        output,
+                        1,
+                        "generated",
+                        f"generated output for '{name}' is missing",
+                    )
+                    for output in outputs
+                    if isinstance(output, str) and not (root_resolved / output).exists()
+                )
+            if isinstance(command, list) and all(
+                isinstance(part, str) for part in command
+            ):
+                proc = subprocess.run(
+                    command,
+                    cwd=root_resolved,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout).strip().splitlines()
+                    summary = detail[0] if detail else f"exit code {proc.returncode}"
+                    violations.append(
+                        Violation(
+                            DEFAULT_GENERATED_REL,
+                            1,
+                            "generated",
+                            f"generator '{name}' check failed: {summary}",
+                        )
+                    )
+        return violations, f"{len(generators)} generator(s)"
+
+    return [], "skipped (0 configured)"
+
+
+def run_docs_gate(
+    root: Path,
+    *,
+    budgets_path: Path | None = None,
+    only: Sequence[str] | None = None,
+) -> GateReport:
+    """Execute the selected documentation gate checks against *root*."""
+    root_resolved = root.resolve()
+    checks = tuple(only) if only else ALL_CHECKS
+    resolved_budgets = (
+        budgets_path
+        if budgets_path is not None
+        else root_resolved / DEFAULT_BUDGETS_REL
+    )
+
+    md_files: list[Path] = []
+    if "links" in checks or "paths" in checks:
+        md_files = iter_markdown_files(root_resolved)
+
+    violations: list[Violation] = []
+    generated_status: str | None = None
+
+    if "budgets" in checks:
+        violations.extend(check_budgets(root_resolved, resolved_budgets))
+    if "links" in checks:
+        violations.extend(check_links(root_resolved, md_files))
+    if "paths" in checks:
+        violations.extend(check_paths(root_resolved, md_files))
+    if "changelog" in checks:
+        violations.extend(check_changelog(root_resolved))
+    if "generated" in checks:
+        gen_violations, generated_status = check_generated(root_resolved)
+        violations.extend(gen_violations)
+
+    violations.sort(key=lambda item: (item.path, item.line, item.rule, item.message))
+    return GateReport(
+        checks_run=checks,
+        violations=tuple(violations),
+        files_scanned=len(md_files),
+        generated_status=generated_status,
+    )
+
+
+def _parse_only_args(values: Sequence[str] | None) -> tuple[str, ...]:
+    if not values:
+        return ALL_CHECKS
+    selected: list[str] = []
+    for raw in values:
+        for token in raw.split(","):
+            name = token.strip()
+            if not name:
+                continue
+            if name not in ALL_CHECKS:
+                valid = ", ".join(ALL_CHECKS)
+                raise ValueError(f"unknown check {name!r}; expected one of: {valid}")
+            if name not in selected:
+                selected.append(name)
+    return tuple(selected) if selected else ALL_CHECKS
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for local, pre-commit, and CI execution."""
+    parser = argparse.ArgumentParser(
+        description="Run deterministic GDR documentation checks."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(__file__).resolve().parents[2],
+        help="Repository root directory (default: repo root containing ci/)",
+    )
+    parser.add_argument(
+        "--budgets",
+        type=Path,
+        default=None,
+        help="Budgets JSON manifest path (default: <root>/docs/budgets.json)",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=None,
+        metavar="{budgets,links,paths,changelog,generated}",
+        help="Run only named check(s); repeatable or comma-separated",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        checks = _parse_only_args(args.only)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    budgets_arg: Path | None = args.budgets
+    if budgets_arg is not None and not budgets_arg.is_absolute():
+        if budgets_arg.exists():
+            budgets_arg = budgets_arg.resolve()
+        else:
+            budgets_arg = (args.root / budgets_arg).resolve()
+
+    report = run_docs_gate(args.root, budgets_path=budgets_arg, only=checks)
+    if report.ok:
+        details = [f"checks={','.join(report.checks_run)}"]
+        if report.files_scanned:
+            details.append(f"markdown_files={report.files_scanned}")
+        if report.generated_status is not None:
+            details.append(f"generated={report.generated_status}")
+        print(f"[gdr-docs] OK ({'; '.join(details)})")
+        return 0
+
+    for violation in report.violations:
+        print(violation.format(), file=sys.stderr)
+    print(
+        f"[gdr-docs] FAILED: {len(report.violations)} violation(s)",
+        file=sys.stderr,
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

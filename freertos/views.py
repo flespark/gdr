@@ -231,7 +231,7 @@ if TYPE_CHECKING:
         FreeRtosStreamBufferObject,
     )
 
-# ucNotifyState values (tasks.c). Used to label notification slots in detail.
+# ucNotifyState values (tasks.c) for labeling notification slots in detail views.
 _NOTIFY_STATE_NAMES = {
     0: "not-waiting",
     1: "waiting",

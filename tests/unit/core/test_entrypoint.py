@@ -342,9 +342,9 @@ def test_unknown_command_points_at_the_rtos_tree_when_an_adapter_is_active(
 ):
     """``gdr heap`` must not read as "not initialized" in an initialized session.
 
-    Reason: a kernel object spelled as a ``gdr`` subcommand used to print the
-    ``gdr init`` usage, which sent the user looking for an initialization problem
-    that did not exist; kernel state belongs to the RTOS command tree.
+    A kernel object spelled as a ``gdr`` subcommand must point to the active
+    RTOS command tree instead of printing ``gdr init`` usage, which would
+    misdirect users toward a non-existent initialization failure.
     """
     entrypoint = _load_entrypoint()
     warnings: list[str] = []

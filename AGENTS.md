@@ -12,7 +12,7 @@ pretty-printers, convenience functions and RTOS-specific command trees.
 
 ```text
 gdr.py                 entry point: parse args, load RTOS package, register
-core/                  RTOS-agnostic core (bounded modules; adapters mirror its shape)
+core/                  RTOS-agnostic core (bounded modules; adapters mirror its layout)
   gdb_bridge.py        GDB API wrappers, ELF/DWARF macro walk, error/output guards
   constants.py         shared traversal, string/table defaults, envelope schema
   formatting.py        pure value/table formatting + derived diagnostics helpers
@@ -94,24 +94,13 @@ vscode/                VSCode extension: a client of GDR's JSON envelope
   test/                node --test units, adapter-contract consistency, and a real QEMU/GDB session check
 ```
 
-Key design principles (see `docs/architecture.md`):
+Key design principles (see [`docs/architecture.md`](docs/architecture.md)):
 
-- **Navigation belongs to helpers; display belongs to GDB.** Convenience
-  functions return `gdb.Value`; commands only aggregate/tabulate.
-- **No RTOS auto-detection.** User specifies `gdr init rtthread 4.0.5`.
-  Kernel config features (SMP, heap type, IPC components) are probed at
-  runtime by symbol presence, which is far more reliable than guessing the
-  RTOS or parsing version strings.
-- **Never drive target.** Target RTOS will keep halt when collect system runtime
-  statuses. Inferior function calls (``foo()``) are prohibited. Identifier-only
-  ``gdb.parse_and_eval`` is allowed only through ``core.gdb_bridge.eval_identifier``.
-- **Layout is dataclass-driven, not YAML.** Kernel structs vary by *config*
-  (SMP, heap manager, IPC toggles), not by version. A factory function
-  `build_layouts(config)` assembles the right field set; small version
-  deltas are handled with minimal conditional fields.
-- **Coupling is explicit.** RTOS field layouts live in `<rtos>/layout.py`;
-  RTOS symbols and traversal live in `<rtos>/navigation.py`. The `core/`
-  package contains no RTOS-specific names or behavior.
+- **Navigation belongs to helpers; display belongs to GDB.** Convenience functions return `gdb.Value`; commands aggregate and tabulate.
+- **No RTOS auto-detection.** Users specify `gdr init rtthread 4.0.5`; kernel config features (SMP, heap type, IPC) are probed by ELF/DWARF symbol presence.
+- **Never drive target.** Target RTOS stays halted during inspection. Inferior calls (`foo()`) are prohibited; identifier-only `gdb.parse_and_eval` is allowed only through `core.gdb_bridge.eval_identifier`.
+- **Layout is dataclass-driven, not YAML.** `build_layouts(config)` assembles the active field set from probed config toggles with minimal version conditionals.
+- **Coupling is explicit.** Struct layouts live in `<rtos>/layout.py`; symbols and traversal live in `<rtos>/navigation.py`. `core/` contains zero RTOS-specific names or behavior.
 
 ## Setup
 
@@ -131,6 +120,8 @@ All commands run via `uv run` (auto-activates the `.venv`):
 | `uv run ruff format --check .` | Verify formatting without writing |
 | `uv run pyright` | Type check |
 | `uv run pytest tests/unit --cov` | Run unit tests and enforce core coverage |
+| `uv run vale <files>` | Run Vale prose/comment rules (`uv run pre-commit run vale --all-files` for repo-wide check) |
+| `python3 ci/checks/docs_gate.py` | Run doc budgets, Markdown link/anchor, HEAD path, and CHANGELOG checks |
 | `python3 ci/test.py run RTOS TARGET VERSION [VARIANT]` | Prepare and run one integration lane |
 | `cd vscode && npm run vendor` | Refresh the extension's bundled GDR runtime |
 | `cd vscode && npm run check-types` | Type-check the extension |
@@ -167,7 +158,7 @@ BSP/toolchain before sharing a patch.
 | --- | --- | --- |
 | Python lint, pyright, hooks, unit coverage (3.14 & 3.10) | `validate` | `uv run pytest tests/unit --cov` |
 | VSCode build, schema check, tests, VSIX | `extension` | See `vscode/README.md`. |
-| GDB version scope API surface + GDB 12 baseline | `compat-gdb` | `ci/checks/gdb_api.py`, `matrix gdb12` |
+| GDB version scope Python API + GDB 12 baseline | `compat-gdb` | `ci/checks/gdb_api.py`, `matrix gdb12` |
 | Latest stable upstream GNU GDB upper-bound closed-loop | `compat-gdb-latest` | `ci/scripts/build_latest_gdb.py`, `matrix gdb-latest` |
 | Bare RISC-V `.eh_frame` CFI suite | `bare-eh-frame` | `matrix bare` |
 | RT-Thread (ARM Cortex-M, Cortex-A9, RISC-V RV32/RV64) | `rtthread` | `matrix rtthread` |
@@ -175,50 +166,24 @@ BSP/toolchain before sharing a patch.
 
 Trigger rules, image publishers, and the CNB vs. GitHub Actions split are documented in [ci/README.md](ci/README.md#hosted-ci-pipelines).
 
-## Documentation map
+## Documentation and comments contract
 
-Each repository document serves one audience; a fact belongs in exactly one
-place and is linked from the others, never rephrased into each.  When you
-change behaviour (or the change gets written up), update the *one* file
-that owns the fact:
-
-| File | Audience | Owns | Must **not** carry | Granularity |
-| --- | --- | --- | --- | --- |
-| `README.md` / `README.zh-CN.md` | users | install, load, command index, output-decode notes | kernel internals, fixtures/CI, design rationale | each note ≤2 lines, mirror both languages |
-| `AGENTS.md` | contributors/agents | file map (one line per file), setup/commands, CI lane table, conventions | per-module prose (point to architecture.md), lane internals (point to ci/fixture/*/README.md) | one line per file |
-| `docs/architecture.md` | design readers | layering, module contracts, runtime flows, core mechanisms, RTOS capability comparison | VSCode panel/DOM detail, trial-and-error history, fixture build details | module-table cells ≤1-3 sentences |
-| `docs/backtrace.md` | users & design readers | end-to-end backtrace flow, step fallback order, cross-stack gates, firmware build requirements | per-RTOS support matrices (→ boundary.md), fixture builds (→ ci/fixture/*/README.md) | concise pipeline & option lists |
-| `docs/decisions.md` | design readers | architecture decisions and why they exist | mechanisms (→ architecture.md), limits (→ boundary.md) | one decision per section, no change narration |
-| `docs/testing.md` | contributors | test layering, `tests/` file organization, harnesses, QEMU profiles, suite coverage, unwind acceptance | hosted CI pipelines (→ ci/README.md), fixture build steps (→ ci/fixture/*/README.md) | link lane READMEs, never copy |
-| `docs/boundary.md` | design readers | functional boundaries, support RTOS version / ISA, and limits by scope/adapter | development rules (→ AGENTS.md), CI/test history | sections and matrices by scope/adapter |
-| `docs/gdb_python_reference.md` | developers | offline GDB Python API reference for bridge/stack work | project-specific claims | reference only, never edit by hand |
-| `CHANGELOG.md` | users | user-visible behaviour changes | fixture/CI/lane/variant internals, implementation narrative, test-fix process notes | one line per change, ≤3 lines each |
-| `ci/README.md` | contributors | hosted CI pipelines (CNB/GitHub), integration CLI, shared cache, containers, checks/scripts/release tools, lane layering | RTOS build mechanics (→ ci/fixture/*/README.md) | command- and reference-oriented |
-| `ci/fixture/<rtos>/README.md` | lane maintainers | measured build facts, toolchains, cache, linker traps, unreachable variants | adapter design | none |
-| `vscode/README.md` | extension users and lane maintainers | build/test/vendor commands, supported adapters, known limits | GDR internals, envelope design (link to architecture.md) | short sections, no per-file prose |
-
-Rule of thumb: if a fact already exists in another file, add a link, never a
-rewrite.  Process history ("this used to…", "formerly unit-tested…")
-belongs in commit messages and run artifacts, not in repository docs.
+- **HEAD state only**: Code comments, docstrings, and repository docs describe current HEAD behavior, contracts, and invariants. Never include change narration outside `CHANGELOG.md`; write regression guards as present-tense counterfactuals (`Without X, Y happens`), and omit reviewer justifications or control-flow restatements.
+- **Spillway for proposals and rationale**: Place exploratory research, proposals, experiment logs, and rejected alternatives in `openspec/changes/` (archived via `/opsx:archive`), never in code comments or reference docs. Durable shipped architectural decisions belong in [`docs/decisions.md`](docs/decisions.md).
+- **Scoped instructions**: Load [`docs/AGENTS.md`](docs/AGENTS.md) before editing repository docs (`README*.md`, `docs/`, `CHANGELOG.md`, `vscode/README.md`). Load [`ci/AGENTS.md`](ci/AGENTS.md) before editing CI or fixture docs (`ci/README.md`, `ci/fixture/`).
+- **Code comments**: No explanatory inline comments by default. Use `# NOTE:` only for non-obvious contracts (GDB API traps, kernel ABI pitfalls, ordering invariants), `# TODO:` for deferred follow-ups, and `# FIXME:` for known defects. Docstrings state contracts (inputs, outputs, side effects, failure modes).
+- **Skills and gates**: Use the `gdr-doc` skill when placing or restructuring docs and run `gdr-prose-audit` as a separate audit pass after drafting comments or docs. Run `uv run vale <files>` (or `uv run pre-commit run vale --all-files`) and `python3 ci/checks/docs_gate.py` before finishing; pre-commit and CI `validate` enforce both.
 
 ## Conventions
 
-- Python 3.10+, PEP8, type hints, Google-style docstrings.
+- Python 3.10+, PEP8, type hints, Google-style docstrings, relative imports within packages.
 - Production source modules <= 1500 lines (excludes tests); split when approaching the limit.
-- Relative imports within packages.
 - Instruction-behaviour decisions in production logic must use decoder mnemonics and operands; direct matching of raw instruction encodings belongs only in architecture decoders and decoder tests.
-- No external runtime dependencies (GDB Python API only). Dev tools
-  (ruff/pytest/pytest-cov/pre-commit/pexpect) live in `[dependency-groups].dev`.
-  `pexpect` drives the persistent GDB session in tests.
-- Comment sparingly: no explanatory inline comments by default. Add `# NOTE:` only for a non-obvious contract the code cannot express (a GDB API trap, kernel ABI pitfall, or ordering invariant whose removal would invite a wrong simplification); `# TODO:` for planned follow-ups, `# FIXME:` for known defects. Docstrings state the contract (inputs, outputs, side effects, failure modes), never review justifications.
-- Write current-state prose only: no `"used to"` / `"no longer"` change narration outside `CHANGELOG.md` (regression guards read `"Without X, Y happens"`), no self-justification (`"this is safe because…"`), no control-flow restatement. Preserve actor, condition, timing, `must`/`never` boundaries and failure consequences; cut adjectives and derivation transcripts. Prefer concrete technical terms over `surface`/`seam`/`shape`/`boundary`; one term per concept; bold only the clause that changes behaviour.
-- When a layout-sensitive struct field changes in `rtthread/layout.py`,
-  add or update the corresponding test assertion in `tests/`.
+- No external runtime dependencies (GDB Python API only). Dev tools live in `[dependency-groups].dev`; `pexpect` drives persistent GDB sessions in tests.
+- When a layout-sensitive struct field changes in `rtthread/layout.py`, add or update the corresponding test assertion in `tests/`.
 
 ## Workflow
 
-1. Read this file and `docs/architecture.md` before changing architecture.
-2. Run `uv run ruff check .`, `uv run ruff format --check .` and
-   `uv run pyright` before committing; pre-commit and CI enforce all three.
-3. For layout changes, add/adjust a QEMU smoke test so the
-   closed loop catches silent output drift.
+1. Read this file and [`docs/architecture.md`](docs/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
+2. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>` (or `uv run pre-commit run vale --all-files`), and `python3 ci/checks/docs_gate.py` before committing; pre-commit and CI enforce all five.
+3. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.

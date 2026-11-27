@@ -1,0 +1,28 @@
+extends: existence
+message: "CoT leakage or change narration ('%s'). State current HEAD behavior in present tense (e.g. 'Without X, Y happens') or state the invariant directly."
+level: error
+ignorecase: true
+exceptions:
+  - '\b(?:is|are|was|were|be|being)\s+used\s+to\b'
+tokens:
+  - '(?:\b[A-Za-z]+\s+)?used\s+to\b'
+  - '\bno longer\b'
+  - '\bpreviously\b'
+  - '\bformerly\b'
+  - '\bwas\s+renamed\b'
+  - 'this is safe because'
+  - 'reason:\s*simply'
+  - '\bfor\s+now\b'
+  - '\bshould\s+suffice\b'
+  - '\bshould\s+be\s+enough\b'
+  - '\bphase\s+\d+\b'
+  - '\bthis\s+cut\b'
+  - '\bthis\s+pr\b'
+  - '\blater\s+prs?\b'
+  - '\bwill\s+be\s+added\s+in\b'
+  - '\bthis\s+commit\b'
+  - '\bprevious\s+commits?\b'
+  - '\brejected\s+in\s+review\b'
+  - '\breview\s+round\b'
+  - '\bdecision\s+\d+\b'
+  - '\baudit\s+[a-z]\d+\b'

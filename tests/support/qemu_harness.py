@@ -143,13 +143,11 @@ class QemuSession:
         ``paused`` adds ``-S`` and waits only for the GDB port, for tests that
         must inspect startup data before the kernel has initialized it.
 
-        Every failure path stops the process before raising. Reason: the caller
-        registers teardown *after* start() returns (``session.start(...)`` then
-        ``yield`` in the pytest fixture), so an exception here used to leave a
-        live QEMU behind. Those orphans accumulate silently across runs -- a
-        boot-timeout lane leaked one per attempt -- and a leaked process keeps
-        its stdout pipe open, which later wedges any tool that waits for the
-        pipe to close.
+        Every failure path stops the process before raising: the pytest fixture
+        registers teardown only after ``start()`` returns (``session.start(...)``
+        then ``yield``), so without stopping QEMU on failure, an exception here
+        leaves an orphaned process whose open stdout pipe wedges tools waiting
+        for pipe close.
         """
         command = self._command()
         if paused:

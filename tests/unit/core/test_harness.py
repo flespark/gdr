@@ -295,8 +295,9 @@ def _patch_spawn(monkeypatch, proc: _FakeProc) -> list[int]:
 def test_boot_timeout_stops_qemu_before_raising(monkeypatch, tmp_path):
     """A boot timeout must not leave the process behind.
 
-    The pytest fixture registers teardown only after ``start()`` returns, so an
-    exception raised here used to leak one QEMU per failing attempt.
+    The pytest fixture registers teardown only after ``start()`` returns;
+    without stopping QEMU before raising, each failed attempt leaks a live
+    process.
     """
     proc = _FakeProc()
     killed = _patch_spawn(monkeypatch, proc)

@@ -769,10 +769,11 @@ class HeapMap:
 class KindCapability:
     """What the active adapter can show for one semantic object kind.
 
-    ``note`` explains a limitation the text renderer used to print as a
-    table footer message (registry-only discovery, a gated column); a plugin
-    renders it as an inline hint instead of scraping stderr.  ``columns``
-    lists the kind's list columns when the adapter declares ``column_specs``.
+    ``note`` explains a capability limitation (such as registry-only discovery
+    or a gated column) corresponding to a text-renderer table footer message,
+    so a plugin renders it as an inline hint instead of scraping stderr.
+    ``columns`` lists the kind's list columns when the adapter declares
+    ``column_specs``.
     """
 
     enumerable: bool = False

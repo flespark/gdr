@@ -191,8 +191,8 @@ class ElfImage:
     def function_containing(self, address: int) -> CodeSymbol | None:
         """Return the sized executable symbol containing *address*, if any.
 
-        This is the evidence used to reject an EHABI entry that only precedes
-        a PC because an intervening function emitted no exidx row.
+        Unwinders check this enclosing symbol to reject an EHABI entry that only
+        precedes a PC because an intervening function emitted no exidx row.
         """
         for symbol in self.symbols:
             if symbol.start <= address < symbol.end:

@@ -1,0 +1,14 @@
+extends: existence
+message: "中文思维链泄漏或变更叙事（'%s'）。请站在当前 HEAD 视角以现在时陈述契约或前置条件。"
+level: error
+nonword: true
+tokens:
+  - '之前'
+  - '不再'
+  - '原来的'
+  - '为了安全起见'
+  - '简单来说'
+  - '顺带'
+  - '重构后'
+  - '本次\s*PR'
+  - '暂时够用'

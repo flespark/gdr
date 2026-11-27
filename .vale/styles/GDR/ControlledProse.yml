@@ -1,0 +1,10 @@
+extends: existence
+message: "Vague architectural metaphor ('%s'). Prefer a concrete technical term (e.g. JSON fields, RtosAdapter protocol, CLI arguments, ELF section check)."
+level: warning
+ignorecase: true
+tokens:
+  - '\bseams?\b'
+  - '\bsurfaces?\b'
+  - '\bshapes?\b'
+  - '\bvocabulary\b'
+  - '\bprovenance\b'
