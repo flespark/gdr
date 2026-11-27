@@ -173,7 +173,7 @@ BSP/toolchain before sharing a patch.
 | RT-Thread (ARM Cortex-M, Cortex-A9, RISC-V RV32/RV64) | `rtthread` | `matrix rtthread` |
 | FreeRTOS (snapshot, ARM M3/M0/M4/M33/SMP+MPU, RISC-V RV32/RV64) | `freertos` | `matrix freertos` |
 
-Trigger rules, image publishers, and the CNB vs. GitHub Actions split are documented in [docs/testing.md](docs/testing.md#ci-coverage-split).
+Trigger rules, image publishers, and the CNB vs. GitHub Actions split are documented in [ci/README.md](ci/README.md#hosted-ci-pipelines).
 
 ## Documentation map
 
@@ -189,11 +189,11 @@ that owns the fact:
 | `docs/architecture.md` | design readers | layering, module contracts, runtime flows, core mechanisms, RTOS capability comparison | VSCode panel/DOM detail, trial-and-error history, fixture build details | module-table cells ≤1-3 sentences |
 | `docs/backtrace.md` | users & design readers | end-to-end backtrace flow, step fallback order, cross-stack gates, firmware build requirements | per-RTOS support matrices (→ boundary.md), fixture builds (→ ci/fixture/*/README.md) | concise pipeline & option lists |
 | `docs/decisions.md` | design readers | architecture decisions and why they exist | mechanisms (→ architecture.md), limits (→ boundary.md) | one decision per section, no change narration |
-| `docs/testing.md` | contributors | closed-loop harness, QEMU profiles, version/variant matrices | fixture build steps (→ ci/fixture/*/README.md) | link lane READMEs, never copy |
+| `docs/testing.md` | contributors | test layering, `tests/` file organization, harnesses, QEMU profiles, suite coverage, unwind acceptance | hosted CI pipelines (→ ci/README.md), fixture build steps (→ ci/fixture/*/README.md) | link lane READMEs, never copy |
 | `docs/boundary.md` | design readers | functional boundaries, support RTOS version / ISA, and limits by scope/adapter | development rules (→ AGENTS.md), CI/test history | sections and matrices by scope/adapter |
 | `docs/gdb_python_reference.md` | developers | offline GDB Python API reference for bridge/stack work | project-specific claims | reference only, never edit by hand |
 | `CHANGELOG.md` | users | user-visible behaviour changes | fixture/CI/lane/variant internals, implementation narrative, test-fix process notes | one line per change, ≤3 lines each |
-| `ci/README.md` | contributors | integration CLI, shared cache, containers and orchestration layering | RTOS build mechanics | command-oriented |
+| `ci/README.md` | contributors | hosted CI pipelines (CNB/GitHub), integration CLI, shared cache, containers, checks/scripts/release tools, lane layering | RTOS build mechanics (→ ci/fixture/*/README.md) | command- and reference-oriented |
 | `ci/fixture/<rtos>/README.md` | lane maintainers | measured build facts, toolchains, cache, linker traps, unreachable variants | adapter design | none |
 | `vscode/README.md` | extension users and lane maintainers | build/test/vendor commands, supported adapters, known limits | GDR internals, envelope design (link to architecture.md) | short sections, no per-file prose |
 
