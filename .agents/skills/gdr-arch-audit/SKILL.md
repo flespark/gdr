@@ -1,0 +1,100 @@
+---
+name: gdr-arch-audit
+description: Run as a post-implementation structural audit pass over non-trivial GDR code, test, or layout changes — checks scope-aware cross-axis sibling parity (RTOS adapters, ISAs, kernel versions/config toggles), symmetric naming across files and symbols, shared core/ helper reuse, test-to-module structural alignment, and directory ownership.
+---
+
+# GDR Architecture Audit
+
+Run this skill as a **post-implementation audit pass** before finishing non-trivial code, test, or file-layout changes. It catches five recurring structural blind spots that unit tests and static linters do not detect on their own.
+
+## Workflow
+
+Inspect the full outgoing diff (`git status --short` and `git diff --stat`) and execute all five checks in order. Fix structural gaps directly rather than deferring them silently.
+
+### Check 1: Cross-axis sibling parity (scope-aware)
+
+Classify every modified file by its governing variation axis before sweeping siblings:
+
+| Modified area | Governing axes | Required sibling sweep |
+| --- | --- | --- |
+| **ISA-sensitive unwinding and profiles** (`<rtos>/stackpc.py`, `<rtos>/stack_frame_profile.py`, `<rtos>/backtrace/`, `core/backtrace/`, `core/insn_arm.py`, `core/insn_thumb.py`, `core/insn_riscv.py`, `core/elf.py`) | RTOS adapter × ISA × execution context | Sweep **both** sibling RTOS adapters (`freertos/` ↔ `rtthread/` across `stackpc.py`, `stack_frame_profile.py`, and `backtrace/{unwind,unwind_gdb,arm_scheduler_switch,riscv_scheduler_switch,scheduler_seed}.py`) **and** sibling ISAs (`core/backtrace/unwind_arm.py` ↔ `core/backtrace/unwind_riscv.py`, `core/insn_arm.py` / `core/insn_thumb.py` ↔ `core/insn_riscv.py`, `arm_scheduler_switch.py` ↔ `riscv_scheduler_switch.py`). Separate **ISA architectural limits** (such as Armv6-M lacking `VTOR`/`ICTR`/`CCR` or RISC-V `mepc` nesting constraints) from **board/fixture limits** (such as a QEMU machine lacking a fault register or live IRQ trigger). |
+| **Kernel-object and inspection logic** (`<rtos>/layout.py`, `<rtos>/navigation.py`, `<rtos>/adapter.py`, `<rtos>/views.py`, `<rtos>/diagnostics.py`, `<rtos>/commands.py`, `freertos/objects.py`, `freertos/heap.py`) | RTOS adapter × kernel version / config toggle | Sweep sibling RTOS adapters **and** kernel-version / compile-time config-toggle branches within each adapter (such as version eras, SMP, MPU, FPU, trace-off, static-only, and heap managers). Do not invent artificial ISA splits when the inspection logic is DWARF-, version-, or config-driven. |
+| **Shared `core/` modules** (`core/adapter.py`, `core/api.py`, `core/commands.py`, `core/formatting.py`, `core/gdb_bridge.py`, `core/heapmap.py`, `core/help.py`, `core/layout.py`, `core/object_ref.py`, `core/source_paths.py`, `core/version.py`) | Core contract × every consumer | Sweep every `RtosAdapter` (`freertos/`, `rtthread/`, and any additional adapter), `gdr.py`, and `vscode/` when JSON envelope fields or command contracts change. |
+
+Record an explicit disposition for every sibling before finishing:
+
+- **Applied symmetrically**: the matching change and test landed in the sibling.
+- **Inapplicable with evidence**: cite the concrete kernel ABI or ISA reason (`file:line`) why the sibling does not share the condition.
+
+Never leave a sibling silently unchecked.
+
+### Check 2: Symmetric naming (files and in-file symbols)
+
+Whenever a peer architecture, variant, or domain joins an existing module or package, qualify **all** peers symmetrically:
+
+- **Files**: prefix every peer by its distinguishing axis instead of leaving the original peer unprefixed while prefixing only the newcomer (for example, `arm_scheduler_switch.py` alongside `riscv_scheduler_switch.py`; `core/backtrace/unwind_arm.py` alongside `core/backtrace/unwind_riscv.py`).
+- **In-file symbols**: apply the same symmetric qualification to peer classes, functions, helper names, and constants inside `backtrace/` modules and `stack_frame_profile.py` (for example, `arm_*` alongside `riscv_*` rather than an unprefixed default alongside `riscv_*`).
+
+If a single-peer module gains a second peer, rename the first peer symmetrically in the same change and update its imports, `pyproject.toml` `[tool.coverage.run]` entries, and `AGENTS.md` file map.
+
+### Check 3: Shared `core/` helper reuse (no reinvented plumbing)
+
+Before keeping a new helper function or data structure inside an adapter or subpackage, check whether a shared primitive already exists in `core/`:
+
+- [`core/gdb_bridge.py`](../../../core/gdb_bridge.py): `eval_identifier`, `lookup_symbol`, `lookup_symbols`, `lookup_symbol_at`, `symbol_exists`, `lookup_type`, `type_size`, `array_bound`, `type_field_names`, `safe_int`, `value_address`, `safe_dereference`, `read_int`, `read_uint_at`, `read_cstring`, `read_bytes`, `array_item`, `make_pointer_array`, `linker_symbol_address`, `read_macro_int`, `read_macro_int_from_elf`, `read_macro_text`, `parse_user_address`, `source_location_at`, `source_definition_at`, `format_code_address`, `print_table`, `print_detail`, `warn`, `err`, `info`, `gdb_command_guard`, `gdb_function_guard`.
+- [`core/layout.py`](../../../core/layout.py): `StructField`, `StructLayout`, `ListHook`, `ObjectTypeInfo`, `KernelLayout`, `member_offset`, `container_of`, `value_at`, `read_field`, `read_field_at`, `resolve_list_head`, `iter_list`, `LayoutPrinter`, `register_printers`, `unregister_printers`.
+- [`core/formatting.py`](../../../core/formatting.py): `SourceLoc`, `format_optional_int`, `format_optional_bytes`, `format_address`, `format_symbol_or_address`, `format_table`, `timer_expires_in`, `fill_watermark`, `waiter_cell`.
+- [`core/object_ref.py`](../../../core/object_ref.py): `ObjectCandidate`, `ObjectResolution`, `resolve_object_ref`, `resolve_or_legacy`, `symbol_addresses_for`, `symbol_value_address`, `format_ambiguity_message`.
+- [`core/backtrace/unwind_gdb.py`](../../../core/backtrace/unwind_gdb.py): `cached_unwind_metadata`, `live_seed`, `live_seed_detail`, `SchedulerHandlerContext`, `build_arm_scheduler_handler`, `unwind_scheduler_stage`, `unwind_task_or_scheduler_stage`, `arm_boot_state`, `live_boot_unwind`, `live_backtrace`.
+
+Apply two rules:
+
+1. Reuse an existing `core/` helper instead of adding a local duplicate for GDB evaluation, DWARF field/type access, list walking, formatting, object-reference resolution, or live/boot unwind orchestration.
+2. Keep a helper adapter-local only when kernel ABI semantics genuinely differ; lift repeated cross-adapter patterns into `core/` without leaking any RTOS identifier into `core/` (verified by `tests/unit/core/test_boundary.py`).
+
+### Check 4: Test-to-module structural alignment
+
+Verify that every added or modified test file matches GDR's module-aligned test layout:
+
+- **Host unit tests (`tests/unit/<pkg>/`)**: mirror production module names as `test_<module>.py` (with focused subsystem splits reserved for large subpackages such as `core/backtrace/` -> `test_unwind_*.py`, `<rtos>/backtrace/` -> `test_backtrace*.py` / `test_*scheduler_*.py` / `test_*trap_unwind.py`, and differential `test_oracle_*.py`).
+- **Closed-loop integration tests (`tests/integration/<rtos>/`)**: group tests by exercised capability (`test_printers.py`, `test_functions.py`, `test_commands.py`, `test_api.py`, `test_startup.py`, `test_backtrace.py`, `test_fixtures.py`, plus explicit RTOS lanes such as `test_smp.py`, `test_snapshot.py`, `test_boot.py`, `test_variants.py`), and place cross-RTOS snapshot/panel invariants in `tests/integration/test_panel_tables.py`.
+- **No ad-hoc test files**: never create bug-name, PR-name, or single-board feature-name test modules; place new regression cases in the test module owning the modified production module or capability.
+- **Narrow CI unit scope**: keep `tests/unit/ci/` strictly scoped to `ci/testing/`; do not add unit tests for standalone scripts under `ci/checks/`, `ci/scripts/`, or `ci/release/`.
+
+### Check 5: Directory ownership and role separation
+
+Verify that every added or moved file belongs to a directory whose declared role matches the file's responsibility:
+
+| Directory | Declared ownership | Must not contain |
+| --- | --- | --- |
+| `core/` | RTOS-agnostic runtime primitives, ELF/instruction decoders, pure unwinder | RTOS names, kernel struct/symbol literals, third-party runtime imports |
+| `<rtos>/` (`freertos/`, `rtthread/`) | RTOS-specific layouts, navigation, models, views, diagnostics, commands, backtrace adapters | Shared RTOS-neutral helpers duplicated across adapters |
+| `tests/unit/core/`, `tests/unit/<rtos>/`, `tests/unit/ci/` | Host-only unit tests mirroring `core/`, `<rtos>/`, and `ci/testing/` | Live QEMU/GDB suites, standalone `ci/checks/` or `ci/scripts/` tests |
+| `tests/support/` | Harnesses, GDB/QEMU session transport, `QemuProfile` definitions, independent expectation oracles | Production `layout.py` imports, test cases |
+| `tests/integration/<rtos>/`, `tests/integration/bare/` | Closed-loop QEMU/GDB and static-ELF suites (`bare/` for RTOS-independent ELF/CFI lanes) | Host-only unit tests |
+| `ci/testing/` | Shared `ci/test.py` runner, CLI, cache, matrix, and container orchestration | Per-RTOS build recipes, standalone release/API scripts |
+| `ci/checks/` | Verification gates and API/doc checks (`docs_gate.py`, `gdb_api.py`, `gdb-python.sh`) | Container installers, toolchain build scripts |
+| `ci/scripts/` | Container and toolchain build/install helper scripts (`build_latest_gdb.py`, `gdb-api-apt.sh`) | Verification gates, release publishers |
+| `ci/containers/` | Container image definitions (`Dockerfile*`) | Application or fixture source code |
+| `ci/release/` | Source archive, changelog extraction, and release publishing scripts | Test runners or build checks |
+| `ci/fixture/<rtos>/`, `ci/fixture/bare/` | Firmware build scripts, patches, board/config profiles, RTOS-independent fixtures (`bare/`) | Cross-RTOS fixtures placed inside one RTOS directory |
+
+Never force a file with a new role into a nearby existing directory whose ownership does not match. When a genuinely new role appears, create a dedicated directory and document its ownership in [`AGENTS.md`](../../../AGENTS.md) and the relevant scoped `AGENTS.md` or `README.md`.
+
+## Completion criteria
+
+Run the standard repository verification commands after resolving any structural findings:
+
+```bash
+uv run pytest tests/unit/core/test_boundary.py tests/unit/core/test_code_hygiene.py
+uv run ruff check .
+uv run pyright
+```
+
+The audit passes when:
+
+- Every sibling along the change's governing axis has an explicit disposition (symmetrically updated or documented as inapplicable with `file:line` evidence).
+- All peer files and in-file symbols are named symmetrically.
+- No adapter or subpackage duplicates an existing `core/` helper.
+- Every added or moved test file mirrors its owning production module or capability, and `tests/unit/ci/` stays scoped to `ci/testing/`.
+- Every added or moved file resides in the directory that owns its role, and boundary/hygiene tests exit `0`.

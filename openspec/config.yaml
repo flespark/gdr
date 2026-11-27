@@ -1,0 +1,98 @@
+schema: spec-driven
+
+context: |
+  GDR is a GDB Python helper framework for debugging embedded RTOS firmware
+  (RT-Thread and FreeRTOS, extensible to additional RTOSes).
+  Constraints that apply to every change:
+  - Target inspection stays strictly non-intrusive on a halted target; inferior
+    calls are prohibited, and identifier-only GDB evaluation goes through
+    core.gdb_bridge.eval_identifier.
+  - GDR runtime code runs inside the GDB Python 3.10+ interpreter with zero
+    external runtime dependencies (dev and fuzzing tools stay outside the
+    runtime package).
+  - No RTOS auto-detection: users pass the RTOS and version explicitly, and
+    kernel features are probed from ELF section and DWARF symbol presence.
+  - Keep core/ free of RTOS-specific names or behavior; route RTOS behavior
+    through RtosAdapter and explicit adapter modules.
+  - Use exact GDR terminology: GDR, GDB, RtosAdapter, ELF section, DWARF CFI,
+    EHABI, QemuProfile, and JSON envelope fields.
+  - Scope-aware coverage axes: ISA-sensitive changes (stackpc.py,
+    stack_frame_profile.py, backtrace/) are scoped over ISA × execution-context
+    × RTOS; kernel-object and inspection changes (tasks, timers, IPC,
+    heap/heapmap, objects, diagnostics, commands, api) are scoped over RTOS ×
+    kernel-version / config-toggle.
+  - Documentation boundary: openspec/changes/ is the spillway for exploratory
+    proposals, design trade-offs, experiment logs, benchmarks, and rejected
+    alternatives. docs/ is the sole HEAD reference home; do not duplicate
+    docs/architecture.md or docs/boundary.md into openspec/specs/. Keep
+    openspec/specs/ limited to concise, testable requirement contracts.
+
+rules:
+  proposal:
+    - May record exploratory rationale, problem framing, benchmarks, experiment
+      logs, and rejected alternatives.
+    - State concrete scope, affected modules, and non-goals explicitly.
+    - For ISA-sensitive features (task saved PC decoding in stackpc.py,
+      stack_frame_profile.py, and backtrace/ unwinding), include an explicit
+      ISA × execution-context × RTOS matrix classifying every cell as
+      Supported, Excluded (ISA architectural limit), Excluded (Board/Fixture
+      limit), or Deferred; never conflate ISA architectural limits with
+      board/fixture limits and never silently omit cells.
+    - For kernel-object and inspection features (tasks, timers, IPC,
+      heap/heapmap, objects, diagnostics, commands, api), include an explicit
+      RTOS × kernel-version / config-toggle matrix covering version deltas and
+      compile-time config toggles across every supported RTOS adapter rather
+      than an ISA axis.
+    - Never copy draft reasoning or change narration into docs/, README*.md, or
+      source comments.
+  design:
+    - May record exploratory rationale, benchmarks, experiment logs,
+      trade-offs, and rejected alternatives.
+    - Ground every cited module, class, function, stop reason, and CLI entry
+      point in current HEAD code.
+    - For ISA-sensitive features (stackpc.py, stack_frame_profile.py,
+      backtrace/), reconcile every cell of the ISA × execution-context × RTOS
+      matrix against concrete architecture and adapter modules, separating
+      Supported, Excluded (ISA architectural limit), Excluded (Board/Fixture
+      limit), and Deferred cells with concrete evidence and never omitting
+      cells.
+    - For kernel-object and inspection features (tasks, timers, IPC,
+      heap/heapmap, objects, diagnostics, commands, api), reconcile every cell
+      of the RTOS × kernel-version / config-toggle matrix against concrete
+      layout, navigation, view, and diagnostic branches across every supported
+      RTOS adapter rather than an ISA axis.
+    - Never copy draft reasoning or change narration into docs/, README*.md, or
+      source comments.
+  tasks:
+    - May record ordered implementation stages, verification experiments, and
+      follow-up doc updates under docs/ or ci/.
+    - Never copy draft task checklists or progress narration into docs/,
+      README*.md, or source comments.
+  specs:
+    - Write every requirement from HEAD vantage as a complete proposition
+      stating Actor, Action, Condition/Timing, Modality (MUST/SHALL/MAY/NEVER),
+      and Failure consequence.
+    - Ban vague metaphors (seam, surface, shape, vocabulary, provenance) and
+      change narration (used to, no longer, previously, this PR, Phase N).
+    - For ISA-sensitive features (stackpc.py, stack_frame_profile.py,
+      backtrace/), state requirements and WHEN/THEN scenarios covering every
+      cell of the ISA × execution-context × RTOS matrix with explicit
+      Supported, Excluded (ISA architectural limit), Excluded (Board/Fixture
+      limit), or Deferred status, never conflating ISA architectural limits
+      with board/fixture limits or omitting cells.
+    - For kernel-object and inspection features (tasks, timers, IPC,
+      heap/heapmap, objects, diagnostics, commands, api), state requirements
+      and WHEN/THEN scenarios covering the RTOS × kernel-version /
+      config-toggle matrix across every supported RTOS adapter rather than an
+      ISA axis.
+    - Keep specs as concise behavioral deltas with testable WHEN/THEN
+      scenarios; link docs/ for architectural reference rather than duplicating
+      reference prose.
+
+operations:
+  archive:
+    guidance:
+      - Keep openspec/specs/ strictly to concise testable requirement contracts
+        and keep docs/ as the sole HEAD reference home.
+      - Record durable shipped architectural decisions in docs/decisions.md
+        rather than copying proposal or design prose into reference docs.

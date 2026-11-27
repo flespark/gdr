@@ -40,8 +40,8 @@ repos:
         # NOTE: pin Node 24 LTS so nodeenv never resolves an unstable 27.x alpha.
         language_version: "24.19.0"
         args: ["--disable=MD013", "--"]
-        # Scraped upstream GDB manual and vendored upstream CNB skills.
-        exclude: ^(docs/gdb_python_reference\.md|\.agents/skills/cnb-)
+        # Scraped upstream GDB manual and vendored upstream CNB/OpenSpec skills.
+        exclude: ^(docs/gdb_python_reference\.md|\.agents/skills/(?:cnb-|openspec(?:/|-)))
 
   - repo: local
     hooks:

@@ -105,9 +105,12 @@ Key design principles (see [`docs/architecture.md`](docs/architecture.md)):
 ## Setup
 
 ```bash
-uv sync --group dev          # create .venv and install dev dependencies
-uv run pre-commit install    # activate git hooks
+uv sync --group dev                         # create .venv and install dev dependencies
+uv run pre-commit install                   # activate git hooks
+npm install -g @fission-ai/openspec@2.2.0   # optional: OpenSpec CLI for openspec/changes/
 ```
+
+When `@fission-ai/openspec` is not installed globally, invoke `npx --yes @fission-ai/openspec@2.2.0` instead.
 
 ## Commands
 
@@ -185,5 +188,6 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 ## Workflow
 
 1. Read this file and [`docs/architecture.md`](docs/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
-2. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>` (or `uv run pre-commit run vale --all-files`), and `python3 ci/checks/docs_gate.py` before committing; pre-commit and CI enforce all five.
-3. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.
+2. Run the `gdr-arch-audit` skill before finishing non-trivial code, test, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `core/` helper reuse, test-to-module alignment, and directory ownership).
+3. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>` (or `uv run pre-commit run vale --all-files`), and `python3 ci/checks/docs_gate.py` before committing; pre-commit and CI enforce all five.
+4. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.

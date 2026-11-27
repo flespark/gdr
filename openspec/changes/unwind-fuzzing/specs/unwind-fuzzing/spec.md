@@ -1,0 +1,104 @@
+# Spec Delta
+
+## Purpose
+
+Defines the `angr + AFL++ unicornafl` differential fuzzing verification tier that validates GDR's pure `core.backtrace` unwinder (EHABI, DWARF CFI, leaf instruction proofs, and gap-only frame-pointer fallback) against real `-Os`/`-Ofast` Arm and RISC-V compiler output without introducing runtime or default dev dependencies.
+
+## ADDED Requirements
+
+### Requirement: Isolated fuzzing dependency boundary
+
+The fuzzing toolchain (`angr`, `AFL++`, `unicornafl`, and `unicorn`) MUST remain strictly outside GDR's runtime package (`pyproject.toml` `project.dependencies`) and outside the default `uv sync --group dev` environment. Any violation that introduces fuzzing imports into `core/`, `rtthread/`, `freertos/`, or `gdr.py` MUST fail `tests/unit/core/test_boundary.py`.
+
+#### Scenario: Runtime and default dev environments remain fuzz-dependency free
+
+- **WHEN** a contributor runs `uv sync --group dev` and `uv run pytest tests/unit --cov` without the fuzzing container installed
+- **THEN** all unit tests and `tests/unit/core/test_boundary.py` pass with `project.dependencies == []` and zero imports of `angr`, `unicorn`, or `unicornafl` in production modules
+
+#### Scenario: Fuzzing container isolates native and Python dependencies
+
+- **WHEN** the fuzzing verification tier executes via the `fuzz` container profile built from `ci/containers/Dockerfile.fuzz`
+- **THEN** the container supplies pinned cross-compilers, `AFL++`, `unicornafl`, and `angr` inside an isolated environment without mutating the host `.venv`
+
+### Requirement: Multi-ISA optimized compiler corpus generation
+
+The corpus builder MUST compile C and assembly target programs for Arm (`armv6-m`, `armv7-m`, `armv7e-m`, `armv8-m.mainline`, `armv7-a`) and RISC-V (`riscv32`, `riscv64`) across optimization levels (`-O0`, `-O2`, `-Os`, `-Ofast`) and optimization toggles (`-fomit-frame-pointer`, `-fshrink-wrap`, `-msave-restore`, `-mthumb`, `-marm`, `-funwind-tables`, and partial/stripped unwind sections). Every compiled ELF MUST fail the build step if compiler invocation fails or emits an empty text section.
+
+#### Scenario: Compiler matrix covers shrink-wrapping and out-of-line helpers
+
+- **WHEN** the corpus builder runs for Arm Thumb-2 and RISC-V RV32/RV64 targets under `-Os` and `-Ofast`
+- **THEN** the builder outputs ELF artifacts with manifest metadata recording exact compiler version, target flags, optimization flags, and present unwind sections (`.ARM.exidx`, `.ARM.extab`, `.eh_frame`, `.eh_frame_hdr`, `.debug_frame`)
+
+#### Scenario: Build failure aborts corpus publication
+
+- **WHEN** an unsupported flag combination or compiler error occurs for a target cell
+- **THEN** the corpus builder exits non-zero and NEVER publishes a partial manifest for that cell
+
+### Requirement: Reachable seed and execution-state synthesis
+
+The `angr` seed generator MUST recover target control-flow graphs, enumerate reachable call-chain sites across prologues, bodies, epilogues, and split cold blocks, and synthesize valid concrete input seeds that reach those sites during concrete execution. Unsatisfiable or timed-out paths MUST terminate within per-target time and memory bounds and report skipped site counts rather than hanging.
+
+#### Scenario: Seed synthesis reaches shrink-wrapped and deep call chains
+
+- **WHEN** the seed generator analyzes a compiled corpus ELF containing conditional branches guarding shrink-wrapped or cold-split call chains
+- **THEN** the generator writes bounded concrete seed files to the `AFL++` input corpus that reach those call-chain stops during concrete `unicornafl` execution
+
+#### Scenario: Symbolic solving respects per-target budgets
+
+- **WHEN** path exploration encounters an unbounded loop or solver timeout
+- **THEN** the seed generator aborts exploration for that path at the configured step or time ceiling, records a diagnostic skip count, and continues with remaining targets
+
+### Requirement: Dynamic shadow-call-stack oracle in concrete emulation
+
+The `unicornafl` harness MUST execute mutated inputs concretely with architectural call and return hooks that maintain an independent shadow call stack of exact return addresses and caller stack pointers, and MUST invoke `core.backtrace.unwind.unwind_chain` directly on captured `(ElfImage, SeedFrame, stack_bytes)` snapshots with zero GDB dependency. Execution MUST enforce a hard instruction-count ceiling so infinite loops in mutated executions terminate cleanly.
+
+#### Scenario: Concrete snapshot invokes pure GDR unwinder
+
+- **WHEN** execution reaches a sampled stop PC inside `unicornafl`
+- **THEN** the harness captures the live architectural register map, bounded stack memory, and shadow call stack, constructs `UnwindMetadata.from_elf(elf)` and `SeedFrame`, and calls `core.backtrace.unwind.unwind_chain` without importing `gdb`
+
+#### Scenario: Emulated target loop terminates under instruction budget
+
+- **WHEN** a mutated input drives the emulated binary into a non-terminating loop
+- **THEN** `unicornafl` halts emulation at the configured instruction limit and records the run without crashing the fuzzing worker
+
+### Requirement: Differential defect detection
+
+The differential oracle MUST compare every `UnwindResult` against the dynamic shadow call stack and classify uncaught Python exceptions, wrong recovered caller PCs, silent loops on acyclic stacks, depth or memory budget overruns, and false `complete=True` claims on truncated chains as defects. Every classified defect MUST fail the check and persist a reproducible artifact bundle.
+
+#### Scenario: Wrong caller PC triggers a crash artifact
+
+- **WHEN** `unwind_chain` returns a frame PC that does not match the shadow call stack (accounting for tail-call frame elision and `caller_pc - 1` call-site normalization)
+- **THEN** the differential oracle classifies the run as a mismatch defect and persists the triggering ELF identifier, input bytes, stop PC, shadow stack, and `UnwindResult`
+
+#### Scenario: False completeness on truncated chain triggers a defect
+
+- **WHEN** `unwind_chain` returns `complete=True` while the shadow call stack still has unrecovered caller frames above the reported root
+- **THEN** the differential oracle classifies the run as a completeness defect and fails the check
+
+### Requirement: Expected fail-closed classification
+
+The differential oracle MUST classify documented fail-closed refusals separately from defects and NEVER report them as false-positive crashes while still verifying every prefix frame recovered before the refusal.
+
+#### Scenario: Expected fail-closed refusal is classified as non-defect
+
+- **WHEN** `unwind_chain` halts with `complete=False` and a documented fail-closed stop reason such as `cfi-expression-register-location`, `ehabi-opcode-unsupported`, `cfi-register-unsupported`, or `no-unwind-info` on a stripped function
+- **THEN** the differential oracle verifies that all recovered prefix frames match the shadow call stack and records the stop-reason telemetry counter without flagging a crash or mismatch defect
+
+### Requirement: Deterministic regression promotion
+
+The triage workflow MUST minimize any confirmed unwind defect into a self-contained deterministic regression artifact (input state plus minimal ELF or synthetic `tests/unit/core/oracle_support.py` fixture) that reproduces the failure under `uv run pytest tests/unit` without requiring `angr`, `AFL++`, or `unicornafl`.
+
+#### Scenario: Minimized failure runs in default unit suite
+
+- **WHEN** a maintainer promotes a triaged fuzzing finding into `tests/unit/core/`
+- **THEN** `uv run pytest tests/unit --cov` executes the promoted regression deterministically in the standard developer environment with zero fuzzing packages installed
+
+### Requirement: Non-replacement of live QEMU acceptance suites
+
+The differential fuzzing tier MUST NOT substitute for live QEMU/GDB closed-loop acceptance suites (`tests/integration/`) covering RTOS kernel layouts, hardware exception/IRQ/fault cross-stack transitions, or compiled scheduler-switch verification. Verification reports and documentation MUST state this boundary explicitly.
+
+#### Scenario: Fuzzing results do not open RTOS port support
+
+- **WHEN** the differential fuzzing tier passes across all `-Os`/`-Ofast` corpus targets for an ISA
+- **THEN** RTOS port support in `docs/boundary.md` and `tests/integration/` remains gated on live QEMU/GDB fixtures as required by `docs/testing.md`
