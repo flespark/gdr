@@ -30,6 +30,12 @@ if [[ "$output_dir" != /* ]]; then
     output_dir="$repo_root/$output_dir"
 fi
 
+# NOTE: concurrent branch+tag pushes can leave a shallow/cached clone without
+# the pushed tag ref locally; fetch the exact tag on demand before resolving it.
+if ! git -C "$repo_root" rev-parse --verify "${release_tag}^{commit}" >/dev/null 2>&1; then
+    git -C "$repo_root" fetch --force origin \
+        "refs/tags/${release_tag}:refs/tags/${release_tag}"
+fi
 commit="$(git -C "$repo_root" rev-parse --verify "${release_tag}^{commit}")"
 archive_paths=(LICENSE gdr.py core rtthread freertos)
 for source_path in "${archive_paths[@]}"; do

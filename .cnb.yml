@@ -179,56 +179,16 @@
       script: python3 ci/checks/gdb_api.py --gdb gdb-multiarch --expected-major 12
     - name: GDB 13 API surface (Debian bookworm / Py 3.11)
       image: debian:bookworm-slim
-      script: |
-        set -eu
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get -o Acquire::Retries=3 update -qq
-        if ! apt-get -o Acquire::Retries=3 install -y --no-install-recommends gdb-multiarch python3; then
-          grep -q ' /etc/localtime ' /proc/mounts
-          test -f /var/lib/dpkg/info/tzdata.postinst
-          printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
-          dpkg --configure -a
-        fi
-        python3 ci/checks/gdb_api.py --gdb gdb-multiarch --expected-major 13
+      script: bash ci/scripts/gdb-api-apt.sh --expected-major 13
     - name: GDB 15 API surface (Ubuntu 24.04 / Py 3.12)
       image: ubuntu:24.04
-      script: |
-        set -eu
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get -o Acquire::Retries=3 update -qq
-        if ! apt-get -o Acquire::Retries=3 install -y --no-install-recommends gdb-multiarch python3; then
-          grep -q ' /etc/localtime ' /proc/mounts
-          test -f /var/lib/dpkg/info/tzdata.postinst
-          printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
-          dpkg --configure -a
-        fi
-        python3 ci/checks/gdb_api.py --gdb gdb-multiarch --expected-major 15
+      script: bash ci/scripts/gdb-api-apt.sh --expected-major 15
     - name: GDB 16 API surface (Debian trixie / Py 3.13)
       image: debian:trixie-slim
-      script: |
-        set -eu
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get -o Acquire::Retries=3 update -qq
-        if ! apt-get -o Acquire::Retries=3 install -y --no-install-recommends gdb-multiarch python3; then
-          grep -q ' /etc/localtime ' /proc/mounts
-          test -f /var/lib/dpkg/info/tzdata.postinst
-          printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
-          dpkg --configure -a
-        fi
-        python3 ci/checks/gdb_api.py --gdb gdb-multiarch --expected-major 16
+      script: bash ci/scripts/gdb-api-apt.sh --expected-major 16
     - name: GDB latest API surface (Debian sid)
       image: debian:sid-slim
-      script: |
-        set -eu
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get -o Acquire::Retries=3 update -qq
-        if ! apt-get -o Acquire::Retries=3 install -y --no-install-recommends gdb-multiarch python3; then
-          grep -q ' /etc/localtime ' /proc/mounts
-          test -f /var/lib/dpkg/info/tzdata.postinst
-          printf '#!/bin/sh\nexit 0\n' > /var/lib/dpkg/info/tzdata.postinst
-          dpkg --configure -a
-        fi
-        python3 ci/checks/gdb_api.py --gdb gdb-multiarch --min-major 16
+      script: bash ci/scripts/gdb-api-apt.sh --min-major 16
     - name: GDB 12 / Python 3.10 Cortex-A9 closed-loop
       script: python3 ci/test.py matrix gdb12
 
@@ -241,7 +201,7 @@
     - name: Build latest stable upstream GNU GDB and verify API surface
       script: |
         set -eu
-        python3 ci/checks/build_latest_gdb.py --prefix /opt/gdb-latest
+        python3 ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest
         python3 ci/checks/gdb_api.py --gdb /opt/gdb-latest/bin/gdb-multiarch --min-major 16
     - name: Latest GNU GDB Cortex-A9 closed-loop
       script: python3 ci/test.py matrix gdb-latest --gdb /opt/gdb-latest/bin/gdb-multiarch
@@ -315,6 +275,7 @@ main: # branch: main
           type: docker:cache
           options:
             <<: *qemu-matrix-build
+            sync: true
           exports:
             name: CACHE_IMAGE
         - name: tag and publish QEMU matrix image
@@ -324,15 +285,7 @@ main: # branch: main
             VERSIONED_IMAGE="${GDR_CI_IMAGE}:${IMAGE_TAG}"
             LATEST_IMAGE="${GDR_CI_IMAGE}:latest"
             echo "Publishing ${CACHE_IMAGE} as ${VERSIONED_IMAGE} and ${LATEST_IMAGE}"
-            attempt=0
-            until docker pull "$CACHE_IMAGE"; do
-              attempt=$((attempt + 1))
-              if [ "$attempt" -ge 18 ]; then
-                echo "Timed out waiting for cached image: $CACHE_IMAGE" >&2
-                exit 1
-              fi
-              sleep 5
-            done
+            docker pull "$CACHE_IMAGE"
             docker tag "$CACHE_IMAGE" "$VERSIONED_IMAGE"
             docker tag "$CACHE_IMAGE" "$LATEST_IMAGE"
             docker push "$VERSIONED_IMAGE"
@@ -351,6 +304,7 @@ main: # branch: main
           type: docker:cache
           options:
             <<: *gdb12-build
+            sync: true
           exports:
             name: CACHE_IMAGE
         - name: tag and publish GDB 12 compatibility image
@@ -360,15 +314,7 @@ main: # branch: main
             VERSIONED_IMAGE="${GDR_CI_IMAGE}:${IMAGE_TAG}"
             LATEST_IMAGE="${GDR_CI_IMAGE}:latest"
             echo "Publishing ${CACHE_IMAGE} as ${VERSIONED_IMAGE} and ${LATEST_IMAGE}"
-            attempt=0
-            until docker pull "$CACHE_IMAGE"; do
-              attempt=$((attempt + 1))
-              if [ "$attempt" -ge 18 ]; then
-                echo "Timed out waiting for cached image: $CACHE_IMAGE" >&2
-                exit 1
-              fi
-              sleep 5
-            done
+            docker pull "$CACHE_IMAGE"
             docker tag "$CACHE_IMAGE" "$VERSIONED_IMAGE"
             docker tag "$CACHE_IMAGE" "$LATEST_IMAGE"
             docker push "$VERSIONED_IMAGE"
@@ -387,6 +333,7 @@ main: # branch: main
           type: docker:cache
           options:
             <<: *gdb-latest-build
+            sync: true
           exports:
             name: CACHE_IMAGE
         - name: tag and publish latest-GDB compatibility image
@@ -396,15 +343,7 @@ main: # branch: main
             VERSIONED_IMAGE="${GDR_CI_IMAGE}:${IMAGE_TAG}"
             LATEST_IMAGE="${GDR_CI_IMAGE}:latest"
             echo "Publishing ${CACHE_IMAGE} as ${VERSIONED_IMAGE} and ${LATEST_IMAGE}"
-            attempt=0
-            until docker pull "$CACHE_IMAGE"; do
-              attempt=$((attempt + 1))
-              if [ "$attempt" -ge 18 ]; then
-                echo "Timed out waiting for cached image: $CACHE_IMAGE" >&2
-                exit 1
-              fi
-              sleep 5
-            done
+            docker pull "$CACHE_IMAGE"
             docker tag "$CACHE_IMAGE" "$VERSIONED_IMAGE"
             docker tag "$CACHE_IMAGE" "$LATEST_IMAGE"
             docker push "$VERSIONED_IMAGE"
@@ -454,12 +393,7 @@ $:
               ca-certificates curl git python3
             rm -rf /var/lib/apt/lists/*
         - name: create source archives
-          script: |
-            set -eu
-            if ! git rev-parse --verify "${CNB_BRANCH}^{commit}" >/dev/null 2>&1; then
-              git fetch --force origin "refs/tags/${CNB_BRANCH}:refs/tags/${CNB_BRANCH}"
-            fi
-            bash ci/release/create-archives.sh "$CNB_BRANCH"
+          script: bash ci/release/create-archives.sh "$CNB_BRANCH"
         - name: build the release VSIX
           # NOTE: same versioned `vscode/scripts/build-vsix.sh` the GitHub release
           # runs, so both forges attach the identical file name; the tag

@@ -116,7 +116,7 @@ python3 ci/test.py container run --no-build -- matrix smoke
 python3 ci/test.py container run --profile gdb12 -- matrix gdb12
 python3 ci/test.py container run --profile gdb-latest -- matrix gdb-latest
 python3 ci/checks/gdb_api.py --gdb gdb-multiarch
-python3 ci/checks/build_latest_gdb.py --prefix /opt/gdb-latest
+python3 ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest
 ```
 
 Image builds download pinned toolchains and can be large. `--no-build`
@@ -146,7 +146,7 @@ no-op.
 | `testing/containers.py` | Podman configuration, image builds, and mounts. |
 | `fixture/freertos/build.sh`, `fixture/freertos/lib.sh` | FreeRTOS-specific compilation and artifact installation. |
 | `fixture/rtthread/build.sh` | RT-Thread-specific BSP cloning, patches, and compilation. |
-| `checks/`, `containers/`, `release/` | Tool gates, image definitions, and runtime release packaging. |
+| `checks/`, `containers/`, `scripts/`, `release/` | Tool gates, image definitions, container helper scripts, and runtime release packaging. |
 
 Builders are internal interfaces; they receive explicit paths and do not
 orchestrate pytest. Extension packaging and schema scripts live under

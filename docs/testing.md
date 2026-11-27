@@ -20,7 +20,7 @@ QEMU suites.
 
 Outside the GDR runtime packages, `tests/unit/ci/` covers only the shared
 integration test framework (`ci/testing/`); do not add unit tests for
-standalone CI scripts (such as `ci/checks/`).
+standalone CI scripts (such as `ci/checks/` and `ci/scripts/`).
 
 In addition to functional unit tests, two static-invariant test modules run on
 every unit suite invocation:

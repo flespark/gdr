@@ -44,7 +44,8 @@ tmp/
 ref/
 plans/
 
-# Local agent workspace: scratch files and runs (never committed)
+# Local agent workspace: scratch files, skills and runs (never committed)
+.agents/
 .pi/
 
 # Extension (vscode/): Node output and the generated GDR runtime copy
