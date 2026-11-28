@@ -110,6 +110,7 @@ jobs:
       - name: Run Vale prose check
         run: |
           set -euo pipefail
+          uv run vale sync
           git ls-files -z '*.md' '*.py' '*.ts' '*.c' '*.h' '*.S' | xargs -0 uv run vale
       - name: Run repository hooks
         env:

@@ -68,11 +68,23 @@ one section:
   and verify freshness through `docs/generated.json`. Never hand-edit generated
   reference files or upstream references such as
   `docs/dev/gdb_python_reference.md`.
-- **Spillway (`openspec/changes/`)**: Exploratory research, design proposals,
-  experiment logs, and rejected alternatives live in `openspec/changes/<name>/`
-  and archive through `/opsx:archive`. Never leak draft reasoning, session
-  context, or rejected alternatives into `docs/`, `README*.md`, or source
-  comments. Promote only durable shipped architectural rules to
+- **User-visible behavior gate**: `python3 ci/scripts/gen_docs.py --check`
+  verifies `HelpTree` text freshness only. Whenever a change alters
+  user-visible CLI parsing, flags, error messages, workflows, or capabilities,
+  explicitly evaluate and update [`CHANGELOG.md`](../CHANGELOG.md)
+  (`## [Unreleased]`) and both `docs/user/en/` and `docs/user/zh/` (plus
+  [`dev/testing.md`](dev/testing.md) when test layout changes).
+- **Spillway (`openspec/changes/`)**: Before implementing a new `core/` module,
+  a cross-adapter CLI/API/protocol/unwind refactor, a new RTOS adapter, or any
+  multi-option architectural choice, create a concise `openspec/changes/<name>/`
+  (`proposal.md`, `design.md` capturing trade-offs and rejected alternatives,
+  `specs/<cap>/spec.md` with testable `WHEN`/`THEN` behavioral scenarios, and
+  `tasks.md`) and validate it with
+  `openspec validate <name> --strict --no-interactive` before writing production
+  code (archive through `/opsx:archive`). Localized single-file bugfixes and
+  narrow edits skip OpenSpec. Never leak draft reasoning, session context, or
+  rejected alternatives into `docs/`, `README*.md`, or source comments; promote
+  only durable shipped architectural rules to
   [`dev/decisions.md`](dev/decisions.md).
 
 ## Budget guardrails
@@ -120,12 +132,20 @@ comments, execute this audit sequence:
    edits remain single-pass.
 3. **Deterministic gates**: Run both local gates (also enforced in pre-commit
    and CI `validate`) and resolve every error:
-   - `uv run vale <files>` (or `uv run pre-commit run vale --all-files` for
-     full-repo checks; pass explicit files rather than `.` so Vale never walks
-     `.venv/`, `node_modules/`, or `ci/.cache/`): checks Markdown and source
-     comments against `.vale/styles/GDR/` (skips `docs/dev/gdb_python_reference.md`,
-     `site/`, upstream patches, and vendored output; exempts `CHANGELOG.md` and
-     `openspec/changes/` from history-narration errors).
+   - `uv run vale <files>` (after `uv run vale sync` downloads Vale's `python`,
+     `c`, `cpp`, and `typescript` tree-sitter grammars; or
+     `uv run pre-commit run vale --all-files` for full-repo checks; pass
+     explicit files rather than `.` so Vale never walks `.venv/`,
+     `node_modules/`, or `ci/.cache/`): checks Markdown, C/TypeScript comments,
+     and Python comments/docstrings against `.vale/styles/GDR/` (skips
+     `docs/dev/gdb_python_reference.md`, `site/`, upstream patches, and vendored
+     output; exempts `CHANGELOG.md` and `openspec/changes/` from
+     history-narration errors).
    - `python3 ci/checks/docs_gate.py`: checks `docs/budgets.json` `max_words`
      ceilings, relative Markdown links and `#anchor` headings, HEAD repo-path
-     references, `CHANGELOG.md` scope, and `docs/generated.json` freshness.
+     references, `CHANGELOG.md` scope, `docs/generated.json` freshness, and
+     adapter completeness.
+4. **Structural and behavioral audit**: For non-trivial code, test, or layout
+   changes, run `gdr-arch-audit` to verify end-to-end behavioral contracts
+   (asserting exact expected output rather than non-crash execution) alongside
+   cross-axis structural symmetry.

@@ -315,10 +315,10 @@ async function subscribeToTracker(deps: TrackerDeps): Promise<void> {
 		startupFailure('debug-tracker-vscode is not installed; stop events will not reach GDR');
 		return;
 	}
-	// NOTE: a tracker whose exports do not match what this client expects used
-	// to throw out of activation, which the host reports as a failed activation
-	// and leaves the panel and the output channel missing entirely. Sampling the
-	// API defensively keeps a protocol mismatch a logged degradation instead.
+	// NOTE: without defensive API sampling, a tracker whose exports do not match
+	// what this client expects throws out of activation, causing the host to
+	// report a failed activation and leave the panel and output channel missing.
+	// Sampling the API defensively keeps a protocol mismatch a logged degradation.
 	try {
 		const activated: unknown = await extension.activate();
 		const tracker = await resolveTrackerApi<TrackerSubscription>(activated);

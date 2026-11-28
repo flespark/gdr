@@ -52,6 +52,7 @@
     - name: vale check
       script: |
         set -eu
+        uv run vale sync
         git ls-files -z '*.md' '*.py' '*.ts' '*.c' '*.h' '*.S' | xargs -0 uv run vale
     - name: repository hooks
       script: SKIP=ruff,ruff-format,pyright,vale,docs-gate uv run pre-commit run --all-files

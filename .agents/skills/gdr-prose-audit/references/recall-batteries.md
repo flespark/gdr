@@ -43,7 +43,7 @@ rg -n -i '\b(probably fine|should be enough|good enough for now|for now|temporar
 
 ## 4. Vague architectural metaphors
 
-Flags abstract filler nouns in docs and comments; replace each non-exact hit with a concrete GDR noun (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON envelope fields`, `CLI arguments`, `StackSegment`, `StructLayout`):
+Flags abstract filler nouns in docs, comments, and Python docstrings (`GDR.ControlledProse = NO` on source files in `.vale.ini`); replace each non-exact hit with a concrete GDR noun (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON envelope fields`, `CLI arguments`, `StackSegment`, `StructLayout`):
 
 ```bash
 rg -n -i '\b(seam|seams|shape|shapes|surface|surfaces|vocabulary|provenance)\b' $FILES
@@ -73,6 +73,18 @@ Run on `CHANGELOG.md` diffs to catch CI, fixture, linter, and same-cycle test-fi
 git diff HEAD -- CHANGELOG.md | rg '^\+' | rg -i '\b(fixture|ci/|pre-commit|ruff|pyright|pytest|unit test|flaky|refactor|internal helper|docs_gate|budgets\.json|vale)\b'
 ```
 
+## 8. Bare non-tag inline comments in Python files
+
+Flags inline `#` comments in modified `.py` files outside allowed tags (`# NOTE:`, `# TODO:`, `# FIXME:`), tool directives (`# noqa`, `# type:`, `# pyright:`), major section dividers (`# ---`), and shebangs (`#!`):
+
+```bash
+PY_FILES=$(printf '%s\n' $FILES | rg '\.py$' || true)
+[ -n "$PY_FILES" ] && rg -n -H '(^|\s)#\s*\S' $PY_FILES \
+  | rg -v '#\s*(NOTE:|TODO:|FIXME:|noqa\b|type:|pyright:|---|!)'
+```
+
+Remove every hit that merely restates code or control flow (for example, `# Positional argument.`); keep multi-line continuation lines belonging to a `# NOTE:` / `# TODO:` / `# FIXME:` block.
+
 ## Known false-positive families
 
 Keep these legitimate usages after confirming context:
@@ -82,11 +94,12 @@ Keep these legitimate usages after confirming context:
 - **"PR" in contributor workflow docs**: describing pull-request policy is valid; adopting one PR's vantage inside runtime or reference prose is leakage.
 - **External standard citations**: `"DWARF §6.4"` resolves outside the repository by design.
 
-## 8. Mandatory static gates
+## 9. Mandatory static gates
 
-Pair the recall batteries above with GDR's deterministic gates:
+Pair the recall batteries above with GDR's deterministic gates (`uv run vale` checks Markdown, Python comments/docstrings, and C/TypeScript comments using the `python`, `c`, `cpp`, and `typescript` tree-sitter grammars from `uv run vale sync`; `docs_gate.py` checks budgets, links, HEAD paths, `CHANGELOG.md` scope, generated docs, and adapter completeness):
 
 ```bash
+uv run vale sync  # once per clone to install python, c, cpp, and typescript grammars
 uv run vale $FILES
 python3 ci/checks/docs_gate.py
 ```

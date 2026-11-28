@@ -260,7 +260,7 @@ test('popover knob detaches to float independently on scroll, close collapses, a
 	assert.equal(menu.style.left, '200px');
 	assert.equal(menu.style.top, '210px');
 
-	// Scrolling no longer moves the detached popover.
+	// Scrolling does not move the detached popover.
 	summaryTop = 10;
 	document.querySelector('.gdr-body')!.dispatchEvent(new dom.window.Event('scroll'));
 	assert.equal(menu.style.top, '210px', 'detached popover stays pinned on scroll');

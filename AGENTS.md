@@ -112,6 +112,7 @@ Key design principles (see [`docs/dev/architecture.md`](docs/dev/architecture.md
 
 ```bash
 uv sync --group dev                         # create .venv and install dev dependencies
+uv run vale sync                            # download Vale python, c, cpp, and typescript tree-sitter grammars
 uv run pre-commit install                   # activate git hooks
 npm install -g @fission-ai/openspec@2.2.0   # optional: OpenSpec CLI for openspec/changes/
 ```
@@ -129,8 +130,8 @@ All commands run via `uv run` (auto-activates the `.venv`):
 | `uv run ruff format --check .` | Verify formatting without writing |
 | `uv run pyright` | Type check |
 | `uv run pytest tests/unit --cov` | Run unit tests and enforce core coverage |
-| `uv run vale <files>` | Run Vale prose/comment rules (`uv run pre-commit run vale --all-files` for repo-wide check) |
-| `python3 ci/checks/docs_gate.py` | Run doc budgets, Markdown link/anchor, HEAD path, CHANGELOG, and generated-doc checks |
+| `uv run vale <files>` | Run Vale prose/comment rules on Markdown, C/TypeScript comments, and Python comments/docstrings after `uv run vale sync` (`uv run pre-commit run vale --all-files` for repo-wide check) |
+| `python3 ci/checks/docs_gate.py` | Run doc budgets, Markdown link/anchor, HEAD path, CHANGELOG, generated-doc, and adapter checks |
 | `python3 ci/scripts/gen_docs.py` | Render `docs/user/{en,zh}/reference/generated/*.md` from `core/help.py` `HelpTree` definitions (`--check` verifies freshness) |
 | `python3 ci/test.py run RTOS TARGET VERSION [VARIANT]` | Prepare and run one integration lane |
 | `cd vscode && npm run vendor` | Refresh the extension's bundled GDR runtime |
@@ -179,10 +180,10 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 ## Documentation and comments contract
 
 - **HEAD state only**: Code comments, docstrings, and repository docs describe current HEAD behavior, contracts, and invariants. Never include change narration outside `CHANGELOG.md`; write regression guards as present-tense counterfactuals (`Without X, Y happens`), and omit reviewer justifications or control-flow restatements.
-- **Spillway for proposals and rationale**: Place exploratory research, proposals, experiment logs, and rejected alternatives in `openspec/changes/` (archived via `/opsx:archive`), never in code comments or reference docs. Durable shipped architectural decisions belong in [`docs/dev/decisions.md`](docs/dev/decisions.md).
+- **Spillway and OpenSpec trigger**: Before implementing a new `core/` module, a cross-adapter CLI/API/protocol/unwind refactor, a new RTOS adapter, or any multi-option architectural choice, create a concise `openspec/changes/<name>/` (`proposal.md`, `design.md` capturing trade-offs and rejected alternatives, `specs/<cap>/spec.md` with testable `WHEN`/`THEN` behavioral scenarios, and `tasks.md`) and validate it with `openspec validate <name> --strict --no-interactive` before writing production code (archive via `/opsx:archive`). Localized single-file bugfixes and narrow edits skip OpenSpec. Never place exploratory research, proposals, experiment logs, or rejected alternatives in code comments or reference docs; promote durable shipped architectural decisions to [`docs/dev/decisions.md`](docs/dev/decisions.md).
 - **Scoped instructions**: Load [`docs/AGENTS.md`](docs/AGENTS.md) before editing repository docs (`README*.md`, `docs/dev/`, `docs/user/`, `CHANGELOG.md`, `vscode/README.md`). Load [`ci/AGENTS.md`](ci/AGENTS.md) before editing CI or fixture docs (`ci/README.md`, `ci/fixture/`).
-- **Code comments**: No explanatory inline comments by default. Use `# NOTE:` only for non-obvious contracts (GDB API traps, kernel ABI pitfalls, ordering invariants), `# TODO:` for deferred follow-ups, and `# FIXME:` for known defects. Docstrings state contracts (inputs, outputs, side effects, failure modes).
-- **Skills and gates**: Use the `gdr-doc` skill when placing or restructuring docs and run `gdr-prose-audit` as a separate audit pass after drafting comments or docs. Run `uv run vale <files>` (or `uv run pre-commit run vale --all-files`) and `python3 ci/checks/docs_gate.py` before finishing; pre-commit and CI `validate` enforce both.
+- **Code comments**: No explanatory inline comments by default; bare code-restating comments (such as `# Positional argument.`) are prohibited. Use `# NOTE:` only for non-obvious contracts (GDB API traps, kernel ABI pitfalls, ordering invariants), `# TODO:` for deferred follow-ups, and `# FIXME:` for known defects. `# ---` section dividers are permitted to separate major logical blocks inside a module. Docstrings state contracts (inputs, outputs, side effects, failure modes).
+- **Skills and gates**: Use the `gdr-doc` skill when placing or restructuring docs and run `gdr-prose-audit` as a separate audit pass after drafting comments or docs. Run `uv run vale <files>` (after `uv run vale sync`, checking Markdown, C/TypeScript comments, and Python comments/docstrings; or `uv run pre-commit run vale --all-files`) and `python3 ci/checks/docs_gate.py` before finishing; pre-commit and CI `validate` enforce both.
 
 ## Conventions
 
@@ -195,6 +196,6 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 ## Workflow
 
 1. Read this file and [`docs/dev/architecture.md`](docs/dev/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
-2. Run the `gdr-arch-audit` skill before finishing non-trivial code, test, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `core/` helper reuse, test-to-module alignment, and directory ownership).
+2. Run the `gdr-arch-audit` skill before finishing non-trivial code, test, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `core/` helper reuse, orphaned-symbol cleanup, test-to-module alignment, directory ownership and architecture-map sync, and end-to-end behavioral contracts asserting exact expected output rather than non-crash execution).
 3. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>` (or `uv run pre-commit run vale --all-files`), and `python3 ci/checks/docs_gate.py` before committing; pre-commit and CI enforce all five.
 4. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.

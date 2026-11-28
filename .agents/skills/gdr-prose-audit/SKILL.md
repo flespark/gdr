@@ -18,20 +18,22 @@ For new core documents or substantial rewrites, run this workflow in an isolated
 
 ### Step 1: Run automated probes
 
-1. Run `vale` on every modified Markdown and source file:
+1. Ensure Vale's `python`, `c`, `cpp`, and `typescript` tree-sitter grammars are installed (`uv run vale sync`), then run `vale` on every modified Markdown and source file:
 
    ```bash
    uv run vale <modified-files>
    ```
 
-   `vale` enforces `GDR.CoTLeakage` (English errors), `GDR.CoTLeakageZH` (Chinese errors), and `GDR.ControlledProse` (vague-metaphor warnings).
+   `vale` enforces `GDR.CoTLeakage` (English errors) and `GDR.CoTLeakageZH` (Chinese errors) on Markdown, Python comments and docstrings, and C/TypeScript comments, plus `GDR.ControlledProse` (vague-metaphor warnings) on Markdown. Because `.vale.ini` sets `GDR.ControlledProse = NO` on source files, use the ripgrep probes below to audit Python docstrings for vague metaphors and `.py` files for bare explanatory inline comments.
 
-2. Run the `rg` probes in [references/recall-batteries.md](references/recall-batteries.md) against modified files to catch patterns outside static rule tokens (plan-phase labels, derivation transcripts, hedges, over-bolding, and `CHANGELOG.md` noise).
-3. Run the structural gate:
+2. Run the `rg` probes in [references/recall-batteries.md](references/recall-batteries.md) against modified files to catch patterns outside static rule tokens (plan-phase labels, derivation transcripts, hedges, vague metaphors in Python docstrings, bare non-tag inline comments in `.py` files, over-bolding, and `CHANGELOG.md` noise).
+3. Run the structural documentation gate:
 
    ```bash
    python3 ci/checks/docs_gate.py
    ```
+
+   `docs_gate.py` enforces budgets, links, HEAD paths, `CHANGELOG.md` scope, generated docs, and adapter completeness checks.
 
 ### Step 2: Apply the One Test for CoT Leakage
 
@@ -68,7 +70,8 @@ Rewrite each passage so every enumerated proposition survives in current-state t
 - **Name exact GDR subjects**: treat `GDR.ControlledProse` flags as terms to check before use, not blind bans. Replace vague architectural metaphors with concrete nouns (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON envelope fields`, `CLI arguments`, `StackSegment`, `StructLayout`); keep a term when it names the exact technical subject or path (such as `docs/dev/boundary.md`).
 - **Keep terminology fixed**: use one term per concept across the repository and give every sentence an explicit executing actor.
 - **Apply controlled emphasis**: bold only a clause that changes runtime behavior or a primary comparison key. Remove decorative bolding on routine lead-ins or full sentences.
-- **Keep code comments sparse**: delete explanatory inline comments that restate code. Use `# NOTE:` only for non-obvious contracts (GDB Python API traps, kernel ABI invariants, or ordering rules whose removal invites a wrong simplification), `# TODO:` for tracked follow-ups, and `# FIXME:` for known defects. Docstrings state inputs, outputs, side effects, and failure modes.
+- **Audit Python docstrings explicitly**: `uv run vale` (with the `python` tree-sitter grammar installed via `uv run vale sync`) enforces `GDR.CoTLeakage` / `GDR.CoTLeakageZH` on Python docstrings; also check every modified Python docstring manually for vague metaphors (`surface`, `seam`, `shape`, `vocabulary`, `provenance`, because `GDR.ControlledProse = NO` on source files), replacing abstract nouns with exact GDR subjects. Docstrings state inputs, outputs, side effects, and failure modes.
+- **Audit bare inline comments in `.py` files**: remove bare explanatory comments that merely restate control flow or code (for example, `# Positional argument.`). Keep only `# NOTE:` for non-obvious contracts (GDB Python API traps, kernel ABI invariants, or ordering rules whose removal invites a wrong simplification), `# TODO:` for tracked follow-ups, `# FIXME:` for known defects, tool directives (`# noqa`, `# type:`, `# pyright:`), and `# ---` major section dividers.
 - **Check against examples and traps**: compare each edit with [references/examples.md](references/examples.md) and verify every rewrite clears [references/examples.md#overcorrection-traps](references/examples.md#overcorrection-traps).
 
 ### Step 5: Check `CHANGELOG.md` scope
@@ -90,7 +93,8 @@ uv run pre-commit run markdownlint --files <modified-markdown-files>
 
 The audit passes when:
 
-- `vale` exits `0` and any `GDR.ControlledProse` warning is either replaced with an exact GDR noun or verified as an exact technical term.
+- `vale` (with `python`, `c`, `cpp`, and `typescript` grammars synced via `uv run vale sync`) exits `0`, and any `GDR.ControlledProse` warning is either replaced with an exact GDR noun or verified as an exact technical term.
 - `python3 ci/checks/docs_gate.py` exits `0`.
+- Modified Python docstrings contain no CoT leakage or vague metaphors, and modified `.py` files contain no bare code-restating inline comments.
 - Every rewritten passage preserves all propositions from Step 3 and passes the HEAD-vantage One Test.
 - Every `CHANGELOG.md` bullet describes a user-visible behavior change only.

@@ -1,15 +1,15 @@
 ---
 name: gdr-arch-audit
-description: Run as a post-implementation structural audit pass over non-trivial GDR code, test, or layout changes — checks scope-aware cross-axis sibling parity (RTOS adapters, ISAs, kernel versions/config toggles), symmetric naming across files and symbols, shared core/ helper reuse, test-to-module structural alignment, and directory ownership.
+description: Run as a post-implementation structural and behavioral audit pass over non-trivial GDR code, test, or layout changes — checks scope-aware cross-axis sibling parity (RTOS adapters, ISAs, kernel versions/config toggles), symmetric naming across files and symbols, shared core/ helper reuse and orphaned-symbol cleanup, test-to-module structural alignment, directory ownership and architecture-map synchronization, and end-to-end behavioral contracts plus runtime dispatch hygiene.
 ---
 
 # GDR Architecture Audit
 
-Run this skill as a **post-implementation audit pass** before finishing non-trivial code, test, or file-layout changes. It catches five recurring structural blind spots that unit tests and static linters do not detect on their own.
+Run this skill as a **post-implementation audit pass** before finishing non-trivial code, test, or file-layout changes. It catches six recurring structural and behavioral blind spots that unit tests and static linters do not detect on their own.
 
 ## Workflow
 
-Inspect the full outgoing diff (`git status --short` and `git diff --stat`) and execute all five checks in order. Fix structural gaps directly rather than deferring them silently.
+Inspect the full outgoing diff (`git status --short` and `git diff --stat`) and execute all six checks in order. Fix structural and behavioral gaps directly rather than deferring them silently.
 
 ### Check 1: Cross-axis sibling parity (scope-aware)
 
@@ -35,9 +35,9 @@ Whenever a peer architecture, variant, or domain joins an existing module or pac
 - **Files**: prefix every peer by its distinguishing axis instead of leaving the original peer unprefixed while prefixing only the newcomer (for example, `arm_scheduler_switch.py` alongside `riscv_scheduler_switch.py`; `core/backtrace/unwind_arm.py` alongside `core/backtrace/unwind_riscv.py`).
 - **In-file symbols**: apply the same symmetric qualification to peer classes, functions, helper names, and constants inside `backtrace/` modules and `stack_frame_profile.py` (for example, `arm_*` alongside `riscv_*` rather than an unprefixed default alongside `riscv_*`).
 
-If a single-peer module gains a second peer, rename the first peer symmetrically in the same change and update its imports, `pyproject.toml` `[tool.coverage.run]` entries, and `AGENTS.md` file map.
+If a single-peer module gains a second peer, rename the first peer symmetrically in the same change and update its imports, `pyproject.toml` `[tool.coverage.run]` entries, both the ASCII layering diagram and module responsibility table in [`docs/dev/architecture.md`](../../../docs/dev/architecture.md), and the [`AGENTS.md`](../../../AGENTS.md) file map.
 
-### Check 3: Shared `core/` helper reuse (no reinvented plumbing)
+### Check 3: Shared `core/` helper reuse and orphaned-symbol cleanup
 
 Before keeping a new helper function or data structure inside an adapter or subpackage, check whether a shared primitive already exists in `core/`:
 
@@ -47,10 +47,11 @@ Before keeping a new helper function or data structure inside an adapter or subp
 - [`core/object_ref.py`](../../../core/object_ref.py): `ObjectCandidate`, `ObjectResolution`, `resolve_object_ref`, `resolve_or_legacy`, `symbol_addresses_for`, `symbol_value_address`, `format_ambiguity_message`.
 - [`core/backtrace/unwind_gdb.py`](../../../core/backtrace/unwind_gdb.py): `cached_unwind_metadata`, `live_seed`, `live_seed_detail`, `SchedulerHandlerContext`, `build_arm_scheduler_handler`, `unwind_scheduler_stage`, `unwind_task_or_scheduler_stage`, `arm_boot_state`, `live_boot_unwind`, `live_backtrace`.
 
-Apply two rules:
+Apply three rules:
 
 1. Reuse an existing `core/` helper instead of adding a local duplicate for GDB evaluation, DWARF field/type access, list walking, formatting, object-reference resolution, or live/boot unwind orchestration.
 2. Keep a helper adapter-local only when kernel ABI semantics genuinely differ; lift repeated cross-adapter patterns into `core/` without leaking any RTOS identifier into `core/` (verified by `tests/unit/core/test_boundary.py`).
+3. **Remove orphaned and superseded symbols**: after replacing, splitting, or consolidating code, delete every zero-caller legacy class, function, helper, constant, or compatibility wrapper left behind in production modules instead of retaining unused definitions. Confirm with `rg` across the repository that no unreferenced superseded symbol remains.
 
 ### Check 4: Test-to-module structural alignment
 
@@ -61,7 +62,7 @@ Verify that every added or modified test file matches GDR's module-aligned test 
 - **No ad-hoc test files**: never create bug-name, PR-name, or single-board feature-name test modules; place new regression cases in the test module owning the modified production module or capability.
 - **Narrow CI unit scope**: keep `tests/unit/ci/` strictly scoped to `ci/testing/`; do not add unit tests for standalone scripts under `ci/checks/`, `ci/scripts/`, or `ci/release/`.
 
-### Check 5: Directory ownership and role separation
+### Check 5: Directory ownership, role separation, and architecture-map sync
 
 Verify that every added or moved file belongs to a directory whose declared role matches the file's responsibility:
 
@@ -82,6 +83,24 @@ Verify that every added or moved file belongs to a directory whose declared role
 
 Never force a file with a new role into a nearby existing directory whose ownership does not match. When a genuinely new role appears, create a dedicated directory and document its ownership in [`AGENTS.md`](../../../AGENTS.md) and the relevant scoped `AGENTS.md` or `README.md`.
 
+Whenever a production module is added, moved, renamed, or removed, synchronize **all three** architecture inventories in the same change:
+
+- The ASCII layering diagram (`## Layering`) in [`docs/dev/architecture.md`](../../../docs/dev/architecture.md).
+- The module responsibility table in [`docs/dev/architecture.md`](../../../docs/dev/architecture.md).
+- The architecture file map in [`AGENTS.md`](../../../AGENTS.md) (and `pyproject.toml` `[tool.coverage.run]` when coverage-tracked modules change path).
+
+### Check 6: End-to-end behavioral contract verification
+
+Verify both user-facing outcomes and runtime dispatch hygiene before accepting a change:
+
+- **Assert exact expected output and state**: exercise every user-facing scenario defined in `openspec/changes/<name>/specs/` or the feature's CLI/API contract and assert exact output and resulting state; never treat "did not crash" or exit code `0` as acceptance. For example:
+  - `--help` and `-h` on the root command and on every subcommand or RTOS command must render `HelpTree` topic documentation rather than emitting a usage warning.
+  - Tab completion must return valid candidates when flags and positional arguments are intermixed.
+  - Unknown flags and invalid arguments must fail with clear usage diagnostics while keeping the GDB session alive.
+- **Check runtime allocation and dispatch hygiene on hot or repeated paths**: inspect frequently called handlers and completion hooks for redundant rebuilds or repeated parsing. For example:
+  - Cache declarative command trees and argument parsers instead of rebuilding full `ArgumentParser` or `CommandGroup` trees on every invocation or tab-completion keystroke.
+  - Parse each `argv` sequence once per dispatch rather than double-parsing the same arguments across wrapper and handler layers.
+
 ## Completion criteria
 
 Run the standard repository verification commands after resolving any structural findings:
@@ -96,6 +115,7 @@ The audit passes when:
 
 - Every sibling along the change's governing axis has an explicit disposition (symmetrically updated or documented as inapplicable with `file:line` evidence).
 - All peer files and in-file symbols are named symmetrically.
-- No adapter or subpackage duplicates an existing `core/` helper.
+- No adapter or subpackage duplicates an existing `core/` helper, and no zero-caller orphaned or superseded class, function, helper, constant, or compatibility wrapper remains in modified production modules.
 - Every added or moved test file mirrors its owning production module or capability, and `tests/unit/ci/` stays scoped to `ci/testing/`.
-- Every added or moved file resides in the directory that owns its role, and boundary/hygiene tests exit `0`.
+- Every added or moved file resides in the directory that owns its role, both the ASCII layering diagram and module responsibility table in `docs/dev/architecture.md` plus the `AGENTS.md` file map match every added, moved, renamed, or removed module, and boundary/hygiene tests exit `0`.
+- Every user-facing scenario in `openspec/changes/<name>/specs/` or the feature's CLI/API contract passes exact output/state assertions, and hot or repeated paths avoid redundant command-tree/parser rebuilds and double-parsing.

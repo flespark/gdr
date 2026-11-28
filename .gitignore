@@ -56,3 +56,6 @@ vscode/resources/gdr/
 # Documentation site build output and cache (Zensical)
 site/
 .cache/
+
+# Vale synced tree-sitter grammars (`uv run vale sync`)
+.vale/styles/config/grammars/

@@ -16,7 +16,7 @@ Execute these six steps in order for every documentation change:
 3. **Classify** the document as **tutorial** or **reference** from intended reader use, not from its filename or title.
 4. **Relocate descendant detail** that belongs in a lower tier (`ci/fixture/<rtos>/README.md`, a verification-tier README under `ci/`, `docs/dev/boundaries/<rtos>.md`, or `openspec/changes/<change>/`) before adding new prose.
 5. **Link** to each owning document with a relative path that resolves at `HEAD`.
-6. **Audit and gate** — run [gdr-prose-audit](../gdr-prose-audit/SKILL.md), `uv run vale <changed-files>`, and `python3 ci/checks/docs_gate.py`. For new core docs or substantial rewrites, run `gdr-prose-audit` in fresh-context single-language mode (an isolated subagent given only minimal project context, the target file, and `git diff` — zero authoring conversation history) to detect over-compression and implicit session references from a cold-reader vantage, applying minimal targeted patches without re-churning compliant prose; routine small edits remain single-pass.
+6. **Audit and gate** — run [gdr-prose-audit](../gdr-prose-audit/SKILL.md), `uv run vale <changed-files>` (after `uv run vale sync`, enforcing `GDR.CoTLeakage` / `GDR.CoTLeakageZH` on Markdown, Python comments/docstrings, and C/TypeScript comments), and `python3 ci/checks/docs_gate.py` (which enforces budgets, links, HEAD paths, `CHANGELOG.md` scope, generated references, and adapter completeness). For new core docs or substantial rewrites, run `gdr-prose-audit` in fresh-context single-language mode (an isolated subagent given only minimal project context, the target file, and `git diff` — zero authoring conversation history) to detect over-compression and implicit session references from a cold-reader vantage, applying minimal targeted patches without re-churning compliant prose; routine small edits remain single-pass.
 
 ## Tier taxonomy and ownership
 
@@ -40,6 +40,16 @@ Keep user-facing guides strictly separated from contributor/architecture referen
 - `docs/dev/gdb_python_reference.md`: scraped upstream GDB Python API manual; read-only reference.
 - `docs/user/{en,zh}/reference/generated/*.md`: rendered by `python3 ci/scripts/gen_docs.py` from `core/help.py` `HelpTree` definitions (gated by `docs/generated.json`). Edit structured `HelpTree` / `CommandHelp` / `HelpField` definitions in `gdr.py`, `<rtos>/commands.py::build_help_tree()`, or `core/help.py` and regenerate.
 - `vscode/resources/gdr/`: vendored GDR runtime; regenerate via `cd vscode && npm run vendor`.
+
+## User-visible behavior gate
+
+Passing `python3 ci/scripts/gen_docs.py --check` verifies only that generated `docs/user/{en,zh}/reference/generated/*.md` pages match `HelpTree` definitions. It does **not** detect changed CLI parsing semantics, flags, option handling, diagnostics, or user workflows.
+
+Whenever a change alters any user-visible behavior, CLI syntax, option handling, diagnostic output, or operational limit, explicitly evaluate and update all affected user and test docs:
+
+- **`CHANGELOG.md` (`## [Unreleased]`)**: add or update concise bullets (<=3 lines each) for user-visible behavior changes; omit internal refactors, CI edits, and same-cycle test fixes.
+- **`docs/user/en/` and `docs/user/zh/`**: update guides and reference pages in **both** languages, keeping EN and zh-CN content mirrored.
+- **[`docs/dev/testing.md`](../../../docs/dev/testing.md)**: update the test inventory or verification-tier summary whenever unit or integration test layout changes.
 
 ## Classify tutorial vs reference
 
@@ -94,9 +104,10 @@ Use this checklist when adding a new RTOS adapter package `<rtos>/`:
 
 ## Verification commands
 
-Run these gates after every documentation edit:
+Run these gates after every documentation edit (`uv run vale` uses the `python`, `c`, `cpp`, and `typescript` tree-sitter grammars installed by `uv run vale sync` to enforce `GDR.CoTLeakage` / `GDR.CoTLeakageZH` on Markdown, Python comments/docstrings, and C/TypeScript comments; `docs_gate.py` runs `budgets`, `links`, `paths`, `changelog`, `generated`, and `adapters` checks):
 
 ```bash
+uv run vale sync  # once per clone to install python, c, cpp, and typescript grammars
 uv run vale <changed-files>
 # Full-repo prose check: uv run pre-commit run vale --all-files
 python3 ci/checks/docs_gate.py
