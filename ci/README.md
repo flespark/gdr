@@ -6,7 +6,7 @@ compatibility checks and helper scripts, release packaging, and hosted CI
 pipelines (`.cnb.yml` and `.github/workflows/`).
 
 - Test architecture, file organization, QEMU profiles, and suite coverage live
-  in [`docs/testing.md`](../docs/testing.md).
+  in [`docs/dev/testing.md`](../docs/dev/testing.md).
 - Per-target firmware build mechanics live in the
   [RT-Thread](fixture/rtthread/README.md),
   [FreeRTOS](fixture/freertos/README.md), and
@@ -246,6 +246,6 @@ To add a new verification lane:
    and `tests/integration/<rtos>/`.
 4. For exception or scheduler unwind work, satisfy separate architecture and
    RTOS-port acceptance requirements (see
-   [`docs/testing.md`](../docs/testing.md#exception-unwind-acceptance)); a
+   [`docs/dev/testing.md`](../docs/dev/testing.md#exception-unwind-acceptance)); a
    signal CIE alone does not prove hardware IRQ or cross-stack support. New
    runtime capabilities require a falsifiable fixture before support is opened.

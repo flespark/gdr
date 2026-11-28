@@ -1,0 +1,89 @@
+[project]
+site_name = "GDR"
+site_url = "https://flespark.github.io/gdr/"
+site_description = "GDB helper framework for debugging RTOS-based embedded firmware"
+docs_dir = "docs/user/en"
+site_dir = "site"
+repo_url = "https://github.com/flespark/gdr"
+repo_name = "flespark/gdr"
+edit_uri = "edit/main/docs/user/en/"
+
+nav = [
+  { "Home" = "index.md" },
+  { "Getting Started" = "getting-started.md" },
+  { "Guides" = [
+    { "Debugging Workflow" = "guides/workflow.md" },
+    { "Backtrace" = "guides/backtrace.md" },
+    { "Diagnostics & Heap" = "guides/diagnostics.md" },
+    { "VS Code Extension" = "guides/vscode.md" },
+  ] },
+  { "Reference" = [
+    { "Support Matrix" = "reference/support-matrix.md" },
+    { "GDR CLI" = "reference/generated/gdr.md" },
+    { "RT-Thread CLI" = "reference/generated/rtthread.md" },
+    { "FreeRTOS CLI" = "reference/generated/freertos.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.copy",
+  "content.code.select",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.instant.prefetch",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[[project.extra.alternate]]
+name = "English"
+link = "/gdr/"
+lang = "en"
+
+[[project.extra.alternate]]
+name = "简体中文"
+link = "/gdr/zh/"
+lang = "zh"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+def_list = {}
+md_in_html = {}
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+
+[project.markdown_extensions.toc]
+permalink = true
+slugify = { object = "pymdownx.slugs.slugify", kwds = { case = "lower" } }

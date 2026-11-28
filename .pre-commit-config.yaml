@@ -41,7 +41,7 @@ repos:
         language_version: "24.19.0"
         args: ["--disable=MD013", "--"]
         # Scraped upstream GDB manual and vendored upstream CNB/OpenSpec skills.
-        exclude: ^(docs/gdb_python_reference\.md|\.agents/skills/(?:cnb-|openspec(?:/|-)))
+        exclude: ^(docs/dev/gdb_python_reference\.md|\.agents/skills/(?:cnb-|openspec(?:/|-)))
 
   - repo: local
     hooks:

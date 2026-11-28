@@ -10,12 +10,12 @@ Collect modified non-exempt files (excluding `CHANGELOG.md`, OpenSpec spillway, 
 FILES=$(git diff --name-only HEAD -- \
   ':!CHANGELOG.md' \
   ':!openspec/changes/**' \
-  ':!docs/gdb_python_reference.md' \
+  ':!docs/dev/gdb_python_reference.md' \
   ':!vscode/resources/gdr/**' \
   ':!.agents/skills/gdr-prose-audit/references/**')
 ```
 
-When scanning directories instead of an explicit `$FILES` list, pass `--hidden --glob '!.git/**'` so `.agents/` is searched, and append exclusions last (`--glob '!docs/gdb_python_reference.md' --glob '!vscode/resources/gdr/**' --glob '!.agents/skills/gdr-prose-audit/references/**'`).
+When scanning directories instead of an explicit `$FILES` list, pass `--hidden --glob '!.git/**'` so `.agents/` is searched, and append exclusions last (`--glob '!docs/dev/gdb_python_reference.md' --glob '!site/**' --glob '!vscode/resources/gdr/**' --glob '!.agents/skills/gdr-prose-audit/references/**'`).
 
 ## 1. English change narration, dead citations, and session/PR vantage
 

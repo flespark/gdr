@@ -57,7 +57,7 @@ known limits in [`boundary.md`](boundary.md).
 | `backtrace/unwind_cfi.py` | Bounded DWARF CFI (`.debug_frame`/`.eh_frame`), `.eh_frame_hdr` binary search on demand with safe fallback to linear `.eh_frame` parsing, and encoded pointers; rejects unsupported rules and unavailable pointer bases. |
 | `backtrace/unwind_expr.py` | Pure integer CFI expression evaluation for CFA, register-save addresses and direct register values, with independent bytecode, step, stack and memory-read budgets. |
 | `backtrace/unwind_ehabi.py` | Bounded ARM EHABI (`.ARM.exidx`/`.ARM.extab`) tables and virtual-register unwinding. |
-| `help.py` | Structured help schema with terminal/Markdown renderers; command metadata stays structured so the same source feeds GDB now and docs later. |
+| `help.py` | Structured help schema (`HelpTree`, `CommandHelp`, `HelpField`) and terminal renderer; `ci/scripts/gen_docs.py` consumes the same structured definitions to render Markdown command references. |
 
 ### `rtthread/` — RT-Thread adapter
 

@@ -15,9 +15,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# GitHub Actions covers host-side basic validation (`validate` + `extension`).
-# Closed-loop QEMU/GDB integration suites run on CNB (see `.cnb.yml` and
-# `docs/testing.md`).
+# GitHub Actions covers host-side basic validation (`validate`, `docs`, and
+# `extension`). Closed-loop QEMU/GDB integration suites run on CNB (see
+# `.cnb.yml` and `docs/dev/testing.md`).
 jobs:
   extension:
     name: Extension (Node ${{ matrix.node }})
@@ -117,3 +117,29 @@ jobs:
         run: uv run pre-commit run --all-files
       - name: Run unit tests with coverage
         run: uv run pytest tests/unit -v --cov
+
+  docs:
+    name: Docs (Zensical)
+    runs-on: ubuntu-latest
+    steps:
+      # Actions are pinned to commit SHAs (see .github/dependabot.yml).
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # astral-sh/setup-uv v10.3.2
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        with:
+          enable-cache: true
+      # actions/setup-python v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.14"
+      - name: Install documentation dependencies
+        run: uv sync --locked --group docs
+      - name: Check generated CLI reference docs
+        run: python3 ci/scripts/gen_docs.py --check
+      - name: Build bilingual documentation site
+        run: |
+          uv run --group docs zensical build -f zensical.toml
+          uv run --group docs zensical build -f zensical.zh.toml

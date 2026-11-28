@@ -14,14 +14,14 @@ GDR verifies its runtime across two complementary Python tiers:
 The VSCode client maintains a separate Node 24 test suite under `vscode/test/`
 covering pure panel/transport logic plus an optional QEMU/GDB live-session
 check that consumes the same cached firmware; see
-[`vscode/README.md`](../vscode/README.md) for its workflow.
+[`vscode/README.md`](../../vscode/README.md) for its workflow.
 
 Hosted CI pipelines, CLI orchestration, shared cache, containers, and release
-automation live in [`ci/README.md`](../ci/README.md). Measured firmware build
+automation live in [`ci/README.md`](../../ci/README.md). Measured firmware build
 facts, linker scripts, and board quirks live in the
-[RT-Thread](../ci/fixture/rtthread/README.md),
-[FreeRTOS](../ci/fixture/freertos/README.md), and
-[bare `.eh_frame`](../ci/fixture/bare/eh-frame/README.md) fixture READMEs.
+[RT-Thread](../../ci/fixture/rtthread/README.md),
+[FreeRTOS](../../ci/fixture/freertos/README.md), and
+[bare `.eh_frame`](../../ci/fixture/bare/eh-frame/README.md) fixture READMEs.
 Runtime architecture, backtrace mechanics, and verified support matrices live
 in [`architecture.md`](architecture.md), [`backtrace.md`](backtrace.md), and
 [`boundary.md`](boundary.md).
@@ -136,7 +136,7 @@ session-scoped `qemu` / `gdb` fixtures and per-test `gdb_session`, and isolates
 
 ## Closed-loop verification flow
 
-The [shared integration CLI](../ci/README.md) owns cache initialization, source
+The [shared integration CLI](../../ci/README.md) owns cache initialization, source
 preparation, firmware manifests, tool preflight, and pytest invocation. Live
 suites reuse one persistent `pexpect`-driven GDB session instead of spawning a
 batch GDB process per test:
@@ -196,7 +196,7 @@ RT-Thread fixtures apply platform- and version-scoped patch series
 (`ci/fixture/rtthread/patches/<target>/<version>/`) to upstream RT-Thread BSPs
 and cache `ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/rtthread.elf`
 (plus `rtthread.bin` on RISC-V). Build inputs and board details live in the
-[RT-Thread fixture guide](../ci/fixture/rtthread/README.md).
+[RT-Thread fixture guide](../../ci/fixture/rtthread/README.md).
 
 - **`cortex-a9` (`3.1.0–3.1.5`, `4.0.0–4.1.1`)**: Runs the full integration
   suite across representative releases (`3.1.0`, `3.1.3`, `3.1.5`, `4.0.0`,
@@ -244,7 +244,7 @@ FreeRTOS fixtures compile directly from `FreeRTOS-Kernel` git tags via
 (`profiles/board/<target>/`), and per-variant headers
 (`profiles/config/<variant>/FreeRTOSConfig.h`) into
 `ci/.cache/fixtures/freertos/<target>/<version>/<variant>/freertos.elf`. Build
-details live in the [FreeRTOS fixture guide](../ci/fixture/freertos/README.md).
+details live in the [FreeRTOS fixture guide](../../ci/fixture/freertos/README.md).
 Verification spans three execution arms:
 
 1. **Config-variant and version matrix on Armv7-M (`mps2-an385`)**:
@@ -336,8 +336,8 @@ decoder for both adapters. Regular RISC-V lanes (`qemu-virt-rv32/base`,
 `qemu-virt-rv64/rv64`) carry compiler-generated `.eh_frame` (`-funwind-tables`
 plus linker `KEEP`); this isolated fixture covers adversarial encodings normal
 compiler output does not emit. Build details live in the
-[`.eh_frame` fixture README](../ci/fixture/bare/eh-frame/README.md); lane
-extension rules live in [`ci/README.md`](../ci/README.md#layering-and-new-lanes).
+[`.eh_frame` fixture README](../../ci/fixture/bare/eh-frame/README.md); lane
+extension rules live in [`ci/README.md`](../../ci/README.md#layering-and-new-lanes).
 
 ## Unwind acceptance contracts
 
@@ -370,8 +370,8 @@ upper bound 47 and reject malformed/unreadable ICTR or out-of-capacity
 live/restored exception numbers. Only exception numbers 24/25 have live
 vector/handler coverage; capacity acceptance of 47 is not a live handler proof.
 Other ports and extended frames require their own fixtures. Build facts live in
-the [microbit](../ci/fixture/freertos/README.md#microbit-armv6-m) and
-[AN385](../ci/fixture/freertos/README.md#mps2-an385-armv7-m) fixture guides.
+the [microbit](../../ci/fixture/freertos/README.md#microbit-armv6-m) and
+[AN385](../../ci/fixture/freertos/README.md#mps2-an385-armv7-m) fixture guides.
 
 ```bash
 uv run pytest tests/unit/core/test_unwind_armv6m.py tests/unit/core/test_unwind_armv7m.py tests/unit/freertos/test_backtrace_armv6m.py tests/unit/freertos/test_backtrace_gdb.py
@@ -396,8 +396,8 @@ before scheduling, and the first SVC / `xPortStartFirstTask` /
 `rt_hw_context_switch_to` paths. Refusal tests cover unmatched profiles and
 unproven stops. Unit/synthetic mutations and offline ELF perturbations test
 rejection but do not establish additional live support. Build facts live in the
-[FreeRTOS](../ci/fixture/freertos/README.md#mps2-an385-armv7-m) and
-[RT-Thread](../ci/fixture/rtthread/README.md) fixture guides; supported stages
+[FreeRTOS](../../ci/fixture/freertos/README.md#mps2-an385-armv7-m) and
+[RT-Thread](../../ci/fixture/rtthread/README.md) fixture guides; supported stages
 and exclusions live in [boundaries](boundary.md#task-backtraces)
 ([FreeRTOS](boundary.md#freertos-backtrace-matrix),
 [RT-Thread](boundary.md#rt-thread-backtrace-matrix)).
@@ -405,7 +405,7 @@ and exclusions live in [boundaries](boundary.md#task-backtraces)
 ## Strategy comparison: RT-Thread vs FreeRTOS
 
 Hosted CI execution, platform splits, and pipeline triggers live in
-[`ci/README.md`](../ci/README.md#hosted-ci-pipelines).
+[`ci/README.md`](../../ci/README.md#hosted-ci-pipelines).
 
 | Dimension | RT-Thread (`ci/fixture/rtthread/`) | FreeRTOS (`ci/fixture/freertos/`) |
 | --- | --- | --- |

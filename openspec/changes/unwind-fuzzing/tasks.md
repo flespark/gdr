@@ -29,11 +29,11 @@
 - [ ] 5.1 Add scheduled/manual CNB pipeline `fuzz-unwind` and Dockerfile-keyed `publish-fuzz-image` in `.cnb.yml` (publishing crash bundles and stop-reason telemetry without gating fast PR `validate` jobs); verify `.cnb.yml` syntax and dry-run pipeline configuration cleanly.
 - [ ] 5.2 Create `ci/fuzz/README.md` (following `ci/AGENTS.md` and `.agents/skills/gdr-doc/SKILL.md`) documenting the `fuzz` container build, corpus matrix, `angr` seed synthesis, `run.py` smoke/campaign/replay commands, triage workflow, and regression promotion.
 - [ ] 5.3 Update HEAD reference documentation to register the shipped verification tier while obeying one-home-per-fact budgets:
-  - Add a `<=20`-line tier entry in `docs/testing.md` linking `ci/fuzz/README.md` and stating that fuzzing complements rather than replaces live QEMU/GDB suites.
-  - Record verified `-Os`/`-Ofast` compatibility scope and remaining fail-closed exclusions (such as Arm VFP callee-save opcodes/registers) in `docs/boundary.md`, and update `docs/backtrace.md` only if build requirements or unwind fallback rules changed.
+  - Add a `<=20`-line tier entry in `docs/dev/testing.md` linking `ci/fuzz/README.md` and stating that fuzzing complements rather than replaces live QEMU/GDB suites.
+  - Record verified `-Os`/`-Ofast` compatibility scope and remaining fail-closed exclusions (such as Arm VFP callee-save opcodes/registers) in `docs/dev/boundary.md`, and update `docs/dev/backtrace.md` only if build requirements or unwind fallback rules changed.
   - Register `Dockerfile.fuzz` (`fuzz` container profile) and the `fuzz-unwind` CI pipeline in `ci/README.md` (and `AGENTS.md` CI pipeline table).
 - [ ] 5.4 Run full repository gates (`gdr-prose-audit`, `uv run vale <changed-files>`, `python3 ci/checks/docs_gate.py`, `uv run pre-commit run --all-files`, and `uv run pytest tests/unit --cov`) and verify all checks exit `0`.
 
 ## Workflow follow-up
 
-- Archive `openspec/changes/unwind-fuzzing/` via `/opsx:archive` after implementation and review are complete, keeping `openspec/specs/unwind-fuzzing/spec.md` concise and promoting any durable architectural rule to `docs/decisions.md`.
+- Archive `openspec/changes/unwind-fuzzing/` via `/opsx:archive` after implementation and review are complete, keeping `openspec/specs/unwind-fuzzing/spec.md` concise and promoting any durable architectural rule to `docs/dev/decisions.md`.

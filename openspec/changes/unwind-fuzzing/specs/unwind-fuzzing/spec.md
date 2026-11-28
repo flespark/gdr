@@ -101,4 +101,4 @@ The differential fuzzing tier MUST NOT substitute for live QEMU/GDB closed-loop 
 #### Scenario: Fuzzing results do not open RTOS port support
 
 - **WHEN** the differential fuzzing tier passes across all `-Os`/`-Ofast` corpus targets for an ISA
-- **THEN** RTOS port support in `docs/boundary.md` and `tests/integration/` remains gated on live QEMU/GDB fixtures as required by `docs/testing.md`
+- **THEN** RTOS port support in `docs/dev/boundary.md` and `tests/integration/` remains gated on live QEMU/GDB fixtures as required by `docs/dev/testing.md`

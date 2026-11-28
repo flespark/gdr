@@ -34,7 +34,7 @@ verified ports.
 Four layers sit between the panel and the target; only GDR knows anything
 about the RTOS. The data flow is: VS Code panel → debug adapter → GDB/GDR →
 halted target. GDR returns a versioned JSON envelope through GDB (see
-`docs/architecture.md` for the envelope contract), and the panel renders it.
+`docs/dev/architecture.md` for the envelope contract), and the panel renders it.
 
 <!-- Layers diagram: source is vscode/media/architecture.mmd; re-render with
      mermaid.ink `/img` (type=png, bgColor=FFFFFF) before editing this file. -->

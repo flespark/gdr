@@ -24,7 +24,7 @@ context: |
   - Documentation boundary: openspec/changes/ is the spillway for exploratory
     proposals, design trade-offs, experiment logs, benchmarks, and rejected
     alternatives. docs/ is the sole HEAD reference home; do not duplicate
-    docs/architecture.md or docs/boundary.md into openspec/specs/. Keep
+    docs/dev/architecture.md or docs/dev/boundary.md into openspec/specs/. Keep
     openspec/specs/ limited to concise, testable requirement contracts.
 
 rules:
@@ -94,5 +94,5 @@ operations:
     guidance:
       - Keep openspec/specs/ strictly to concise testable requirement contracts
         and keep docs/ as the sole HEAD reference home.
-      - Record durable shipped architectural decisions in docs/decisions.md
+      - Record durable shipped architectural decisions in docs/dev/decisions.md
         rather than copying proposal or design prose into reference docs.

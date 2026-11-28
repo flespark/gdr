@@ -1,0 +1,20 @@
+{
+  "generators": [
+    {
+      "name": "cli-help-reference",
+      "command": [
+        "python3",
+        "ci/scripts/gen_docs.py",
+        "--check"
+      ],
+      "outputs": [
+        "docs/user/en/reference/generated/gdr.md",
+        "docs/user/en/reference/generated/rtthread.md",
+        "docs/user/en/reference/generated/freertos.md",
+        "docs/user/zh/reference/generated/gdr.md",
+        "docs/user/zh/reference/generated/rtthread.md",
+        "docs/user/zh/reference/generated/freertos.md"
+      ]
+    }
+  ]
+}

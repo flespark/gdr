@@ -44,6 +44,9 @@ dev = [
     "capstone>=5.0.5",
     "vale>=3.28.1.0",
 ]
+docs = [
+    "zensical>=0.1; python_version >= '3.11'",
+]
 
 # ---------------------------------------------------------------------------
 # Pyright / basedpyright: point type checkers at the uv-managed virtualenv, and

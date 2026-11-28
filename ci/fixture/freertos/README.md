@@ -5,7 +5,7 @@
 Use the [shared CLI](../../README.md) for cache setup, tools, firmware
 preparation and test execution. This document owns FreeRTOS-specific
 compilation and measured platform facts; coverage and matrix coordinates
-are described in [testing](../../../docs/testing.md).
+are described in [testing](../../../docs/dev/testing.md).
 
 | Variant family | Internal builder | Inputs |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ GDB uses `arm` and waits for semihosting `"GDR FreeRTOS fixture ready."`.
 
 - **Scheduled & saved**: Verifies Cortex-M0 saved-context slot layout (`EXC_RETURN` at top, PC at +60, xPSR at +64), Thumb-1 C CFI chains, and `gdr_sched_gate`-controlled PendSV/SVC ownership across `ARM_CM0`.
 - **IRQ (`gdr_irq_gate`)**: `gdr_irq_task` runs `GDR_IRQ_SCENARIO_SINGLE`, `GDR_IRQ_SCENARIO_NESTED` (TIMER1 preempting TIMER0 across MSP), and `GDR_IRQ_SCENARIO_ALIGN` (4-byte SP misalignment exercising `STKALIGN` padding).
-- **Fault (`gdr_fault_gate`)**: `gdr_fault_trigger` executes `udf #0` (`gdr_fault_udf_leaf`); M0 lacks fault status registers (`CFSR`), so GDR stops cleanly with `fault-frame-imprecise` while the handler advances stacked PC to keep the session healthy. Acceptance and limits live in [testing](../../../docs/testing.md#exception-unwind-acceptance) and [boundaries](../../../docs/boundary.md#freertos-backtrace-matrix).
+- **Fault (`gdr_fault_gate`)**: `gdr_fault_trigger` executes `udf #0` (`gdr_fault_udf_leaf`); M0 lacks fault status registers (`CFSR`), so GDR stops cleanly with `fault-frame-imprecise` while the handler advances stacked PC to keep the session healthy. Acceptance and limits live in [testing](../../../docs/dev/testing.md#exception-unwind-acceptance) and [boundaries](../../../docs/dev/boundary.md#freertos-backtrace-matrix).
 
 ## `mps2-an385` (Armv7-M)
 

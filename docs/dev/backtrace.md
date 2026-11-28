@@ -18,13 +18,13 @@ backtrace runs through three sequential phases.
 Before stepping any caller frame, GDR resolves the halted core or target task
 (`core/backtrace/unwind_gdb.py` for bare-metal `gdr backtrace` / pre-init `gdr api backtrace`, and
 `<rtos>/backtrace/unwind_gdb.py` when an adapter is active) and validates the
-seed ([`core/backtrace/unwind.py`](../core/backtrace/unwind.py)):
+seed ([`core/backtrace/unwind.py`](../../core/backtrace/unwind.py)):
 
 1. **RTOS identity, version, and struct layout**: Verified from explicit
    `gdr init <rtos> <version>` against ELF symbols and `-g3` DWARF macros;
    kernel feature toggles and TCB offsets derive from ELF DWARF (`<rtos>/layout.py`).
 2. **ISA / ABI & port/scheduler verification**: Reads ELF CPU attributes
-   ([`core/elf.py`](../core/elf.py)) and inspects compiled port, scheduler,
+   ([`core/elf.py`](../../core/elf.py)) and inspects compiled port, scheduler,
    and trap routines (`<rtos>/stack_frame_profile.py`,
    `<rtos>/backtrace/*_scheduler_switch.py`) rather than guessing from application caller
    code. Saved contexts decode only verified layouts (`<rtos>/backtrace/unwind.py`).
@@ -54,7 +54,7 @@ rtt/frt backtrace [<task>] / gdr api backtrace -> adapter (backtrace/unwind_gdb.
 
 ### 2. Per-Frame Step and Fallback Order
 
-At each frame (`lookup_pc`), [`core/backtrace/unwind.py`](../core/backtrace/unwind.py) tries
+At each frame (`lookup_pc`), [`core/backtrace/unwind.py`](../../core/backtrace/unwind.py) tries
 unwinding mechanisms in strict priority order:
 
 1. **ARM `.ARM.exidx` / `.ARM.extab` (EHABI) first** *(ARM ELFs only)*:

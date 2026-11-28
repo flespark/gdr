@@ -19,7 +19,7 @@ core/                  RTOS-agnostic core (bounded modules; adapters mirror its 
   source_paths.py      ELF/DWARF prefix-map detection, SDK root inference, and path shortening
   version.py           version parsing/decoding + probe registry and verdicts
   layout.py            generic StructLayout + accessors + pretty-printer registration
-  help.py              structured help schema + terminal/Markdown renderers
+  help.py              structured help schema + terminal renderer (consumed by ci/scripts/gen_docs.py for Markdown docs)
   adapter.py           adapter protocol, tables, details and active session
   object_ref.py        shared kernel object reference resolver (name, symbol, address, ambiguity)
   api.py               neutral verb layer + JSON envelope and chunked transport
@@ -92,9 +92,15 @@ vscode/                VSCode extension: a client of GDR's JSON envelope
   scripts/vendor-gdr.sh  generate resources/gdr from this repository's runtime
   media/               extension icons
   test/                node --test units, adapter-contract consistency, and a real QEMU/GDB session check
+docs/                  documentation hub (see docs/AGENTS.md)
+  AGENTS.md            documentation map, budget guardrails, classification, and audit rules
+  budgets.json         max_words ceilings for standing hub documents
+  generated.json       manifest gating generated command-reference freshness
+  dev/                 contributor architecture, backtrace, boundary, testing, decisions, and GDB API reference
+  user/                bilingual Zensical user documentation (en/, zh/, reference/generated/)
 ```
 
-Key design principles (see [`docs/architecture.md`](docs/architecture.md)):
+Key design principles (see [`docs/dev/architecture.md`](docs/dev/architecture.md)):
 
 - **Navigation belongs to helpers; display belongs to GDB.** Convenience functions return `gdb.Value`; commands aggregate and tabulate.
 - **No RTOS auto-detection.** Users specify `gdr init rtthread 4.0.5`; kernel config features (SMP, heap type, IPC) are probed by ELF/DWARF symbol presence.
@@ -124,7 +130,8 @@ All commands run via `uv run` (auto-activates the `.venv`):
 | `uv run pyright` | Type check |
 | `uv run pytest tests/unit --cov` | Run unit tests and enforce core coverage |
 | `uv run vale <files>` | Run Vale prose/comment rules (`uv run pre-commit run vale --all-files` for repo-wide check) |
-| `python3 ci/checks/docs_gate.py` | Run doc budgets, Markdown link/anchor, HEAD path, and CHANGELOG checks |
+| `python3 ci/checks/docs_gate.py` | Run doc budgets, Markdown link/anchor, HEAD path, CHANGELOG, and generated-doc checks |
+| `python3 ci/scripts/gen_docs.py` | Render `docs/user/{en,zh}/reference/generated/*.md` from `core/help.py` `HelpTree` definitions (`--check` verifies freshness) |
 | `python3 ci/test.py run RTOS TARGET VERSION [VARIANT]` | Prepare and run one integration lane |
 | `cd vscode && npm run vendor` | Refresh the extension's bundled GDR runtime |
 | `cd vscode && npm run check-types` | Type-check the extension |
@@ -138,7 +145,7 @@ replacement and the only formatter used.
 The public integration entry point is `python3 ci/test.py`. Commands, cache
 initialization/linking, tool registration, containers, logs, and interface
 layering are documented in [ci/README.md](ci/README.md). Coverage and target
-profiles live in [docs/testing.md](docs/testing.md); measured build facts
+profiles live in [docs/dev/testing.md](docs/dev/testing.md); measured build facts
 belong to the [FreeRTOS](ci/fixture/freertos/README.md) and
 [RT-Thread](ci/fixture/rtthread/README.md) lane READMEs.
 
@@ -172,8 +179,8 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 ## Documentation and comments contract
 
 - **HEAD state only**: Code comments, docstrings, and repository docs describe current HEAD behavior, contracts, and invariants. Never include change narration outside `CHANGELOG.md`; write regression guards as present-tense counterfactuals (`Without X, Y happens`), and omit reviewer justifications or control-flow restatements.
-- **Spillway for proposals and rationale**: Place exploratory research, proposals, experiment logs, and rejected alternatives in `openspec/changes/` (archived via `/opsx:archive`), never in code comments or reference docs. Durable shipped architectural decisions belong in [`docs/decisions.md`](docs/decisions.md).
-- **Scoped instructions**: Load [`docs/AGENTS.md`](docs/AGENTS.md) before editing repository docs (`README*.md`, `docs/`, `CHANGELOG.md`, `vscode/README.md`). Load [`ci/AGENTS.md`](ci/AGENTS.md) before editing CI or fixture docs (`ci/README.md`, `ci/fixture/`).
+- **Spillway for proposals and rationale**: Place exploratory research, proposals, experiment logs, and rejected alternatives in `openspec/changes/` (archived via `/opsx:archive`), never in code comments or reference docs. Durable shipped architectural decisions belong in [`docs/dev/decisions.md`](docs/dev/decisions.md).
+- **Scoped instructions**: Load [`docs/AGENTS.md`](docs/AGENTS.md) before editing repository docs (`README*.md`, `docs/dev/`, `docs/user/`, `CHANGELOG.md`, `vscode/README.md`). Load [`ci/AGENTS.md`](ci/AGENTS.md) before editing CI or fixture docs (`ci/README.md`, `ci/fixture/`).
 - **Code comments**: No explanatory inline comments by default. Use `# NOTE:` only for non-obvious contracts (GDB API traps, kernel ABI pitfalls, ordering invariants), `# TODO:` for deferred follow-ups, and `# FIXME:` for known defects. Docstrings state contracts (inputs, outputs, side effects, failure modes).
 - **Skills and gates**: Use the `gdr-doc` skill when placing or restructuring docs and run `gdr-prose-audit` as a separate audit pass after drafting comments or docs. Run `uv run vale <files>` (or `uv run pre-commit run vale --all-files`) and `python3 ci/checks/docs_gate.py` before finishing; pre-commit and CI `validate` enforce both.
 
@@ -187,7 +194,7 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 
 ## Workflow
 
-1. Read this file and [`docs/architecture.md`](docs/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
+1. Read this file and [`docs/dev/architecture.md`](docs/dev/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
 2. Run the `gdr-arch-audit` skill before finishing non-trivial code, test, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `core/` helper reuse, test-to-module alignment, and directory ownership).
 3. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>` (or `uv run pre-commit run vale --all-files`), and `python3 ci/checks/docs_gate.py` before committing; pre-commit and CI enforce all five.
 4. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.

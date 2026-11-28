@@ -47,6 +47,7 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
         "node_modules",
         "plans",
         "ref",
+        "site",
         "tmp",
         "venv",
     }
@@ -61,7 +62,7 @@ EXCLUDED_REL_PREFIXES: tuple[str, ...] = (
 
 EXCLUDED_REL_FILES: frozenset[str] = frozenset(
     {
-        "docs/gdb_python_reference.md",
+        "docs/dev/gdb_python_reference.md",
     }
 )
 
@@ -100,12 +101,15 @@ EXPLICIT_ROOT_FILES: frozenset[str] = frozenset(
         "README.zh-CN.md",
         "gdr.py",
         "pyproject.toml",
+        "zensical.toml",
+        "zensical.zh.toml",
     }
 )
 
 GENERATED_OR_IGNORED_PATH_PREFIXES: tuple[str, ...] = (
     "ci/.cache",
     "dist",
+    "site",
     "vscode/dist",
     "vscode/resources/gdr",
 )
@@ -113,7 +117,7 @@ GENERATED_OR_IGNORED_PATH_PREFIXES: tuple[str, ...] = (
 PATHS_SKIP_FILES: frozenset[str] = frozenset(
     {
         "docs/AGENTS.md",
-        "docs/gdb_python_reference.md",
+        "docs/dev/gdb_python_reference.md",
     }
 )
 
@@ -818,11 +822,18 @@ def check_generated(root: Path) -> tuple[list[Violation], str]:
                     for output in outputs
                     if isinstance(output, str) and not (root_resolved / output).exists()
                 )
-            if isinstance(command, list) and all(
-                isinstance(part, str) for part in command
+            if (
+                isinstance(command, list)
+                and command
+                and all(isinstance(part, str) for part in command)
             ):
+                resolved_command = (
+                    [sys.executable, *command[1:]]
+                    if command[0] == "python3"
+                    else command
+                )
                 proc = subprocess.run(
-                    command,
+                    resolved_command,
                     cwd=root_resolved,
                     capture_output=True,
                     text=True,

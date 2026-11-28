@@ -1,0 +1,89 @@
+[project]
+site_name = "GDR"
+site_url = "https://flespark.github.io/gdr/zh/"
+site_description = "面向 RTOS 嵌入式固件的 GDB 调试辅助框架"
+docs_dir = "docs/user/zh"
+site_dir = "site/zh"
+repo_url = "https://github.com/flespark/gdr"
+repo_name = "flespark/gdr"
+edit_uri = "edit/main/docs/user/zh/"
+
+nav = [
+  { "首页" = "index.md" },
+  { "快速开始" = "getting-started.md" },
+  { "使用指南" = [
+    { "调试工作流" = "guides/workflow.md" },
+    { "栈回溯" = "guides/backtrace.md" },
+    { "诊断与堆分析" = "guides/diagnostics.md" },
+    { "VS Code 扩展" = "guides/vscode.md" },
+  ] },
+  { "参考" = [
+    { "支持矩阵" = "reference/support-matrix.md" },
+    { "GDR 命令参考" = "reference/generated/gdr.md" },
+    { "RT-Thread 命令参考" = "reference/generated/rtthread.md" },
+    { "FreeRTOS 命令参考" = "reference/generated/freertos.md" },
+  ] },
+]
+
+[project.theme]
+language = "zh"
+features = [
+  "content.code.copy",
+  "content.code.select",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.instant.prefetch",
+  "navigation.path",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "切换到浅色模式"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "切换到深色模式"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "跟随系统主题"
+
+[[project.extra.alternate]]
+name = "English"
+link = "/gdr/"
+lang = "en"
+
+[[project.extra.alternate]]
+name = "简体中文"
+link = "/gdr/zh/"
+lang = "zh"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+def_list = {}
+md_in_html = {}
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+
+[project.markdown_extensions.toc]
+permalink = true
+slugify = { object = "pymdownx.slugs.slugify", kwds = { case = "lower" } }

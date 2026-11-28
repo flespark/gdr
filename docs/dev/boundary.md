@@ -2,7 +2,7 @@
 
 Operational boundaries, RTOS/ISA support matrices, and functional limits of
 GDR's non-intrusive debugging model. Development rules live in
-[`AGENTS.md`](../AGENTS.md); acceptance profiles and fixture setups live in
+[`AGENTS.md`](../../AGENTS.md); acceptance profiles and fixture setups live in
 [`testing.md`](testing.md).
 
 ## General

@@ -1,8 +1,8 @@
-"""Unit tests for structured terminal and Markdown help rendering."""
+"""Unit tests for structured terminal help rendering."""
 
 from __future__ import annotations
 
-from core.help import find_topic, render_markdown, render_terminal
+from core.help import find_topic, render_terminal
 from freertos.commands import build_help_tree
 from freertos.heap import HeapGeometry, HeapSnapshot, heap_pairs
 from freertos.layout import FreeRtosConfig, build_layout
@@ -24,15 +24,19 @@ def test_nested_pretty_printer_topic_comes_from_layout_metadata():
     assert "pcTaskName" in output
 
 
-def test_markdown_renderer_preserves_structured_help_sections():
-    markdown = render_markdown(build_help_tree())
+def test_terminal_renderer_preserves_structured_help_sections():
+    tree = build_help_tree()
+    overview = render_terminal(tree)
+    tasks = render_terminal(tree, ("tasks",))
+    printers = render_terminal(tree, ("pretty-printers",))
 
-    assert markdown.startswith("# FreeRTOS help")
-    assert "## `tasks`" in markdown
-    assert "### Fields" in markdown
-    assert "### Configuration" in markdown
-    assert "### Limitations" in markdown
-    assert "## `pretty-printers`" in markdown
+    assert overview.startswith("FreeRTOS help")
+    assert "frt tasks" in overview
+    assert "pretty-printers" in overview
+    assert "FIELDS" in tasks
+    assert "CONFIGURATION" in tasks
+    assert "LIMITATIONS" in tasks
+    assert "NAME\n    frt help pretty-printers" in printers
 
 
 def test_heap_help_matches_summary_and_problem_fields():

@@ -1,8 +1,8 @@
-"""Structured help documents and terminal/Markdown renderers.
+"""Structured help documents and terminal renderer.
 
 Help content is data, not preformatted command output.  GDB command trees render
-that data for the terminal today; a future MkDocs generator can call
-:func:`render_markdown` without parsing terminal strings.
+that data for the terminal via :func:`render_terminal`; external documentation
+generators consume :class:`HelpTree` directly without parsing terminal strings.
 """
 
 from __future__ import annotations
@@ -191,45 +191,6 @@ def render_terminal(tree: HelpTree, path: tuple[str, ...] = ()) -> str:
     if topic.aliases:
         lines += _section("ALIASES", topic.aliases)
     return "\n".join(lines)
-
-
-def render_markdown(tree: HelpTree) -> str:
-    """Render a complete tree as MkDocs-compatible Markdown."""
-    lines = [f"# {tree.title}", "", tree.summary, ""]
-    for topic in tree.topics:
-        lines.extend(_topic_markdown(topic, level=2, program=tree.program))
-    return "\n".join(lines).rstrip() + "\n"
-
-
-def _topic_markdown(topic: HelpTopic, *, level: int, program: str) -> list[str]:
-    heading = "#" * level
-    lines = [f"{heading} `{topic.name}`", "", topic.description, ""]
-    sections: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("Usage", tuple(f"`{line}`" for line in topic.usage)),
-        ("Tips", topic.tips),
-        ("Configuration", topic.configuration),
-        ("Limitations", topic.limitations),
-    )
-    if topic.fields:
-        lines += [
-            f"{heading}# Fields",
-            "",
-            "| Field | Description |",
-            "| --- | --- |",
-        ]
-        lines += [f"| `{item.name}` | {item.description} |" for item in topic.fields]
-        lines.append("")
-    for title, values in sections:
-        if values:
-            lines += [
-                f"{heading}# {title}",
-                "",
-                *(f"- {value}" for value in values),
-                "",
-            ]
-    for child in topic.children:
-        lines += _topic_markdown(child, level=level + 1, program=program)
-    return lines
 
 
 def pretty_printer_topic(layout: SupportsHelpStructs | None) -> HelpTopic:

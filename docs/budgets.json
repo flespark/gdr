@@ -1,5 +1,5 @@
 {
-  "note": "Word-count ceilings (with ~30% headroom) for GDR's 7 standing hub documents. These are guardrails against unbounded append-bloat, not reduction targets; append-by-design ADRs (docs/decisions.md), topic references (docs/backtrace.md), and user-facing READMEs stay unbudgeted. Word counts are whitespace-delimited (matching `wc -w`). When a hub exceeds max_words: (1) relocate child-level detail to its owning child document and replace it with a one-sentence summary plus a relative link; (2) condense filler prose without dropping actors, conditions, timing, modal boundaries, or failure consequences; (3) raise a ceiling only when a genuinely new top-level scope enters the owning tier.",
+  "note": "Word-count ceilings (with ~30% headroom) for GDR's 7 standing hub documents. These are guardrails against unbounded append-bloat, not reduction targets; append-by-design ADRs (docs/dev/decisions.md), topic references (docs/dev/backtrace.md), user-site pages (docs/user/), and user-facing READMEs stay unbudgeted. Word counts are whitespace-delimited (matching `wc -w`). When a hub exceeds max_words: (1) relocate child-level detail to its owning child document and replace it with a one-sentence summary plus a relative link; (2) condense filler prose without dropping actors, conditions, timing, modal boundaries, or failure consequences; (3) raise a ceiling only when a genuinely new top-level scope enters the owning tier.",
   "documents": {
     "AGENTS.md": {
       "max_words": 2100
@@ -10,13 +10,13 @@
     "ci/AGENTS.md": {
       "max_words": 450
     },
-    "docs/architecture.md": {
+    "docs/dev/architecture.md": {
       "max_words": 2750
     },
-    "docs/testing.md": {
+    "docs/dev/testing.md": {
       "max_words": 4300
     },
-    "docs/boundary.md": {
+    "docs/dev/boundary.md": {
       "max_words": 2600
     },
     "ci/README.md": {

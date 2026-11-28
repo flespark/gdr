@@ -24,7 +24,7 @@ cleans an existing working tree.
 Patch series live under `patches/<target>/<version>/`. A patch must apply
 cleanly to its own BSP and toolchain; do not share patches between the
 Cortex-A9 and RV64 directories without verifying both. Shared coverage and matrix
-policy are documented in [testing](../../../docs/testing.md).
+policy are documented in [testing](../../../docs/dev/testing.md).
 
 ## Build dependencies
 
@@ -76,8 +76,8 @@ Covers saved integer thread context (`context_gcc.S`), live C EHABI/CFI
 through the `gdr_bt_live_middle` -> `gdr_bt_live_leaf` (`gdr_bt_live_stop`)
 chain (4.0.4+), unstarted-thread entry (`gdr_unstarted`), `rt_thread_exit`
 stop sentinel, and omitted-target live unwind (`rt bt`). Acceptance and runtime
-limits live in [testing](../../../docs/testing.md#rt-thread-suite-organization-and-capability-coverage)
-and [boundaries](../../../docs/boundary.md#rt-thread-backtrace-matrix).
+limits live in [testing](../../../docs/dev/testing.md#rt-thread-suite-organization-and-capability-coverage)
+and [boundaries](../../../docs/dev/boundary.md#rt-thread-backtrace-matrix).
 
 ## `microbit` (Armv6-M)
 
@@ -124,7 +124,7 @@ UART0).
 - **Fault gap**: No fault fixture on `microbit`; the Armv6-M port lacks
   `rt_hw_exception_install` and `CFSR` status registers. The `fault-frame-imprecise`
   refusal is covered by FreeRTOS `microbit`. Raw compatibility checks live in
-  [testing](../../../docs/testing.md#rt-thread-suite-organization-and-capability-coverage).
+  [testing](../../../docs/dev/testing.md#rt-thread-suite-organization-and-capability-coverage).
 
 ## `mps2-an385` (Armv7-M)
 
@@ -269,7 +269,7 @@ in board init, wraps `VSTMDBEQ`/`VLDMIAEQ` in `IT eq`, and adds `worker_fpu`.
   13-word (52-byte) software block (`r4-r11`, TrustZone/LR metadata).
   QEMU AN505 surfaces MPU-blocked loads as precise BusFault rather than MemManage
   `DACCVIOL` (live `DACCVIOL` proof remains on AN385/AN386; see
-  [boundaries](../../../docs/boundary.md#rt-thread-backtrace-matrix)).
+  [boundaries](../../../docs/dev/boundary.md#rt-thread-backtrace-matrix)).
 
 ## `rv32` (RV32)
 
@@ -307,7 +307,7 @@ Covers 32-bit pointer width, saved/live `ilp32` CFI, `gdr_unstarted`, live
 `rt_hw_context_switch_exit`, and fail-closed `nested-trap-epc-unproven` under E310
 nesting. Vendor IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) are not
 supported or built. Trap unwinding scope lives in
-[boundaries](../../../docs/boundary.md#rt-thread-backtrace-matrix).
+[boundaries](../../../docs/dev/boundary.md#rt-thread-backtrace-matrix).
 
 ## `rv64` (RV64)
 

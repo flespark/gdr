@@ -52,3 +52,7 @@ node_modules/
 vscode/dist/
 vscode/resources/gdr/
 *.vsix
+
+# Documentation site build output and cache (Zensical)
+site/
+.cache/

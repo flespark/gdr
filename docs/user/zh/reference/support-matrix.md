@@ -1,0 +1,53 @@
+# 支持矩阵
+
+本页汇总 GDR 支持的 RTOS 版本、栈回溯 ISA 范围与通用运行边界。完整逐端口测试矩阵、指令级门限与每项排除说明请查阅 GitHub 仓库中的 [工程边界参考](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)。
+
+## 支持的 RTOS 与 ISA
+
+| RTOS | 支持版本 | 栈回溯与已保存 `PC` 支持的 ISA | 命令参考 |
+| --- | --- | --- | --- |
+| RT-Thread | `3.1.x`（`3.1.0–3.1.5`）、`4.0.x`、`4.1.x`（`4.0.0–4.1.1`） | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（无 SMP/MPU）、Armv7-A、RV32 / RV64（无厂商扩展） | [RT-Thread 命令参考](generated/rtthread.md) |
+| FreeRTOS | `V10.3.0–V11.3.x` | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（含 SMP/MPU）、RV32 / RV64（无厂商扩展） | [FreeRTOS 命令参考](generated/freertos.md) |
+
+- **架构无关能力**：`timer`、`IPC`、`heap` 与 `task` 结构体字段检查仅依赖 DWARF 符号，可在任意 GDB 支持的目标架构上运行。
+- **架构相关能力**：仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表所列 ISA；在未支持 ISA 上，已保存任务的 `PC` 列显示为 `N/A`。
+
+## RTOS 专项范围摘要
+
+### RT-Thread
+
+- `3.1.x` 覆盖 Armv7-A（`cortex-a9`），不含除 `stackpc` 之外的已验证保存上下文回溯及 RV64 支持；`4.0.x–4.1.1` 覆盖 Armv6-M/v7-M/v7E-M/v8-M Mainline、Armv7-A、RV32（`4.0.5`）与 RV64（`4.0.4–4.1.1`）。
+- 支持的堆管理器：`small_mem`、`slab` 与 `memheap`（按符号探测分派，缺失计数器显示 `N/A`）。
+- Armv8-M Baseline（Cortex-M23）、非安全 TrustZone 返回、RT-Thread SMP/MPU M-profile 上下文以及 RISC-V FPU/厂商中断扩展均处于拒绝或未验证范围。
+
+### FreeRTOS
+
+- 覆盖 `ARM_CM0`、`ARM_CM3`、`ARM_CM4F`（`softfp`/`hard`）、`ARM_CM33_NTZ`（含双核 SMP 与 MPU wrappers v2）以及 RV32 / RV64。
+- 任务表不含 `Entry` 列（`tskTaskControlBlock` 在创建任务后不保留入口指针）；`Stack`、`Used` 与 `HighWater` 依赖 `configRECORD_STACK_HIGH_ADDRESS=1`。
+- 对象枚举合并六条发现渠道（`mpu-pool`、`registry`、`active`、`symbol`、`waiter`、`user`）；未注册且无全局句柄可达的动态对象以及已停止/已过期的单次定时器无法枚举。
+- `heap_1`–`heap_5` 均支持摘要与按能力遍历，`heap_3` 包装标准库 `malloc` 无可遍历堆区；`BlockLink_t` 无属主字段，不提供按任务堆归属。
+
+## 通用运行边界
+
+### 非侵入停机检查
+
+- GDR 仅检查停机状态下的目标内存与寄存器，不恢复目标运行，不执行 inferior call，不修改目标内存。
+- 在内核修改链表或堆头的临界区中途停机时，检查命令可能报告瞬态不一致。
+- 版本与特性探测依赖未 strip ELF 中的 DWARF 调试信息与 `-g3` 宏表；若缺少宏信息，`gdr init` 会以未校验版本告警继续，显式版本不匹配则拒绝初始化（`version_mismatch`）。
+
+### SMP 多核上下文
+
+- SMP 目标上的核心归属与每核当前任务指针取自内核共享内存（FreeRTOS `pxCurrentTCBs[]`、RT-Thread `rt_cpu_index`），GDR 不会切换 GDB inferior 或读取其他核心的寄存器组。
+- 正在非当前 GDB 停机核心上运行的任务没有已保存上下文，对其执行回溯统一返回 `smp-no-context`。
+
+### 栈方向与栈边界
+
+- 两个 RTOS adapter 均仅支持向下生长栈（`portSTACK_GROWTH < 0`），并要求目标保留可验证的任务栈边界（FreeRTOS `configRECORD_STACK_HIGH_ADDRESS=1`，RT-Thread `stack_addr`/`stack_size`）；缺少边界时回溯返回 `stack-bounds-unavailable`。
+
+### 栈回溯通用门限
+
+- **元数据失败不降级**：一旦 EHABI 或 DWARF CFI 元数据覆盖目标 PC 但解析或求值失败，严格禁止回退至帧指针；Armv7-A 始终禁用帧指针回退。
+- **Arm M-profile**：跨栈 IRQ 回溯限制外部向量容量 `<= 47`，拒绝 `NMI` 与 `DebugMonitor`（`exception-number-unverified`）；非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
+- **RISC-V**：要求直接模式 `mtvec` 分发（`mstatus.MPP == M`）、已知 ISR 栈边界及已验证的调度器/陷阱指令序列；厂商中断扩展、RISC-V FPU 与非 `ecall` 同步故障不受支持。
+
+固件构建与链接配置步骤见 [栈回溯指南](../guides/backtrace.md#固件编译与配置要求)；完整逐靶机、逐变体边界与排除清单见 GitHub 仓库的 [docs/dev/boundary.md](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)。
