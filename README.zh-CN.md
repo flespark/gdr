@@ -14,8 +14,8 @@ GDR 运行在 GDB Python 解释器中，在目标停机时以只读、无 inferi
 
 | RTOS | 版本 | 栈回溯与已保存 `PC` 支持的 ISA | 状态 |
 | --- | --- | --- | --- |
-| RT-Thread | 3.1.x、4.0.x、4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（无 SMP/MPU）、Armv7-A、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundary.md#rt-thread) |
-| FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（SMP/MPU）、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundary.md#freertos) |
+| RT-Thread | 3.1.x、4.0.x、4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（无 SMP/MPU）、Armv7-A、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundaries/rtthread.md) |
+| FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（SMP/MPU）、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundaries/freertos.md) |
 
 `timer`、`IPC`、`heap` 与 `task` 结构体字段仅依赖 DWARF 符号，适用于任意 GDB 支持的架构；仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表 ISA（未支持 ISA 显示 `N/A`）。
 

@@ -96,7 +96,7 @@ docs/                  documentation hub (see docs/AGENTS.md)
   AGENTS.md            documentation map, budget guardrails, classification, and audit rules
   budgets.json         max_words ceilings for standing hub documents
   generated.json       manifest gating generated command-reference freshness
-  dev/                 contributor architecture, backtrace, boundary, testing, decisions, and GDB API reference
+  dev/                 contributor architecture, backtrace, boundary hub (+ boundaries/<rtos>.md), testing, decisions, and GDB API reference
   user/                bilingual Zensical user documentation (en/, zh/, reference/generated/)
 ```
 

@@ -78,7 +78,7 @@ Verify that every added or moved file belongs to a directory whose declared role
 | `ci/containers/` | Container image definitions (`Dockerfile*`) | Application or fixture source code |
 | `ci/release/` | Source archive, changelog extraction, and release publishing scripts | Test runners or build checks |
 | `ci/fixture/<rtos>/`, `ci/fixture/bare/` | Firmware build scripts, patches, board/config profiles, RTOS-independent fixtures (`bare/`) | Cross-RTOS fixtures placed inside one RTOS directory |
-| `docs/dev/`, `docs/user/{en,zh}/` | Contributor/design references (`docs/dev/`) and bilingual Zensical user docs (`docs/user/{en,zh}/`, with generated CLI references under `reference/generated/`) | Mixed-audience prose, hand edits to `reference/generated/`, unshipped proposals (`openspec/changes/`) |
+| `docs/dev/`, `docs/user/{en,zh}/` | Contributor/design references (`docs/dev/`, including per-RTOS boundary pages under `docs/dev/boundaries/<rtos>.md`) and bilingual Zensical user docs (`docs/user/{en,zh}/`, with generated CLI references under `reference/generated/`) | Mixed-audience prose, hand edits to `reference/generated/`, unshipped proposals (`openspec/changes/`) |
 
 Never force a file with a new role into a nearby existing directory whose ownership does not match. When a genuinely new role appears, create a dedicated directory and document its ownership in [`AGENTS.md`](../../../AGENTS.md) and the relevant scoped `AGENTS.md` or `README.md`.
 

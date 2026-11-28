@@ -6,8 +6,8 @@ Quick lookup for supported RTOS versions, ISA coverage for backtraces and saved 
 
 | RTOS | Supported versions | ISA (backtrace & saved `PC`) | Engineering matrix |
 | --- | --- | --- | --- |
-| RT-Thread | `3.1.x`, `4.0.x`, `4.1.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (no SMP/MPU), Armv7-A, RV32, RV64 (no vendor extensions) | [RT-Thread verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md#rt-thread) |
-| FreeRTOS | `V10.3.0`–`V11.3.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (SMP/MPU), RV32, RV64 (no vendor extensions) | [FreeRTOS verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md#freertos) |
+| RT-Thread | `3.1.x`, `4.0.x`, `4.1.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (no SMP/MPU), Armv7-A, RV32, RV64 (no vendor extensions) | [RT-Thread verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/rtthread.md) |
+| FreeRTOS | `V10.3.0`–`V11.3.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (SMP/MPU), RV32, RV64 (no vendor extensions) | [FreeRTOS verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/freertos.md) |
 
 `task`, `timer`, `IPC`, and `heap` struct inspection rely on DWARF debug symbols and work on any GDB target architecture. Only `backtrace` and saved-task `PC` decoding depend on the ISAs listed above; unsupported ISAs report `N/A` for saved `PC` and refuse unwinding with `unverified-port`.
 

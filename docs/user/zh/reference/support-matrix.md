@@ -4,10 +4,10 @@
 
 ## 支持的 RTOS 与 ISA
 
-| RTOS | 支持版本 | 栈回溯与已保存 `PC` 支持的 ISA | 命令参考 |
+| RTOS | 支持版本 | 栈回溯与已保存 `PC` 支持的 ISA | 命令参考 / 工程边界 |
 | --- | --- | --- | --- |
-| RT-Thread | `3.1.x`（`3.1.0–3.1.5`）、`4.0.x`、`4.1.x`（`4.0.0–4.1.1`） | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（无 SMP/MPU）、Armv7-A、RV32 / RV64（无厂商扩展） | [RT-Thread 命令参考](generated/rtthread.md) |
-| FreeRTOS | `V10.3.0–V11.3.x` | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（含 SMP/MPU）、RV32 / RV64（无厂商扩展） | [FreeRTOS 命令参考](generated/freertos.md) |
+| RT-Thread | `3.1.x`（`3.1.0–3.1.5`）、`4.0.x`、`4.1.x`（`4.0.0–4.1.1`） | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（无 SMP/MPU）、Armv7-A、RV32 / RV64（无厂商扩展） | [命令参考](generated/rtthread.md) / [工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/rtthread.md) |
+| FreeRTOS | `V10.3.0–V11.3.x` | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（含 SMP/MPU）、RV32 / RV64（无厂商扩展） | [命令参考](generated/freertos.md) / [工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/freertos.md) |
 
 - **架构无关能力**：`timer`、`IPC`、`heap` 与 `task` 结构体字段检查仅依赖 DWARF 符号，可在任意 GDB 支持的目标架构上运行。
 - **架构相关能力**：仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表所列 ISA；在未支持 ISA 上，已保存任务的 `PC` 列显示为 `N/A`。

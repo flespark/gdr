@@ -399,8 +399,8 @@ rejection but do not establish additional live support. Build facts live in the
 [FreeRTOS](../../ci/fixture/freertos/README.md#mps2-an385-armv7-m) and
 [RT-Thread](../../ci/fixture/rtthread/README.md) fixture guides; supported stages
 and exclusions live in [boundaries](boundary.md#task-backtraces)
-([FreeRTOS](boundary.md#freertos-backtrace-matrix),
-[RT-Thread](boundary.md#rt-thread-backtrace-matrix)).
+([FreeRTOS](boundaries/freertos.md#freertos-backtrace-matrix),
+[RT-Thread](boundaries/rtthread.md#rt-thread-backtrace-matrix)).
 
 ## Strategy comparison: RT-Thread vs FreeRTOS
 

@@ -3,9 +3,10 @@
 Design, unwind rules, cross-stack verification gates, and target firmware
 build requirements for `gdr backtrace`, `rtt backtrace`, `frt backtrace`, and
 `gdr api backtrace`.
-For module inventories see [`architecture.md`](architecture.md); for RTOS/ISA
-matrices and exclusions see [`boundary.md`](boundary.md); for fixture lanes and
-acceptance tests see [`testing.md`](testing.md).
+For module inventories see [`architecture.md`](architecture.md); for cross-RTOS
+exclusions and per-RTOS/ISA matrices see [`boundary.md`](boundary.md)
+([RT-Thread](boundaries/rtthread.md), [FreeRTOS](boundaries/freertos.md)); for
+fixture lanes and acceptance tests see [`testing.md`](testing.md).
 
 ## End-to-End Task Backtrace Flow
 

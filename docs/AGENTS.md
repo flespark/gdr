@@ -20,10 +20,11 @@ When behavior changes, update the single owning file below:
 | `docs/AGENTS.md` | contributors/agents | documentation map, budget policy, classification, placement rules, audit pass | code style rules (`AGENTS.md`), CI build template (`ci/AGENTS.md`) | concise rules and tables |
 | `ci/AGENTS.md` | contributors/agents | `ci/` doc ownership and 4-section per-target fixture template | hosted pipeline tables (`ci/README.md`), test-tier taxonomy (`docs/dev/testing.md`) | <=60 lines |
 | `docs/dev/architecture.md` | design readers | layering, module contracts, runtime flows, core mechanisms, RTOS capability comparison | VSCode panel/DOM detail, trial-and-error history, fixture build details | module-table cells <=1–3 sentences |
-| `docs/dev/backtrace.md` | design readers | end-to-end backtrace flow, step fallback order, cross-stack checks, firmware build requirements | per-RTOS support matrices (`docs/dev/boundary.md`), fixture builds (`ci/fixture/*/README.md`) | concise pipeline and option lists |
-| `docs/dev/decisions.md` | design readers | durable shipped architecture decisions and why they exist | runtime mechanisms (`docs/dev/architecture.md`), limits (`docs/dev/boundary.md`), in-flight proposals (`openspec/changes/`) | one decision per section, present-tense rules |
+| `docs/dev/backtrace.md` | design readers | end-to-end backtrace flow, step fallback order, cross-stack checks, firmware build requirements | per-RTOS support matrices (`docs/dev/boundaries/<rtos>.md`), fixture builds (`ci/fixture/*/README.md`) | concise pipeline and option lists |
+| `docs/dev/decisions.md` | design readers | durable shipped architecture decisions and why they exist | runtime mechanisms (`docs/dev/architecture.md`), limits (`docs/dev/boundary.md`, `docs/dev/boundaries/<rtos>.md`), in-flight proposals (`openspec/changes/`) | one decision per section, present-tense rules |
 | `docs/dev/testing.md` | contributors | test layering, `tests/` file organization, harnesses, QEMU profiles, suite coverage, unwind acceptance | hosted CI pipelines (`ci/README.md`), fixture build steps (`ci/fixture/*/README.md`) | link lane READMEs, never copy |
-| `docs/dev/boundary.md` | design readers | functional limits, supported RTOS versions and ISAs, per-adapter exclusions | development rules (`AGENTS.md`), CI/test history | sections and matrices by scope/adapter |
+| `docs/dev/boundary.md` | design readers | cross-RTOS functional limits, backtrace exclusions, and per-RTOS boundary index | per-RTOS version/ISA matrices (`docs/dev/boundaries/<rtos>.md`), development rules (`AGENTS.md`), CI/test history | general sections plus one-line RTOS index table |
+| `docs/dev/boundaries/<rtos>.md` | design readers | per-RTOS version/ISA scope, version-verification rules, allocator/discovery limits, and backtrace matrix | cross-RTOS rules (`docs/dev/boundary.md`), fixture build steps (`ci/fixture/<rtos>/README.md`) | sections and matrices by adapter |
 | `docs/dev/gdb_python_reference.md` | developers | offline GDB Python API reference for bridge and stack work | project-specific claims | upstream reference, never hand-edit |
 | `CHANGELOG.md` | users | user-visible behavior changes | fixture/CI/lane/variant internals, implementation narrative, test-fix logs | one line per change, <=3 lines each |
 | `ci/README.md` | contributors | hosted CI pipelines (CNB/GitHub), integration CLI, shared cache, containers, checks/scripts/release tools, lane layering | RTOS build mechanics (`ci/fixture/*/README.md`) | command- and reference-oriented |
@@ -42,7 +43,8 @@ one section:
   Omit exhaustive option matrices and link to the reference document.
 - **Reference** ([`dev/architecture.md`](dev/architecture.md),
   [`dev/backtrace.md`](dev/backtrace.md), [`dev/boundary.md`](dev/boundary.md),
-  [`dev/testing.md`](dev/testing.md), [`ci/README.md`](../ci/README.md),
+  `docs/dev/boundaries/<rtos>.md`, [`dev/testing.md`](dev/testing.md),
+  [`ci/README.md`](../ci/README.md),
   `docs/user/{en,zh}/reference/support-matrix.md`, and generated command
   references under `docs/user/{en,zh}/reference/generated/`): fact-oriented
   lookup keyed by module, command, or matrix. State exact actors, preconditions,
@@ -54,7 +56,8 @@ one section:
   [`README.zh-CN.md`](../README.zh-CN.md), and `docs/user/{en,zh}/` built via
   `zensical.toml` and `zensical.zh.toml`) separate from contributor and design
   documentation under `docs/dev/` (`docs/dev/architecture.md`,
-  `docs/dev/backtrace.md`, `docs/dev/boundary.md`, `docs/dev/decisions.md`,
+  `docs/dev/backtrace.md`, `docs/dev/boundary.md`,
+  `docs/dev/boundaries/<rtos>.md`, `docs/dev/decisions.md`,
   `docs/dev/testing.md`). Mirror user-facing updates across `EN` and `zh-CN`;
   link from `docs/user/{en,zh}/` to `docs/dev/` via GitHub URLs so the built
   static site has no broken relative links.
@@ -79,15 +82,16 @@ documents (`AGENTS.md`, `docs/AGENTS.md`, `ci/AGENTS.md`,
 `docs/dev/architecture.md`, `docs/dev/testing.md`, `docs/dev/boundary.md`,
 `ci/README.md`) and is enforced by `python3 ci/checks/docs_gate.py`.
 Append-by-design records (`docs/dev/decisions.md`), specialized references
-(`docs/dev/backtrace.md`), user-site pages (`docs/user/{en,zh}/`), and
-user-facing READMEs (`README*.md`, `vscode/README.md`) remain unbudgeted and are
-governed by review. Ceilings guard against append-bloat; treat them as
-guardrails, not tight reduction targets. When a budgeted hub exceeds its
-ceiling, resolve it in strict order:
+(`docs/dev/backtrace.md`, `docs/dev/boundaries/<rtos>.md`), user-site pages
+(`docs/user/{en,zh}/`), and user-facing READMEs (`README*.md`, `vscode/README.md`)
+remain unbudgeted and are governed by review. Ceilings guard against
+append-bloat; treat them as guardrails, not tight reduction targets. When a
+budgeted hub exceeds its ceiling, resolve it in strict order:
 
 1. **Relocate child detail first**: Move module-level, target-level, or
    lane-level details to the owning child document (for example
-   `ci/fixture/<rtos>/README.md` or a dedicated subsystem doc) and replace them
+   `ci/fixture/<rtos>/README.md`, `docs/dev/boundaries/<rtos>.md`, or a
+   dedicated subsystem doc) and replace them
    with a one-sentence summary plus a relative link.
 2. **Condense prose second**: Cut filler adjectives, redundant phrasing, and
    restatements while preserving every technical proposition — actor, action,

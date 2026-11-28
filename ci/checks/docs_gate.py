@@ -3,13 +3,15 @@
 
 Verifies document size budgets, Markdown relative links and heading anchors,
 backticked repository paths in live reference documents, CHANGELOG user-facing
-scope hygiene, and optional auto-generated documentation checks using only the
-Python 3.10+ standard library.
+scope hygiene, auto-generated documentation checks, and per-RTOS adapter
+documentation and boundary-test completeness using only the Python 3.10+
+standard library.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -21,16 +23,46 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    tomllib = None
+
 ALL_CHECKS: tuple[str, ...] = (
     "budgets",
     "links",
     "paths",
     "changelog",
     "generated",
+    "adapters",
 )
 
 DEFAULT_BUDGETS_REL: str = "docs/budgets.json"
 DEFAULT_GENERATED_REL: str = "docs/generated.json"
+_BOUNDARY_HUB_REL: str = "docs/dev/boundary.md"
+_CI_README_REL: str = "ci/README.md"
+_BOUNDARY_TEST_REL: str = "tests/unit/core/test_boundary.py"
+
+_ADAPTER_REGISTRY_NAMES: frozenset[str] = frozenset(
+    {
+        "_RTOS_CLI_PREFIX",
+        "ADAPTERS",
+        "_ADAPTERS",
+        "RTOS_ADAPTERS",
+    }
+)
+
+_ADAPTER_HUB_DOCS: tuple[str, ...] = (
+    "docs/dev/architecture.md",
+    "docs/dev/testing.md",
+    "docs/user/en/reference/support-matrix.md",
+    "docs/user/zh/reference/support-matrix.md",
+)
+
+_ZENSICAL_LOCALE_CONFIGS: tuple[tuple[str, str], ...] = (
+    ("en", "zensical.toml"),
+    ("zh", "zensical.zh.toml"),
+)
 
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -855,6 +887,493 @@ def check_generated(root: Path) -> tuple[list[Violation], str]:
     return [], "skipped (0 configured)"
 
 
+def _adapter_err(path: str, message: str) -> Violation:
+    return Violation(path, 1, "adapters", message)
+
+
+def _normalize_adapter_name(raw: str) -> str | None:
+    name = raw.strip().lower()
+    if name and name.isidentifier():
+        return name
+    return None
+
+
+def _extract_dict_string_keys(node: ast.AST) -> set[str]:
+    if not isinstance(node, ast.Dict):
+        return set()
+    found: set[str] = set()
+    for key in node.keys:
+        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+            name = _normalize_adapter_name(key.value)
+            if name is not None:
+                found.add(name)
+    return found
+
+
+def discover_adapters(root: Path) -> tuple[tuple[str, ...], list[Violation]]:
+    """Discover registered RTOS adapter package names statically from ``gdr.py``."""
+    gdr_path = root.resolve() / "gdr.py"
+    if not gdr_path.is_file():
+        return (), [_adapter_err("gdr.py", "entry point 'gdr.py' is missing")]
+    try:
+        tree = ast.parse(gdr_path.read_text(encoding="utf-8"), filename=str(gdr_path))
+    except (OSError, SyntaxError) as exc:
+        return (), [_adapter_err("gdr.py", f"unable to parse gdr.py: {exc}")]
+
+    found: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id in _ADAPTER_REGISTRY_NAMES
+                ):
+                    found.update(_extract_dict_string_keys(stmt.value))
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id in _ADAPTER_REGISTRY_NAMES
+            and stmt.value is not None
+        ):
+            found.update(_extract_dict_string_keys(stmt.value))
+        elif isinstance(stmt, ast.FunctionDef):
+            if stmt.name == "_register_probes":
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        parts = node.module.split(".")
+                        if (
+                            len(parts) >= 2
+                            and parts[0] != "core"
+                            and parts[-1] == "layout"
+                        ):
+                            name = _normalize_adapter_name(parts[0])
+                            if name is not None:
+                                found.add(name)
+            elif stmt.name == "_setup_rtos":
+                for node in ast.walk(stmt):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id.startswith("_setup_")
+                        and node.func.id != "_setup_rtos"
+                    ):
+                        name = _normalize_adapter_name(
+                            node.func.id.removeprefix("_setup_")
+                        )
+                        if name is not None:
+                            found.add(name)
+
+            for node in ast.walk(stmt):
+                if not isinstance(node, ast.Call):
+                    continue
+                callee = node.func
+                is_register = (
+                    isinstance(callee, ast.Name) and callee.id == "register"
+                ) or (isinstance(callee, ast.Attribute) and callee.attr == "register")
+                if not is_register:
+                    continue
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "rtos"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        name = _normalize_adapter_name(kw.value.value)
+                        if name is not None:
+                            found.add(name)
+
+    adapters = tuple(sorted(found))
+    if not adapters:
+        return (
+            (),
+            [
+                _adapter_err(
+                    "gdr.py", "no registered RTOS adapters discovered in gdr.py via AST"
+                )
+            ],
+        )
+    return adapters, []
+
+
+def _extract_markdown_resolved_targets(md_file: Path, root: Path) -> set[Path]:
+    """Return resolved local link destinations referenced by *md_file*."""
+    root_resolved = root.resolve()
+    md_resolved = md_file.resolve()
+    text = md_resolved.read_text(encoding="utf-8")
+    resolved: set[Path] = set()
+    for _lineno, line in _strip_html_comments_by_line(_iter_non_fenced_lines(text)):
+        for target in _extract_links_from_line(line):
+            if target.lower().startswith(EXTERNAL_LINK_SCHEMES):
+                continue
+            path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+            if not path_part:
+                continue
+            base = root_resolved if path_part.startswith("/") else md_resolved.parent
+            resolved.add((base / path_part.lstrip("/")).resolve())
+    return resolved
+
+
+def _strip_toml_comments(text: str) -> str:
+    """Strip TOML ``#`` comments outside quoted strings."""
+    cleaned_lines: list[str] = []
+    for line in text.splitlines():
+        quote = ""
+        escaped = False
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if quote:
+                if quote == '"' and escaped:
+                    escaped = False
+                elif quote == '"' and ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = ""
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == "#":
+                cut = idx
+                break
+        cleaned_lines.append(line[:cut])
+    return "\n".join(cleaned_lines)
+
+
+def _extract_toml_nav_paths_fallback(text: str) -> set[str] | None:
+    """Extract ``project.nav`` target paths from TOML text on Python 3.10."""
+    stripped = _strip_toml_comments(text)
+    match = re.search(r"\bnav\s*=\s*\[", stripped)
+    if match is None:
+        return None
+    start = match.end() - 1
+    depth = 0
+    quote = ""
+    escaped = False
+    end = -1
+    for idx in range(start, len(stripped)):
+        ch = stripped[idx]
+        if quote:
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = ""
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end = idx
+                break
+    if end == -1:
+        return None
+    nav_block = stripped[start : end + 1]
+    paths: set[str] = set()
+    for val_match in re.finditer(
+        r'=\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\']*)\')', nav_block
+    ):
+        raw = (
+            val_match.group(1) if val_match.group(1) is not None else val_match.group(2)
+        )
+        if raw:
+            paths.add(Path(raw).as_posix())
+    return paths
+
+
+def _collect_nav_strings(value: object, out: set[str]) -> None:
+    if isinstance(value, str):
+        out.add(Path(value).as_posix())
+    elif isinstance(value, list):
+        for item in value:
+            _collect_nav_strings(item, out)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_nav_strings(item, out)
+
+
+def _load_zensical_nav_paths(
+    root: Path, config_rel: str
+) -> tuple[set[str] | None, list[Violation]]:
+    """Return all Markdown target paths listed under ``project.nav`` in *config_rel*."""
+    config_path = root.resolve() / config_rel
+    if not config_path.is_file():
+        return None, [_adapter_err(config_rel, "Zensical config file is missing")]
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, [
+            _adapter_err(config_rel, f"unable to read Zensical config: {exc}")
+        ]
+
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except ValueError as exc:
+            return None, [
+                _adapter_err(config_rel, f"invalid Zensical config TOML: {exc}")
+            ]
+        project = data.get("project") if isinstance(data, dict) else None
+        nav = project.get("nav") if isinstance(project, dict) else None
+        if not isinstance(nav, list):
+            return None, [
+                _adapter_err(
+                    config_rel, "Zensical config must define a 'project.nav' list"
+                )
+            ]
+        paths: set[str] = set()
+        _collect_nav_strings(nav, paths)
+        return paths, []
+
+    fallback_paths = _extract_toml_nav_paths_fallback(text)
+    if fallback_paths is None:
+        return None, [
+            _adapter_err(config_rel, "Zensical config must define a 'project.nav' list")
+        ]
+    return fallback_paths, []
+
+
+def _load_generated_outputs(root: Path) -> tuple[set[str] | None, list[Violation]]:
+    """Return normalized output paths declared across ``docs/generated.json``."""
+    manifest_path = root.resolve() / DEFAULT_GENERATED_REL
+    if not manifest_path.is_file():
+        return None, [
+            _adapter_err(DEFAULT_GENERATED_REL, "generated-docs manifest is missing")
+        ]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, [
+            _adapter_err(
+                DEFAULT_GENERATED_REL, f"invalid generated-docs manifest JSON: {exc}"
+            )
+        ]
+    generators = manifest.get("generators") if isinstance(manifest, dict) else None
+    if not isinstance(generators, list):
+        return None, [
+            _adapter_err(
+                DEFAULT_GENERATED_REL, "manifest must define a 'generators' list"
+            )
+        ]
+    outputs = {
+        Path(item).as_posix()
+        for entry in generators
+        if isinstance(entry, dict) and isinstance(entry.get("outputs"), list)
+        for item in entry["outputs"]
+        if isinstance(item, str) and item.strip()
+    }
+    return outputs, []
+
+
+def _text_references_adapter(text: str, rtos: str) -> bool:
+    """Return ``True`` when *text* mentions *rtos* outside HTML comments."""
+    visible = "\n".join(
+        line
+        for _lineno, line in _strip_html_comments_by_line(
+            enumerate(text.splitlines(), 1)
+        )
+    ).lower()
+    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(rtos)}(?![a-z0-9])")
+    if pattern.search(visible) is not None:
+        return True
+    return pattern.search(re.sub(r"(?<=[a-z])-(?=[a-z])", "", visible)) is not None
+
+
+def _ast_strings(node: ast.AST) -> set[str]:
+    return {
+        sub.value
+        for sub in ast.walk(node)
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+    }
+
+
+def _ident_mentions_rtos(ident: str, rtos: str) -> bool:
+    normalized = ident.replace("_", " ").lower()
+    return (
+        re.search(rf"(?<![a-z0-9]){re.escape(rtos)}(?![a-z0-9])", normalized)
+        is not None
+    )
+
+
+def _func_mentions_rtos(
+    fn: ast.FunctionDef, rtos: str, module_bindings: dict[str, ast.AST]
+) -> bool:
+    if _ident_mentions_rtos(fn.name, rtos):
+        return True
+    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(rtos)}(?![a-z0-9])", re.IGNORECASE)
+    if any(pattern.search(literal) is not None for literal in _ast_strings(fn)):
+        return True
+    for name in {sub.id for sub in ast.walk(fn) if isinstance(sub, ast.Name)}:
+        if _ident_mentions_rtos(name, rtos):
+            return True
+        bound = module_bindings.get(name)
+        if bound is not None and any(
+            pattern.search(literal) is not None for literal in _ast_strings(bound)
+        ):
+            return True
+    return False
+
+
+def _check_boundary_test_isolation(
+    root: Path, adapters: Sequence[str]
+) -> list[Violation]:
+    """Verify ``tests/unit/core/test_boundary.py`` guards ``core/`` against each adapter."""
+    test_path = root.resolve() / _BOUNDARY_TEST_REL
+    if not test_path.is_file():
+        return [_adapter_err(_BOUNDARY_TEST_REL, "core boundary test file is missing")]
+    try:
+        tree = ast.parse(test_path.read_text(encoding="utf-8"), filename=str(test_path))
+    except (OSError, SyntaxError) as exc:
+        return [
+            _adapter_err(
+                _BOUNDARY_TEST_REL, f"unable to parse core boundary test file: {exc}"
+            )
+        ]
+
+    module_bindings: dict[str, ast.AST] = {}
+    core_source_tests: list[ast.FunctionDef] = []
+    core_import_tests: list[ast.FunctionDef] = []
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    module_bindings[target.id] = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            module_bindings[stmt.target.id] = stmt.value
+        elif isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test_"):
+            referenced = {sub.id for sub in ast.walk(stmt) if isinstance(sub, ast.Name)}
+            if not (stmt.name.startswith("test_core_") or "_CORE_DIR" in referenced):
+                continue
+            checks_imports = "import" in stmt.name.lower() or any(
+                isinstance(sub, ast.Attribute) and sub.attr in ("Import", "ImportFrom")
+                for sub in ast.walk(stmt)
+            )
+            (core_import_tests if checks_imports else core_source_tests).append(stmt)
+
+    violations: list[Violation] = []
+    for rtos in adapters:
+        for group, desc in (
+            (core_source_tests, "core-source coupling"),
+            (core_import_tests, "core-import isolation"),
+        ):
+            if not any(_func_mentions_rtos(fn, rtos, module_bindings) for fn in group):
+                violations.append(
+                    _adapter_err(
+                        _BOUNDARY_TEST_REL, f"missing {desc} guard referencing '{rtos}'"
+                    )
+                )
+    return violations
+
+
+def check_adapters(root: Path) -> list[Violation]:
+    """Verify docs, generated references, nav, and core-isolation tests per registered adapter."""
+    root_resolved = root.resolve()
+    adapters, discovery_violations = discover_adapters(root_resolved)
+    if discovery_violations:
+        return discovery_violations
+
+    violations: list[Violation] = []
+
+    def _load_links(rel: str, label: str) -> set[Path] | None:
+        path = root_resolved / rel
+        if path.is_file():
+            return _extract_markdown_resolved_targets(path, root_resolved)
+        violations.append(_adapter_err(rel, f"{label} is missing"))
+        return None
+
+    boundary_links = _load_links(_BOUNDARY_HUB_REL, "boundary index document")
+    ci_links = _load_links(_CI_README_REL, "CI overview document")
+
+    gen_outputs, gen_violations = _load_generated_outputs(root_resolved)
+    violations.extend(gen_violations)
+
+    zensical_navs: dict[str, set[str] | None] = {}
+    for _locale, config_rel in _ZENSICAL_LOCALE_CONFIGS:
+        nav_paths, nav_violations = _load_zensical_nav_paths(root_resolved, config_rel)
+        zensical_navs[config_rel] = nav_paths
+        violations.extend(nav_violations)
+
+    hub_texts: dict[str, str | None] = {}
+    for hub_rel in _ADAPTER_HUB_DOCS:
+        hub_path = root_resolved / hub_rel
+        if hub_path.is_file():
+            hub_texts[hub_rel] = hub_path.read_text(encoding="utf-8")
+        else:
+            hub_texts[hub_rel] = None
+            violations.append(
+                _adapter_err(hub_rel, "adapter reference hub document is missing")
+            )
+
+    for rtos in adapters:
+        for rel, hub_rel, hub_links, desc in (
+            (
+                f"docs/dev/boundaries/{rtos}.md",
+                _BOUNDARY_HUB_REL,
+                boundary_links,
+                "per-adapter boundary document",
+            ),
+            (
+                f"ci/fixture/{rtos}/README.md",
+                _CI_README_REL,
+                ci_links,
+                "fixture README",
+            ),
+        ):
+            target = (root_resolved / rel).resolve()
+            if not target.is_file():
+                violations.append(
+                    _adapter_err(rel, f"missing {desc} for adapter '{rtos}'")
+                )
+            if hub_links is not None and target not in hub_links:
+                violations.append(
+                    _adapter_err(
+                        hub_rel, f"missing link to '{rel}' for adapter '{rtos}'"
+                    )
+                )
+
+        for locale, config_rel in _ZENSICAL_LOCALE_CONFIGS:
+            gen_rel = f"docs/user/{locale}/reference/generated/{rtos}.md"
+            if not (root_resolved / gen_rel).is_file():
+                violations.append(
+                    _adapter_err(
+                        gen_rel,
+                        f"missing generated {locale.upper()} CLI reference for adapter '{rtos}'",
+                    )
+                )
+            if gen_outputs is not None and gen_rel not in gen_outputs:
+                violations.append(
+                    _adapter_err(
+                        DEFAULT_GENERATED_REL,
+                        f"missing generated output '{gen_rel}' for adapter '{rtos}'",
+                    )
+                )
+            nav_rel = f"reference/generated/{rtos}.md"
+            nav_paths = zensical_navs.get(config_rel)
+            if nav_paths is not None and nav_rel not in nav_paths:
+                violations.append(
+                    _adapter_err(
+                        config_rel,
+                        f"missing nav entry '{nav_rel}' for adapter '{rtos}'",
+                    )
+                )
+
+        for hub_rel in _ADAPTER_HUB_DOCS:
+            hub_text = hub_texts[hub_rel]
+            if hub_text is not None and not _text_references_adapter(hub_text, rtos):
+                violations.append(
+                    _adapter_err(hub_rel, f"missing reference to adapter '{rtos}'")
+                )
+
+    violations.extend(_check_boundary_test_isolation(root_resolved, adapters))
+    return violations
+
+
 def run_docs_gate(
     root: Path,
     *,
@@ -888,6 +1407,8 @@ def run_docs_gate(
     if "generated" in checks:
         gen_violations, generated_status = check_generated(root_resolved)
         violations.extend(gen_violations)
+    if "adapters" in checks:
+        violations.extend(check_adapters(root_resolved))
 
     violations.sort(key=lambda item: (item.path, item.line, item.rule, item.message))
     return GateReport(
@@ -936,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
         "--only",
         action="append",
         default=None,
-        metavar="{budgets,links,paths,changelog,generated}",
+        metavar=f"{{{','.join(ALL_CHECKS)}}}",
         help="Run only named check(s); repeatable or comma-separated",
     )
     args = parser.parse_args(argv)
