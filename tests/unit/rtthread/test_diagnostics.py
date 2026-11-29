@@ -1049,22 +1049,9 @@ def test_render_check_needs_an_rtthread_adapter(monkeypatch):
     monkeypatch.setattr(checks_module, "active", lambda: None)
     monkeypatch.setattr(checks_module, "warn", warnings.append)
 
-    checks_module.render_check([])
+    checks_module.render_check("system", None)
 
     assert warnings == ["run `gdr init rtthread <version>` first"]
-
-
-def test_render_check_rejects_scope_and_target_combinations(monkeypatch):
-    adapter = _adapter()
-    warnings: list[str] = []
-    monkeypatch.setattr(checks_module, "active", lambda: adapter)
-    monkeypatch.setattr(checks_module, "warn", warnings.append)
-
-    checks_module.render_check(["bogus"])
-    checks_module.render_check(["heap", "extra"])
-
-    assert all(warning.startswith("usage: rtt check") for warning in warnings)
-    assert len(warnings) == 2
 
 
 def test_render_check_system_reports_passes_and_skips(monkeypatch):
@@ -1081,13 +1068,13 @@ def test_render_check_system_reports_passes_and_skips(monkeypatch):
         diagnostics, "system_checks", lambda _layout: [("Tick", "ok: 100")]
     )
 
-    checks_module.render_check([])
+    checks_module.render_check("system", None)
 
     assert captured[0][1] == ["Object", "Check", "Verdict", "Evidence"]
     assert captured[0][0] == [["system", "Tick", "ok", "100"]]
 
 
-def test_render_check_task_alias_routes_to_threads(monkeypatch):
+def test_render_check_thread_reports_thread_checks(monkeypatch):
     adapter = _adapter()
     captured: list[tuple[list[list[str]], list[str]]] = []
     value = object()
@@ -1112,7 +1099,7 @@ def test_render_check_task_alias_routes_to_threads(monkeypatch):
         lambda _v, _l, _s, _c: [("ObjectType", "ok")],
     )
 
-    checks_module.render_check(["task"])
+    checks_module.render_check("thread", None)
 
     assert captured[0][0][0][:3] == ["worker@0x1000", "SpBounds", "ok"]
 
@@ -1133,22 +1120,24 @@ def test_render_check_heap_reuses_adapter_findings(monkeypatch):
         lambda _info: [CheckFinding("HeapChain", "fail", "corrupt", "system")],
     )
 
-    checks_module.render_check(["heap"])
+    checks_module.render_check("heap", None)
 
     assert captured[0][0] == [["heap", "HeapChain", "fail", "corrupt"]]
 
 
 def test_check_command_reaches_the_renderer(monkeypatch):
-    calls: list[list[str]] = []
-    monkeypatch.setattr(commands._RUNTIME, "render_check", calls.append)
+    calls = []
+    monkeypatch.setattr(
+        commands._RUNTIME, "render_check", lambda *args: calls.append(args)
+    )
 
-    commands._RUNTIME._invoke_command("check thread worker")
+    commands._RUNTIME.invoke("check thread worker")
 
-    assert calls == [["thread", "worker"]]
+    assert calls == [("thread", "worker")]
 
 
 def test_check_help_topic_documents_usage(capsys):
-    commands._RUNTIME._invoke_command("help check")
+    commands._RUNTIME.invoke("help check")
     output = capsys.readouterr().out
     assert "rtt check [system|heap|thread|" in output
 
@@ -1186,9 +1175,9 @@ def test_render_check_thread_accepts_symbol_and_warns_on_duplicate_name(monkeypa
         lambda _v, _l, _s, _c: [("ObjectType", "ok")],
     )
 
-    checks_module.render_check(["thread", "worker"])
+    checks_module.render_check("thread", "worker")
     assert not captured
     assert len(warnings) == 1 and "ambiguous thread name 'worker'" in warnings[0]
 
-    checks_module.render_check(["thread", "g_worker2"])
+    checks_module.render_check("thread", "g_worker2")
     assert captured[0][0][0][:3] == ["worker@0x2000", "SpBounds", "ok"]

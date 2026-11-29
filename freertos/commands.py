@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from core.adapter import active
-from core.commands import RtosCommandRuntime
+from core.commands import CheckScope, RtosCommandRuntime, with_inspection_help
 from core.help import (
     CommandHelp,
     HelpField,
@@ -153,7 +153,9 @@ def _task_detail_help() -> CommandHelp:
             ("Runtime/Runtime%", "Raw and percentage run time when enabled."),
             _PROBLEM_FIELD,
         ),
-        tips=("Names may contain spaces, for example `frt task Tmr Svc`.",),
+        tips=(
+            'Use double quotes for names with spaces, for example `frt task "Tmr Svc"`.',
+        ),
         configuration=(
             "Optional rows follow actual DWARF TCB fields and configTASK_NOTIFICATION_ARRAY_ENTRIES.",
         ),
@@ -233,7 +235,7 @@ def _watch_command_help() -> CommandHelp:
             ("Output", "One [gdr watch: ...] block per watch, in the order added."),
         ),
         tips=(
-            "Names may contain spaces, for example `frt watch task Tmr Svc` or `frt watch bt Tmr Svc --max-depth 8`.",
+            'Use double quotes for names with spaces, for example `frt watch task "Tmr Svc"` or `frt watch bt --max-depth 8 "Tmr Svc"`.',
             "A singleton or named backtrace target must exist when added; a later detach renders as gone instead of a stale address.",
         ),
         configuration=(
@@ -376,6 +378,18 @@ def _backtrace_help() -> CommandHelp:
     )
 
 
+_CHECK_SCOPES = (
+    CheckScope("system"),
+    CheckScope("heap"),
+    CheckScope("task", "task"),
+    CheckScope("queue", "queue"),
+    CheckScope("semaphore", "semaphore"),
+    CheckScope("mutex", "mutex"),
+    CheckScope("timer", "timer"),
+    CheckScope("eventgroup", "eventgroup"),
+)
+
+
 def build_help_tree(layout: FreeRtosLayout | None = None) -> HelpTree:
     """Build the FreeRTOS help tree, optionally with live printer metadata."""
     commands = (
@@ -401,11 +415,14 @@ def build_help_tree(layout: FreeRtosLayout | None = None) -> HelpTree:
         _heap_command_help(),
         _backtrace_help(),
     )
-    return HelpTree(
-        program="frt",
-        title="FreeRTOS help",
-        summary="Reference for FreeRTOS commands, output fields and GDR inspection helpers.",
-        topics=(*commands, functions_topic(), pretty_printer_topic(layout)),
+    return with_inspection_help(
+        HelpTree(
+            program="frt",
+            title="FreeRTOS help",
+            summary="Reference for FreeRTOS commands, output fields and GDR inspection helpers.",
+            topics=(*commands, functions_topic(), pretty_printer_topic(layout)),
+        ),
+        _CHECK_SCOPES,
     )
 
 
@@ -808,7 +825,6 @@ _RUNTIME = RtosCommandRuntime(
     watch_usage=_WATCH_USAGE,
     unwatch_usage=_UNWATCH_USAGE,
     backtrace_usage="usage: freertos backtrace [<task>] [--max-depth N]",
-    preserve_spaces=True,
 )
 
 

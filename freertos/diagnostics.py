@@ -965,32 +965,13 @@ def timer_checks(
 # ---------------------------------------------------------------------------
 # On-demand exhaustive checks.
 # ---------------------------------------------------------------------------
-CHECK_KINDS = (
-    "system",
-    "heap",
-    "task",
-    "queue",
-    "semaphore",
-    "mutex",
-    "timer",
-    "eventgroup",
-)
-
-
-def render_checks(arguments: list[str]) -> None:
+def render_checks(kind: str, name: str | None) -> None:
     """Print every result for the requested scope, including skips and passes."""
     from freertos.adapter import FreeRtosAdapter, _cast_object
 
     selected = active()
     if not isinstance(selected, FreeRtosAdapter):
         warn("run `gdr init freertos <version>` first")
-        return
-    kind = arguments[0].lower() if arguments else "system"
-    name = " ".join(arguments[1:])
-    if kind not in CHECK_KINDS or (name and kind in ("system", "heap")):
-        warn(
-            "usage: frt check [system|heap|task|queue|semaphore|mutex|timer|eventgroup] [name]"
-        )
         return
     layout = selected.layout
     rows: list[list[str]] = []

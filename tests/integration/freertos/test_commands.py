@@ -134,6 +134,39 @@ def test_all_freertos_commands_complete_cleanly(gdb_session):
         _assert_clean_command_output(output)
 
 
+def test_nested_help_completion_and_invalid_heap_export(gdb_session, tmp_path):
+    assert (
+        gdb_session.run("frt heap dump --help").strip()
+        == gdb_session.run("frt help heap dump").strip()
+    )
+    watch_help = gdb_session.run("frt watch --help").strip()
+    assert watch_help == gdb_session.run("frt help watch").strip()
+    assert "backtrace" in watch_help.partition("SUBTOPICS")[2]
+    nested_help = gdb_session.run("frt watch bt --help").strip()
+    assert nested_help == gdb_session.run("frt help watch backtrace").strip()
+    assert "frt watch backtrace [target] [--max-depth N]" in nested_help
+    assert "frt task gdr_ready" in gdb_session.run("complete frt task gdr_re")
+    assert "frt heap dump --width" in gdb_session.run("complete frt heap dump --wi")
+    assert set(gdb_session.run("complete frt heap dump --").splitlines()) == {
+        "frt heap dump --cell-pixel",
+        "frt heap dump --help",
+        "frt heap dump --row-bytes",
+        "frt heap dump --width",
+    }
+    image = tmp_path / "heap.png"
+    for options, message in (
+        ("--width 5 --cell-pixel 10", "width 5 is narrower than one 10-pixel cell"),
+        ("--width 5", "width 5 is narrower than one 10-pixel cell"),
+        (
+            "--cell-pixel 65 --cell-pixel 16",
+            "argument --cell-pixel: must be between 1 and 64",
+        ),
+    ):
+        rejected = gdb_session.run(f'frt heap dump "{image}" {options}')
+        assert message in rejected
+        assert not image.exists()
+
+
 def test_freertos_tasks_table_matches_fixture_ground_truth(gdb_session):
     """Task rows preserve fixture names, states, and native DWARF fields."""
     converted = gdb_session.run_python(
@@ -181,9 +214,21 @@ def test_freertos_task_detail_key_order(gdb_session):
 
 def test_freertos_task_detail_with_space_name(gdb_session):
     """The timer daemon name contains a space and must still resolve."""
-    daemon = gdb_session.run("freertos task Tmr Svc", timeout=20)
+    daemon = gdb_session.run('freertos task "Tmr Svc"', timeout=20)
     _assert_clean_command_output(daemon)
     assert "Name: Tmr Svc" in daemon
+    assert "unrecognized arguments: Svc" in gdb_session.run("frt task Tmr Svc")
+    assert gdb_session.run("complete frt bt --max-depth 8 Tmr").strip() == (
+        'frt bt --max-depth 8 "Tmr Svc"'
+    )
+    trace = gdb_session.run('frt bt --max-depth 8 "Tmr Svc"')
+    assert trace == gdb_session.run('frt bt "Tmr Svc" --max-depth=8')
+    assert "Tmr Svc:" in trace
+    watches = gdb_session.run("frt watch")
+    assert "unrecognized arguments: --bogus" in gdb_session.run(
+        "frt watch bt --bogus --max-depth 8"
+    )
+    assert gdb_session.run("frt watch") == watches
 
 
 def test_freertos_tables_fit_80_columns(gdb_session):

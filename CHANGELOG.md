@@ -4,6 +4,24 @@
 
 All notable changes to GDR are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `-h` and `--help` open structured help at GDR command roots and subcommands.
+
+### Changed
+
+- GDR commands require double quotes around object names containing spaces.
+  RTOS backtrace and watch accept `--max-depth` before or after the target.
+
+### Fixed
+
+- Unclosed double quotes preserve the active session. Invalid heap dimensions
+  and missing `gdr api --out` paths are rejected before inspection or export.
+- `gdr init` rejects unknown options and `gdr reset` rejects surplus arguments
+  before either command changes the active session.
+
 ## [2026.05] - 2026-11-26
 
 ### Added

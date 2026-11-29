@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import struct
+from argparse import ArgumentTypeError, Namespace
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 try:
@@ -25,6 +26,17 @@ from core.adapter import (
     current_generation,
     system_summary_pairs,
 )
+from core.cli import (
+    BACKTRACE_DEPTH,
+    DEFAULT_BACKTRACE_DEPTH,
+    Argument,
+    Command,
+    CommandError,
+    CommandParser,
+    quote_argument,
+    register_gdb_command,
+    validate_backtrace_depth,
+)
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     gdb_command_guard,
@@ -33,13 +45,7 @@ from core.gdb_bridge import (
     is_debug,
     read_cstring,
 )
-from core.help import (
-    HelpTree,
-    command_aliases,
-    command_topics,
-    find_topic,
-    render_terminal,
-)
+from core.help import CommandHelp, HelpTree, command_topics
 from core.object_ref import ObjectResolution
 from core.printers import (
     info,
@@ -156,7 +162,7 @@ class BacktraceArgumentError(ValueError):
 def parse_backtrace_args(args: Sequence[str]) -> tuple[str | None, int]:
     """Parse a tokenized backtrace target and depth without GDB side effects."""
     target: str | None = None
-    max_depth = 32
+    max_depth = DEFAULT_BACKTRACE_DEPTH
     index = 0
     while index < len(args):
         arg = args[index]
@@ -189,47 +195,11 @@ def parse_backtrace_args(args: Sequence[str]) -> tuple[str | None, int]:
         index += 1
     if target is not None and not target.strip():
         raise BacktraceArgumentError("empty_name", "task name must not be empty")
-    if max_depth < 1 or max_depth > 64:
-        raise BacktraceArgumentError("bad_args", "--max-depth must be between 1 and 64")
-    return (target.strip() if target is not None else None), max_depth
-
-
-def parse_backtrace_max_depth(
-    argument: str, usage: str, *, allow_target: bool = True
-) -> tuple[str | None, int] | None:
-    """Parse CLI text with a trailing depth option and preserve spaces in task names."""
-    target = argument.strip()
-    args: list[str] = []
-    marker = target.rfind("--max-depth")
-    if marker >= 0 and (marker == 0 or target[marker - 1].isspace()):
-        option = target[marker:].split()
-        if option[0] == "--max-depth" and len(option) == 2:
-            args.extend(option)
-        elif option[0].startswith("--max-depth=") and len(option) == 1:
-            args.extend(("--max-depth", option[0].split("=", 1)[1]))
-        else:
-            warn(usage)
-            return None
-        target = target[:marker].strip()
-    if target:
-        if not allow_target or target.startswith("--"):
-            warn(usage)
-            return None
-        args.append(target)
     try:
-        return parse_backtrace_args(args)
-    except BacktraceArgumentError as exc:
-        warn(str(exc))
-        return None
-
-
-def invoke_backtrace_command(tail: str, usage: str) -> None:
-    """Parse the backtrace arguments and render the frame table."""
-    parsed = parse_backtrace_max_depth(tail, usage)
-    if parsed is None:
-        return
-    target, max_depth = parsed
-    render_backtrace(target, max_depth)
+        validate_backtrace_depth(max_depth)
+    except ValueError as exc:
+        raise BacktraceArgumentError("bad_args", str(exc)) from exc
+    return (target.strip() if target is not None else None), max_depth
 
 
 @gdb_command_guard
@@ -293,91 +263,6 @@ def render_objects(kind: str = "") -> None:
         # Kind/Count table so every RTOS shares one renderer.
         table = collect_object_overview(adapter)
     _render_object_table(table)
-
-
-@dataclass(frozen=True)
-class HeapDumpOptions:
-    """Parsed ``heap dump`` arguments: image path plus bitmap sizing."""
-
-    path: str = ""
-    cell_px: int | None = None
-    max_px: int | None = None
-    row_bytes: int | None = None
-
-
-def parse_heap_dump_options(
-    words: list[str], usage: str
-) -> tuple[HeapDumpOptions | None, str | None]:
-    """Split ``heap dump`` tail words into sizing flags.
-
-    The first bare word is the image path; each flag takes ``value`` or
-    ``=value``. Returns ``(options, None)`` on success, ``(None, reason)``
-    otherwise (shape errors carry *usage*), so all adapters share one
-    parser and one validation without depending on GDB.
-    """
-    path = ""
-    cell_px: int | None = None
-    max_px: int | None = None
-    row_bytes: int | None = None
-    index = 0
-    while index < len(words):
-        word = words[index]
-        if word.startswith("--"):
-            name, equals, value = word[2:].partition("=")
-            if not equals:
-                index += 1
-                if index >= len(words) or words[index].startswith("--"):
-                    return None, usage
-                value = words[index]
-            if name == "cell-pixel":
-                cell_px = _positive_int(value)
-                if cell_px is None:
-                    return (
-                        None,
-                        f"--cell-pixel {value!r} must be an integer 1-64: {usage}",
-                    )
-                if cell_px > 64:
-                    return None, f"--cell-pixel {cell_px} exceeds the 64-pixel maximum"
-            elif name == "width":
-                max_px = _positive_int(value)
-                if max_px is None:
-                    return (
-                        None,
-                        f"--width {value!r} must be a positive integer: {usage}",
-                    )
-            elif name == "row-bytes":
-                row_bytes = _positive_int(value)
-                if row_bytes is None:
-                    return (
-                        None,
-                        f"--row-bytes {value!r} must be a positive integer: {usage}",
-                    )
-            else:
-                return None, usage
-        elif path:
-            return None, usage
-        else:
-            path = word
-        index += 1
-    # NOTE: flags may follow the path, so compatibility is checked after
-    # the whole tail parses rather than per token.
-    if max_px is not None and cell_px is not None and max_px < cell_px:
-        return (
-            None,
-            f"heap bitmap width {max_px} is narrower than one {cell_px}-pixel cell",
-        )
-    return HeapDumpOptions(
-        path=path, cell_px=cell_px, max_px=max_px, row_bytes=row_bytes
-    ), None
-
-
-def _positive_int(value: str) -> int | None:
-    """A strictly positive integer flag value, or ``None``."""
-    try:
-        parsed = int(value)
-    except ValueError:
-        return None
-    return parsed if parsed >= 1 else None
 
 
 @gdb_command_guard
@@ -513,68 +398,6 @@ def _canonical_kind(kind: str) -> str:
     return kind.strip().lower()
 
 
-def prefix_candidates(word: str | None, candidates: list[str]) -> list[str]:
-    """Return candidates starting with *word*, preserving order.
-
-    ``None`` or an empty word (GDB probes completion with ``word=None``
-    first) yields every candidate.  Shared by the RTOS command trees.
-    """
-    if not word:
-        return list(candidates)
-    return [candidate for candidate in candidates if candidate.startswith(word)]
-
-
-@dataclass(frozen=True)
-class CommandTreeSpec:
-    """Static shape of one RTOS command tree, for tab completion.
-
-    The four members are constants per adapter (the command vocabulary, the
-    alias table, which plural kind each singular detail command maps to, and
-    the live object-name probe), so ``complete_command_tree`` takes the spec
-    as one argument instead of threading four unrelated parameters.
-    ``preserve_spaces`` keeps a multi-word object name (e.g. a kernel service
-    task whose name contains a space) intact during second-argument
-    completion.
-    """
-
-    vocabulary: list[str]
-    aliases: dict[str, str]
-    detail_kinds: dict[str, str]
-    object_names_fn: Callable[[str], list[str]]
-    preserve_spaces: bool = False
-    help_topics: list[str] | None = None
-
-
-def complete_command_tree(
-    spec: CommandTreeSpec,
-    text: str,
-    word: str | None,
-) -> list[str]:
-    """Tab-completion for an RTOS command tree's first and second argument.
-
-    The first argument completes against ``spec.vocabulary``; the second
-    argument of a singular detail command completes against live object
-    names supplied by the adapter (``spec.object_names_fn(kind)``).  Shared
-    by the RTOS command trees.
-    """
-    parts = text.split()
-    if not parts:
-        return prefix_candidates(word, spec.vocabulary)
-    command = spec.aliases.get(parts[0].lower(), parts[0].lower())
-    if command == "help" and " " in text and spec.help_topics is not None:
-        return prefix_candidates(word, spec.help_topics)
-    if command in spec.detail_kinds and (
-        " " in text if spec.preserve_spaces else len(parts) > 1
-    ):
-        return prefix_candidates(word, spec.object_names_fn(spec.detail_kinds[command]))
-    return prefix_candidates(word, spec.vocabulary)
-
-
-# ---------------------------------------------------------------------------
-# Add RTOS object to stop-time watch set for saving key typing.
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Watch:
     """One watched kind (``target`` is ``None``), singleton object, or backtrace."""
@@ -586,57 +409,96 @@ class Watch:
 
 
 @dataclass(frozen=True)
-class WatchSpec:
-    """The watchable words of one RTOS command tree, for tab completion.
+class CheckScope:
+    """An adapter check and its optional selector kind and aliases."""
 
-    ``kind_words`` maps a plural command word to its canonical kind,
-    ``singular_kinds`` a singular detail word to its kind, and
-    ``backtrace_word`` names the optional backtrace subcommand; all come from
-    the tree's own help metadata so completion never drifts from routing.
-    """
-
-    kind_words: dict[str, str]
-    singular_kinds: dict[str, str]
-    aliases: dict[str, str]
-    object_names_fn: Callable[[str], list[str]]
-    preserve_spaces: bool = False
-    backtrace_word: str | None = None
+    name: str
+    kind: str | None = None
+    aliases: tuple[str, ...] = ()
 
 
-def complete_watch(spec: WatchSpec, text: str, word: str | None) -> list[str]:
-    """Tab-completion for the words after ``watch``/``unwatch``.
+def with_inspection_help(tree: HelpTree, scopes: tuple[CheckScope, ...]) -> HelpTree:
+    """Attach the check and watch subtopics used by the adapter CLI."""
+    watched = tuple(
+        topic
+        for topic in command_topics(tree)
+        if topic.action in ("tasks", "detail", "backtrace")
+        or (topic.action == "objects" and topic.kind)
+    )
+    topics = []
+    for topic in tree.topics:
+        children = topic.children
+        if isinstance(topic, CommandHelp) and topic.action == "check":
+            children = tuple(
+                CommandHelp(
+                    scope.name,
+                    f"Check {scope.name} consistency",
+                    f"Report consistency checks for the {scope.name} scope.",
+                    usage=(
+                        f"{tree.program} check {scope.name}"
+                        + (" [target]" if scope.kind else ""),
+                    ),
+                    aliases=scope.aliases,
+                    action="check_scope",
+                    kind=scope.kind or "",
+                )
+                for scope in scopes
+            )
+        elif isinstance(topic, CommandHelp) and topic.action in ("watch", "unwatch"):
+            children = tuple(
+                _watch_help(tree.program, topic.action, child) for child in watched
+            )
+        topics.append(replace(topic, children=children))
+    return replace(tree, topics=tuple(topics))
 
-    The first word completes against plural kinds, singular details and the
-    optional backtrace command; the remainder of a singular detail or
-    backtrace completes against live object/task names (or ``--max-depth``).
-    Shared by the RTOS command trees.
-    """
-    top = [
-        *spec.kind_words,
-        *spec.singular_kinds,
-        *([spec.backtrace_word] if spec.backtrace_word else []),
-    ]
-    parts = text.split()
-    if len(parts) <= 1:
-        return prefix_candidates(word, top)
-    first = spec.aliases.get(parts[1].lower(), parts[1].lower())
-    if (
-        spec.backtrace_word
-        and first == spec.backtrace_word
-        and (len(parts) > 2 or text.endswith((" ", "\t")))
-    ):
-        if word and word.startswith("-"):
-            return prefix_candidates(word, ["--max-depth"])
-        if any(token.startswith("--max-depth") for token in parts[2:]):
-            return []
-        return prefix_candidates(word, spec.object_names_fn("task"))
-    if first in spec.singular_kinds and (len(parts) > 2 or text.endswith((" ", "\t"))):
-        return prefix_candidates(word, spec.object_names_fn(spec.singular_kinds[first]))
-    return prefix_candidates(word, top)
+
+def _watch_help(program: str, action: str, topic: CommandHelp) -> CommandHelp:
+    verb = "Watch" if action == "watch" else "Stop watching"
+    usage = f"{program} {action} {topic.name}"
+    if topic.action == "backtrace":
+        usage += " [target] [--max-depth N]"
+    elif topic.action == "detail":
+        usage += " <target>"
+    subject = "backtrace" if topic.action == "backtrace" else topic.name
+    return replace(
+        topic,
+        summary=f"{verb} {subject}",
+        description=(
+            f"Print a {subject} report at each stop."
+            if action == "watch"
+            else f"Remove the matching {subject} watch."
+        ),
+        usage=(usage,),
+        fields=(),
+        tips=(),
+        configuration=(),
+        limitations=(),
+        children=(),
+    )
+
+
+def _object_target(value: str) -> str:
+    if not value.strip():
+        raise ArgumentTypeError("object selector must not be empty")
+    return value
+
+
+def _positive_dimension(value: str) -> int:
+    dimension = int(value)
+    if dimension < 1:
+        raise ArgumentTypeError("must be a positive integer")
+    return dimension
+
+
+def _cell_dimension(value: str) -> int:
+    dimension = int(value)
+    if not 1 <= dimension <= 64:
+        raise ArgumentTypeError("must be between 1 and 64")
+    return dimension
 
 
 class RtosCommandRuntime:
-    """Dispatch and register an adapter command tree from its help metadata."""
+    """Register an adapter command tree and bind its inspection handlers."""
 
     def __init__(
         self,
@@ -647,188 +509,221 @@ class RtosCommandRuntime:
         gdb_help: str,
         help_tree: Callable[[], HelpTree],
         object_names: Callable[[str], list[str]],
-        render_check: Callable[[list[str]], None],
+        render_check: Callable[[str, str | None], None],
         usage: str,
         watch_usage: str,
         unwatch_usage: str,
         backtrace_usage: str,
-        preserve_spaces: bool = False,
     ) -> None:
         self.name = name
         self.alias = alias
         self.gdb_help = gdb_help
-        self.help_tree = help_tree
         self.render_check = render_check
-        self.usage = usage
-        self.watch_usage = watch_usage
-        self.unwatch_usage = unwatch_usage
-        self.backtrace_usage = backtrace_usage
-        self.preserve_spaces = preserve_spaces
         self._command_registered = False
         self._alias_registered = False
+        self._object_names = object_names
 
-        self._routes = {topic.name: topic for topic in command_topics(tree)}
-        aliases = command_aliases(tree)
-        details = {
-            topic.name: topic.kind
-            for topic in self._routes.values()
-            if topic.action == "detail"
-        }
-        self._completion = CommandTreeSpec(
-            ["help", *self._routes, "functions", "pretty-printers"],
-            aliases,
-            details,
-            object_names,
-            preserve_spaces=preserve_spaces,
-            help_topics=[topic.name for topic in tree.topics],
+        topics = command_topics(tree)
+        routes = tuple(
+            self._watch_command(topic, watch_usage, unwatch_usage)
+            if topic.action in ("watch", "unwatch")
+            else self._command(topic, usage, backtrace_usage)
+            for topic in topics
         )
-        self._watch_spec = WatchSpec(
-            {
-                topic.name: "task" if topic.action == "tasks" else topic.kind
-                for topic in self._routes.values()
-                if topic.action == "tasks" or (topic.action == "objects" and topic.kind)
-            },
-            details,
-            aliases,
-            object_names,
-            backtrace_word="backtrace",
+        self._parser = CommandParser(
+            Command(name, children=routes, usage=usage),
+            tree,
+            help_tree=help_tree,
+            help_usage=usage,
         )
 
-    def _canonical(self, word: str) -> str:
-        word = word.lower()
-        return self._completion.aliases.get(word, word)
+    def _name_argument(self, kind: str, *, optional: bool = False) -> Argument:
+        return Argument(
+            "target",
+            converter=_object_target,
+            optional=optional,
+            candidates=lambda: self._object_names(kind),
+            object_selector=True,
+        )
 
-    @gdb_command_guard
-    def _invoke_command(self, argument: str) -> None:
-        head = argument.split(None, 1)
-        command = self._canonical(head[0]) if head else "help"
-        tail = head[1].rstrip() if len(head) == 2 else ""
-        if command == "help":
-            path = tuple(tail.split())
-            tree = self.help_tree()
-            if path and find_topic(tree, path) is None:
-                warn(self.usage)
-            else:
-                print(render_terminal(tree, path))
-        elif command == "backtrace":
-            invoke_backtrace_command(tail, self.backtrace_usage)
-        elif command == "check":
-            self.render_check(tail.split())
-        elif command in ("watch", "unwatch"):
-            self._change_watch(tail, add=command == "watch")
+    def _command(
+        self,
+        topic: CommandHelp,
+        usage: str,
+        backtrace_usage: str,
+    ) -> Command:
+        options: tuple[Argument, ...] = ()
+        children: tuple[Command, ...] = ()
+        handler: Callable[[Namespace], None]
+        if topic.action == "detail":
+
+            def detail(args: Namespace) -> None:
+                render_object_detail(topic.kind, args.target)
+
+            handler = detail
+            options = (self._name_argument(topic.kind),)
+        elif topic.action == "backtrace":
+
+            def backtrace(args: Namespace) -> None:
+                render_backtrace(args.target, args.max_depth)
+
+            handler = backtrace
+            options = (self._name_argument("task", optional=True), BACKTRACE_DEPTH)
+            usage = backtrace_usage
+        elif topic.action == "heap":
+
+            def heap(_args: Namespace) -> None:
+                render_heap()
+
+            handler = heap
+            children = (
+                Command(
+                    "dump",
+                    self._dump_heap,
+                    (
+                        Argument("path", default="", optional=True),
+                        Argument("--cell-pixel", converter=_cell_dimension),
+                        Argument("--width", converter=_positive_dimension),
+                        Argument("--row-bytes", converter=_positive_dimension),
+                    ),
+                    usage=f"usage: {topic.children[0].usage[0]}",
+                ),
+            )
+        elif topic.action == "check":
+
+            def check(_args: Namespace) -> None:
+                self.render_check("system", None)
+
+            handler = check
+            children = tuple(
+                self._check_child(child)
+                for child in topic.children
+                if isinstance(child, CommandHelp)
+            )
+            usage = f"usage: {topic.usage[0]}"
         else:
-            self._invoke_route(command, tail)
 
-    def _invoke_route(self, command: str, tail: str) -> None:
-        route = self._routes.get(command)
-        if route is None:
-            warn(self.usage)
-            return
-        if route.action == "heap" and tail:
-            self._dump_heap(tail.split())
-        elif (
-            route.action == "detail"
-            and tail
-            and (self.preserve_spaces or len(tail.split()) == 1)
-        ):
-            render_object_detail(route.kind, tail)
-        elif tail:
-            warn(self.usage)
-        elif route.action == "tasks":
-            render_tasks()
-        elif route.action == "system":
-            render_system()
-        elif route.action == "objects":
-            render_objects(route.kind)
-        elif route.action == "heap":
-            render_heap()
-        else:
-            warn(self.usage)
+            def listing(_args: Namespace) -> None:
+                if topic.action == "objects":
+                    render_objects(topic.kind)
+                elif topic.action == "tasks":
+                    render_tasks()
+                else:
+                    render_system()
 
-    def _dump_heap(self, words: list[str]) -> None:
-        if words[0].lower() != "dump":
-            warn(self.usage)
-            return
-        options, error = parse_heap_dump_options(words[1:], self.usage)
-        if options is None:
-            warn(error or self.usage)
-            return
+            handler = listing
+        return Command(topic.name, handler, options, children, topic.aliases, usage)
+
+    def _check_child(self, scope: CommandHelp) -> Command:
+        def check(args: Namespace) -> None:
+            self.render_check(scope.name, getattr(args, "target", None))
+
+        arguments = (
+            (self._name_argument(scope.kind, optional=True),) if scope.kind else ()
+        )
+        return Command(
+            scope.name,
+            check,
+            arguments,
+            aliases=scope.aliases,
+            usage=f"usage: {scope.usage[0]}",
+        )
+
+    def _dump_heap(self, args: Namespace) -> None:
+        cell_px, max_px, row_bytes = args.cell_pixel, args.width, args.row_bytes
+        effective_cell = cell_px if cell_px is not None else heapmap.SCALE
+        effective_width = max_px if max_px is not None else heapmap.MAX_PIXEL_WIDTH
+        if effective_width < effective_cell:
+            raise CommandError(
+                f"heap bitmap width {effective_width} is narrower than one {effective_cell}-pixel cell"
+            )
         render_heap_dump(
             self.name,
-            options.path,
-            cell_px=options.cell_px,
-            max_px=options.max_px,
-            row_bytes=options.row_bytes,
+            args.path,
+            cell_px=cell_px,
+            max_px=max_px,
+            row_bytes=row_bytes,
         )
 
-    def _parse_watch(self, tail: str, usage: str) -> Watch | None:
-        words = tail.split(None, 1)
-        word = words[0].lower()
-        command = self._canonical(word)
-        target = words[1] if len(words) == 2 else None
-        if command == "backtrace":
-            parsed = parse_backtrace_max_depth(target or "", usage)
-            if parsed is None:
-                return None
-            target, max_depth = parsed
-            if self.preserve_spaces or target is None or len(target.split()) == 1:
-                return Watch(command, target, word, max_depth)
-        elif command in self._watch_spec.kind_words and target is None:
-            return Watch(self._watch_spec.kind_words[command], None, word)
-        elif (
-            command in self._watch_spec.singular_kinds
-            and target
-            and (self.preserve_spaces or len(target.split()) == 1)
-        ):
-            return Watch(
-                self._watch_spec.singular_kinds[command], target, f"{word} {target}"
-            )
-        warn(usage)
-        return None
+    def _watch_command(
+        self,
+        topic: CommandHelp,
+        watch_usage: str,
+        unwatch_usage: str,
+    ) -> Command:
+        add = topic.action == "watch"
+        usage = watch_usage if add else unwatch_usage
+        children = tuple(
+            self._watch_child(child, add=add)
+            for child in topic.children
+            if isinstance(child, CommandHelp)
+        )
+        arguments = () if add else (Argument("--all", action="count"),)
+        return Command(
+            topic.name,
+            (lambda _args: render_watch_list()) if add else self._clear_watches,
+            arguments,
+            children,
+            topic.aliases,
+            usage,
+        )
 
-    def _change_watch(self, tail: str, *, add: bool) -> None:
-        if not tail:
-            if add:
-                render_watch_list()
-            else:
-                warn(self.unwatch_usage)
-            return
-        if not add and tail == "--all":
-            clear()
-            info("all watches cleared")
-            return
-        watch = self._parse_watch(tail, self.watch_usage if add else self.unwatch_usage)
-        if watch is None:
-            return
-        label = watch.label
-        if watch.max_depth is not None:
+    def _watch_child(self, topic: CommandHelp, *, add: bool) -> Command:
+        arguments: tuple[Argument, ...] = ()
+        kind = "task" if topic.action == "tasks" else topic.kind
+        if topic.action == "backtrace":
+            kind = "backtrace"
+            arguments = (self._name_argument("task", optional=True), BACKTRACE_DEPTH)
+        elif topic.action == "detail":
+            arguments = (self._name_argument(kind),)
+        return Command(
+            topic.name,
+            lambda args: self._update_watch(args, kind=kind, add=add),
+            arguments,
+            aliases=topic.aliases,
+            usage=f"usage: {topic.usage[0]}",
+        )
+
+    @staticmethod
+    def _clear_watches(args: Namespace) -> None:
+        if args.all != 1:
+            raise CommandError("provide a watch target or --all")
+        clear()
+        info("all watches cleared")
+
+    def _update_watch(self, args: Namespace, *, kind: str, add: bool) -> None:
+        target = getattr(args, "target", None)
+        max_depth = args.max_depth if kind == "backtrace" else None
+        label = args.command_word
+        if max_depth is not None:
             label = format_backtrace_watch_label(
-                "", label, watch.target, watch.max_depth if add else 32
+                "", label, target, max_depth if add else DEFAULT_BACKTRACE_DEPTH
             )
+        elif target is not None:
+            label = f"{label} {quote_argument(target)}"
         if add:
             full_label = f"{self.alias} {label}"
             refusal = (
-                add_watch(
-                    full_label, watch.kind, watch.target, max_depth=watch.max_depth
-                )
-                if watch.max_depth is not None
-                else add_watch(full_label, watch.kind, watch.target)
+                add_watch(full_label, kind, target, max_depth=max_depth)
+                if max_depth is not None
+                else add_watch(full_label, kind, target)
             )
             if refusal is None:
                 info(f"watching {label}")
             else:
                 warn(refusal)
-        elif remove_watch(watch.kind, watch.target):
+        elif remove_watch(kind, target):
             info(f"unwatched {label}")
         else:
             warn(f"no such watch: {label}")
 
+    def invoke(self, argument: str) -> None:
+        """Run a command on this adapter's registered tree."""
+        self._parser.invoke(argument, warn)
+
     def complete(self, text: str, word: str | None) -> list[str]:
-        """Complete command words, help topics, and live object names."""
-        parts = text.split(None, 1)
-        if parts and self._canonical(parts[0]) in ("watch", "unwatch"):
-            return complete_watch(self._watch_spec, text, word)
-        return complete_command_tree(self._completion, text, word)
+        """Complete the current command path and its operands."""
+        return self._parser.complete(text, word)
 
     def register(self) -> None:
         """Register the command and alias, resuming after partial failure."""
@@ -844,32 +739,17 @@ class RtosCommandRuntime:
         info(f"{self.name} commands registered (alias: {self.alias})")
 
     def _register_command(self) -> None:
-        runtime = self
-
-        class AdapterCommand(gdb.Command):
-            __doc__ = runtime.gdb_help
-
-            def __init__(self) -> None:
-                # NOTE: GDB skips the Python complete() override with a completer class.
-                super().__init__(runtime.name, gdb.COMMAND_USER)
-
-            def invoke(self, argument: str, from_tty: bool) -> None:  # noqa: ARG002
-                runtime._invoke_command(argument)
-
-            def complete(self, text: str, word: str | None) -> list[str]:
-                return runtime.complete(text, word)
-
-        AdapterCommand()
+        register_gdb_command(gdb, self.name, self.gdb_help, self.invoke, self.complete)
 
 
 def format_backtrace_watch_label(
-    prefix: str, word: str, target: str | None, max_depth: int = 32
+    prefix: str, word: str, target: str | None, max_depth: int = DEFAULT_BACKTRACE_DEPTH
 ) -> str:
     """Format a compact, stable display label for a backtrace watch."""
     parts = [prefix, word.lower()] if prefix else [word.lower()]
     if target is not None:
-        parts.append(target)
-    if max_depth != 32:
+        parts.append(quote_argument(target))
+    if max_depth != DEFAULT_BACKTRACE_DEPTH:
         parts.append(f"--max-depth {max_depth}")
     return " ".join(parts)
 

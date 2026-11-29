@@ -71,7 +71,7 @@ Displays scheduler, stack, blocking, notification, run-time and consistency data
 
 ### Tips
 
-- Names may contain spaces, for example `frt task Tmr Svc`.
+- Use double quotes for names with spaces, for example `frt task "Tmr Svc"`.
 
 ### Configuration
 
@@ -510,6 +510,70 @@ Reports each pass, failure and skip with the object address and concrete evidenc
 
 - Checks inspect one halted snapshot. A task currently modifying the object can produce a transient result; no inferior function is called to stabilise it.
 
+### `system`
+
+Report consistency checks for the system scope.
+
+#### Usage
+
+- `frt check system`
+
+### `heap`
+
+Report consistency checks for the heap scope.
+
+#### Usage
+
+- `frt check heap`
+
+### `task`
+
+Report consistency checks for the task scope.
+
+#### Usage
+
+- `frt check task [target]`
+
+### `queue`
+
+Report consistency checks for the queue scope.
+
+#### Usage
+
+- `frt check queue [target]`
+
+### `semaphore`
+
+Report consistency checks for the semaphore scope.
+
+#### Usage
+
+- `frt check semaphore [target]`
+
+### `mutex`
+
+Report consistency checks for the mutex scope.
+
+#### Usage
+
+- `frt check mutex [target]`
+
+### `timer`
+
+Report consistency checks for the timer scope.
+
+#### Usage
+
+- `frt check timer [target]`
+
+### `eventgroup`
+
+Report consistency checks for the eventgroup scope.
+
+#### Usage
+
+- `frt check eventgroup [target]`
+
 ## `watch`
 
 Prints a watched kind's list table, one object's Key: Value detail, or a bounded backtrace each time the target stops. Like GDB display, not a watchpoint: it never stops the target itself.
@@ -532,7 +596,7 @@ Prints a watched kind's list table, one object's Key: Value detail, or a bounded
 
 ### Tips
 
-- Names may contain spaces, for example `frt watch task Tmr Svc` or `frt watch bt Tmr Svc --max-depth 8`.
+- Use double quotes for names with spaces, for example `frt watch task "Tmr Svc"` or `frt watch bt --max-depth 8 "Tmr Svc"`.
 - A singleton or named backtrace target must exist when added; a later detach renders as gone instead of a stale address.
 
 ### Configuration
@@ -545,6 +609,126 @@ Prints a watched kind's list table, one object's Key: Value detail, or a bounded
 - Watches are session state and are dropped by `gdr reset`.
 - FreeRTOS has no complete global object registry. GDR merges MPU-pool, registry, active-list, global-symbol, waiter and explicit-user discovery channels; unregistered dynamic objects with no reachable handle remain invisible.
 - Checks inspect one halted snapshot. A task currently modifying the object can produce a transient result; no inferior function is called to stabilise it.
+
+### `tasks`
+
+Print a tasks report at each stop.
+
+#### Usage
+
+- `frt watch tasks`
+
+### `task`
+
+Print a task report at each stop.
+
+#### Usage
+
+- `frt watch task <target>`
+
+### `queues`
+
+Print a queues report at each stop.
+
+#### Usage
+
+- `frt watch queues`
+
+### `queue`
+
+Print a queue report at each stop.
+
+#### Usage
+
+- `frt watch queue <target>`
+
+### `semaphores`
+
+Print a semaphores report at each stop.
+
+#### Usage
+
+- `frt watch semaphores`
+
+### `semaphore`
+
+Print a semaphore report at each stop.
+
+#### Usage
+
+- `frt watch semaphore <target>`
+
+### `mutexes`
+
+Print a mutexes report at each stop.
+
+#### Usage
+
+- `frt watch mutexes`
+
+### `mutex`
+
+Print a mutex report at each stop.
+
+#### Usage
+
+- `frt watch mutex <target>`
+
+### `timers`
+
+Print a timers report at each stop.
+
+#### Usage
+
+- `frt watch timers`
+
+### `timer`
+
+Print a timer report at each stop.
+
+#### Usage
+
+- `frt watch timer <target>`
+
+### `eventgroups`
+
+Print a eventgroups report at each stop.
+
+#### Usage
+
+- `frt watch eventgroups`
+
+### `eventgroup`
+
+Print a eventgroup report at each stop.
+
+#### Usage
+
+- `frt watch eventgroup <target>`
+
+### `streambuffers`
+
+Print a streambuffers report at each stop.
+
+#### Usage
+
+- `frt watch streambuffers`
+
+### `streambuffer`
+
+Print a streambuffer report at each stop.
+
+#### Usage
+
+- `frt watch streambuffer <target>`
+
+### `backtrace`
+
+Print a backtrace report at each stop.
+
+#### Usage
+
+- `frt watch backtrace [target] [--max-depth N]`
 
 ## `unwatch`
 
@@ -562,6 +746,126 @@ Removes one watch, or every watch with --all.
 ### Limitations
 
 - Checks inspect one halted snapshot. A task currently modifying the object can produce a transient result; no inferior function is called to stabilise it.
+
+### `tasks`
+
+Remove the matching tasks watch.
+
+#### Usage
+
+- `frt unwatch tasks`
+
+### `task`
+
+Remove the matching task watch.
+
+#### Usage
+
+- `frt unwatch task <target>`
+
+### `queues`
+
+Remove the matching queues watch.
+
+#### Usage
+
+- `frt unwatch queues`
+
+### `queue`
+
+Remove the matching queue watch.
+
+#### Usage
+
+- `frt unwatch queue <target>`
+
+### `semaphores`
+
+Remove the matching semaphores watch.
+
+#### Usage
+
+- `frt unwatch semaphores`
+
+### `semaphore`
+
+Remove the matching semaphore watch.
+
+#### Usage
+
+- `frt unwatch semaphore <target>`
+
+### `mutexes`
+
+Remove the matching mutexes watch.
+
+#### Usage
+
+- `frt unwatch mutexes`
+
+### `mutex`
+
+Remove the matching mutex watch.
+
+#### Usage
+
+- `frt unwatch mutex <target>`
+
+### `timers`
+
+Remove the matching timers watch.
+
+#### Usage
+
+- `frt unwatch timers`
+
+### `timer`
+
+Remove the matching timer watch.
+
+#### Usage
+
+- `frt unwatch timer <target>`
+
+### `eventgroups`
+
+Remove the matching eventgroups watch.
+
+#### Usage
+
+- `frt unwatch eventgroups`
+
+### `eventgroup`
+
+Remove the matching eventgroup watch.
+
+#### Usage
+
+- `frt unwatch eventgroup <target>`
+
+### `streambuffers`
+
+Remove the matching streambuffers watch.
+
+#### Usage
+
+- `frt unwatch streambuffers`
+
+### `streambuffer`
+
+Remove the matching streambuffer watch.
+
+#### Usage
+
+- `frt unwatch streambuffer <target>`
+
+### `backtrace`
+
+Remove the matching backtrace watch.
+
+#### Usage
+
+- `frt unwatch backtrace [target] [--max-depth N]`
 
 ## `system`
 

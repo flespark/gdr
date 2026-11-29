@@ -18,7 +18,7 @@ known limits in [`boundary.md`](boundary.md).
 ## Layering
 
 ```text
-                     gdr.py  (entry: arg parse, adapter selection, registration)
+                     gdr.py  (entry: adapter selection and session lifecycle)
                         |
         +---------------+----------------+
         |                                |
@@ -31,6 +31,7 @@ known limits in [`boundary.md`](boundary.md).
   printers.py                         backtrace/unwind_gdb.py
   backtrace/unwind_gdb.py              backtrace/unwind_context.py
   backtrace/scheduler_seed.py
+  cli.py
 ```
 
 ### `core/` — RTOS-agnostic core
@@ -48,7 +49,8 @@ known limits in [`boundary.md`](boundary.md).
 | `adapter.py` | `RtosAdapter` protocol, presentation dataclasses (`Cell`, `ColumnSpec`, `ObjectTable`, `ObjectDetail`, `SystemSummary`, `HeapReport`, `CheckFinding`), and the active session. |
 | `object_ref.py` | Shared three-tier kernel object reference resolver (name, static/dynamic symbol, explicit address) with duplicate-conflict reporting. |
 | `api.py` | Neutral verb layer (`tasks`/`objects`/`detail`/`backtrace`/`system`/`heap`/`snapshot`/`check`/`table`/`heap-dump`; `probe` and current-context `backtrace` also run pre-init) over the same collectors the text renderers use, plus the JSON envelope and GDB convenience functions for evaluate and file transport. |
-| `commands.py` | HelpTree-driven command dispatch and completion, retryable registration, shared collectors and renderers, stop-time watches, and convenience functions (`$gdr_task`, `$gdr_tasks`, `$gdr_object`). |
+| `cli.py` | GDB command registration, bootstrap and adapter argument parsing, structured help, completion, and CLI JSON transport. |
+| `commands.py` | Adapter command declarations, retryable registration, shared collectors and renderers, stop-time watches, and convenience functions (`$gdr_task`, `$gdr_tasks`, `$gdr_object`). |
 | `heapmap.py` | Heap-block layout to grid, owner palette, PNG and inline-terminal frames, including the dependency-free bitmap lettering for legends. Pure; no GDB import. |
 | `elf.py` | Bounded ELF sections, `PT_GNU_EH_FRAME` resolution, code symbols, common binary encodings, and Arm/RISC-V CPU ISA/ABI attributes (`RegisterConvention`). |
 | `insn_arm.py` | Bounded ARM/A32 instruction decoder with normalized mnemonic/operand evidence for instruction-leaf proofs and compiled port checks. |

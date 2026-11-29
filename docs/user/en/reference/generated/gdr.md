@@ -40,7 +40,7 @@ Runs every adapter's presence probe and prints its evidence; the adapter is neve
 
 ### Usage
 
-- `gdr probe`
+- `gdr probe [--json]`
 
 ### Tips
 
@@ -67,6 +67,22 @@ Inspects loaded ELF CPU attributes, unwind tables and live target registers for 
 ### Configuration
 
 - Reads ELF metadata and live target registers; requires explicit stack bounds.
+
+## `reset`
+
+Clears the active adapter, session caches and watches.
+
+### Usage
+
+- `gdr reset`
+
+## `api`
+
+Prints the JSON envelope or writes it to a host file.
+
+### Usage
+
+- `gdr api <verb> [args...] [--json] [--out <path>]`
 
 ## `rtthread`
 

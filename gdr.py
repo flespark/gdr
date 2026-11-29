@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import os
 import sys
+from argparse import Namespace
 from collections.abc import Callable
 from dataclasses import replace
+from functools import cache, partial
 from typing import NamedTuple, Protocol
 
 # NOTE: GDB's Python interpreter does not add the script directory to
@@ -36,13 +38,16 @@ except ImportError:
     gdb = None  # type: ignore[assignment]
 
 from core.adapter import RtosAdapter  # noqa: E402
-from core.gdb_bridge import gdb_command_guard  # noqa: E402
+from core.cli import (  # noqa: E402
+    CommandParser,
+    build_bootstrap_cli,
+    register_gdb_command,
+)
 from core.help import (  # noqa: E402
     CommandHelp,
     HelpField,
     HelpTopic,
     HelpTree,
-    find_topic,
     pretty_printer_topic,
     render_terminal,
 )
@@ -91,7 +96,7 @@ unambiguous result.",
             "probe",
             "Report which RTOS adapter this target matches",
             "Runs every adapter's presence probe and prints its evidence; the adapter is never selected for you.",
-            usage=("gdr probe",),
+            usage=("gdr probe [--json]",),
             tips=(
                 "`gdr init <rtos> auto` uses this evidence when exactly one version is unambiguous.",
                 "A candidate without an exact version needs a manual choice; build with -g3 to export the version constants.",
@@ -114,7 +119,24 @@ unambiguous result.",
             configuration=(
                 "Reads ELF metadata and live target registers; requires explicit stack bounds.",
             ),
+            aliases=("bt",),
             action="backtrace",
+            category="Available command",
+        ),
+        CommandHelp(
+            "reset",
+            "Clear the active GDR session",
+            "Clears the active adapter, session caches and watches.",
+            usage=("gdr reset",),
+            action="reset",
+            category="Available command",
+        ),
+        CommandHelp(
+            "api",
+            "Run a GDR API verb",
+            "Prints the JSON envelope or writes it to a host file.",
+            usage=("gdr api <verb> [args...] [--json] [--out <path>]",),
+            action="api",
             category="Available command",
         ),
         HelpTopic(
@@ -169,7 +191,7 @@ unambiguous result.",
     )
 
 
-def _parse_args() -> dict[str, str]:
+def _environment_options() -> dict[str, str]:
     """Parse automatic initialisation arguments from the environment.
 
     ``GDR_RTOS`` and ``GDR_VERSION`` allow non-interactive launchers to source
@@ -191,137 +213,29 @@ def _parse_args() -> dict[str, str]:
     return args
 
 
-def _print_usage(path: tuple[str, ...] = ()) -> None:
-    """Print structured bootstrap help or one nested topic."""
-    print(render_terminal(_root_help_tree(), path))
-
-
-def _report_unknown_command(token: str) -> None:
-    """Report an unrecognized ``gdr`` subcommand without blaming initialization.
-
-    Kernel state is listed by the RTOS command tree, which is a different GDB
-    command, and a documented ``gdr`` topic is not a command at all.
-    """
+@cache
+def _cli() -> CommandParser:
     from core.adapter import session_meta
 
-    documented = {topic.name for topic in _root_help_tree().topics}
-    if token.lower() in documented:
-        warn(f"'{token}' is a help topic, not a command; run 'gdr help {token}'")
-        return
-    commands = "init, probe, backtrace, reset, api, help"
-    rtos, _version = session_meta()
-    if rtos is None:
-        warn(
-            f"unknown command '{token}'; gdr takes {commands} -- kernel state is "
-            f"listed by the RTOS command tree, so initialize an adapter with "
-            f"'gdr init <rtos> <version>' and then run '<rtos> {token}'"
-        )
-        return
-    warn(
-        f"unknown command '{token}'; gdr takes {commands} -- kernel state is "
-        f"listed by the active RTOS command tree, so try '{rtos} {token}' "
-        f"or '{rtos} help'"
+    return build_bootstrap_cli(
+        _root_help_tree(),
+        init=_init_command,
+        probe=_probe_command,
+        backtrace=_backtrace_command,
+        reset=lambda: _reset_command(),
+        adapter_names=lambda: [*_ADAPTER_REGISTRATIONS, *_RTOS_ALIASES],
+        session_rtos=lambda: session_meta()[0],
+        warn=lambda message: warn(message),
     )
 
 
-def _complete(text: str, word: str | None) -> list[str]:
-    """Tab-complete bootstrap subcommands and structured help topics."""
-    from core.commands import prefix_candidates
-
-    parts = text.split()
-    if parts and parts[0].lower() == "help" and " " in text:
-        return prefix_candidates(
-            word, [topic.name for topic in _root_help_tree().topics]
-        )
-    if parts and parts[0].lower() in ("backtrace", "bt") and " " in text:
-        return prefix_candidates(word, ["--max-depth", "--json"])
-    return prefix_candidates(
-        word, ["init", "probe", "backtrace", "reset", "api", "help"]
-    )
-
-
-_GdbCommandBase = gdb.Command if gdb is not None else object
-
-
-class GdrCommand(_GdbCommandBase):  # type: ignore[misc]
-    """Interactive GDR bootstrap command."""
-
-    def __init__(self) -> None:
-        if gdb is None:
-            return
-        super().__init__("gdr", gdb.COMMAND_USER)
-
-    def invoke(self, argument: str, from_tty: bool) -> None:  # noqa: ARG002
-        _invoke_command(argument)
-
-    def complete(self, text: str, word: str | None) -> list[str]:
-        """Complete root commands and help topics without touching target state."""
-        return _complete(text, word)
-
-
-@gdb_command_guard
-def _invoke_command(argument: str) -> None:
-    """Parse and dispatch one ``gdr`` bootstrap command, guarded at the edge.
-
-    A guarded entry means an unexpected failure in argument parsing or RTOS
-    setup surfaces as a single ``[gdr] error`` diagnostic instead of raw GDB
-    "Python Exception" noise.  Init-time policy failures (unknown RTOS,
-    invalid/unsupported version, declared/target mismatch) warn and abort
-    the init: ``SystemExit`` from a GDB command kills the whole session,
-    which a typo must never do.
-    """
-    argv = gdb.string_to_argv(argument) if gdb is not None else argument.split()
-    if not argv or argv[0] in ("--help", "-h"):
-        _print_usage()
-        return
-    if argv[0].lower() == "help":
-        path = tuple(argv[1:])
-        tree = _root_help_tree()
-        if path and find_topic(tree, path) is None:
-            warn("usage: gdr help [topic]")
-            return
-        _print_usage(path)
-        return
-    if argv[0] == "api":
-        _api_command(argv[1:])
-        return
-    if argv[0] in ("backtrace", "bt"):
-        _backtrace_command(argv[1:])
-        return
-    if argv[0] == "probe":
-        _probe_command(argv[1:])
-        return
-    if argv[0] == "reset":
-        _reset_command()
-        return
-    if argv[0] != "init":
-        _report_unknown_command(argv[0])
-        return
-    _init_command(argv[1:])
-
-
-def _init_command(rest: list[str]) -> None:
-    """``gdr init <rtos> <version> [--force] [--allow-unverified] [--json]``.
-
-    ``--force`` replaces an already initialized adapter instead of refusing.
-    ``--allow-unverified`` registers even when no RTOS symbol matched the
-    target, for a deliberately modified or stripped kernel; the override is
-    recorded on the session and repeated in every later API envelope, so a
-    client shows it instead of silently trusting empty reads.
-    ``--json`` is the machine channel a plugin uses to read one structured
-    result instead of parsing log lines, so it is not advertised in help.
-    """
+def _init_command(args: Namespace) -> None:
+    """Initialize the explicit RTOS version and optionally emit a verdict."""
     from core.adapter import is_initialized
     from core.constants import GDR_API_SCHEMA_VERSION
 
-    force = "--force" in rest
-    allow_unverified = "--allow-unverified" in rest
-    json_mode = "--json" in rest
-    positional = [token for token in rest if not token.startswith("--")]
-    if len(positional) != 2:
-        warn("usage: gdr init <rtos> <version> [--force] [--allow-unverified]")
-        return
-    rtos, version = positional[0].lower(), positional[1]
+    rtos, version = args.rtos.lower(), args.version
+    json_mode = args.json
     if version == "auto":
         resolved = _resolve_auto(rtos)
         if resolved is None:
@@ -337,7 +251,7 @@ def _init_command(rest: list[str]) -> None:
         version = resolved
         if not json_mode:
             info(f"resolved {rtos} version {version} from the probe")
-    if is_initialized() and not force:
+    if is_initialized() and not args.force:
         _init_refusal(
             json_mode,
             rtos,
@@ -346,9 +260,9 @@ def _init_command(rest: list[str]) -> None:
             "an RTOS adapter is already initialized; add --force to replace it",
         )
         return
-    if force and is_initialized():
+    if args.force and is_initialized():
         _reset_command()
-    verdict = _setup_rtos(rtos, version, allow_unverified=allow_unverified)
+    verdict = _setup_rtos(rtos, version, allow_unverified=args.allow_unverified)
     if not json_mode:
         return
     result: dict[str, object] = {
@@ -400,76 +314,12 @@ def _write_json(document: dict[str, object]) -> None:
     gdb.write(json.dumps(document, separators=(",", ":")) + "\n")
 
 
-def _api_command(argv: list[str]) -> None:
-    """``gdr api <verb> [args...] [--json] [--out <path>]``.
-
-    Default output is pretty-printed JSON for a human at the prompt;
-    ``--json`` is compact and ``--out`` writes a file a plugin reads back.
-    """
-    import json
-
-    from core.api import envelope_json
-
-    out_path: str | None = None
-    compact = False
-    verb_args: list[str] = []
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        if token == "--json":
-            compact = True
-        elif token == "--out":
-            if index + 1 >= len(argv):
-                warn("gdr api --out requires a path")
-                return
-            out_path = argv[index + 1]
-            index += 1
-        else:
-            verb_args.append(token)
-        index += 1
-    if not verb_args:
-        warn("usage: gdr api <verb> [args...] [--json] [--out <path>]")
-        return
-    verb, *args = verb_args
-    document = envelope_json(verb, *args)
-    if out_path is not None:
-        try:
-            with open(out_path, "w", encoding="utf-8") as handle:
-                handle.write(document)
-        except OSError as exc:
-            warn(f"gdr api --out {out_path}: {exc}")
-            return
-        info(f"gdr api {verb}: wrote {len(document)} bytes to {out_path}")
-        return
-    if not compact:
-        parsed = None
-        try:
-            parsed = json.loads(document)
-        except json.JSONDecodeError:
-            parsed = None
-        if parsed is not None:
-            document = json.dumps(parsed, indent=2)
-    if gdb is None:
-        print(document)
-        return
-    gdb.write(document + "\n")
-
-
-def _probe_command(argv: list[str]) -> None:
-    """``gdr probe [--json]``: report which adapter this target matches.
-
-    Reporting only -- the adapter is never selected here (see the architecture
-    decision on auto-detection).  ``--json`` is the machine channel a client
-    reads; the default is the same evidence as a human table.
-    """
+def _probe_command(args: Namespace) -> None:
+    """Report adapter evidence as a human table or a JSON envelope."""
     from core.api import api_call
 
-    unknown = [token for token in argv if token != "--json"]
-    if unknown:
-        warn("usage: gdr probe [--json]")
-        return
     envelope = api_call("probe")
-    if "--json" in argv:
+    if args.json:
         _write_json(envelope)
         return
 
@@ -510,34 +360,23 @@ def _probe_command(argv: list[str]) -> None:
 _RTOS_CLI_PREFIX = {"rtthread": "rtt", "freertos": "frt"}
 
 
-def _backtrace_command(argv: list[str]) -> None:
-    """``gdr backtrace [--max-depth N] [--json]``: bare-metal live stack backtrace."""
-    import shlex
-
+def _backtrace_command(args: Namespace) -> None:
+    """Inspect a bare-metal stack using the bounded live unwinder."""
     from core.adapter import is_initialized, session_meta
     from core.api import live_backtrace_envelope
     from core.backtrace.unwind_gdb import live_backtrace
-    from core.commands import parse_backtrace_max_depth, render_backtrace_report
+    from core.commands import render_backtrace_report
 
-    json_mode = "--json" in argv
+    max_depth = args.max_depth
     if is_initialized():
         rtos, _version = session_meta()
         cmd = f"{_RTOS_CLI_PREFIX.get(rtos or '', rtos or '<rtos>')} bt"
-        if json_mode:
+        if args.json:
             _write_json(live_backtrace_envelope(rtos_command=cmd))
             return
         warn(f"`gdr bt` is for bare-metal targets only; use `{cmd}` in RTOS sessions")
         return
-    rest = [token for token in argv if token != "--json"]
-    parsed = parse_backtrace_max_depth(
-        " ".join(shlex.quote(token) for token in rest),
-        "usage: gdr backtrace [--max-depth N] [--json]",
-        allow_target=False,
-    )
-    if parsed is None:
-        return
-    _target, max_depth = parsed
-    if json_mode:
+    if args.json:
         _write_json(live_backtrace_envelope(max_depth))
         return
     render_backtrace_report(live_backtrace(max_depth))
@@ -865,17 +704,24 @@ def _setup_rtos(
 
 
 def initialize() -> None:
-    """Entry point: parse args and initialise the requested RTOS support."""
+    """Register GDR with GDB and apply optional environment configuration."""
     if gdb is None:
         print("GDR must be sourced inside GDB.", file=sys.stderr)
         raise SystemExit(1)
 
     configure_non_tty_width()
-    GdrCommand()
+    cli = _cli()
+    register_gdb_command(
+        gdb,
+        "gdr",
+        "GDR bootstrap commands.",
+        partial(cli.invoke, warn=warn),
+        cli.complete,
+    )
     _register_probes()
     _register_transport_functions()
     _register_session_events()
-    args = _parse_args()
+    args = _environment_options()
     rtos = args.get("rtos", "")
     version = args.get("version", "")
 
@@ -884,7 +730,7 @@ def initialize() -> None:
         return
     if not rtos or not version:
         warn("GDR_RTOS and GDR_VERSION are both required for automatic initialisation")
-        _print_usage()
+        print(render_terminal(_root_help_tree()))
         return
 
     from core.adapter import is_initialized

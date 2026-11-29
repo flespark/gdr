@@ -54,7 +54,7 @@ unit tests and closed-loop QEMU suites verify the layout and navigation
 modules (`core/layout.py`, `rtthread/navigation.py`, and
 `freertos/navigation.py`), where correctness depends on live target types and
 memory. Host coverage includes the GDB bridge and macro queries, source path
-resolution, terminal output, and printer registration.
+resolution, terminal output, argument parsing and completion, and printer registration.
 
 Locate existing unit tests and place new cases by following four conventions:
 

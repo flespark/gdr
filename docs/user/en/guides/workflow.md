@@ -1,5 +1,10 @@
 # Debugging Workflow
 
+Use `-h` or `--help` on a command path to open its help in GDB. For
+example, `rtt bt -h` opens backtrace help and `frt heap dump --help` opens
+image export help. `gdr init` rejects unknown options and `gdr reset`
+rejects extra arguments before changing the active session.
+
 This guide covers everyday RTOS debugging with GDR inside GDB: navigating command trees, looking up individual objects, using pretty-printers and convenience functions, adding stop-time watches, and querying the JSON API.
 
 ## Command Trees and Built-in Help
@@ -17,7 +22,7 @@ Each initialized adapter registers an RTOS-specific command prefix (`rtt` for RT
 ```gdb
 (gdb) frt system
 (gdb) frt tasks
-(gdb) frt task Tmr Svc
+(gdb) frt task "Tmr Svc"
 (gdb) frt queues
 (gdb) frt queue cmd_q
 ```
@@ -41,7 +46,7 @@ For full command and field listings generated directly from GDR's help definitio
 
 Singular commands (`<rtos> <object> <target>`), watches, backtraces, and convenience functions resolve `<target>` through a consistent three-tier order:
 
-1. **Exact object name** — Matches a kernel registry name, task name, or timer name (for example, `main` or `Tmr Svc`).
+1. **Exact object name** — Matches a kernel registry name, task name, or timer name (for example, `main` or `Tmr Svc`). Enclose names containing whitespace in double quotes, as in `frt task "Tmr Svc"`.
 2. **C symbol name** — Matches a statically defined kernel struct or a pointer/handle variable (for example, `spi1_mtx` or `xWorkQueue`).
 3. **Explicit target address** — Matches a `0x`-prefixed hexadecimal or decimal address (for example, `0x600b9cdc`).
 
@@ -95,7 +100,7 @@ All three functions accept object names, C symbols, or target addresses through 
 
 ```gdb
 (gdb) frt watch queues
-(gdb) frt watch bt Tmr Svc --max-depth 8
+(gdb) frt watch bt --max-depth 8 "Tmr Svc"
 ```
 
 - Running bare `<rtos> watch` lists active watches with their index and display label.

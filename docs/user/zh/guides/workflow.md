@@ -1,5 +1,9 @@
 # 日常调试工作流
 
+在 GDB 中，可在命令后加 `-h` 或 `--help` 查看对应帮助。
+例如，`rtt bt -h` 显示回溯帮助，`frt heap dump --help` 显示图像导出帮助。
+`gdr init` 遇到未知选项、`gdr reset` 遇到多余参数时，都会报错并保留当前会话。
+
 本指南介绍 RTOS 初始化后的常用 GDB 交互方式。完整命令列表、别名、字段定义与配置依赖由代码中的 `HelpTree` 自动生成，请直接查阅 [GDR 根命令](../reference/generated/gdr.md)、[RT-Thread (`rtt`)](../reference/generated/rtthread.md) 与 [FreeRTOS (`frt`)](../reference/generated/freertos.md) 参考页（在 GDB 内亦可随时运行 `gdr help`、`rtt help [topic]` 或 `frt help [topic]`）。
 
 ## 命令树与 Tab 补全
@@ -15,7 +19,7 @@ RT-Thread 注册 `rtt` 命令树，FreeRTOS 注册 `frt` 命令树。两套命�
 
 所有单数详情命令、`watch` 目标与便利函数共享同一套三层引用解析规则（`core/object_ref.py`），按以下顺序匹配 `<target>`：
 
-1. **精确对象名称**：匹配任务名、内核对象注册表名或定时器名。FreeRTOS 含空格的对象名可直接传入，例如 `frt task Tmr Svc`。
+1. **精确对象名称**：匹配任务名、内核对象注册表名或定时器名。对象名含空格时必须用双引号包围，例如 `frt task "Tmr Svc"`。
 2. **C 符号名**：匹配固件中的静态结构体变量名（取变量自身地址）或动态句柄/指针变量名（解引用其指向的非空对象地址）。
 3. **显式目标地址**：匹配 `0x` 十六进制或十进制地址。
 

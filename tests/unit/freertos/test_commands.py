@@ -63,7 +63,7 @@ def test_public_commands_reach_their_semantic_renderer(command, expected, monkey
         core_commands, "render_heap", lambda: calls.append(("heap", None))
     )
     monkeypatch.setattr(
-        commands._RUNTIME, "render_check", lambda _args: calls.append(("check", None))
+        commands._RUNTIME, "render_check", lambda *_args: calls.append(("check", None))
     )
     monkeypatch.setattr(
         core_commands, "render_watch_list", lambda: calls.append(("watch", None))
@@ -74,7 +74,7 @@ def test_public_commands_reach_their_semantic_renderer(command, expected, monkey
         core_commands, "warn", lambda _message: calls.append(("unwatch", None))
     )
 
-    commands._RUNTIME._invoke_command(command)
+    commands._RUNTIME.invoke(command)
 
     assert calls == [expected]
 
@@ -102,7 +102,7 @@ def test_command_aliases_share_the_public_route(alias, public_command, monkeypat
         lambda kind="": calls.append(("objects", kind or None)),
     )
 
-    commands._RUNTIME._invoke_command(alias)
+    commands._RUNTIME.invoke(alias)
 
     assert calls == [_PUBLIC_ROUTES[public_command]]
 
@@ -110,7 +110,7 @@ def test_command_aliases_share_the_public_route(alias, public_command, monkeypat
 @pytest.mark.parametrize("argument", ("", "help", "HELP"))
 def test_help_lists_every_command_and_alias(argument, capsys):
     """Help is available explicitly and for an empty command line."""
-    commands._RUNTIME._invoke_command(argument)
+    commands._RUNTIME.invoke(argument)
 
     tree = commands.build_help_tree()
     output = capsys.readouterr().out
@@ -130,11 +130,11 @@ def test_help_lists_every_command_and_alias(argument, capsys):
 
 def test_help_topic_documents_fields_tips_config_and_limits(capsys):
     """Every command is a detailed topic, including list and detail forms."""
-    commands._RUNTIME._invoke_command("help tasks")
+    commands._RUNTIME.invoke("help tasks")
     tasks = capsys.readouterr().out
-    commands._RUNTIME._invoke_command("help task")
+    commands._RUNTIME.invoke("help task")
     task = capsys.readouterr().out
-    commands._RUNTIME._invoke_command("help heap")
+    commands._RUNTIME.invoke("help heap")
     heap = capsys.readouterr().out
 
     for output in (tasks, task, heap):
@@ -152,9 +152,9 @@ def test_help_extra_args_rejected(monkeypatch):
     warnings: list[str] = []
     monkeypatch.setattr(core_commands, "warn", warnings.append)
 
-    commands._RUNTIME._invoke_command("help extra")
+    commands._RUNTIME.invoke("help extra")
 
-    assert warnings == [commands._USAGE]
+    assert len(warnings) == 1 and warnings[0].startswith(commands._USAGE)
 
 
 def test_unknown_or_extra_arguments_refer_to_help(monkeypatch):
@@ -162,11 +162,13 @@ def test_unknown_or_extra_arguments_refer_to_help(monkeypatch):
     warnings: list[str] = []
     monkeypatch.setattr(core_commands, "warn", warnings.append)
 
-    commands._RUNTIME._invoke_command("tasks extra")
-    commands._RUNTIME._invoke_command("unknown")
-    commands._RUNTIME._invoke_command("pretty-printers timer")
+    commands._RUNTIME.invoke("tasks extra")
+    commands._RUNTIME.invoke("unknown")
+    commands._RUNTIME.invoke("pretty-printers timer")
 
-    assert warnings == [commands._USAGE] * 3
+    assert len(warnings) == 3 and all(
+        note.startswith(commands._USAGE) for note in warnings
+    )
     assert "frt help" in commands._USAGE
 
 
@@ -198,7 +200,7 @@ def test_singular_commands_route_to_object_detail(
         lambda kind, obj_name: calls.append((kind, obj_name)),
     )
 
-    commands._RUNTIME._invoke_command(f"{command} {name}")
+    commands._RUNTIME.invoke(f"{command} {name}")
 
     assert calls == [(expected_kind, name)]
 
@@ -210,10 +212,10 @@ def test_singular_command_without_name_refers_to_help(monkeypatch):
     monkeypatch.setattr(core_commands, "warn", warnings.append)
     monkeypatch.setattr(core_commands, "render_object_detail", calls.append)
 
-    commands._RUNTIME._invoke_command("task")
+    commands._RUNTIME.invoke("task")
 
     assert calls == []
-    assert warnings == [commands._USAGE]
+    assert len(warnings) == 1 and warnings[0].startswith(commands._USAGE)
 
 
 def test_complete_suggests_commands_for_the_first_word():
@@ -309,17 +311,12 @@ def test_command_entry_guard_contains_unexpected_renderer_errors(monkeypatch):
         lambda: (_ for _ in ()).throw(ValueError("corrupt task list")),
     )
 
-    assert commands._RUNTIME._invoke_command("tasks") is None
-    assert errors == ["_invoke_command: ValueError: corrupt task list"]
+    assert commands._RUNTIME.invoke("tasks") is None
+    assert errors == ["invoke: ValueError: corrupt task list"]
 
 
 def test_singular_command_accepts_a_name_containing_spaces(monkeypatch):
-    """FreeRTOS ships object names with spaces; they must stay reachable.
-
-    The timer daemon task is named "Tmr Svc" (configTIMER_SERVICE_TASK_NAME),
-    so treating the name as a single token made ``frt task Tmr Svc`` fall into
-    the usage warning and left that task's detail unreachable.
-    """
+    """The timer daemon remains reachable by its double-quoted name."""
     calls: list[tuple[str, str]] = []
     warnings: list[str] = []
     monkeypatch.setattr(core_commands, "warn", warnings.append)
@@ -329,7 +326,7 @@ def test_singular_command_accepts_a_name_containing_spaces(monkeypatch):
         lambda kind, obj_name: calls.append((kind, obj_name)),
     )
 
-    commands._RUNTIME._invoke_command("task Tmr Svc")
+    commands._RUNTIME.invoke('task "Tmr Svc"')
 
     assert calls == [("task", "Tmr Svc")]
     assert warnings == []
@@ -354,33 +351,25 @@ def test_watch_routes_cover_list_add_and_drop(monkeypatch):
     monkeypatch.setattr(core_commands, "clear", lambda: calls.append("clear"))
     monkeypatch.setattr(core_commands, "info", lambda _message: None)
 
-    commands._RUNTIME._invoke_command("watch")
-    commands._RUNTIME._invoke_command("watch tasks")
-    commands._RUNTIME._invoke_command("watch task Tmr Svc")
-    commands._RUNTIME._invoke_command("unwatch task Tmr Svc")
-    commands._RUNTIME._invoke_command("unwatch --all")
+    commands._RUNTIME.invoke("watch")
+    commands._RUNTIME.invoke("watch tasks")
+    commands._RUNTIME.invoke('watch task "Tmr Svc"')
+    commands._RUNTIME.invoke('unwatch task "Tmr Svc"')
+    commands._RUNTIME.invoke("unwatch --all")
 
     assert calls == [
         "list",
         ("frt tasks", "task", None),
-        ("frt task Tmr Svc", "task", "Tmr Svc"),
+        ('frt task "Tmr Svc"', "task", "Tmr Svc"),
         ("unwatch", "task", "Tmr Svc"),
         "clear",
     ]
 
 
-def test_watch_completion_delegates_after_watch_words(monkeypatch):
-    """Words after ``watch`` complete against watchable kinds and names."""
-    seen: list = []
-
-    def fake_complete(spec, text, word):
-        seen.append((sorted(spec.kind_words), text, word))
-        return ["tasks"]
-
-    monkeypatch.setattr(core_commands, "complete_watch", fake_complete)
-
-    assert commands._RUNTIME.complete("watch ", "") == ["tasks"]
-    assert "tasks" in seen[0][0] and "queues" in seen[0][0]
+def test_watch_completion_uses_registered_groups_and_options():
+    candidates = commands._RUNTIME.complete("watch ", "")
+    assert "tasks" in candidates and "semaphores" in candidates and "bt" in candidates
+    assert commands._RUNTIME.complete("watch bt --m", "--m") == ["--max-depth"]
 
 
 def test_watch_backtrace_routes_preserve_spaces_and_max_depth(monkeypatch):
@@ -404,29 +393,30 @@ def test_watch_backtrace_routes_preserve_spaces_and_max_depth(monkeypatch):
     monkeypatch.setattr(core_commands, "warn", warnings.append)
     monkeypatch.setattr(core_commands, "info", infos.append)
 
-    commands._RUNTIME._invoke_command("watch backtrace")
-    commands._RUNTIME._invoke_command("watch bt Tmr Svc --max-depth 8")
-    commands._RUNTIME._invoke_command("watch bt --max-depth=12")
-    commands._RUNTIME._invoke_command("unwatch backtrace")
-    commands._RUNTIME._invoke_command("unwatch bt Tmr Svc")
-    commands._RUNTIME._invoke_command("watch bt --unknown")
-    commands._RUNTIME._invoke_command("watch bt Tmr Svc --max-depth abc")
+    commands._RUNTIME.invoke("watch backtrace")
+    commands._RUNTIME.invoke('watch bt --max-depth 8 "Tmr Svc"')
+    commands._RUNTIME.invoke("watch bt --max-depth=12")
+    commands._RUNTIME.invoke("unwatch backtrace")
+    commands._RUNTIME.invoke('unwatch bt "Tmr Svc"')
+    commands._RUNTIME.invoke("watch bt --unknown")
+    commands._RUNTIME.invoke('watch bt "Tmr Svc" --max-depth abc')
 
     assert calls == [
         ("frt backtrace", "backtrace", None, 32),
-        ("frt bt Tmr Svc --max-depth 8", "backtrace", "Tmr Svc", 8),
+        ('frt bt "Tmr Svc" --max-depth 8', "backtrace", "Tmr Svc", 8),
         ("frt bt --max-depth 12", "backtrace", None, 12),
         ("unwatch", "backtrace", None),
         ("unwatch", "backtrace", "Tmr Svc"),
     ]
     assert infos[:3] == [
         "watching backtrace",
-        "watching bt Tmr Svc --max-depth 8",
+        'watching bt "Tmr Svc" --max-depth 8',
         "watching bt --max-depth 12",
     ]
+    usage = "usage: frt watch backtrace [target] [--max-depth N]"
     assert warnings == [
-        commands._WATCH_USAGE,
-        "invalid --max-depth: abc",
+        f"{usage}: unrecognized arguments: --unknown",
+        f"{usage}: argument --max-depth: invalid integer: 'abc'",
     ]
 
 
@@ -437,10 +427,10 @@ def test_plural_command_with_extra_words_still_rejected(monkeypatch):
     monkeypatch.setattr(core_commands, "warn", warnings.append)
     monkeypatch.setattr(core_commands, "render_object_detail", calls.append)
 
-    commands._RUNTIME._invoke_command("tasks Tmr Svc")
+    commands._RUNTIME.invoke("tasks Tmr Svc")
 
     assert calls == []
-    assert warnings == [commands._USAGE]
+    assert len(warnings) == 1 and warnings[0].startswith(commands._USAGE)
 
 
 def test_objects_summary_headers_and_sources(monkeypatch):
@@ -783,3 +773,67 @@ def test_register_commands_resumes_after_alias_failure(monkeypatch):
         "alias frt = freertos",
         "alias frt = freertos",
     ]
+
+
+def test_heap_dump_arguments_are_validated_before_export(monkeypatch):
+    calls = []
+    warnings = []
+    monkeypatch.setattr(
+        core_commands,
+        "render_heap_dump",
+        lambda name, path, **options: calls.append((name, path, options)),
+    )
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
+    for text in (
+        "heap dump",
+        "heap dump --width=1600 out.png --cell-pixel 20 --row-bytes 1024",
+        "heap dump out.png --width 5 --cell-pixel 10",
+        "heap dump out.png --row-bytes 0",
+        "heap dump out.png --cell-pixel 65",
+        "heap dump out.png --cell-pixel 0",
+        "heap dump out.png --width bad",
+        "heap dump out.png --width",
+        "heap dump out.png second.png",
+        "heap dump out.png --unknown",
+    ):
+        commands._RUNTIME.invoke(text)
+    assert calls == [
+        ("freertos", "", {"cell_px": None, "max_px": None, "row_bytes": None}),
+        ("freertos", "out.png", {"cell_px": 20, "max_px": 1600, "row_bytes": 1024}),
+    ]
+    assert len(warnings) == 8
+    assert all(note.startswith("usage: frt heap dump") for note in warnings)
+
+
+def test_backtrace_carries_quoted_target_and_depth(monkeypatch):
+    calls = []
+    warnings = []
+    monkeypatch.setattr(
+        core_commands, "render_backtrace", lambda *args: calls.append(args)
+    )
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
+    for text in (
+        "bt",
+        "bt --max-depth 8",
+        "bt --max-depth=12",
+        'bt "Tmr  Svc" --max-depth 1',
+        "bt worker --max-depth=64",
+        "bt --max-depth",
+        "bt --unknown",
+        "bt --max-depth abc",
+        "bt --max-depth=abc",
+        "bt --max-depth=0",
+        "bt --max-depth 65",
+        "bt --max-depth=12 worker",
+    ):
+        commands._RUNTIME.invoke(text)
+    assert calls == [
+        (None, 32),
+        (None, 8),
+        (None, 12),
+        ("Tmr  Svc", 1),
+        ("worker", 64),
+        ("worker", 12),
+    ]
+    assert len(warnings) == 6
+    assert sum("--max-depth must be between 1 and 64" in note for note in warnings) == 2

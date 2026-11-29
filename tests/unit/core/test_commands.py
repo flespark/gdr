@@ -18,10 +18,6 @@ from core.adapter import (
     ObjectTable,
     SystemSummary,
 )
-from core.commands import (
-    WatchSpec,
-    complete_watch,
-)
 
 
 @dataclass
@@ -442,55 +438,6 @@ def test_object_detail_warns_for_an_empty_name(monkeypatch):
     assert warnings == ["object name or address must not be empty"]
 
 
-def test_heap_dump_options_defaults_to_bare_dump():
-    """No tail words mean the default bitmap with no output path."""
-    options, error = commands.parse_heap_dump_options([], "usage: x")
-
-    assert error is None
-    assert options == commands.HeapDumpOptions(path="", cell_px=None, max_px=None)
-
-
-def test_heap_dump_options_takes_path_and_both_flag_spellings():
-    """A bare path plus space- and equals-form flags parse together."""
-    options, error = commands.parse_heap_dump_options(
-        ["out.png", "--cell-pixel", "20", "--width=1600"], "usage: x"
-    )
-
-    assert error is None
-    assert options == commands.HeapDumpOptions(path="out.png", cell_px=20, max_px=1600)
-
-
-def test_heap_dump_options_rejects_shapes_values_and_mismatches():
-    """Unknown flags, missing values and a width narrower than one cell fail."""
-    usage = "usage: x"
-    assert commands.parse_heap_dump_options(["--bogus"], usage) == (None, usage)
-    assert commands.parse_heap_dump_options(["--cell-pixel"], usage) == (None, usage)
-    assert commands.parse_heap_dump_options(["a.png", "b.png"], usage) == (None, usage)
-    assert commands.parse_heap_dump_options(["--width", "x"], usage)[0] is None
-    assert commands.parse_heap_dump_options(["--cell-pixel", "0"], usage)[0] is None
-    assert commands.parse_heap_dump_options(["--cell-pixel", "65"], usage)[0] is None
-    options, error = commands.parse_heap_dump_options(
-        ["--width", "5", "--cell-pixel", "10"], usage
-    )
-    assert options is None
-    assert error == "heap bitmap width 5 is narrower than one 10-pixel cell"
-
-
-def test_heap_dump_options_takes_row_bytes():
-    """Row-exact tiling composes with the other sizing flags."""
-    options, error = commands.parse_heap_dump_options(
-        ["--row-bytes", "1024"], "usage: x"
-    )
-
-    assert error is None
-    assert options == commands.HeapDumpOptions(
-        path="", cell_px=None, max_px=None, row_bytes=1024
-    )
-    bad, error = commands.parse_heap_dump_options(["--row-bytes", "0"], "usage: x")
-    assert bad is None
-    assert error is not None
-
-
 class _WatchAdapter:
     """Minimal adapter stand-in behind the watch collectors."""
 
@@ -669,46 +616,11 @@ def test_render_one_bad_entry_cannot_silence_the_rest(adapter, monkeypatch):
     assert ("detail", [("Name", "work_sem")]) in printed
 
 
-def test_complete_watch_offers_kinds_then_live_names():
-    spec = WatchSpec(
-        kind_words={"threads": "task", "semaphores": "semaphore"},
-        singular_kinds={"thread": "task", "semaphore": "semaphore"},
-        aliases={"sem": "semaphore"},
-        object_names_fn=lambda kind: ["work_sem"] if kind == "semaphore" else [],
-    )
-    assert complete_watch(spec, "watch", None) == [
-        "threads",
-        "semaphores",
-        "thread",
-        "semaphore",
-    ]
-    assert complete_watch(spec, "watch sem", "sem") == ["semaphores", "semaphore"]
-    assert complete_watch(spec, "watch semaphore ", "") == ["work_sem"]
-    assert complete_watch(spec, "watch sem ", "") == ["work_sem"]
-
-
-def test_complete_watch_supports_backtrace_targets_and_max_depth():
-    spec = WatchSpec(
-        kind_words={"threads": "task"},
-        singular_kinds={"thread": "task"},
-        aliases={"bt": "backtrace"},
-        object_names_fn=lambda kind: ["worker1", "idle"] if kind == "task" else [],
-        backtrace_word="backtrace",
-    )
-    assert complete_watch(spec, "watch", None) == ["threads", "thread", "backtrace"]
-    assert complete_watch(spec, "watch back", "back") == ["backtrace"]
-    assert complete_watch(spec, "watch backtrace ", "") == ["worker1", "idle"]
-    assert complete_watch(spec, "watch bt w", "w") == ["worker1"]
-    assert complete_watch(spec, "watch bt --", "--") == ["--max-depth"]
-    assert complete_watch(spec, "watch bt --max-depth ", "") == []
-    assert complete_watch(spec, "watch bt worker1 --max-depth 8 ", "") == []
-
-
 def test_format_backtrace_watch_label():
     assert commands.format_backtrace_watch_label("rtt", "bt", None) == "rtt bt"
     assert (
         commands.format_backtrace_watch_label("frt", "backtrace", "Tmr Svc", 8)
-        == "frt backtrace Tmr Svc --max-depth 8"
+        == 'frt backtrace "Tmr Svc" --max-depth 8'
     )
     assert (
         commands.format_backtrace_watch_label("", "BT", "worker1", 32) == "bt worker1"
@@ -873,41 +785,6 @@ def test_render_backtrace_watches_covers_normal_gone_ambiguous_and_skipped(
         "[gdr watch: rtt bt none] skipped: this adapter cannot unwind task stacks"
         in messages
     )
-
-
-def test_invoke_backtrace_command_supports_omitted_and_explicit_targets(monkeypatch):
-    calls: list[tuple[str | None, int]] = []
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        commands,
-        "render_backtrace",
-        lambda target=None, max_depth=32: calls.append((target, max_depth)),
-    )
-    monkeypatch.setattr(commands, "warn", warnings.append)
-
-    commands.invoke_backtrace_command("", "usage: test")
-    commands.invoke_backtrace_command("--max-depth 8", "usage: test")
-    commands.invoke_backtrace_command("--max-depth=12", "usage: test")
-    commands.invoke_backtrace_command("Tmr  Svc --max-depth 1", "usage: test")
-    commands.invoke_backtrace_command("worker --max-depth=64", "usage: test")
-    commands.invoke_backtrace_command("--max-depth", "usage: test")
-    commands.invoke_backtrace_command("--unknown", "usage: test")
-    commands.invoke_backtrace_command("--max-depth abc", "usage: test")
-    commands.invoke_backtrace_command("--max-depth=abc", "usage: test")
-    commands.invoke_backtrace_command("--max-depth=0", "usage: test")
-    commands.invoke_backtrace_command("--max-depth 65", "usage: test")
-    commands.invoke_backtrace_command("--max-depth=12 worker", "usage: test")
-
-    assert calls == [(None, 32), (None, 8), (None, 12), ("Tmr  Svc", 1), ("worker", 64)]
-    assert warnings == [
-        "usage: test",
-        "usage: test",
-        "invalid --max-depth: abc",
-        "invalid --max-depth: abc",
-        "--max-depth must be between 1 and 64",
-        "--max-depth must be between 1 and 64",
-        "usage: test",
-    ]
 
 
 def test_render_backtrace_report_gates_logs_on_debug(monkeypatch, capsys):

@@ -235,6 +235,31 @@ def test_rejected_reinit_is_structured_and_non_destructive(gdb):
     assert still_working["ok"] is True
 
 
+def test_malformed_lifecycle_commands_keep_the_active_adapter(gdb):
+    before = _envelope_line(gdb.run("gdr api tasks --json"))
+    assert before["ok"]
+    assert "watching threads" in gdb.run("rtt watch threads")
+    watch = gdb.run("rtt watch")
+    try:
+        for command, reason in (
+            (f"gdr init rtt {SPEC.version} --force --unknown", "--unknown"),
+            ("gdr reset extra", "extra"),
+            ('gdr reset"', "unclosed double quote"),
+            (f'gdr init --force rtthread "{SPEC.version}', "unclosed double quote"),
+            ("gdr api backtrace --out --json", "--out requires a path"),
+        ):
+            rejected = gdb.run(command)
+            assert rejected.count("[gdr] warning: usage: gdr") == 1, rejected
+            assert reason in rejected
+        assert "Clear the active GDR session" in gdb.run("gdr reset --help")
+        after = _envelope_line(gdb.run("gdr api tasks --json"))
+        assert after["ok"] and after["generation"] == before["generation"]
+        assert after["data"] == before["data"]
+        assert gdb.run("rtt watch") == watch
+    finally:
+        gdb.run("rtt unwatch threads")
+
+
 def test_force_reinit_keeps_the_live_session_usable(gdb):
     """``--force`` replaces the adapter in place, with commands still answering.
 

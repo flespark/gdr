@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from core.adapter import active
-from core.commands import RtosCommandRuntime
+from core.commands import CheckScope, RtosCommandRuntime, with_inspection_help
 from core.help import (
     CommandHelp,
     HelpField,
@@ -334,6 +334,20 @@ def _backtrace_help() -> CommandHelp:
     )
 
 
+_CHECK_SCOPES = (
+    CheckScope("system"),
+    CheckScope("heap"),
+    CheckScope("thread", "task", ("task",)),
+    CheckScope("semaphore", "semaphore"),
+    CheckScope("mutex", "mutex"),
+    CheckScope("event", "event"),
+    CheckScope("mailbox", "mailbox"),
+    CheckScope("messagequeue", "msgqueue"),
+    CheckScope("mempool", "mempool"),
+    CheckScope("timer", "timer"),
+)
+
+
 def build_help_tree(layout: KernelLayout | None = None) -> HelpTree:
     """Build the RT-Thread help tree, optionally with live printer metadata."""
     commands = (
@@ -361,11 +375,14 @@ def build_help_tree(layout: KernelLayout | None = None) -> HelpTree:
         _heap_command(),
         _backtrace_help(),
     )
-    return HelpTree(
-        program="rtt",
-        title="RT-Thread help",
-        summary="Reference for RT-Thread commands, output fields and GDR inspection helpers.",
-        topics=(*commands, functions_topic(), pretty_printer_topic(layout)),
+    return with_inspection_help(
+        HelpTree(
+            program="rtt",
+            title="RT-Thread help",
+            summary="Reference for RT-Thread commands, output fields and GDR inspection helpers.",
+            topics=(*commands, functions_topic(), pretty_printer_topic(layout)),
+        ),
+        _CHECK_SCOPES,
     )
 
 

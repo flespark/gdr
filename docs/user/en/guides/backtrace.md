@@ -25,10 +25,11 @@ Use `rtt backtrace` on RT-Thread or `frt backtrace` on FreeRTOS (aliases `bt` an
 ```gdb
 (gdb) rtt backtrace
 (gdb) rtt bt worker1
-(gdb) frt bt Tmr Svc --max-depth 24
+(gdb) frt bt --max-depth 24 "Tmr Svc"
 ```
 
 - Omitting `<task>` unwinds the selected core's currently running task (or the live pre-scheduler context if halted before scheduler startup).
+- Place `--max-depth` before or after the task selector. Enclose task names containing spaces in double quotes.
 - Passing `<task>` resolves the task by name, C symbol, or TCB address and unwinds its saved switch context (or live context if that task is running on the halted core).
 - To unwind a task automatically on every stop, register a backtrace watch (for example, `rtt watch bt worker1 --max-depth 12`; see [Stop-Time Watches](workflow.md#stop-time-watches)).
 

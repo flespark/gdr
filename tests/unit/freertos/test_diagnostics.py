@@ -1035,17 +1035,21 @@ def _selected(monkeypatch):
 
 def test_checks_route_preserves_scope_and_space_name(monkeypatch):
     captured = []
-    monkeypatch.setattr(commands._RUNTIME, "render_check", captured.append)
-    commands._RUNTIME._invoke_command("check task Tmr Svc")
-    assert captured == [["task", "Tmr", "Svc"]]
+    monkeypatch.setattr(
+        commands._RUNTIME, "render_check", lambda *args: captured.append(args)
+    )
+    commands._RUNTIME.invoke('check task "Tmr  Svc"')
+    assert captured == [("task", "Tmr  Svc")]
 
 
 def test_legacy_checks_alias_shares_the_check_route(monkeypatch):
     """The pre-rename `checks` spelling still reaches the check renderer."""
     captured = []
-    monkeypatch.setattr(commands._RUNTIME, "render_check", captured.append)
-    commands._RUNTIME._invoke_command("checks heap")
-    assert captured == [["heap"]]
+    monkeypatch.setattr(
+        commands._RUNTIME, "render_check", lambda *args: captured.append(args)
+    )
+    commands._RUNTIME.invoke("checks heap")
+    assert captured == [("heap", None)]
 
 
 def test_checks_system_keeps_passes_and_skips(monkeypatch):
@@ -1058,7 +1062,7 @@ def test_checks_system_keeps_passes_and_skips(monkeypatch):
             ("NextUnblockTime", "skipped: scheduler not started"),
         ],
     )
-    diagnostics.render_checks([])
+    diagnostics.render_checks("system", None)
     assert captured[0][0] == [
         ["system", "TaskCount", "ok", "-"],
         ["system", "NextUnblockTime", "skipped", "scheduler not started"],
@@ -1077,7 +1081,7 @@ def test_checks_task_unpacks_scheduler_records_and_keeps_address(monkeypatch):
         "task_checks",
         lambda *_args: [("ItemOwner", "fail: owner=0x3000, expected 0x2000")],
     )
-    diagnostics.render_checks(["task", "Tmr", "Svc"])
+    diagnostics.render_checks("task", "Tmr Svc")
     assert captured[0][0][0][0] == "Tmr Svc@0x2000"
     assert captured[0][0][0][2] == "fail"
 
@@ -1095,7 +1099,7 @@ def test_checks_queue_names_and_pointer_evidence(monkeypatch):
             ("WritePtr", "fail: pcWriteTo=0x3000 outside [0x2100, 0x2200)")
         ],
     )
-    diagnostics.render_checks(["queue", "q"])
+    diagnostics.render_checks("queue", "q")
     assert captured[0][0][0][0] == "q@0x2000"
     assert "0x3000" in captured[0][0][0][3]
 
@@ -1105,7 +1109,7 @@ def test_checks_heap_ok_remains_explicit(monkeypatch):
     monkeypatch.setattr(
         diagnostics, "heap_snapshot", lambda _layout: SimpleNamespace(cross_check="ok")
     )
-    diagnostics.render_checks(["heap"])
+    diagnostics.render_checks("heap", None)
     assert captured[0][0] == [["heap", "CrossCheck", "ok", "-"]]
 
 
@@ -1117,7 +1121,7 @@ def test_checks_wrong_kind_refuses_union_decode(monkeypatch):
     monkeypatch.setattr(diagnostics, "discover", lambda *_args: [])
     monkeypatch.setattr(diagnostics, "resolve_object", lambda *_args: found)
     monkeypatch.setattr(diagnostics, "_refine_queue_object", lambda obj, _layout: obj)
-    diagnostics.render_checks(["semaphore", "m"])
+    diagnostics.render_checks("semaphore", "m")
     assert warnings == ["'m' is a mutex, not a semaphore"]
     assert not captured
 
@@ -1215,9 +1219,9 @@ def test_checks_task_accepts_symbol_and_warns_on_duplicate_name(monkeypatch):
     )
     monkeypatch.setattr(diagnostics, "task_checks", lambda *_args: [("SpBounds", "ok")])
 
-    diagnostics.render_checks(["task", "worker"])
+    diagnostics.render_checks("task", "worker")
     assert not captured
     assert len(warnings) == 1 and "ambiguous task name 'worker'" in warnings[0]
 
-    diagnostics.render_checks(["task", "g_worker2"])
+    diagnostics.render_checks("task", "g_worker2")
     assert captured[0][0] == [["worker@0x3000", "SpBounds", "ok", "-"]]

@@ -146,6 +146,8 @@ def test_rtt_help_lists_commands_and_aliases(gdb, rtt_outputs):
     assert gdb.run("help rtthread").strip().splitlines()[-1] == (
         "RT-Thread command tree. Run `rtt help` for available commands."
     )
+    assert gdb.run("rtt bt -h").strip() == gdb.run("rtt help backtrace").strip()
+    assert "rtt watch thread worker1" in gdb.run("complete rtt watch thread work")
     output = rtt_outputs["help"]
     for command in _PUBLIC_COMMANDS:
         assert f"rtt {command}" in output

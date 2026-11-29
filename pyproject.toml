@@ -172,6 +172,7 @@ branch = true
 source = [
     "core.adapter",
     "core.api",
+    "core.cli",
     "core.commands",
     "core.constants",
     "core.elf",

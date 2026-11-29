@@ -25,12 +25,19 @@ def _load_entrypoint():
     return module
 
 
-def test_parse_args_retains_environment_initialization(monkeypatch):
+def _invoke(entrypoint, argument):
+    entrypoint._cli().invoke(argument, entrypoint.warn)
+
+
+def test_environment_options_configure_initialization(monkeypatch):
     """Non-interactive launchers configure the RTOS through environment vars."""
     monkeypatch.setenv("GDR_RTOS", "rtthread")
     monkeypatch.setenv("GDR_VERSION", "4.0.5")
 
-    assert _load_entrypoint()._parse_args() == {"rtos": "rtthread", "version": "4.0.5"}
+    assert _load_entrypoint()._environment_options() == {
+        "rtos": "rtthread",
+        "version": "4.0.5",
+    }
 
 
 def test_setup_rtthread_skips_an_existing_initialization(monkeypatch):
@@ -205,8 +212,8 @@ def test_invoke_command_guards_setup_errors(monkeypatch):
     monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
 
-    assert entrypoint._invoke_command("init rtthread 4.0.5") is None
-    assert errors == ["_invoke_command: ValueError: broken layout probe"]
+    assert _invoke(entrypoint, "init rtthread 4.0.5") is None
+    assert errors == ["invoke: ValueError: broken layout probe"]
 
 
 def test_invoke_command_passes_unsupported_rtos_to_setup(monkeypatch):
@@ -218,7 +225,7 @@ def test_invoke_command_passes_unsupported_rtos_to_setup(monkeypatch):
         received.append([rtos, version])
 
     monkeypatch.setattr(entrypoint, "_setup_rtos", _record)
-    entrypoint._invoke_command("init rtthread 4.0.5")
+    _invoke(entrypoint, "init rtthread 4.0.5")
     assert received == [["rtthread", "4.0.5"]]
 
 
@@ -235,7 +242,7 @@ def test_init_allow_unverified_reaches_the_target_check(monkeypatch):
         ),
     )
 
-    entrypoint._invoke_command("init rtthread 4.0.5 --allow-unverified")
+    _invoke(entrypoint, "init rtthread 4.0.5 --allow-unverified")
 
     assert seen == [{"rtos": "rtthread", "version": "4.0.5", "allow_unverified": True}]
 
@@ -253,7 +260,7 @@ def test_init_json_reports_an_unverified_registration(monkeypatch, capsys):
         lambda *_args, **_kwargs: TargetVerdict(version=(4, 0, 5), note=note),
     )
 
-    entrypoint._invoke_command("init rtthread 4.0.5 --allow-unverified --json")
+    _invoke(entrypoint, "init rtthread 4.0.5 --allow-unverified --json")
 
     document = json.loads(capsys.readouterr().out)
     assert document["ok"] is True
@@ -273,7 +280,7 @@ def test_init_json_reports_a_refusal_with_a_code(monkeypatch, capsys):
         ),
     )
 
-    entrypoint._invoke_command("init rtthread 4.0.5 --json")
+    _invoke(entrypoint, "init rtthread 4.0.5 --json")
 
     document = json.loads(capsys.readouterr().out)
     assert document["ok"] is False
@@ -286,14 +293,14 @@ def test_init_json_reports_a_refusal_with_a_code(monkeypatch, capsys):
 def test_root_help_supports_topics_and_completion(capsys):
     entrypoint = _load_entrypoint()
 
-    entrypoint._invoke_command("help init")
+    _invoke(entrypoint, "help init")
     output = capsys.readouterr().out
 
     assert "DESCRIPTION" in output
     assert "CONFIGURATION" in output
     assert "LIMITATIONS" in output
 
-    entrypoint._invoke_command("help")
+    _invoke(entrypoint, "help")
     overview = capsys.readouterr().out
     assert "AVAILABLE COMMAND" in overview
     assert "Executable `gdr` subcommands" in overview
@@ -304,7 +311,7 @@ def test_root_help_supports_topics_and_completion(capsys):
     assert "GUIDES" not in overview
     assert "pretty-printers" in overview
 
-    entrypoint._invoke_command("help pretty-printers")
+    _invoke(entrypoint, "help pretty-printers")
     printers = capsys.readouterr().out
     assert "RTOS-neutral" in printers
     assert "rtt help pretty-printers" in printers
@@ -312,12 +319,19 @@ def test_root_help_supports_topics_and_completion(capsys):
     assert "SUBTOPICS" not in printers
     assert "tskTaskControlBlock" not in printers
 
-    assert entrypoint._complete("help pre", "pre") == ["pretty-printers"]
-    assert "init" in entrypoint._complete("help ", None)
-    assert "backtrace" in entrypoint._complete("back", "back")
-    assert entrypoint._complete("backtrace --", "--") == ["--max-depth", "--json"]
+    assert entrypoint._cli().complete("help pre", "pre") == [
+        "pretty-printers",
+        "pretty-printer",
+    ]
+    assert "init" in entrypoint._cli().complete("help ", None)
+    assert "backtrace" in entrypoint._cli().complete("back", "back")
+    assert entrypoint._cli().complete("backtrace --", "--") == [
+        "--max-depth",
+        "--json",
+        "--help",
+    ]
 
-    entrypoint._invoke_command("help backtrace")
+    _invoke(entrypoint, "help backtrace")
     bt_help = capsys.readouterr().out
     assert "gdr backtrace" in bt_help
     assert "--json" in bt_help
@@ -329,7 +343,7 @@ def test_a_documented_topic_is_reported_as_a_topic_not_a_command(monkeypatch, ca
     warnings: list[str] = []
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
 
-    entrypoint._invoke_command("pretty-printers timer")
+    _invoke(entrypoint, "pretty-printers timer")
 
     assert warnings == [
         "'pretty-printers' is a help topic, not a command; "
@@ -352,7 +366,7 @@ def test_unknown_command_points_at_the_rtos_tree_when_an_adapter_is_active(
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
     monkeypatch.setattr("core.adapter.session_meta", lambda: ("freertos", "11.1.0"))
 
-    entrypoint._invoke_command("heap -h")
+    _invoke(entrypoint, "heap -h")
 
     assert len(warnings) == 1
     assert "unknown command 'heap'" in warnings[0]
@@ -368,7 +382,7 @@ def test_unknown_command_before_init_says_to_initialize_first(monkeypatch, capsy
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
     monkeypatch.setattr("core.adapter.session_meta", lambda: (None, None))
 
-    entrypoint._invoke_command("heap")
+    _invoke(entrypoint, "heap")
 
     assert len(warnings) == 1
     assert "unknown command 'heap'" in warnings[0]
@@ -377,20 +391,21 @@ def test_unknown_command_before_init_says_to_initialize_first(monkeypatch, capsy
     assert capsys.readouterr().out == ""
 
 
-def test_api_command_writes_a_json_file(monkeypatch, tmp_path):
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_api_command_writes_a_json_file(monkeypatch, tmp_path, quote):
     """``gdr api --out`` writes the envelope a plugin reads back."""
     import json
 
     entrypoint = _load_entrypoint()
     notes: list[str] = []
-    monkeypatch.setattr(entrypoint, "info", notes.append)
+    monkeypatch.setattr("core.cli.info", notes.append)
     monkeypatch.setattr(
         "core.api.envelope_json",
         lambda _verb, *_args: '{"ok":true,"verb":"tasks"}',
     )
-    out = tmp_path / "tasks.json"
+    out = tmp_path / "task list.json"
 
-    entrypoint._api_command(["tasks", "--out", str(out)])
+    _invoke(entrypoint, f"api tasks --out {quote}{out}{quote}")
 
     assert json.loads(out.read_text(encoding="utf-8"))["ok"] is True
     assert notes and "wrote" in notes[0]
@@ -408,7 +423,7 @@ def test_init_json_reports_a_failed_setup(monkeypatch, capsys):
     )
     monkeypatch.setattr("core.adapter.is_initialized", lambda: False)
 
-    entrypoint._init_command(["rtthread", "4.0.5", "--json"])
+    _invoke(entrypoint, "init rtthread 4.0.5 --json")
 
     result = json.loads(capsys.readouterr().out)
     assert result["ok"] is False
@@ -428,7 +443,7 @@ def test_init_force_resets_before_replacing(monkeypatch):
     )
     monkeypatch.setattr("core.adapter.is_initialized", lambda: True)
 
-    entrypoint._init_command(["freertos", "10.3.1", "--force"])
+    _invoke(entrypoint, "init freertos 10.3.1 --force")
 
     assert calls == ["reset", "setup"]
 
@@ -549,7 +564,7 @@ def test_probe_command_renders_the_evidence_table(monkeypatch):
         },
     )
 
-    entrypoint._probe_command([])
+    _invoke(entrypoint, "probe")
 
     assert tables == [
         (
@@ -569,14 +584,14 @@ def test_probe_command_json_is_the_api_envelope(monkeypatch):
     monkeypatch.setattr(entrypoint, "info", lambda _message: None)
     monkeypatch.setattr("core.api.api_call", lambda _verb, *_args: envelope)
 
-    entrypoint._probe_command(["--json"])
+    _invoke(entrypoint, "probe --json")
 
     assert written == [envelope]
 
     warnings: list[str] = []
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
-    entrypoint._probe_command(["surprise"])
-    assert warnings == ["usage: gdr probe [--json]"]
+    _invoke(entrypoint, "probe surprise")
+    assert warnings == ["usage: gdr probe [--json]: unrecognized arguments: surprise"]
 
 
 def test_resolve_auto_accepts_only_one_exact_candidate(monkeypatch):
@@ -614,14 +629,14 @@ def test_init_auto_resolves_or_reports_a_structured_failure(monkeypatch):
         lambda rtos, version, **_kwargs: calls.append((rtos, version)),
     )
 
-    entrypoint._init_command(["rtthread", "auto"])
+    _invoke(entrypoint, "init rtthread auto")
 
     assert calls == [("rtthread", "4.0.5")]
 
     monkeypatch.setattr(entrypoint, "_resolve_auto", lambda _rtos: None)
     warnings: list[str] = []
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
-    entrypoint._init_command(["rtthread", "auto"])
+    _invoke(entrypoint, "init rtthread auto")
 
     assert calls == [("rtthread", "4.0.5")]
     assert any("cannot resolve" in note for note in warnings)
@@ -689,25 +704,27 @@ def test_gdr_backtrace_command_supports_text_json_and_arg_guards(monkeypatch, ca
     )
     monkeypatch.setattr("core.printers.gdb", fake_gdb)
     monkeypatch.setattr("core.printers.terminal_width", lambda: 120)
-    monkeypatch.setattr("core.commands.warn", warnings.append)
+    monkeypatch.setattr(entrypoint, "warn", warnings.append)
     monkeypatch.setattr(
         "core.backtrace.unwind_gdb.live_backtrace",
         lambda max_depth=32: depths.append(max_depth) or report,
     )
 
-    entrypoint._invoke_command("backtrace --max-depth 6")
+    _invoke(entrypoint, "backtrace --max-depth 6")
     text = capsys.readouterr().out
     assert depths == [6] and "main+0" in text and "riscv64" in text
 
-    entrypoint._invoke_command("backtrace --json --max-depth=6")
+    _invoke(entrypoint, "backtrace --json --max-depth=6")
     raw_json = capsys.readouterr().out.strip()
     payload = json.loads(raw_json)
     assert payload["ok"] is True
     assert payload["data"]["frames"][0]["symbol"] == "main+0"
     assert depths == [6, 6]
 
-    entrypoint._invoke_command("backtrace worker1")
-    assert warnings == ["usage: gdr backtrace [--max-depth N] [--json]"]
+    _invoke(entrypoint, "backtrace worker1")
+    assert warnings == [
+        "usage: gdr backtrace [--max-depth N] [--json]: unrecognized arguments: worker1"
+    ]
 
 
 def test_gdr_backtrace_refused_when_rtos_adapter_is_active(monkeypatch, capsys):
@@ -739,11 +756,11 @@ def test_gdr_backtrace_refused_when_rtos_adapter_is_active(monkeypatch, capsys):
         adapter_api.register(
             cast(Any, SimpleNamespace()), rtos="freertos", version="11.1.0"
         )
-        entrypoint._invoke_command("bt")
+        _invoke(entrypoint, "bt")
         assert warnings == [
             "`gdr bt` is for bare-metal targets only; use `frt bt` in RTOS sessions"
         ]
-        entrypoint._invoke_command("bt --json")
+        _invoke(entrypoint, "bt --json")
         payload = json.loads(capsys.readouterr().out.strip())
         assert payload["ok"] is False
         assert payload["error"]["code"] == "bare_metal_only"
@@ -754,9 +771,46 @@ def test_gdr_backtrace_refused_when_rtos_adapter_is_active(monkeypatch, capsys):
         adapter_api.register(
             cast(Any, SimpleNamespace()), rtos="rtthread", version="4.0.5"
         )
-        entrypoint._invoke_command("backtrace")
+        _invoke(entrypoint, "backtrace")
         assert warnings == [
             "`gdr bt` is for bare-metal targets only; use `rtt bt` in RTOS sessions"
         ]
     finally:
         adapter_api.reset()
+
+
+def test_rejected_init_force_and_reset_do_not_dispatch(monkeypatch, capsys):
+    entrypoint = _load_entrypoint()
+    warnings = []
+    calls = []
+    monkeypatch.setattr(entrypoint, "warn", warnings.append)
+    monkeypatch.setattr(entrypoint, "_reset_command", lambda: calls.append("reset"))
+    monkeypatch.setattr(
+        entrypoint, "_setup_rtos", lambda *_args, **_kw: calls.append("init")
+    )
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: True)
+
+    _invoke(entrypoint, "init rtthread 4.0.5 --force --bad-option")
+    _invoke(entrypoint, "reset surplus")
+    _invoke(entrypoint, "reset --help")
+    assert calls == []
+    assert "usage: gdr init" in warnings[0] and "--bad-option" in warnings[0]
+    assert "usage: gdr reset" in warnings[1] and "surplus" in warnings[1]
+    assert "Clear the active GDR session" in capsys.readouterr().out
+
+
+def test_api_transport_keeps_verb_argument_order(monkeypatch, capsys):
+    entrypoint = _load_entrypoint()
+    calls = []
+
+    def envelope(*argv):
+        calls.append(argv)
+        return '{"ok":false,"error":{"code":"bad_args"}}'
+
+    monkeypatch.setattr("core.api.envelope_json", envelope)
+    _invoke(entrypoint, 'api --json backtrace "Tmr  Svc" --max-depth 6 --unknown')
+    assert calls == [("backtrace", "Tmr  Svc", "--max-depth", "6", "--unknown")]
+    assert capsys.readouterr().out == '{"ok":false,"error":{"code":"bad_args"}}\n'
+    _invoke(entrypoint, "api backtrace --json=verb --out=untouched --other")
+    assert calls[-1] == ("backtrace", "--json=verb", "--out=untouched", "--other")
+    assert capsys.readouterr().out.startswith('{\n  "ok": false')

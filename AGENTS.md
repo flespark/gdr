@@ -25,7 +25,8 @@ core/                  RTOS-agnostic core (bounded modules; adapters mirror its 
   adapter.py           adapter protocol, tables, details and active session
   object_ref.py        shared kernel object reference resolver (name, symbol, address, ambiguity)
   api.py               neutral verbs, JSON envelopes, and GDB transport registration
-  commands.py          command tree dispatch, completion, watch set, and renderers
+  cli.py               GDB registration, cached argparse parsers, help and completion
+  commands.py          adapter command registration, watches, and renderers
   heapmap.py           heap grid, owner palette, PNG/inline frames, legend lettering
   elf.py               bounded ELF sections, symbols, encodings and CPU ISA/ABI evidence
   insn_arm.py          bounded ARM/A32 instruction decoder for code-evidence checks

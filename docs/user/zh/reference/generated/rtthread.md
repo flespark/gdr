@@ -539,6 +539,86 @@ Reports each pass, failure and skip with the object address and concrete evidenc
 
 - The target stays halted and GDR never calls inferior code; values are one bounded snapshot and may capture an in-progress kernel transition.
 
+### `system`
+
+Report consistency checks for the system scope.
+
+#### Usage
+
+- `rtt check system`
+
+### `heap`
+
+Report consistency checks for the heap scope.
+
+#### Usage
+
+- `rtt check heap`
+
+### `thread`
+
+Report consistency checks for the thread scope.
+
+#### Usage
+
+- `rtt check thread [target]`
+
+### `semaphore`
+
+Report consistency checks for the semaphore scope.
+
+#### Usage
+
+- `rtt check semaphore [target]`
+
+### `mutex`
+
+Report consistency checks for the mutex scope.
+
+#### Usage
+
+- `rtt check mutex [target]`
+
+### `event`
+
+Report consistency checks for the event scope.
+
+#### Usage
+
+- `rtt check event [target]`
+
+### `mailbox`
+
+Report consistency checks for the mailbox scope.
+
+#### Usage
+
+- `rtt check mailbox [target]`
+
+### `messagequeue`
+
+Report consistency checks for the messagequeue scope.
+
+#### Usage
+
+- `rtt check messagequeue [target]`
+
+### `mempool`
+
+Report consistency checks for the mempool scope.
+
+#### Usage
+
+- `rtt check mempool [target]`
+
+### `timer`
+
+Report consistency checks for the timer scope.
+
+#### Usage
+
+- `rtt check timer [target]`
+
 ## `watch`
 
 Prints a watched kind's list table, one object's Key: Value detail, or a bounded backtrace each time the target stops. Like GDB display, not a watchpoint: it never stops the target itself.
@@ -574,6 +654,142 @@ Prints a watched kind's list table, one object's Key: Value detail, or a bounded
 - Watches are session state and are dropped by `gdr reset`.
 - The target stays halted and GDR never calls inferior code; values are one bounded snapshot and may capture an in-progress kernel transition.
 
+### `threads`
+
+Print a threads report at each stop.
+
+#### Usage
+
+- `rtt watch threads`
+
+### `thread`
+
+Print a thread report at each stop.
+
+#### Usage
+
+- `rtt watch thread <target>`
+
+### `semaphores`
+
+Print a semaphores report at each stop.
+
+#### Usage
+
+- `rtt watch semaphores`
+
+### `semaphore`
+
+Print a semaphore report at each stop.
+
+#### Usage
+
+- `rtt watch semaphore <target>`
+
+### `mutexes`
+
+Print a mutexes report at each stop.
+
+#### Usage
+
+- `rtt watch mutexes`
+
+### `mutex`
+
+Print a mutex report at each stop.
+
+#### Usage
+
+- `rtt watch mutex <target>`
+
+### `events`
+
+Print a events report at each stop.
+
+#### Usage
+
+- `rtt watch events`
+
+### `event`
+
+Print a event report at each stop.
+
+#### Usage
+
+- `rtt watch event <target>`
+
+### `mailboxs`
+
+Print a mailboxs report at each stop.
+
+#### Usage
+
+- `rtt watch mailboxs`
+
+### `mailbox`
+
+Print a mailbox report at each stop.
+
+#### Usage
+
+- `rtt watch mailbox <target>`
+
+### `messagequeues`
+
+Print a messagequeues report at each stop.
+
+#### Usage
+
+- `rtt watch messagequeues`
+
+### `messagequeue`
+
+Print a messagequeue report at each stop.
+
+#### Usage
+
+- `rtt watch messagequeue <target>`
+
+### `mempools`
+
+Print a mempools report at each stop.
+
+#### Usage
+
+- `rtt watch mempools`
+
+### `mempool`
+
+Print a mempool report at each stop.
+
+#### Usage
+
+- `rtt watch mempool <target>`
+
+### `timers`
+
+Print a timers report at each stop.
+
+#### Usage
+
+- `rtt watch timers`
+
+### `timer`
+
+Print a timer report at each stop.
+
+#### Usage
+
+- `rtt watch timer <target>`
+
+### `backtrace`
+
+Print a backtrace report at each stop.
+
+#### Usage
+
+- `rtt watch backtrace [target] [--max-depth N]`
+
 ## `unwatch`
 
 Removes one watch, or every watch with --all.
@@ -590,6 +806,142 @@ Removes one watch, or every watch with --all.
 ### Limitations
 
 - The target stays halted and GDR never calls inferior code; values are one bounded snapshot and may capture an in-progress kernel transition.
+
+### `threads`
+
+Remove the matching threads watch.
+
+#### Usage
+
+- `rtt unwatch threads`
+
+### `thread`
+
+Remove the matching thread watch.
+
+#### Usage
+
+- `rtt unwatch thread <target>`
+
+### `semaphores`
+
+Remove the matching semaphores watch.
+
+#### Usage
+
+- `rtt unwatch semaphores`
+
+### `semaphore`
+
+Remove the matching semaphore watch.
+
+#### Usage
+
+- `rtt unwatch semaphore <target>`
+
+### `mutexes`
+
+Remove the matching mutexes watch.
+
+#### Usage
+
+- `rtt unwatch mutexes`
+
+### `mutex`
+
+Remove the matching mutex watch.
+
+#### Usage
+
+- `rtt unwatch mutex <target>`
+
+### `events`
+
+Remove the matching events watch.
+
+#### Usage
+
+- `rtt unwatch events`
+
+### `event`
+
+Remove the matching event watch.
+
+#### Usage
+
+- `rtt unwatch event <target>`
+
+### `mailboxs`
+
+Remove the matching mailboxs watch.
+
+#### Usage
+
+- `rtt unwatch mailboxs`
+
+### `mailbox`
+
+Remove the matching mailbox watch.
+
+#### Usage
+
+- `rtt unwatch mailbox <target>`
+
+### `messagequeues`
+
+Remove the matching messagequeues watch.
+
+#### Usage
+
+- `rtt unwatch messagequeues`
+
+### `messagequeue`
+
+Remove the matching messagequeue watch.
+
+#### Usage
+
+- `rtt unwatch messagequeue <target>`
+
+### `mempools`
+
+Remove the matching mempools watch.
+
+#### Usage
+
+- `rtt unwatch mempools`
+
+### `mempool`
+
+Remove the matching mempool watch.
+
+#### Usage
+
+- `rtt unwatch mempool <target>`
+
+### `timers`
+
+Remove the matching timers watch.
+
+#### Usage
+
+- `rtt unwatch timers`
+
+### `timer`
+
+Remove the matching timer watch.
+
+#### Usage
+
+- `rtt unwatch timer <target>`
+
+### `backtrace`
+
+Remove the matching backtrace watch.
+
+#### Usage
+
+- `rtt unwatch backtrace [target] [--max-depth N]`
 
 ## `system`
 

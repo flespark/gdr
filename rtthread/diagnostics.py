@@ -759,19 +759,6 @@ def _registry_type_checks(layout: KernelLayout) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 # On-demand exhaustive checks.
 # ---------------------------------------------------------------------------
-CHECK_SCOPES = (
-    "system",
-    "heap",
-    "thread",
-    "semaphore",
-    "mutex",
-    "event",
-    "mailbox",
-    "messagequeue",
-    "mempool",
-    "timer",
-)
-
 _IPC_STRUCTS = {
     "semaphore": "struct rt_semaphore",
     "mutex": "struct rt_mutex",
@@ -831,7 +818,7 @@ def _name_uniqueness(
 
 
 @gdb_command_guard
-def render_check(arguments: list[str]) -> None:
+def render_check(scope: str, target: str | None) -> None:
     """Print every result for the requested scope, including skips and passes."""
     from rtthread.adapter import RtThreadAdapter, value_to_timer
     from rtthread.layout import resolve_object_type_code
@@ -839,20 +826,6 @@ def render_check(arguments: list[str]) -> None:
     selected = active()
     if not isinstance(selected, RtThreadAdapter):
         warn("run `gdr init rtthread <version>` first")
-        return
-    scope = arguments[0].lower() if arguments else "system"
-    if scope == "task":
-        # NOTE: the machine/API kind is ``task`` while the ``rtt`` command
-        # vocabulary names it ``thread``; accept both spellings here rather
-        # than failing a user who guessed the wrong one.
-        scope = "thread"
-    target = " ".join(arguments[1:])
-    if scope not in CHECK_SCOPES or (target and scope in ("system", "heap")):
-        warn(
-            "usage: rtt check "
-            "[system|heap|thread|semaphore|mutex|event|mailbox|"
-            "messagequeue|mempool|timer] [target]"
-        )
         return
     layout = selected.layout
     rows: list[list[str]] = []
