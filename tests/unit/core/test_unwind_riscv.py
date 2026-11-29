@@ -11,6 +11,7 @@ import pytest
 
 from core.backtrace.unwind import UnwindMetadata, unwind_chain
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
+from core.backtrace.unwind_gdb import live_seed_detail
 from core.backtrace.unwind_riscv import (
     MCAUSE_EXC_ECALL_M,
     MSTATUS_MPP_MACHINE,
@@ -221,12 +222,14 @@ def test_riscv_snapshot_and_live_seed_mask_signed_gdb_ints():
         "riscv32", gdb_module=_fake_gdb(regs, fail_on={"mcause"})
     )
     assert reason == "ok"
+    assert seed_no_csr is not None
     assert seed_no_csr.exception_number is None
 
     seed_with_csr, reason = riscv_live_seed_detail(
         "riscv32", require_exception_registers=True, gdb_module=fake_gdb
     )
     assert reason == "ok"
+    assert seed_with_csr is not None
     assert seed_with_csr.exception_number == 0x80000007
 
     _, fail_gpr = riscv_snapshot(xlen=32, gdb_module=_fake_gdb(regs, fail_on={"sp"}))
@@ -237,6 +240,22 @@ def test_riscv_snapshot_and_live_seed_mask_signed_gdb_ints():
         riscv_live_seed_detail("riscv32", gdb_module=None)[1]
         == "live-registers-unavailable"
     )
+
+
+@pytest.mark.parametrize("isa,bits", [("riscv32", 32), ("riscv64", 64), (None, None)])
+def test_gdb_live_riscv_seed_preserves_xlen_and_skips_csrs(isa, bits):
+    regs = {**_base_rv32_regs(), "pc": -8, "sp": -16, "ra": -4}
+    active_gdb = _fake_gdb(regs, fail_on={"mstatus", "mcause", "mepc", "mtvec"})
+    seed, reason = live_seed_detail("riscv", isa, root_pc=0x1000, gdb_module=active_gdb)
+    assert reason == "ok" and seed is not None
+    limit = (1 << bits) if bits is not None else 0
+    assert (seed.pc, seed.sp, seed.regs[1], seed.regs[2]) == (
+        limit - 8,
+        limit - 16,
+        limit - 4,
+        limit - 16,
+    )
+    assert seed.root_pc == 0x1000 and seed.exception_number is None
 
 
 def test_resolve_irq_stack_bounds_precedence():

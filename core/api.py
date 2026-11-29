@@ -36,12 +36,14 @@ from core.adapter import (
     verification_note,
 )
 from core.commands import (
+    BacktraceArgumentError,
     collect_detail_table,
     collect_heap_report,
     collect_object_detail,
     collect_object_listing,
     collect_object_overview,
     collect_task_table,
+    parse_backtrace_args,
 )
 from core.constants import (
     GDR_API_CHUNK_SIZE,
@@ -445,7 +447,6 @@ class ApiError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
-        self.message = message
 
 
 def next_generation() -> int:
@@ -519,49 +520,11 @@ def _table_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     )
 
 
-def _parse_backtrace_args(args: Sequence[str]) -> tuple[str | None, int]:
-    """Parse ``[<task>] [--max-depth N]`` arguments for backtrace verbs."""
-    target: str | None = None
-    max_depth = 32
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg == "--max-depth":
-            if index + 1 >= len(args):
-                raise ApiError("bad_args", "--max-depth requires a value")
-            try:
-                max_depth = int(args[index + 1])
-            except ValueError as exc:
-                raise ApiError(
-                    "bad_args", f"invalid --max-depth: {args[index + 1]}"
-                ) from exc
-            index += 2
-            continue
-        if arg.startswith("--max-depth="):
-            try:
-                max_depth = int(arg.split("=", 1)[1])
-            except ValueError as exc:
-                raise ApiError("bad_args", f"invalid --max-depth: {arg}") from exc
-            index += 1
-            continue
-        if arg.startswith("--"):
-            raise ApiError("bad_args", f"unknown backtrace option: {arg}")
-        if target is not None:
-            raise ApiError("bad_args", "backtrace takes at most one task name")
-        target = arg
-        index += 1
-    if target is not None and not target.strip():
-        raise ApiError("empty_name", "task name must not be empty")
-    if max_depth < 1 or max_depth > 64:
-        raise ApiError("bad_args", "--max-depth must be between 1 and 64")
-    return (target.strip() if target is not None else None), max_depth
-
-
 def _pre_init_backtrace_verb(args: Sequence[str]) -> _VerbResult:
     """Adaptive non-RTOS current-PC backtrace before any RTOS adapter is active."""
     from .backtrace.unwind_gdb import live_backtrace
 
-    target, max_depth = _parse_backtrace_args(args)
+    target, max_depth = parse_backtrace_args(args)
     if target is not None:
         raise ApiError(
             "not_initialized",
@@ -620,7 +583,7 @@ def live_backtrace_envelope(
 
 def _backtrace_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     """One task's or current PC's bounded backtrace; ``backtrace [<task>] [--max-depth N]``."""
-    target, max_depth = _parse_backtrace_args(args)
+    target, max_depth = parse_backtrace_args(args)
     report = adapter.backtrace(target, max_depth)
     if report is None:
         raise ApiError(
@@ -839,8 +802,8 @@ def api_call(verb: str, *args: str) -> dict[str, object]:
     adapter = active()
     try:
         data, warnings = _dispatch(verb, adapter, args)
-    except ApiError as exc:
-        return _error_envelope(exc.code, exc.message, _elapsed_ms(start))
+    except (ApiError, BacktraceArgumentError) as exc:
+        return _error_envelope(exc.code, str(exc), _elapsed_ms(start))
     except TARGET_ACCESS_ERRORS as exc:
         # NOTE: a target read fails for reasons the plugin simply retries
         # after the next stop (halted core, unmapped address, dropped remote

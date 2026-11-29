@@ -199,7 +199,7 @@ def test_saved_pc_setup_reset_and_live_riscv_seed(monkeypatch):
     )
     from core.backtrace.unwind_gdb import (
         cached_unwind_metadata,
-        live_seed,
+        live_seed_detail,
     )
 
     adapter = SimpleNamespace(version="4.0.5")
@@ -218,7 +218,10 @@ def test_saved_pc_setup_reset_and_live_riscv_seed(monkeypatch):
         read_register=lambda name: regs[name],
     )
     fake_gdb = SimpleNamespace(error=RuntimeError, newest_frame=lambda: frame)
-    seed = live_seed("riscv", "riscv64", root_pc=0x900, gdb_module=fake_gdb)
+    seed, reason = live_seed_detail(
+        "riscv", "riscv64", root_pc=0x900, gdb_module=fake_gdb
+    )
+    assert reason == "ok"
     assert seed is not None and seed.pc == 0x1000 and seed.sp == 0x2080
 
     arm_regs = {f"r{i}": i for i in range(13)} | {
@@ -230,13 +233,14 @@ def test_saved_pc_setup_reset_and_live_riscv_seed(monkeypatch):
         read_register=lambda name: arm_regs[name],
     )
     fake_arm_gdb = SimpleNamespace(error=RuntimeError, newest_frame=lambda: arm_frame)
-    arm_seed = live_seed(
+    arm_seed, arm_reason = live_seed_detail(
         "arm",
         "armv7-a",
         root_pc=0x800,
         require_exception_registers=False,
         gdb_module=fake_arm_gdb,
     )
+    assert arm_reason == "ok"
     assert arm_seed is not None and arm_seed.pc == 0x1000 and arm_seed.sp == 0x2000
 
     mem = {

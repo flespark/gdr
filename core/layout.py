@@ -20,6 +20,7 @@ from .gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     lookup_symbol,
     lookup_symbol_at,
+    lookup_type,
     read_bytes,
     read_cstring,
     read_int,
@@ -31,12 +32,6 @@ try:
     import gdb
 except ImportError:
     gdb = None  # type: ignore[assignment]
-
-# Field/access errors we degrade from.  Stored at module scope so the tuple
-# stays evaluable when imported outside GDB (where ``gdb`` is ``None`` would
-# otherwise turn a running handler into an AttributeError).  Unexpected
-# exceptions bubble to a command/function guard for a full diagnostic.
-
 
 # ---------------------------------------------------------------------------
 # Dataclasses (pure Python, no GDB needed)
@@ -206,9 +201,8 @@ def member_offset(type_name: str, path: tuple[str | int, ...]) -> int | None:
     """
     if gdb is None:
         raise RuntimeError("not running inside GDB")
-    try:
-        t = gdb.lookup_type(type_name)
-    except gdb.error:
+    t = lookup_type(type_name)
+    if t is None:
         return None
 
     offset_bits = 0
@@ -251,6 +245,9 @@ def container_of(
 
     Returns:
         A dereferenced ``gdb.Value`` of the containing struct.
+
+    Raises:
+        ValueError: The type, member offset, or node address is unavailable.
     """
     if gdb is None:
         raise RuntimeError("not running inside GDB")
@@ -263,25 +260,26 @@ def container_of(
         raise ValueError(
             f"cannot resolve node pointer {node_ptr!r} to an address"
         ) from exc
-    ptr_type = gdb.lookup_type(container_type).pointer()
-    return gdb.Value(addr).cast(ptr_type).dereference()
+    container = lookup_type(container_type)
+    if container is None:
+        raise ValueError(f"cannot resolve type {container_type}")
+    return gdb.Value(addr).cast(container.pointer()).dereference()
 
 
 def value_at(address: int, struct_layout: StructLayout) -> gdb.Value | None:
     """Cast a raw address to the layout's struct type and dereference it.
 
-    Callers holding only an object address (e.g. a TCB pointer discovered from
-    a ``pvOwner`` field) use this to rebuild the native ``gdb.Value`` before
-    reading layout fields.  The cast type always comes from
-    ``struct_layout.struct_name`` (never a caller literal), so a renamed
-    kernel struct stays correct.  Returns ``None`` when the address is
-    unusable, the type is missing, or the cast fails.
+    The cast uses ``struct_layout.struct_name`` to recover a native value
+    for field access. Returns ``None`` when GDB is unavailable, the address
+    is zero, the type is missing, or a target access error occurs.
     """
     if gdb is None or not address:
         return None
     try:
-        ptr_type = gdb.lookup_type(struct_layout.struct_name).pointer()
-        return gdb.Value(address).cast(ptr_type).dereference()
+        struct_type = lookup_type(struct_layout.struct_name)
+        if struct_type is None:
+            return None
+        return gdb.Value(address).cast(struct_type.pointer()).dereference()
     except TARGET_ACCESS_ERRORS:
         return None
 
@@ -416,20 +414,7 @@ def iter_list(
 # ---------------------------------------------------------------------------
 
 
-try:
-    import gdb
-except ImportError:
-    gdb = None  # type: ignore[assignment]
-
-
 _PRINTER_MARKER = "_gdr_layout_printer"
-
-# Errors a type inspection may raise while resolving a value's struct tag.
-# Module scope keeps the tuple computable outside GDB (where ``gdb`` is None).
-if gdb is not None:
-    _TYPE_ERRORS = (gdb.error, AttributeError, TypeError)
-else:
-    _TYPE_ERRORS = (AttributeError, TypeError)
 
 
 def _struct_tag(value) -> str | None:
@@ -445,7 +430,7 @@ def _struct_tag(value) -> str | None:
     try:
         basic = value.type.strip_typedefs()
         return basic.unqualified().tag
-    except _TYPE_ERRORS:
+    except TARGET_ACCESS_ERRORS:
         return None
 
 

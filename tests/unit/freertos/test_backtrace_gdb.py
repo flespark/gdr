@@ -9,6 +9,7 @@ import pytest
 
 import freertos.backtrace.unwind_gdb as bridge
 import freertos.stack_frame_profile as ports
+from core.backtrace import unwind_gdb as core_unwind_gdb
 from core.backtrace.unwind import SeedFrame, UnwindFrame, UnwindResult, unwind_chain
 from core.backtrace.unwind_arm import (
     armv7m_exception_return_candidate,
@@ -28,6 +29,7 @@ from freertos.backtrace.unwind import (
     ARMV8M_MAINLINE_INTEGER,
     ARMV8M_MAINLINE_MPU_INTEGER,
     ARMV8M_MAINLINE_SMP_INTEGER,
+    RISCV32_INTEGER,
 )
 from freertos.layout import FreeRtosConfig, build_layout
 
@@ -898,11 +900,43 @@ def test_other_running_core_never_uses_selected_core_registers(monkeypatch):
         bridge, "gdb", SimpleNamespace(selected_thread=lambda: SimpleNamespace(num=1))
     )
     monkeypatch.setattr(
-        bridge, "_live_seed", lambda _arch: pytest.fail("wrong core registers")
+        bridge, "_live_seed_detail", lambda *_args: pytest.fail("wrong core registers")
     )
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == "smp-no-context" and report.frames == []
     assert report.architecture == "armv8-m.mainline" and not report.complete
+
+
+def test_riscv_pre_scheduler_backtrace_accepts_freertos_linker_stack_top(monkeypatch):
+    adapter, _ = _session(monkeypatch, isa="riscv32")
+    adapter._context_selection = lambda: StackContextSelection(
+        "riscv32", "riscv", RISCV32_INTEGER, "ok"
+    )
+    frame = SimpleNamespace(
+        pc=lambda: 0x1004, read_register=lambda name: 0x2000 if name == "sp" else 0
+    )
+    gdb = _live_gdb(frame)
+    monkeypatch.setattr(bridge, "gdb", gdb)
+    monkeypatch.setattr(core_unwind_gdb, "gdb", gdb)
+    monkeypatch.setattr(bridge, "_scheduler_running", lambda: False)
+    monkeypatch.setattr(bridge, "lookup_symbol_at", {0x1004: "boot"}.get)
+    monkeypatch.setattr(bridge, "source_location_at", lambda _address: None)
+    monkeypatch.setattr(bridge, "read_bytes", lambda _address, _size: None)
+    monkeypatch.setattr(
+        bridge, "linker_symbol_address", {"__freertos_irq_stack_top": 0x2100}.get
+    )
+    report = bridge.backtrace(adapter, max_depth=1)
+    assert (report.task, report.source, report.bounds) == (
+        "<current>",
+        "current",
+        "recorded",
+    )
+    assert [(frame.pc, frame.symbol) for frame in report.frames] == [(0x1004, "boot")]
+
+    monkeypatch.setattr(bridge, "linker_symbol_address", lambda _name: None)
+    unavailable = bridge.backtrace(adapter, max_depth=1)
+    assert unavailable.stop_reason == "stack-bounds-unavailable"
+    assert unavailable.frames == []
 
 
 @pytest.mark.parametrize("value", [0, 0x1234, None])

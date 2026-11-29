@@ -887,13 +887,26 @@ def test_invoke_backtrace_command_supports_omitted_and_explicit_targets(monkeypa
     commands.invoke_backtrace_command("bt", "usage: test")
     commands.invoke_backtrace_command("bt --max-depth 8", "usage: test")
     commands.invoke_backtrace_command("bt --max-depth=12", "usage: test")
-    commands.invoke_backtrace_command("backtrace Tmr Svc --max-depth 6", "usage: test")
+    commands.invoke_backtrace_command("bt Tmr  Svc --max-depth 1", "usage: test")
+    commands.invoke_backtrace_command("bt worker --max-depth=64", "usage: test")
     commands.invoke_backtrace_command("bt --max-depth", "usage: test")
     commands.invoke_backtrace_command("bt --unknown", "usage: test")
     commands.invoke_backtrace_command("bt --max-depth abc", "usage: test")
+    commands.invoke_backtrace_command("bt --max-depth=abc", "usage: test")
+    commands.invoke_backtrace_command("bt --max-depth=0", "usage: test")
+    commands.invoke_backtrace_command("bt --max-depth 65", "usage: test")
+    commands.invoke_backtrace_command("bt --max-depth=12 worker", "usage: test")
 
-    assert calls == [(None, 32), (None, 8), (None, 12), ("Tmr Svc", 6)]
-    assert warnings == ["usage: test", "usage: test", "invalid --max-depth: abc"]
+    assert calls == [(None, 32), (None, 8), (None, 12), ("Tmr  Svc", 1), ("worker", 64)]
+    assert warnings == [
+        "usage: test",
+        "usage: test",
+        "invalid --max-depth: abc",
+        "invalid --max-depth: abc",
+        "--max-depth must be between 1 and 64",
+        "--max-depth must be between 1 and 64",
+        "usage: test",
+    ]
 
 
 def test_render_backtrace_report_gates_logs_on_debug(monkeypatch, capsys):

@@ -179,6 +179,7 @@ def live_boot_backtrace_report(
     read,
     hart_id: int = 0,
     arm_snapshot_reader=None,
+    extra_irq_stack_top_symbols: tuple[str, ...] = (),
 ) -> BacktraceReport:
     """Build a bounded live backtrace report before the RTOS scheduler starts."""
     from .backtrace.unwind_gdb import live_boot_unwind
@@ -209,6 +210,7 @@ def live_boot_backtrace_report(
         read=read,
         symbol_lookup=linker_lookup,
         arm_snapshot_reader=arm_snapshot_reader,
+        extra_irq_stack_top_symbols=extra_irq_stack_top_symbols,
     )
     if result is None:
         return BacktraceReport(

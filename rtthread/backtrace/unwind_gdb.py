@@ -44,9 +44,6 @@ from core.backtrace.unwind_gdb import (
     cached_unwind_metadata,
     unwind_task_or_scheduler_stage,
 )
-from core.backtrace.unwind_gdb import (
-    live_seed as _core_live_seed,
-)
 from core.backtrace.unwind_gdb import live_seed_detail as _core_live_seed_detail
 from core.backtrace.unwind_riscv import (
     RiscvSnapshot,
@@ -260,16 +257,6 @@ def reset_adapter(adapter) -> None:
     adapter._saved_pc = None
     adapter._saved_pc_resolved = False
     adapter._unwind_cache = None
-
-
-def _live_seed(arch: str, root_pc: int | None) -> SeedFrame | None:
-    """Read the selected core's live registers without driving the target."""
-    return _core_live_seed(
-        arch,
-        root_pc=root_pc,
-        require_exception_registers=False,
-        gdb_module=gdb,
-    )
 
 
 def _live_seed_detail(

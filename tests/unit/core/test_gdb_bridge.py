@@ -61,6 +61,32 @@ def test_safe_value_helpers_contain_unreadable_gdb_values():
     assert bridge.safe_dereference(_Pointer(1, broken=True)) is None
 
 
+def test_read_int_degrades_for_target_errors_and_propagates_unexpected_errors(
+    monkeypatch,
+):
+    class TargetError(Exception):
+        pass
+
+    class Unreadable:
+        def __int__(self):
+            raise TargetError("unmapped memory")
+
+    monkeypatch.setattr(
+        bridge, "TARGET_ACCESS_ERRORS", (*bridge.TARGET_ACCESS_ERRORS, TargetError)
+    )
+    assert bridge.read_int(None) is None
+    assert bridge.read_int(0) == 0
+    assert bridge.read_int(Unreadable()) is None
+    with pytest.raises(RuntimeError, match="unreadable pointer"):
+        bridge.read_int(_Pointer(1, broken=True))
+
+
+@pytest.mark.parametrize("name", ["", "MACRO[0]", "MACRO other", "MACRO\n"])
+def test_macro_defined_rejects_non_identifiers_without_calling_gdb(monkeypatch, name):
+    monkeypatch.setattr(bridge, "gdb", _FakeGdb("#define MACRO 1"))
+    assert bridge.macro_defined(name) is False
+
+
 class _TableGdb:
     """Minimal GDB stand-in that records complete writes."""
 
@@ -1014,6 +1040,7 @@ def test_read_cstring_array_reads_to_terminator(monkeypatch):
 
 
 def test_arch_or_default_uses_probed_arch(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", object())
     monkeypatch.setattr(
         bridge, "get_arch_info", lambda: bridge.ArchInfo(ptrsize=8, endian="big")
     )
@@ -1021,9 +1048,15 @@ def test_arch_or_default_uses_probed_arch(monkeypatch):
 
 
 def test_arch_or_default_falls_back_safely(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", object())
     for info in (None, bridge.ArchInfo(ptrsize=2, endian="little")):
         monkeypatch.setattr(bridge, "get_arch_info", lambda info=info: info)
         assert bridge.arch_or_default() == (4, "little")
+
+
+def test_arch_or_default_without_gdb(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", None)
+    assert bridge.arch_or_default() == (4, "little")
 
 
 def test_read_uint_at_decodes_with_target_endian(monkeypatch):
@@ -1039,6 +1072,14 @@ def test_read_uint_at_returns_none_on_unreadable_memory(monkeypatch):
     monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
     monkeypatch.setattr(bridge, "read_bytes", lambda _addr, _size: None)
     assert bridge.read_uint_at(0x1000, 4) is None
+
+
+def test_read_uint_at_uses_explicit_endian_without_probing(monkeypatch):
+    monkeypatch.setattr(
+        bridge, "arch_or_default", lambda: pytest.fail("target byte order queried")
+    )
+    monkeypatch.setattr(bridge, "read_bytes", lambda _addr, _size: b"\xbe\xef")
+    assert bridge.read_uint_at(0x1000, 2, endian="big") == 0xBEEF
 
 
 class _FilesGdb:

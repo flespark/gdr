@@ -8,7 +8,6 @@ from typing import Any
 
 from ..adapter import BacktraceReport, live_boot_backtrace_report
 from ..elf import (
-    RISCV_CONVENTION,
     Arch,
     Cpu,
     ElfImage,
@@ -35,8 +34,6 @@ try:
     import gdb
 except ImportError:
     gdb = None  # type: ignore[assignment]
-
-RISCV_LIVE_REGISTERS: dict[int, str] = dict(RISCV_CONVENTION.live_registers)
 
 _boot_metadata_cache: tuple[str, tuple[Cpu, UnwindMetadata | None]] | None = None
 
@@ -111,61 +108,9 @@ def live_seed_detail(
             gdb_module=active_gdb,
             snapshot_reader=snapshot_reader,
         )
-    if active_gdb is None:
-        return None, "live-registers-unavailable"
-    mask = (
-        (1 << 32) - 1
-        if isa == "riscv32"
-        else (1 << 64) - 1
-        if isa == "riscv64"
-        else None
-    )
-    try:
-        frame = active_gdb.newest_frame()
-        pc = int(frame.pc())
-        sp = int(frame.read_register("sp"))
-    except (active_gdb.error, AttributeError, RuntimeError, TypeError):
-        return None, "live-registers-unavailable"
-    if mask is not None:
-        pc &= mask
-        sp &= mask
-    registers: dict[int, int] = {}
-    for register, name in RISCV_LIVE_REGISTERS.items():
-        try:
-            value = int(frame.read_register(name))
-        except (active_gdb.error, AttributeError, RuntimeError, TypeError):
-            return None, "live-registers-unavailable"
-        registers[register] = value & mask if mask is not None else value
-    registers[2] = sp
-    return (
-        SeedFrame(
-            pc=pc,
-            sp=sp,
-            regs=registers,
-            source="current",
-            root_pc=root_pc,
-        ),
-        "ok",
-    )
+    from .unwind_riscv import riscv_live_seed_detail
 
-
-def live_seed(
-    arch: str,
-    isa: str | None = None,
-    *,
-    root_pc: int | None = None,
-    require_exception_registers: bool = True,
-    gdb_module: Any = None,
-) -> SeedFrame | None:
-    """Compatibility wrapper returning only the decoded live seed."""
-    seed, _reason = live_seed_detail(
-        arch,
-        isa,
-        root_pc=root_pc,
-        require_exception_registers=require_exception_registers,
-        gdb_module=gdb_module,
-    )
-    return seed
+    return riscv_live_seed_detail(isa, root_pc=root_pc, gdb_module=active_gdb)
 
 
 @dataclass(frozen=True)
@@ -469,6 +414,7 @@ def _resolve_boot_riscv_bounds(
     elf: ElfImage | None,
     hart_id: int,
     symbol_lookup: Callable[[str], int | None],
+    extra_irq_stack_top_symbols: tuple[str, ...],
 ) -> tuple[int, int, str] | None:
     from .unwind_arm import MAX_INFERRED_IRQ_STACK_BYTES
     from .unwind_riscv import resolve_riscv_irq_stack_bounds_detail
@@ -484,7 +430,7 @@ def _resolve_boot_riscv_bounds(
         "_stack_top",
         "_estack",
         "__stack_end__",
-        "__freertos_irq_stack_top",
+        *extra_irq_stack_top_symbols,
     ):
         top = symbol_lookup(name)
         if top is None and elf is not None:
@@ -509,8 +455,13 @@ def live_boot_unwind(
     read: Reader | None = None,
     symbol_lookup: Callable[[str], int | None] | None = None,
     arm_snapshot_reader: Callable[[], tuple[Any, str]] | None = None,
+    extra_irq_stack_top_symbols: tuple[str, ...] = (),
 ) -> tuple[UnwindResult | None, str, str, str]:
-    """Unwind the halted core's current pre-scheduler or bare-metal stack."""
+    """Unwind the halted core's current pre-scheduler or bare-metal stack.
+
+    For RISC-V, try caller-supplied stack-top symbols after the standard
+    bounds and stack-top lookups.
+    """
     from .unwind_arm import (
         XPSR_IPSR_MAX_MASK,
         arm_snapshot,
@@ -634,6 +585,7 @@ def live_boot_unwind(
             elf=elf,
             hart_id=hart_id,
             symbol_lookup=lookup,
+            extra_irq_stack_top_symbols=extra_irq_stack_top_symbols,
         )
     else:
         return (

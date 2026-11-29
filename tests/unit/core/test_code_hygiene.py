@@ -16,11 +16,9 @@ _PRODUCTION_ROOTS = (_ROOT / "core", _FREERTOS_DIR, _RTTHREAD_DIR)
 #   freertos.layout._PROBE_ERRORS           config probing (gdb.error + attr errors)
 #   freertos.navigation._TRAVERSAL_ERRORS   list walks exclude AttributeError
 #   freertos.navigation._COMMAND_ERRORS     gdb.execute probes (narrow)
-#   core.layout._TYPE_ERRORS                printer type probing (narrow)
 _KEEP_ERRORS_TUPLES = {
     "freertos/layout.py",
     "freertos/navigation.py",
-    "core/layout.py",
 }
 
 

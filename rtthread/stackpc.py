@@ -21,7 +21,6 @@ tested without a GDB session.
 
 from __future__ import annotations
 
-import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -227,10 +226,3 @@ def decode_verified_saved_pc(
         if not (_word(xpsr_raw, endian) & (1 << 24)):
             return None
     return SavedPc(code, "interrupt")
-
-
-def pack_word(value: int, width: int, endian: Literal["little", "big"]) -> bytes:
-    """Encode one slot value; used by the unit tests to build target memory."""
-    if width == 4:
-        return struct.pack("<I" if endian == "little" else ">I", value)
-    return struct.pack("<Q" if endian == "little" else ">Q", value)

@@ -217,6 +217,7 @@ def test_tcb_field_at_contains_expected_probe_errors(monkeypatch):
 
 def test_tcb_field_at_propagates_unexpected_errors(monkeypatch):
     """Anything outside the expected set bubbles to a command guard."""
+    import core.gdb_bridge as gdb_bridge
     import core.layout as gdr_layout
 
     layout = build_layout(FreeRtosConfig())
@@ -229,12 +230,9 @@ def test_tcb_field_at_propagates_unexpected_errors(monkeypatch):
         def lookup_type(_name):
             raise ZeroDivisionError("unexpected probe failure")
 
-    # tcb_field_at guards on its own module's gdb first (early return), then
-    # delegates the cast to core.layout.value_at -- so the fake must live in
-    # both namespaces; a ZeroDivisionError from the type lookup is outside
-    # every expected-error set and must propagate to the guard.
     monkeypatch.setattr(navigation, "gdb", _Gdb)
     monkeypatch.setattr(gdr_layout, "gdb", _Gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", _Gdb)
     with pytest.raises(ZeroDivisionError, match="unexpected probe failure"):
         navigation.tcb_field_at(0x2000, layout, "name")
 

@@ -3,9 +3,9 @@
 Centralises all direct ``gdb.*`` calls so the rest of the codebase can be
 written against stable, typed helpers with uniform error handling.
 
-The ``gdb`` import is guarded so the module is importable outside GDB for
-static analysis and unit-testing of non-GDB logic.  Calling any function
-that touches ``gdb.*`` outside a GDB session raises ``RuntimeError``.
+The module is importable outside GDB. Helpers requiring a live session
+raise ``RuntimeError`` when GDB is unavailable unless their contract
+specifies a fallback.
 """
 
 from __future__ import annotations
@@ -138,7 +138,11 @@ else:
 
 
 def safe_int(value) -> int | None:
-    """Convert a GDB-like scalar to int, returning ``None`` on failure."""
+    """Best-effort scalar conversion, returning ``None`` on any exception.
+
+    Use :func:`read_int` for target values when unexpected conversion
+    exceptions must propagate to the command guard.
+    """
     try:
         return int(value)
     except Exception:
@@ -203,20 +207,23 @@ def arch_or_default() -> tuple[int, Literal["little", "big"]]:
     pointer width is not 4/8, so raw-memory decoders outside a GDB session or
     against an exotic target never crash on a ``None``.
     """
-    info = get_arch_info()
+    info = get_arch_info() if gdb is not None else None
     if info is None or info.ptrsize not in (4, 8):
         return (4, "little")
     endian: Literal["little", "big"] = "little" if info.endian == "little" else "big"
     return (info.ptrsize, endian)
 
 
-def read_uint_at(address: int, size: int) -> int | None:
-    """Read one raw unsigned integer at ``address + size``, or ``None``.
+def read_uint_at(
+    address: int, size: int, *, endian: Literal["little", "big"] | None = None
+) -> int | None:
+    """Read a `size`-byte unsigned integer at `address`, or ``None``.
 
-    The target byte order is applied to the raw bytes read by
-    :func:`read_bytes`, so callers never re-implement endianness handling.
+    When `endian` is omitted, resolve it from the current target. Pass the
+    byte order from :func:`arch_or_default` when reading a series of values.
     """
-    _ptrsize, endian = arch_or_default()
+    if endian is None:
+        _, endian = arch_or_default()
     raw = read_bytes(address, size)
     if raw is None:
         return None
@@ -480,7 +487,9 @@ def format_code_address(address: int | None) -> str:
 
 
 def macro_defined(name: str) -> bool:
-    """Return whether GDB debug information defines a C/C++ macro."""
+    """Return whether GDB defines the macro named by a single C identifier."""
+    if not is_plain_identifier(name):
+        return False
     _ensure_gdb()
     try:
         output = _gdb_execute(f"info macro {name}")
@@ -733,44 +742,22 @@ def read_macro_int(name: str) -> int | None:
 def read_macro_int_in_source(name: str, source: str) -> int | None:
     """Read an integer macro after selecting a known GDB source location.
 
-    GDB's macro table is scoped to the current source location, so a bare
-    :func:`read_macro_int` misses a macro unless the user happens to be
-    stopped in a CU that saw the defining header.  Selecting a function that
-    every candidate implementation defines (``pvPortMalloc`` for heap_*,
-    ``vTaskStartScheduler`` for the kernel version triplet) is the portable
-    way to evaluate it there; the caller's source view is restored.
-
-    Returns ``None`` when the macro is unreadable or not an integer literal.
+    Try GDB's current source context and the loaded ELF macro table first.
+    For the source-scoped lookup, pass a function in a compilation unit
+    that includes the macro definition. GDB's source view is restored
+    after the lookup. Return ``None`` if no integer value is available.
     """
     value = read_macro_int(name)
     if value is not None:
         return value
-    # NOTE: the loaded ELF's own macro table does not depend on the selected
-    # compilation unit nor on the build tree still existing at the path recorded
-    # in the DWARF, so it is tried before GDB's `list`-based CU switch -- which
-    # silently fails on an already-flashed image or a discarded build tree (see
-    # core.gdb_bridge).
+    # NOTE: ELF macro lookup works even when the DWARF source paths are absent.
     from_elf = read_macro_int_from_elf(name)
     if from_elf is not None:
         return from_elf
     text = read_macro_text_in_source(name, source)
-    if text is None:
-        return None
-    # NOTE: a C integer literal may carry a suffix (``3L``, ``8UL``), which
-    # ``int(text, 0)`` rejects; the macro text is a literal, not an expression.
-    match = _C_INTEGER_LITERAL_RE.match(text.strip())
-    if match is None:
-        return None
-    try:
-        return int(match.group("body"), 0)
-    except ValueError:
-        return None
+    return parse_integer_literal(text) if text is not None else None
 
 
-# C integer literal with an optional unsigned/long suffix (``3L``, ``8UL``).
-_C_INTEGER_LITERAL_RE = re.compile(
-    r"^(?P<body>0[xX][0-9a-fA-F]+|[0-9]+)(?P<suffix>[uUlL]*)$"
-)
 _SECTION_RANGE_RE = re.compile(r"0x([0-9a-fA-F]+)\s*-\s*0x([0-9a-fA-F]+)")
 _loadable_ranges_cache: tuple[tuple[int, int], ...] | None = None
 
@@ -830,18 +817,16 @@ def array_item(value, index):
 
 
 def read_int(value: gdb.Value | None) -> int | None:
-    """Convert a target-decoded ``gdb.Value`` to ``int`` safely.
+    """Convert a target value to ``int`` using GDB's target byte order.
 
-    GDB already applies the target byte order during ``gdb.Value`` conversion.
+    Return ``None`` for an absent value or a :data:`TARGET_ACCESS_ERRORS`
+    failure during conversion. Other exceptions propagate to the caller.
     """
     if value is None:
         return None
     try:
         return int(value)
-    except (ValueError, TypeError, AttributeError):
-        # NOTE: AttributeError covers the case where gdb is None and
-        # the except clause cannot evaluate gdb.error; it also covers
-        # attribute access failures on invalid gdb.Value objects.
+    except TARGET_ACCESS_ERRORS:
         return None
 
 

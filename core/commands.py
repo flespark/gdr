@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -131,38 +131,82 @@ def render_backtrace(target: str | None = None, max_depth: int = 32) -> None:
     render_backtrace_report(report)
 
 
+class BacktraceArgumentError(ValueError):
+    """A backtrace argument failure with an API error code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def parse_backtrace_args(args: Sequence[str]) -> tuple[str | None, int]:
+    """Parse a tokenized backtrace target and depth without GDB side effects."""
+    target: str | None = None
+    max_depth = 32
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--max-depth":
+            index += 1
+            if index >= len(args):
+                raise BacktraceArgumentError("bad_args", "--max-depth requires a value")
+            value = diagnostic = args[index]
+        elif arg.startswith("--max-depth="):
+            value = arg.split("=", 1)[1]
+            diagnostic = arg
+        else:
+            if arg.startswith("--"):
+                raise BacktraceArgumentError(
+                    "bad_args", f"unknown backtrace option: {arg}"
+                )
+            if target is not None:
+                raise BacktraceArgumentError(
+                    "bad_args", "backtrace takes at most one task name"
+                )
+            target = arg
+            index += 1
+            continue
+        try:
+            max_depth = int(value)
+        except ValueError as exc:
+            raise BacktraceArgumentError(
+                "bad_args", f"invalid --max-depth: {diagnostic}"
+            ) from exc
+        index += 1
+    if target is not None and not target.strip():
+        raise BacktraceArgumentError("empty_name", "task name must not be empty")
+    if max_depth < 1 or max_depth > 64:
+        raise BacktraceArgumentError("bad_args", "--max-depth must be between 1 and 64")
+    return (target.strip() if target is not None else None), max_depth
+
+
 def parse_backtrace_max_depth(
     argument: str, usage: str, *, allow_target: bool = True
 ) -> tuple[str | None, int] | None:
-    """Parse ``[<target>] [--max-depth N]``, or warn and return ``None``."""
-    rest = argument.strip()
-    max_depth = 32
-    marker = rest.rfind("--max-depth")
-    if marker >= 0 and (marker == 0 or rest[marker - 1].isspace()):
-        option = rest[marker:].split()
-        if option[0] == "--max-depth":
-            if len(option) != 2:
-                warn(usage)
-                return None
-            depth_text = option[1]
+    """Parse CLI text with a trailing depth option and preserve spaces in task names."""
+    target = argument.strip()
+    args: list[str] = []
+    marker = target.rfind("--max-depth")
+    if marker >= 0 and (marker == 0 or target[marker - 1].isspace()):
+        option = target[marker:].split()
+        if option[0] == "--max-depth" and len(option) == 2:
+            args.extend(option)
         elif option[0].startswith("--max-depth=") and len(option) == 1:
-            depth_text = option[0].split("=", 1)[1]
+            args.extend(("--max-depth", option[0].split("=", 1)[1]))
         else:
             warn(usage)
             return None
-        try:
-            max_depth = int(depth_text)
-        except ValueError:
-            warn(f"invalid --max-depth: {depth_text}")
+        target = target[:marker].strip()
+    if target:
+        if not allow_target or target.startswith("--"):
+            warn(usage)
             return None
-        rest = rest[:marker].strip()
-    if rest.startswith("--") or (not allow_target and rest):
-        warn(usage)
+        args.append(target)
+    try:
+        return parse_backtrace_args(args)
+    except BacktraceArgumentError as exc:
+        warn(str(exc))
         return None
-    if max_depth < 1 or max_depth > 64:
-        warn("--max-depth must be between 1 and 64")
-        return None
-    return (rest or None), max_depth
 
 
 def invoke_backtrace_command(argument: str, usage: str) -> None:

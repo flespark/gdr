@@ -364,10 +364,10 @@ def walk_list_raw(
     if offsets is None:
         walk.incomplete_reason = "list member offsets unavailable"
         return walk
-    ptrsize, _endian = arch_or_default()
+    ptrsize, endian = arch_or_default()
     end_addr = head_address + offsets.end
     ranges = mapped_ranges()
-    node = read_uint_at(end_addr + offsets.end_next, ptrsize)
+    node = read_uint_at(end_addr + offsets.end_next, ptrsize, endian=endian)
     if node is None:
         walk.corrupt = True
         walk.corrupt_reason = f"unreadable list head at {head_address:#x}"
@@ -401,8 +401,10 @@ def walk_list_raw(
             return walk
         seen.add(node)
         walk.items.append(node)
-        walk.owners.append(read_uint_at(node + offsets.item_owner, ptrsize))
-        next_node = read_uint_at(node + offsets.item_next, ptrsize)
+        walk.owners.append(
+            read_uint_at(node + offsets.item_owner, ptrsize, endian=endian)
+        )
+        next_node = read_uint_at(node + offsets.item_next, ptrsize, endian=endian)
         if next_node is None:
             walk.corrupt = True
             walk.corrupt_reason = f"unreadable list item at {node:#x}"
@@ -453,7 +455,7 @@ def list_checks(
         return [
             (name, "skipped: list offsets unavailable") for name in _LIST_CHECK_NAMES
         ]
-    ptrsize, _endian = arch_or_default()
+    ptrsize, endian = arch_or_default()
     # NOTE: xItemValue is a TickType_t, whose width follows the tick
     # configuration (configTICK_TYPE_WIDTH_IN_BITS): 2 bytes on a 16-bit
     # build.  Reading it at pointer width pulls the two padding bytes after
@@ -461,9 +463,9 @@ def list_checks(
     # whenever those (kernel-ignored) bytes are non-zero.
     tick_bytes = layout.config.tick_bits // 8
     end_addr = head_address + offsets.end
-    count = read_uint_at(head_address + offsets.count, ptrsize)
-    index = read_uint_at(head_address + offsets.index, ptrsize)
-    end_value = read_uint_at(end_addr + offsets.end_value, tick_bytes)
+    count = read_uint_at(head_address + offsets.count, ptrsize, endian=endian)
+    index = read_uint_at(head_address + offsets.index, ptrsize, endian=endian)
+    end_value = read_uint_at(end_addr + offsets.end_value, tick_bytes, endian=endian)
     walk = walk_list_raw(head_address, layout, max_count)
     results: list[tuple[str, str]] = []
     tick_mask = (1 << layout.config.tick_bits) - 1
@@ -535,8 +537,12 @@ def list_checks(
     else:
         expected = _integrity_magic(layout.config.tick_bits)
         tick_bytes = layout.config.tick_bits // 8
-        v1 = read_uint_at(head_address + offsets.list_integrity_1, tick_bytes)
-        v2 = read_uint_at(head_address + offsets.list_integrity_2, tick_bytes)
+        v1 = read_uint_at(
+            head_address + offsets.list_integrity_1, tick_bytes, endian=endian
+        )
+        v2 = read_uint_at(
+            head_address + offsets.list_integrity_2, tick_bytes, endian=endian
+        )
         if v1 is None or v2 is None:
             results.append(("ListIntegrityBytes", "skipped: unreadable"))
         elif v1 != expected or v2 != expected:
@@ -746,8 +752,9 @@ def _next_unblock_check(layout: FreeRtosLayout) -> tuple[str, str]:
     tick_bytes = layout.config.tick_bits // 8
     values: list[int] = []
     if walk.items:
+        _, endian = arch_or_default()
         for item in walk.items:
-            value = read_uint_at(item + offsets.item_value, tick_bytes)
+            value = read_uint_at(item + offsets.item_value, tick_bytes, endian=endian)
             if value is None:
                 return ("NextUnblockTime", "skipped: unreadable")
             values.append(value)

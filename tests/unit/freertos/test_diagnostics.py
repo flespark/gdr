@@ -11,8 +11,10 @@ from __future__ import annotations
 import struct
 import types
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import freertos.diagnostics as diagnostics
+from core import gdb_bridge
 from core.adapter import merged_detail_table
 from freertos import adapter, commands, heap
 from freertos.layout import (
@@ -65,14 +67,7 @@ def _patch_mem(monkeypatch, mem: dict[int, bytes]):
         return None
 
     monkeypatch.setattr(diagnostics, "read_bytes", fake_read_bytes)
-
-    def fake_read_uint_at(addr: int, size: int) -> int | None:
-        raw = fake_read_bytes(addr, size)
-        if raw is None:
-            return None
-        return int.from_bytes(raw, byteorder="little")
-
-    monkeypatch.setattr(diagnostics, "read_uint_at", fake_read_uint_at)
+    monkeypatch.setattr(gdb_bridge, "read_bytes", fake_read_bytes)
 
 
 def _list_mem(
@@ -196,12 +191,16 @@ def test_walk_list_raw_truncates_at_traversal_bound(monkeypatch):
         ),
     )
     layout = _layout(monkeypatch)
+    arch_info = Mock(return_value=(4, "little"))
+    monkeypatch.setattr(diagnostics, "arch_or_default", arch_info)
+    monkeypatch.setattr(gdb_bridge, "arch_or_default", arch_info)
 
     walk = diagnostics.walk_list_raw(head, layout, max_count=5)
 
     assert walk.truncated is True
     assert walk.corrupt is False
     assert len(walk.items) == 5
+    arch_info.assert_called_once_with()
 
 
 def test_walk_list_raw_out_of_range_node_is_corrupt(monkeypatch):

@@ -198,11 +198,6 @@ def _live_seed_detail(
     )
 
 
-def _live_seed(arch: str, isa: str | None = None) -> SeedFrame | None:
-    seed, _reason = _live_seed_detail(arch, isa)
-    return seed
-
-
 def _task_bounds(task: FreeRtosTask) -> tuple[int | None, int | None, str]:
     """Return ``(low, high, provenance)`` for this task's stack."""
     if task.stack_base <= 0:
@@ -849,6 +844,7 @@ def _current_pc_backtrace(adapter, max_depth: int) -> BacktraceReport:
         read=read_bytes,
         hart_id=selected,
         arm_snapshot_reader=_arm_snapshot,
+        extra_irq_stack_top_symbols=("__freertos_irq_stack_top",),
     )
 
 

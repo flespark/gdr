@@ -6,6 +6,7 @@ import pytest
 
 import core.adapter as adapter_api
 import core.commands as functions
+import core.gdb_bridge as gdb_bridge
 import core.layout as layout
 import core.layout as printers
 from core.adapter import (
@@ -241,6 +242,7 @@ def test_value_at_casts_and_dereferences_through_the_layout_type(monkeypatch):
     sl = layout.StructLayout("struct item")
     fake = _TypeLookupGdb()
     monkeypatch.setattr(layout, "gdb", fake)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake)
     assert layout.value_at(0x1000, sl) is not None
     assert fake._last_address == 0x1000
 
@@ -250,9 +252,11 @@ def test_value_at_degrades_on_zero_or_missing_type(monkeypatch):
 
     class _MissingTypeGdb(_FakeGdb):
         def lookup_type(self, name: str):
-            raise TypeError(f"no type {name}")
+            raise self.error(f"no type {name}")
 
-    monkeypatch.setattr(layout, "gdb", _MissingTypeGdb())
+    fake = _MissingTypeGdb()
+    monkeypatch.setattr(layout, "gdb", fake)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake)
     assert layout.value_at(0, sl) is None  # zero address short-circuits
     assert layout.value_at(0x1000, sl) is None  # missing type degrades
 
@@ -300,7 +304,9 @@ class _PlainType:
 
 def test_read_field_at_reads_a_dwarf_member_at_its_offset(monkeypatch):
     sl = _sl_with_field("magic", ("magic",))
-    monkeypatch.setattr(layout, "gdb", _OffsetGdb())
+    fake = _OffsetGdb()
+    monkeypatch.setattr(layout, "gdb", fake)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake)
     monkeypatch.setattr(
         layout, "read_bytes", lambda _addr, _size: bytes([0x78, 0x56])[:2]
     )
@@ -310,7 +316,9 @@ def test_read_field_at_reads_a_dwarf_member_at_its_offset(monkeypatch):
 
 
 def test_read_field_at_degrades_for_missing_field_type_or_memory(monkeypatch):
-    monkeypatch.setattr(layout, "gdb", _OffsetGdb())
+    fake = _OffsetGdb()
+    monkeypatch.setattr(layout, "gdb", fake)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake)
     sl = _sl_with_field("magic", ("magic",))
 
     monkeypatch.setattr(layout, "read_bytes", lambda _addr, _size: None)

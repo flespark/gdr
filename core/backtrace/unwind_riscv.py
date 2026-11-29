@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..elf import RISCV_CONVENTION, ElfImage, Reader
 from ..insn_riscv import (
@@ -29,6 +29,9 @@ from .unwind_segments import (
     StackSegment,
     TransitionGuard,
 )
+
+if TYPE_CHECKING:
+    from .unwind import SeedFrame
 
 try:
     import gdb  # type: ignore[import-not-found]
@@ -234,12 +237,15 @@ def riscv_live_seed_detail(
     require_exception_registers: bool = False,
     gdb_module: Any = None,
     snapshot_reader: Callable[[], tuple[RiscvSnapshot | None, str]] | None = None,
-) -> tuple[Any, str]:
-    """Read live RISC-V registers into a SeedFrame without probing CSRs unless asked."""
+) -> tuple[SeedFrame | None, str]:
+    """Read a live RISC-V seed, probing CSRs only when requested.
+
+    For a general-register seed, normalize signed register values when the
+    ISA supplies XLEN. Without XLEN evidence, keep the values GDB returns.
+    """
     from .unwind import SeedFrame
 
     xlen = 64 if isa == "riscv64" else 32
-    mask = u_xlen_mask(xlen)
     if require_exception_registers or snapshot_reader is not None:
         snap, reason = (
             snapshot_reader()
@@ -262,6 +268,7 @@ def riscv_live_seed_detail(
     active_gdb = gdb if gdb_module is None else gdb_module
     if active_gdb is None:
         return None, "live-registers-unavailable"
+    mask = u_xlen_mask(xlen) if isa in ("riscv32", "riscv64") else -1
     try:
         frame = active_gdb.newest_frame()
         pc = int(frame.pc()) & mask

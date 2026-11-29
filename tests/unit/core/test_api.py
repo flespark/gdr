@@ -879,7 +879,8 @@ def test_backtrace_verb_accepts_omitted_target_for_current_pc(session):
     assert data["task"] == "<current>"
     data_limited = _data(api.api_call("backtrace", "--max-depth", "4"))
     assert data_limited["max_depth"] == 4
-    assert recorded == [(None, 32), (None, 4)]
+    _data(api.api_call("backtrace", "--max-depth=1", " Tmr Svc ", "--max-depth", "64"))
+    assert recorded == [(None, 32), (None, 4), ("Tmr Svc", 64)]
 
     err_env = api.api_call("backtrace", "")
     assert err_env["ok"] is False and _error(err_env)["code"] == "empty_name"
@@ -888,3 +889,26 @@ def test_backtrace_verb_accepts_omitted_target_for_current_pc(session):
     assert bare_env["ok"] is False
     assert _error(bare_env)["code"] == "bare_metal_only"
     assert "bare-metal" in str(_error(bare_env)["message"])
+
+
+@pytest.mark.parametrize(
+    "args,code,message",
+    [
+        ((" ",), "empty_name", "task name must not be empty"),
+        (("--max-depth",), "bad_args", "--max-depth requires a value"),
+        (("--max-depth", "abc"), "bad_args", "invalid --max-depth: abc"),
+        (("--max-depth=abc",), "bad_args", "invalid --max-depth: --max-depth=abc"),
+        (("--max-depth=0",), "bad_args", "--max-depth must be between 1 and 64"),
+        (("--max-depth", "65"), "bad_args", "--max-depth must be between 1 and 64"),
+        (("worker", "other"), "bad_args", "backtrace takes at most one task name"),
+        (("--unknown",), "bad_args", "unknown backtrace option: --unknown"),
+    ],
+)
+def test_backtrace_argument_failures_preserve_envelope_diagnostics(
+    session, args, code, message
+):
+    session.backtrace = lambda *_args: pytest.fail("invalid arguments reached adapter")
+    assert _error(api.api_call("backtrace", *args)) == {
+        "code": code,
+        "message": message,
+    }

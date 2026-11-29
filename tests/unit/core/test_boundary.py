@@ -14,7 +14,7 @@ except ImportError:  # Python 3.10
 _ROOT = Path(__file__).resolve().parents[3]
 _CORE_DIR = _ROOT / "core"
 _RTTHREAD_TERMS = re.compile(
-    r"\b(?:rt-?thread|rtthread|rt_[a-z0-9_]+)\b", re.IGNORECASE
+    r"\b_*(?:rt-?thread(?:_[a-z0-9_]*)?|rt_[a-z0-9_]+)\b", re.IGNORECASE
 )
 # FreeRTOS-specific identifiers and symbols must also stay out of the core.
 # ``tcb`` alone is excluded: it is too generic to prove coupling, and the
@@ -24,8 +24,9 @@ _RTTHREAD_TERMS = re.compile(
 # identifier tail rather than a bare ``\b``, so long names such as
 # ``tskKERNEL_VERSION_NUMBER`` are caught and not only 4-character words.
 _FREERTOS_TERMS = re.compile(
-    r"\b(?:free-?rtos|freertos|frt_[a-z0-9_]+|tsk[A-Za-z0-9_]+"
-    r"|Queue_t|TCB_t|List_t|ListItem_t|MiniListItem_t|StreamBuffer_t)\b",
+    r"\b_*(?:free-?rtos(?:_[a-z0-9_]*)?|frt_[a-z0-9_]+|tsk[a-z0-9_]+"
+    r"|Queue_t|TCB_t|List_t|ListItem_t|MiniListItem_t|StreamBuffer_t"
+    r"|pvOwner|pvPortMalloc|vTaskStartScheduler)\b",
     re.IGNORECASE,
 )
 
@@ -69,10 +70,24 @@ def test_freertos_term_pattern_catches_long_identifiers():
         "FreeRTOS",
         "Queue_t",
         "TCB_t",
+        "pvPortMalloc",
+        "vTaskStartScheduler",
     ):
         assert _FREERTOS_TERMS.search(f"a {term} b") is not None, term
     for benign in ("task_count", "structs", "list_items"):
         assert _FREERTOS_TERMS.search(benign) is None, benign
+
+
+def test_freertos_term_pattern_catches_leading_underscore_symbols():
+    assert _FREERTOS_TERMS.search('"__freertos_irq_stack_top"') is not None
+    assert _FREERTOS_TERMS.search('"__FreeRTOS"') is not None
+    assert _FREERTOS_TERMS.search('"__gdr_irq_stack_top"') is None
+
+
+def test_rtthread_term_pattern_catches_leading_underscore_symbols():
+    assert _RTTHREAD_TERMS.search('"__rtthread_irq_stack_top"') is not None
+    assert _RTTHREAD_TERMS.search('"__rt_hw_stack_top"') is not None
+    assert _RTTHREAD_TERMS.search('"__gdr_irq_stack_top"') is None
 
 
 def test_core_never_imports_an_rtos_adapter_package():
