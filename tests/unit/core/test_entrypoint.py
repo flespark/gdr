@@ -46,7 +46,7 @@ def test_setup_rtthread_skips_an_existing_initialization(monkeypatch):
     )
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
 
-    entrypoint._setup_rtthread("4.1.1")
+    entrypoint._setup_rtos("rtthread", "4.1.1")
 
     assert version_checks == []
     assert warnings == [
@@ -79,7 +79,7 @@ def test_setup_rtthread_passes_the_parsed_version_to_layout_builder(monkeypatch)
     monkeypatch.setattr("core.adapter.register", lambda _adapter, **_kwargs: None)
     monkeypatch.setattr(entrypoint, "register_printers", lambda _layout: None)
 
-    entrypoint._setup_rtthread("3.1.3")
+    entrypoint._setup_rtos("rtthread", "3.1.3")
 
     assert received == [(3, 1, 3)]
 
@@ -131,11 +131,11 @@ def test_setup_rtthread_commits_only_after_all_registration_steps(
     monkeypatch.setattr("rtthread.commands.register_commands", lambda: step("commands"))
 
     with pytest.raises(RuntimeError, match=f"{failure_stage} registration interrupted"):
-        entrypoint._setup_rtthread("4.0.5")
+        entrypoint._setup_rtos("rtthread", "4.0.5")
 
     assert registrations == []
 
-    entrypoint._setup_rtthread("4.0.5")
+    entrypoint._setup_rtos("rtthread", "4.0.5")
 
     assert registrations == [adapter_instance]
 
@@ -178,7 +178,7 @@ def test_setup_freertos_activates_adapter_last(monkeypatch):
     )
     monkeypatch.setattr(entrypoint, "info", lambda _message: None)
 
-    entrypoint._setup_freertos("10.3.1")
+    entrypoint._setup_rtos("freertos", "10.3.1")
 
     assert events == [
         "adapter",

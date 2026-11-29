@@ -1,4 +1,4 @@
-"""RTOS-neutral semantic-version parsing and numeric decoding."""
+"""RTOS-neutral version parsing, evidence, and target verdicts."""
 
 from __future__ import annotations
 
@@ -54,6 +54,101 @@ def format_version(value: Version) -> str:
 def version_in_ranges(value: Version, ranges: Iterable[VersionRange]) -> bool:
     """Return whether a version belongs to any inclusive range."""
     return any(lower <= value <= upper for lower, upper in ranges)
+
+
+@dataclass(frozen=True)
+class VersionPolicy:
+    """Accepted version ranges and their adapter-specific diagnostics."""
+
+    name: str
+    ranges: tuple[VersionRange, ...]
+    invalid: tuple[str, ...]
+    supported: str
+    unverified: str
+
+
+def validate_target_version(
+    value: str, policy: VersionPolicy, warn: Callable[[str], None]
+) -> Version | None:
+    """Return an accepted version or report why the argument was refused."""
+    parsed = parse_version(value)
+    if parsed is None:
+        for message in policy.invalid:
+            warn(message.format(value=value))
+        return None
+    if not version_in_ranges(parsed, policy.ranges):
+        warn(f"unsupported {policy.name} version: {value!r}")
+        warn(policy.supported)
+        return None
+    return parsed
+
+
+def read_version_triplet(
+    names: tuple[str, str, str], read: Callable[[str], int | None]
+) -> Version | None:
+    """Read all three exported ordinals in order, stopping at a missing value."""
+    major = read(names[0])
+    if major is None:
+        return None
+    minor = read(names[1])
+    if minor is None:
+        return None
+    patch = read(names[2])
+    return (major, minor, patch) if patch is not None else None
+
+
+def check_target_verdict(
+    value: str,
+    policy: VersionPolicy,
+    *,
+    markers: Sequence[str],
+    has_symbol: Callable[[str], bool],
+    detect_version: Callable[[], Version | None],
+    object_path: Callable[[], str | None],
+    warn: Callable[[str], None],
+    allow_unverified: bool = False,
+) -> TargetVerdict:
+    """Gate registration on explicit version and target evidence."""
+    expected = validate_target_version(value, policy, warn)
+    name = policy.name
+    if expected is None:
+        return TargetVerdict(
+            code="unsupported_version",
+            message=f"invalid or unsupported {name} version: {value!r}",
+        )
+    matches = tuple(marker for marker in markers if has_symbol(marker))
+    actual = detect_version()
+    if actual is not None and actual != expected:
+        message = (
+            f"{name} version mismatch: requested {value}, "
+            f"but target exports {format_version(actual)}"
+        )
+        warn(message)
+        return TargetVerdict(code="version_mismatch", message=message)
+    note = None
+    if not matches:
+        if not allow_unverified:
+            if object_path() is None:
+                instruction = (
+                    "GDB has no symbol file loaded -- run `file <elf>` first "
+                    "(`load` only writes the target memory)"
+                )
+            else:
+                instruction = "load the image first"
+            message = (
+                f"no {name} symbol matched on this target; {instruction}, "
+                "or pass --allow-unverified to register anyway"
+            )
+            warn(message)
+            return TargetVerdict(code="no_target_evidence", message=message)
+        note = (
+            f"no {name} symbol matched; registration was forced with --allow-unverified"
+        )
+    elif actual is None:
+        note = policy.unverified
+    if note is not None:
+        warn(note)
+    return TargetVerdict(version=expected, note=note, markers=matches)
 
 
 def decode_decimal_version(value: int) -> Version | None:

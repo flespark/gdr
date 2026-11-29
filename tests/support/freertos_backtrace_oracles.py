@@ -351,19 +351,20 @@ def m0_fixed_vector_probe(session) -> dict:
             """
 import json
 from core.adapter import active
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
-original = bt.read_bytes
+original = ctx.read_bytes
 reads = []
 def guarded(address, size):
     assert address not in (0xE000E004, 0xE000ED08, 0xE000ED14), hex(address)
     reads.append((address, size))
     return original(address, size)
-bt.read_bytes = guarded
+ctx.read_bytes = guarded
 try:
     report = bt.backtrace(active(), "gdr_irq")
-    limit = bt._armv6m_port_limit()
+    limit = ctx._armv6m_port_limit()
 finally:
-    bt.read_bytes = original
+    ctx.read_bytes = original
 print(json.dumps({"complete": report.complete, "limit": limit,
                   "cpuid": (0xE000ED00, 4) in reads, "vector": (24 * 4, 4) in reads,
                   "transitions": len(report.transitions)}))
@@ -414,11 +415,12 @@ def scheduler_profile_override(session, reason: str, task: str | None = None) ->
         session.run_python(
             f"""
 import json, gdb
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 from core.adapter import active
 
-original = bt.build_scheduler_profile
-bt.build_scheduler_profile = lambda _elf: (None, {reason!r})
+original = ctx.build_scheduler_profile
+ctx.build_scheduler_profile = lambda _elf: (None, {reason!r})
 try:
     name = {task!r}
     if name is None:
@@ -426,7 +428,7 @@ try:
         name = tcb["pcTaskName"].string().rstrip("\\\\x00")
     report = bt.backtrace(active(), name)
 finally:
-    bt.build_scheduler_profile = original
+    ctx.build_scheduler_profile = original
 print(json.dumps({{
     "stop_reason": report.stop_reason,
     "frames": len(report.frames),
@@ -459,19 +461,20 @@ def riscv_isr_yield_owner_probe(session, active_tcb: int) -> dict:
 import json
 from core.adapter import active
 from freertos.adapter import iter_converted_tasks
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 
 ad = active()
 other = next(t for t in iter_converted_tasks(ad.layout) if t.address != {active_tcb:#x})
-orig_tcb = bt._current_tcb_address
+orig_tcb = ctx.current_tcb_address
 orig_current = bt.current_tasks
-bt._current_tcb_address = lambda: other.address
+ctx.current_tcb_address = lambda: other.address
 bt.current_tasks = lambda _layout: [(0, other.address)]
 try:
     current_rep = bt.backtrace(ad)
     switched_rep = bt.backtrace(ad, other.name)
 finally:
-    bt._current_tcb_address = orig_tcb
+    ctx.current_tcb_address = orig_tcb
     bt.current_tasks = orig_current
 
 print(json.dumps({{
@@ -503,21 +506,22 @@ def riscv_vectored_mtvec_probe(
             f"""
 import dataclasses, json
 from core.adapter import active
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 
 jal = bytes.fromhex({jal_bytes.hex()!r})
-orig_snap = bt._riscv_snapshot
-orig_read = bt.read_bytes
+orig_snap = ctx.riscv_snapshot
+orig_read = ctx.read_bytes
 def vectored_snap(*, xlen={xlen}):
     snap, reason = orig_snap(xlen=xlen)
     return (None, reason) if snap is None else (dataclasses.replace(snap, mtvec={vec_base:#x} | 1), "ok")
-bt._riscv_snapshot = vectored_snap
-bt.read_bytes = lambda addr, sz: jal[:sz] if addr == {slot_pc:#x} and sz <= 4 else orig_read(addr, sz)
+ctx.riscv_snapshot = vectored_snap
+ctx.read_bytes = lambda addr, sz: jal[:sz] if addr == {slot_pc:#x} and sz <= 4 else orig_read(addr, sz)
 try:
     rep = bt.backtrace(active(), {task!r})
 finally:
-    bt._riscv_snapshot = orig_snap
-    bt.read_bytes = orig_read
+    ctx.riscv_snapshot = orig_snap
+    ctx.read_bytes = orig_read
 
 print(json.dumps({{"complete": rep.complete, "stop_reason": rep.stop_reason}}))
 """

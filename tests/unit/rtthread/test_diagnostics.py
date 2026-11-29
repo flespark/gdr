@@ -1140,15 +1140,15 @@ def test_render_check_heap_reuses_adapter_findings(monkeypatch):
 
 def test_check_command_reaches_the_renderer(monkeypatch):
     calls: list[list[str]] = []
-    monkeypatch.setattr(commands, "render_check", calls.append)
+    monkeypatch.setattr(commands._RUNTIME, "render_check", calls.append)
 
-    commands._invoke_command("check thread worker")
+    commands._RUNTIME._invoke_command("check thread worker")
 
     assert calls == [["thread", "worker"]]
 
 
 def test_check_help_topic_documents_usage(capsys):
-    commands._invoke_command("help check")
+    commands._RUNTIME._invoke_command("help check")
     output = capsys.readouterr().out
     assert "rtt check [system|heap|thread|" in output
 

@@ -118,5 +118,5 @@ def test_command_completion_suggests_help_topics_without_target_walk(monkeypatch
         lambda: (_ for _ in ()).throw(AssertionError("target walk")),
     )
 
-    assert commands._complete("help ta", "ta") == ["tasks", "task"]
-    assert "heap" in commands._complete("help ", None)
+    assert commands._RUNTIME.complete("help ta", "ta") == ["tasks", "task"]
+    assert "heap" in commands._RUNTIME.complete("help ", None)

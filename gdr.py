@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import replace
+from typing import NamedTuple, Protocol
 
 # NOTE: GDB's Python interpreter does not add the script directory to
 # sys.path, so `source gdr.py` from an arbitrary cwd would fail on the first
@@ -33,6 +35,7 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
+from core.adapter import RtosAdapter  # noqa: E402
 from core.gdb_bridge import gdb_command_guard  # noqa: E402
 from core.help import (  # noqa: E402
     CommandHelp,
@@ -44,13 +47,14 @@ from core.help import (  # noqa: E402
     render_terminal,
 )
 from core.printers import (  # noqa: E402
+    SupportsStructs,
     configure_non_tty_width,
     info,
     print_table,
     register_printers,
     warn,
 )
-from core.version import TargetVerdict  # noqa: E402
+from core.version import TargetVerdict, Version  # noqa: E402
 
 
 def _root_help_tree() -> HelpTree:
@@ -548,8 +552,7 @@ def _resolve_auto(rtos: str) -> str | None:
     """
     from core.version import collect_candidates
 
-    aliases = {"rt-thread": "rtthread", "rtt": "rtthread", "frt": "freertos"}
-    wanted = aliases.get(rtos, rtos)
+    wanted = _RTOS_ALIASES.get(rtos, rtos)
     matches = [
         candidate for candidate in collect_candidates() if candidate.rtos == wanted
     ]
@@ -712,58 +715,6 @@ def _format_rtthread_config(cfg) -> str:
     return "config: " + ", ".join(parts)
 
 
-def _setup_rtthread(version: str, *, allow_unverified: bool = False) -> TargetVerdict:
-    """Initialise RT-Thread support once for the current GDB session.
-
-    Args:
-        version: Full RT-Thread version string (e.g. ``"4.0.5"``).
-        allow_unverified: Register even when the target matched no RT-Thread
-            symbol (see ``rtthread.layout.check_target``).
-
-    Returns:
-        The target verdict; ``accepted`` is false when nothing was registered.
-    """
-    from core.adapter import is_initialized, register
-    from core.api import register_api_functions
-    from core.commands import register_functions
-    from rtthread.adapter import RtThreadAdapter
-    from rtthread.commands import register_commands
-    from rtthread.layout import build_layouts, check_target, detect_config
-
-    if is_initialized():
-        message = (
-            "RT-Thread support is already initialized; restart GDB before "
-            "selecting a different target or version"
-        )
-        warn(message)
-        return TargetVerdict(code="already_initialized", message=message)
-
-    verdict = check_target(version, allow_unverified=allow_unverified)
-    if not verdict.accepted or verdict.version is None:
-        return verdict
-    target_version = verdict.version
-    info(f"setting up RT-Thread v{version}...")
-    cfg = detect_config()
-    info(f"  {_format_rtthread_config(cfg)}")
-    kl = build_layouts(cfg, target_version)
-    info(f"  layout: {len(kl.structs)} structs, {len(kl.list_hooks)} list hooks")
-    adapter = RtThreadAdapter(kl, heap_type=cfg.heap_type, version=target_version)
-
-    register_printers(kl)
-    register_functions()
-    register_api_functions()
-    register_commands()
-    register(
-        adapter,
-        rtos="rtthread",
-        version=version,
-        verification_note=verdict.note,
-    )
-
-    info("RT-Thread support ready. Type 'rtt help' for commands.")
-    return verdict
-
-
 def _format_freertos_config(cfg) -> str:
     """One-line probed FreeRTOS config, aligned with the RT-Thread banner.
 
@@ -804,80 +755,113 @@ def _format_freertos_config(cfg) -> str:
     return "config: " + ", ".join(parts)
 
 
-def _setup_freertos(version: str, *, allow_unverified: bool = False) -> TargetVerdict:
-    """Initialise FreeRTOS support for the current GDB target.
+class _CheckTarget(Protocol):
+    def __call__(self, version: str, /, *, allow_unverified: bool) -> TargetVerdict: ...
 
-    Args:
-        version: Full FreeRTOS version string.
-        allow_unverified: Register even when the target matched no FreeRTOS
-            symbol (see ``freertos.layout.check_target``).
 
-    Returns:
-        The target verdict; ``accepted`` is false when nothing was registered.
-    """
-    from core.adapter import is_initialized, register
-    from core.api import register_api_functions
-    from core.commands import register_functions
+class _AdapterSetup(NamedTuple):
+    check_target: _CheckTarget
+    build_adapter: Callable[[Version], tuple[SupportsStructs, RtosAdapter]]
+    register_commands: Callable[[], None]
+
+
+class _AdapterRegistration(NamedTuple):
+    name: str
+    initialized_message: str
+    ready_message: str
+    load: Callable[[], _AdapterSetup]
+
+
+def _rtthread_setup() -> _AdapterSetup:
+    from rtthread.adapter import RtThreadAdapter
+    from rtthread.commands import register_commands
+    from rtthread.layout import build_layouts, check_target, detect_config
+
+    def build_adapter(version: Version) -> tuple[SupportsStructs, RtosAdapter]:
+        config = detect_config()
+        info(f"  {_format_rtthread_config(config)}")
+        layout = build_layouts(config, version)
+        info(
+            f"  layout: {len(layout.structs)} structs, {len(layout.list_hooks)} list hooks"
+        )
+        return layout, RtThreadAdapter(
+            layout, heap_type=config.heap_type, version=version
+        )
+
+    return _AdapterSetup(check_target, build_adapter, register_commands)
+
+
+def _freertos_setup() -> _AdapterSetup:
     from freertos.adapter import FreeRtosAdapter
     from freertos.commands import register_commands
     from freertos.layout import build_layout, check_target, detect_config
 
-    if is_initialized():
-        message = (
-            "an RTOS adapter is already initialized; restart GDB before "
-            "selecting a different target or version"
-        )
-        warn(message)
-        return TargetVerdict(code="already_initialized", message=message)
+    def build_adapter(version: Version) -> tuple[SupportsStructs, RtosAdapter]:
+        config = detect_config()
+        info(f"  {_format_freertos_config(config)}")
+        layout = build_layout(config, version)
+        info(f"  layout: {len(layout.structs)} structs")
+        return layout, FreeRtosAdapter(layout)
 
-    verdict = check_target(version, allow_unverified=allow_unverified)
-    if not verdict.accepted or verdict.version is None:
-        return verdict
-    target_version = verdict.version
-    info(f"setting up FreeRTOS v{version}...")
-    cfg = detect_config()
-    info(f"  {_format_freertos_config(cfg)}")
-    layout = build_layout(cfg, target_version)
-    info(f"  layout: {len(layout.structs)} structs")
-    adapter = FreeRtosAdapter(layout)
-    register_printers(layout)
-    register_functions()
-    register_api_functions()
-    register_commands()
-    register(
-        adapter,
-        rtos="freertos",
-        version=version,
-        verification_note=verdict.note,
-    )
-    info("FreeRTOS support ready. Type 'freertos help' (alias: frt) for commands.")
-    return verdict
+    return _AdapterSetup(check_target, build_adapter, register_commands)
+
+
+_RTOS_ALIASES = {"rt-thread": "rtthread", "rtt": "rtthread", "frt": "freertos"}
+_ADAPTER_REGISTRATIONS = {
+    "rtthread": _AdapterRegistration(
+        "RT-Thread",
+        "RT-Thread support is already initialized",
+        "RT-Thread support ready. Type 'rtt help' for commands.",
+        _rtthread_setup,
+    ),
+    "freertos": _AdapterRegistration(
+        "FreeRTOS",
+        "an RTOS adapter is already initialized",
+        "FreeRTOS support ready. Type 'freertos help' (alias: frt) for commands.",
+        _freertos_setup,
+    ),
+}
 
 
 def _setup_rtos(
     rtos: str, version: str, *, allow_unverified: bool = False
 ) -> TargetVerdict:
-    """Dispatch to the appropriate RTOS setup function.
+    """Activate an explicitly selected adapter after verification and registration."""
+    from core.adapter import is_initialized, register
+    from core.api import register_api_functions
+    from core.commands import register_functions
 
-    Args:
-        rtos: RTOS name (e.g. ``"rtthread"``).
-        version: Full RTOS version string.
-        allow_unverified: Passed through to the adapter's target check.
+    name = _RTOS_ALIASES.get(rtos, rtos)
+    registration = _ADAPTER_REGISTRATIONS.get(name)
+    if registration is None:
+        supported = ", ".join(_ADAPTER_REGISTRATIONS)
+        warn(f"unsupported RTOS: {rtos!r}")
+        warn(f"currently supported: {supported}")
+        return TargetVerdict(
+            code="unsupported_rtos",
+            message=f"unsupported RTOS: {rtos!r}; currently supported: {supported}",
+        )
+    if is_initialized():
+        message = (
+            f"{registration.initialized_message}; restart GDB before "
+            "selecting a different target or version"
+        )
+        warn(message)
+        return TargetVerdict(code="already_initialized", message=message)
 
-    Returns:
-        The selected adapter's target verdict; an unsupported name yields a
-        refusal verdict instead of raising, so callers can report one shape.
-    """
-    if rtos in {"rtthread", "rt-thread", "rtt"}:
-        return _setup_rtthread(version, allow_unverified=allow_unverified)
-    if rtos in {"freertos", "frt"}:
-        return _setup_freertos(version, allow_unverified=allow_unverified)
-    warn(f"unsupported RTOS: {rtos!r}")
-    warn("currently supported: rtthread, freertos")
-    return TargetVerdict(
-        code="unsupported_rtos",
-        message=f"unsupported RTOS: {rtos!r}; currently supported: rtthread, freertos",
-    )
+    setup = registration.load()
+    verdict = setup.check_target(version, allow_unverified=allow_unverified)
+    if verdict.version is None:
+        return verdict
+    info(f"setting up {registration.name} v{version}...")
+    layout, adapter = setup.build_adapter(verdict.version)
+    register_printers(layout)
+    register_functions()
+    register_api_functions()
+    setup.register_commands()
+    register(adapter, rtos=name, version=version, verification_note=verdict.note)
+    info(registration.ready_message)
+    return verdict
 
 
 def initialize() -> None:

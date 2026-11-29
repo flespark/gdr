@@ -425,18 +425,22 @@ def test_detect_target_version_uses_macros_when_symbols_are_absent(monkeypatch):
     assert version.detect_target_version() == (4, 0, 5)
 
 
-def test_check_target_rejects_a_target_mismatch(monkeypatch):
+@pytest.mark.parametrize("allow_unverified", [False, True])
+def test_check_target_rejects_a_target_mismatch(monkeypatch, allow_unverified):
     """A mismatch refuses registration; the GDB session keeps running."""
     warnings: list[str] = []
     monkeypatch.setattr(version, "warn", warnings.append)
     monkeypatch.setattr(version, "detect_target_version", lambda: (4, 0, 5))
-    monkeypatch.setattr(version, "symbol_exists", lambda _name: True)
+    monkeypatch.setattr(version, "symbol_exists", lambda _name: False)
 
-    verdict = version.check_target("3.1.3")
+    verdict = version.check_target("3.1.3", allow_unverified=allow_unverified)
 
     assert not verdict.accepted
     assert verdict.code == "version_mismatch"
-    assert "version mismatch" in warnings[-1]
+    assert warnings == [
+        "RT-Thread version mismatch: requested 3.1.3, but target exports 4.0.5"
+    ]
+    assert verdict.message == warnings[0]
 
 
 def test_check_target_refuses_a_target_without_any_marker(monkeypatch):

@@ -355,3 +355,39 @@ def test_exception_guard_refuses_nested_fault_and_admits_system_and_external_irq
     assert arm_exception_guard(15, 0x1000, "armv8-m.mainline") is None
     assert arm_exception_guard(24, 0x1000, "armv8-m.mainline") is None
     assert arm_exception_guard(24, 0x1000, "armv7-m") is None
+
+
+@pytest.mark.parametrize(
+    "number,reason",
+    [
+        (2, None),
+        (12, None),
+        (15, None),
+        (24, None),
+        (11, "scheduler-transition-unproven"),
+        (14, "scheduler-transition-unproven"),
+        (3, "exception-frame-type-unproven"),
+        (1, "exception-number-invalid"),
+    ],
+)
+def test_arm_exception_guard_admits_system_and_external_exceptions(number, reason):
+    from core.backtrace.unwind_arm import arm_exception_guard
+
+    assert arm_exception_guard(number, 0x1000) == reason
+    assert arm_exception_guard(12, 0x1000, "armv6-m") == ("exception-number-invalid")
+    assert arm_exception_guard(2, 0x1000, "armv6-m") is None
+
+
+@pytest.mark.parametrize(
+    "number,limit,reason",
+    [
+        (15, 15, None),
+        (24, 47, None),
+        (48, 47, "exception-number-unimplemented"),
+        (11, 47, "scheduler-transition-unproven"),
+    ],
+)
+def test_arm_capacity_guard_keeps_external_bounds(number, limit, reason):
+    from core.backtrace.unwind_arm import arm_capacity_exception_guard
+
+    assert arm_capacity_exception_guard(limit, "armv7-m")(number, 0x1000) == reason

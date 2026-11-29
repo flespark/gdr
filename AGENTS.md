@@ -11,21 +11,21 @@ pretty-printers, convenience functions and RTOS-specific command trees.
 ## Architecture (layered)
 
 ```text
-gdr.py                 entry point: parse args, load RTOS package, register
+gdr.py                 entry point: parse args, select adapter, verify and register
 core/                  RTOS-agnostic core (bounded modules; adapters mirror its layout)
   gdb_bridge.py        GDB target access and command/function exception guards
   gdb_macros.py        GDB and ELF macro queries with source context restoration
   constants.py         shared traversal, string/table defaults, envelope schema
   formatting.py        pure value/table formatting + derived diagnostics helpers
   source_paths.py      GDB/ELF source path resolution and session cache
-  version.py           version parsing/decoding + probe registry and verdicts
+  version.py           version parsing, evidence gates, and probe registry
   layout.py            generic StructLayout, field access, and list traversal
   printers.py          GDB terminal width, output, and layout-driven pretty-printers
   help.py              structured help schema + terminal renderer (consumed by ci/scripts/gen_docs.py for Markdown docs)
   adapter.py           adapter protocol, tables, details and active session
   object_ref.py        shared kernel object reference resolver (name, symbol, address, ambiguity)
   api.py               neutral verbs, JSON envelopes, and GDB transport registration
-  commands.py          shared collectors/renderers, watch set, convenience functions
+  commands.py          command tree dispatch, completion, watch set, and renderers
   heapmap.py           heap grid, owner palette, PNG/inline frames, legend lettering
   elf.py               bounded ELF sections, symbols, encodings and CPU ISA/ABI evidence
   insn_arm.py          bounded ARM/A32 instruction decoder for code-evidence checks
@@ -34,7 +34,8 @@ core/                  RTOS-agnostic core (bounded modules; adapters mirror its 
   stack_frame_parser.py validated task-frame profiles and bounded slot readers
   backtrace/           task/exception unwind subpackage
     unwind.py          pure bounded task unwind driver (seed, stack/PC validation, stop reasons)
-    unwind_gdb.py      GDB live-register seed, ELF metadata cache, and standalone ``live_backtrace``
+    unwind_gdb.py      GDB task and boot unwind orchestration, live seeds, and ELF metadata cache
+    scheduler_seed.py  scheduler stage seed and bounded saved-register comparisons
     unwind_leaf.py     bounded instruction proofs for stack-neutral scalar leaf returns
     unwind_cfi.py      bounded DWARF CFI tables and encoded-pointer decoding
     unwind_expr.py     bounded integer CFI expressions and guarded memory reads
@@ -50,10 +51,11 @@ rtthread/              RT-Thread 3.1.x/4.x adapter
   adapter.py           intermediate models, value converters, summaries and tables
   views.py             column contracts, object detail builders, and heap views
   diagnostics.py       bounded raw-memory walks, heap verdicts, and `rtt check`
-  commands.py          routing, completion, and structured help tree
+  commands.py          structured help, live completion candidates, and command configuration
   backtrace/           RT-Thread backtrace subpackage
     unwind.py          saved-context layouts and seed decoding (pure)
-    unwind_gdb.py      GDB-facing thread backtrace orchestration
+    unwind_gdb.py      thread lookup, live owner selection, and backtrace entry
+    unwind_context.py  task seeds and exception context from halted target evidence
     arm_scheduler_switch.py   compiled M-profile transition profiles and stage classification
     riscv_scheduler_switch.py compiled RISC-V scheduler/trap profiles and stage classification
     scheduler_seed.py         owner-consistent seeds from classified M-profile/RISC-V stages
@@ -67,10 +69,11 @@ freertos/              FreeRTOS adapter
   adapter.py           task/object models, conversion, list tables, summaries
   views.py             column contracts, detail builders, merged detail tables
   diagnostics.py       bounded consistency checks + `frt check`
-  commands.py          routing, completion, and structured help tree
+  commands.py          structured help, live completion candidates, and command configuration
   backtrace/           FreeRTOS backtrace subpackage
     unwind.py          saved-context layouts and seed decoding (pure)
-    unwind_gdb.py      GDB-facing task backtrace orchestration
+    unwind_gdb.py      task lookup, live owner selection, and backtrace entry
+    unwind_context.py  task seeds and exception context from halted target evidence
     arm_scheduler_switch.py   compiled M-profile transition profiles and stage classification
     riscv_scheduler_switch.py compiled RISC-V scheduler/trap profiles and stage classification
     scheduler_seed.py         owner-consistent seeds from classified stages (basic/FPU geometry)

@@ -41,22 +41,10 @@ def select_context(elf: ElfImage) -> StackContextSelection:
     """Recognize ISA separately from layout proof and closed-loop verification."""
     cpu = cpu_of(elf)
     if cpu.reason != "ok":
-        return _selection_result(cpu, None, cpu.reason)
+        return StackContextSelection.from_cpu(cpu, None, cpu.reason)
     if cpu.family == "riscv":
         return _select_riscv_context(elf, cpu)
     return _select_arm_context(elf, cpu)
-
-
-def _selection_result(
-    cpu: Cpu,
-    context: SavedStackContext | None,
-    reason: str,
-    evidence: tuple[str, ...] = (),
-    alt_context: SavedStackContext | None = None,
-) -> StackContextSelection:
-    return StackContextSelection(
-        cpu.isa, cpu.family, context, reason, evidence, cpu.abi, alt_context
-    )
 
 
 # --- RISC-V -----------------------------------------------------------------
@@ -66,10 +54,12 @@ def _select_riscv_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
     """Select and verify the RISC-V integer profile from compiled libcpu code."""
     context = _riscv_profile(cpu.isa)
     if context is None or not context.verified:
-        return _selection_result(cpu, None, "unverified-port")
+        return StackContextSelection.from_cpu(cpu, None, "unverified-port")
     if not _riscv_verify_context_switch(elf):
-        return _selection_result(cpu, None, "unrecognizable-stack-frame-layout")
-    return _selection_result(
+        return StackContextSelection.from_cpu(
+            cpu, None, "unrecognizable-stack-frame-layout"
+        )
+    return StackContextSelection.from_cpu(
         cpu,
         context,
         "ok",
@@ -300,10 +290,10 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
     """Select an integer Arm profile only with matching compiled port evidence."""
     isa = cpu.isa
     if isa is None:
-        return _selection_result(cpu, None, "unverified-port")
+        return StackContextSelection.from_cpu(cpu, None, "unverified-port")
     if isa == "armv7e-m":
         if _armv7em_fpu_verify_context(elf):
-            return _selection_result(
+            return StackContextSelection.from_cpu(
                 cpu,
                 ARMV7EM_INTEGER,
                 "ok",
@@ -311,23 +301,23 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
                 alt_context=ARMV7EM_FPU,
             )
         if cpu.abi == "aapcs32-vfp":
-            return _selection_result(
+            return StackContextSelection.from_cpu(
                 cpu, None, "unrecognizable-stack-frame-layout", ("aapcs32-vfp ABI",)
             )
     if isa == "armv7-m" and cpu.abi == "aapcs32-vfp":
-        return _selection_result(
+        return StackContextSelection.from_cpu(
             cpu, None, "unsupported-extension-context", ("aapcs32-vfp ABI",)
         )
     if isa == "armv8-m.mainline" and cpu.abi == "aapcs32-vfp":
         if _armv8m_mainline_fpu_verify_context(elf):
-            return _selection_result(
+            return StackContextSelection.from_cpu(
                 cpu,
                 ARMV8M_MAINLINE_INTEGER,
                 "ok",
                 (".ARM.attributes", "compiled libcpu FPU save/restore"),
                 alt_context=ARMV8M_MAINLINE_FPU,
             )
-        return _selection_result(
+        return StackContextSelection.from_cpu(
             cpu, None, "unrecognizable-stack-frame-layout", ("aapcs32-vfp ABI",)
         )
     context = {
@@ -338,7 +328,7 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
         "armv7-a": ARMV7A_LWP_INTEGER,
     }.get(isa)
     if context is None or not context.verified:
-        return _selection_result(cpu, None, "unverified-port")
+        return StackContextSelection.from_cpu(cpu, None, "unverified-port")
     matcher = {
         "armv6-m": _armv6m_verify_context,
         "armv7-m": _armv7m_verify_context,
@@ -348,8 +338,10 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
     }[isa]
     proven = matcher(elf)
     if not proven:
-        return _selection_result(cpu, None, "unrecognizable-stack-frame-layout")
-    return _selection_result(
+        return StackContextSelection.from_cpu(
+            cpu, None, "unrecognizable-stack-frame-layout"
+        )
+    return StackContextSelection.from_cpu(
         cpu,
         context,
         "ok",

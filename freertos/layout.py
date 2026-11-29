@@ -34,11 +34,13 @@ from core.version import (
     ProbeCandidate,
     TargetVerdict,
     Version,
+    VersionPolicy,
     VersionRange,
+    check_target_verdict,
     decode_version,
     format_version,
-    parse_version,
-    version_in_ranges,
+    read_version_triplet,
+    validate_target_version,
 )
 
 # DWARF probe failures we degrade from during config detection.  Module scope
@@ -875,21 +877,18 @@ def _range_text() -> str:
     )
 
 
-def validate_version(value: str) -> Version | None:
-    """Validate the version argument; ``None`` (already warned) on failure.
+_VERSION_POLICY = VersionPolicy(
+    "FreeRTOS",
+    SUPPORTED_RANGES,
+    ("invalid FreeRTOS version: {value!r}; expected X.Y.Z",),
+    f"supported public ranges: {_range_text()}",
+    "target FreeRTOS version is not exported; the requested version is unverified",
+)
 
-    Callers abort the init on ``None`` instead of raising ``SystemExit``,
-    which would kill the whole GDB session on a typo'd version.
-    """
-    parsed = parse_version(value)
-    if parsed is None:
-        warn(f"invalid FreeRTOS version: {value!r}; expected X.Y.Z")
-        return None
-    if not version_in_ranges(parsed, SUPPORTED_RANGES):
-        warn(f"unsupported FreeRTOS version: {value!r}")
-        warn(f"supported public ranges: {_range_text()}")
-        return None
-    return parsed
+
+def validate_version(value: str) -> Version | None:
+    """Validate the adapter version and report invalid or unsupported arguments."""
+    return validate_target_version(value, _VERSION_POLICY, warn)
 
 
 def _macro_triplet() -> Version | None:
@@ -899,13 +898,10 @@ def _macro_triplet() -> Version | None:
     the kernel, the fallback temporarily lists ``vTaskStartScheduler`` to
     select a kernel CU, reads the macro, and restores the user's source view.
     """
-    components: list[int] = []
-    for name in _VERSION_TRIPLET:
-        value = read_macro_int_in_source(name, "vTaskStartScheduler")
-        if value is None:
-            return None
-        components.append(value)
-    return (components[0], components[1], components[2])
+    return read_version_triplet(
+        _VERSION_TRIPLET,
+        lambda name: read_macro_int_in_source(name, "vTaskStartScheduler"),
+    )
 
 
 def _version_number_string() -> Version | None:
@@ -954,69 +950,17 @@ def detect_target_version() -> Version | None:
 
 
 def check_target(value: str, *, allow_unverified: bool = False) -> TargetVerdict:
-    """Decide whether *value* may register this adapter on this target.
-
-    The presence markers are ``layout.PROBE_MARKERS``, the same table
-    ``gdr probe`` matches, so the probe and this gate cannot disagree about
-    what counts as evidence for "this target runs FreeRTOS".
-
-    Refused when the argument is invalid or unsupported, when the target
-    exports a different version, or when no marker matched at all -- the last
-    one keeps a symbol-less or wrong-target session from registering an adapter
-    whose every read would be empty. *allow_unverified* is the escape hatch for
-    a deliberately modified kernel, and it records the override as the verdict's
-    note rather than hiding it. Markers without an exported version are
-    *accepted* with a note: the user asserted the version, which is the flow the
-    plugin's detection wizard needs.
-    """
-    expected = validate_version(value)
-    if expected is None:
-        return TargetVerdict(
-            code="unsupported_version",
-            message=f"invalid or unsupported FreeRTOS version: {value!r}",
-        )
-    markers = tuple(name for name in PROBE_MARKERS if symbol_exists(name))
-    actual = detect_target_version()
-    if actual is not None and actual != expected:
-        message = (
-            f"FreeRTOS version mismatch: requested {value}, "
-            f"but target exports {format_version(actual)}"
-        )
-        warn(message)
-        return TargetVerdict(code="version_mismatch", message=message)
-    if not markers:
-        if not allow_unverified:
-            # NOTE: same `load`-without-symbols trap as the RT-Thread gate
-            # (see rtthread.version.check_target): name `file` only when GDB
-            # really has no symbol file loaded.
-            if loaded_object_path() is None:
-                message = (
-                    "no FreeRTOS symbol matched on this target; GDB has no "
-                    "symbol file loaded -- run `file <elf>` first (`load` "
-                    "only writes the target memory), or pass "
-                    "--allow-unverified to register anyway"
-                )
-            else:
-                message = (
-                    "no FreeRTOS symbol matched on this target; load the image "
-                    "first, or pass --allow-unverified to register anyway"
-                )
-            warn(message)
-            return TargetVerdict(code="no_target_evidence", message=message)
-        note = (
-            "no FreeRTOS symbol matched; registration was forced with "
-            "--allow-unverified"
-        )
-        warn(note)
-        return TargetVerdict(version=expected, note=note, markers=markers)
-    if actual is None:
-        note = (
-            "target FreeRTOS version is not exported; the requested version is "
-            "unverified"
-        )
-        warn(note)
-        return TargetVerdict(version=expected, note=note, markers=markers)
-    return TargetVerdict(version=expected, markers=markers)
+    """Evaluate the requested version against the same evidence as the probe."""
+    return check_target_verdict(
+        value,
+        _VERSION_POLICY,
+        markers=PROBE_MARKERS,
+        has_symbol=symbol_exists,
+        detect_version=detect_target_version,
+        object_path=loaded_object_path,
+        warn=warn,
+        allow_unverified=allow_unverified,
+    )
 
 
 # ---------------------------------------------------------------------------

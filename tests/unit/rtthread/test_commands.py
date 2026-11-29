@@ -7,6 +7,7 @@ import pytest
 import rtthread.adapter as adapter_module
 import rtthread.commands as commands
 from core import commands as core_commands
+from core.help import command_topics, render_terminal
 from core.layout import KernelLayout
 
 
@@ -39,33 +40,35 @@ _PUBLIC_ROUTES = {
 def test_public_commands_reach_their_semantic_renderer(command, expected, monkeypatch):
     """Every documented command reaches exactly one normalized renderer."""
     calls: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(commands, "render_tasks", lambda: calls.append(("tasks", None)))
     monkeypatch.setattr(
-        commands, "render_system", lambda: calls.append(("system", None))
+        core_commands, "render_tasks", lambda: calls.append(("tasks", None))
     )
     monkeypatch.setattr(
-        commands,
+        core_commands, "render_system", lambda: calls.append(("system", None))
+    )
+    monkeypatch.setattr(
+        core_commands,
         "render_heap",
         lambda: calls.append(("heap", None)),
     )
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "render_objects",
         lambda kind: calls.append(("objects", kind)),
     )
     monkeypatch.setattr(
-        commands, "render_check", lambda _args: calls.append(("check", None))
+        commands._RUNTIME, "render_check", lambda _args: calls.append(("check", None))
     )
     monkeypatch.setattr(
-        commands, "render_watch_list", lambda: calls.append(("watch", None))
+        core_commands, "render_watch_list", lambda: calls.append(("watch", None))
     )
     # Reason: bare ``unwatch`` has no renderer to reach; it degrades to the
     # usage diagnostic, so the warn path stands in for the route here.
     monkeypatch.setattr(
-        commands, "warn", lambda _message: calls.append(("unwatch", None))
+        core_commands, "warn", lambda _message: calls.append(("unwatch", None))
     )
 
-    commands._invoke_command(command)
+    commands._RUNTIME._invoke_command(command)
 
     assert calls == [expected]
 
@@ -84,14 +87,16 @@ def test_public_commands_reach_their_semantic_renderer(command, expected, monkey
 def test_command_aliases_share_the_public_route(alias, public_command, monkeypatch):
     """Aliases dispatch through the same semantic route as their long form."""
     calls: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(commands, "render_tasks", lambda: calls.append(("tasks", None)))
     monkeypatch.setattr(
-        commands,
+        core_commands, "render_tasks", lambda: calls.append(("tasks", None))
+    )
+    monkeypatch.setattr(
+        core_commands,
         "render_objects",
         lambda kind: calls.append(("objects", kind)),
     )
 
-    commands._invoke_command(alias)
+    commands._RUNTIME._invoke_command(alias)
 
     assert calls == [_PUBLIC_ROUTES[public_command]]
 
@@ -99,31 +104,31 @@ def test_command_aliases_share_the_public_route(alias, public_command, monkeypat
 @pytest.mark.parametrize("argument", ("", "help", "HELP"))
 def test_help_lists_every_command_and_alias(argument, capsys):
     """Help is available explicitly and for an empty command line."""
-    commands._invoke_command(argument)
+    commands._RUNTIME._invoke_command(argument)
 
-    assert capsys.readouterr().out == f"{commands._HELP}\n"
-    assert set(commands._COMMAND_DESCRIPTIONS) == {
-        "help",
+    tree = commands.build_help_tree()
+    output = capsys.readouterr().out
+    assert output == render_terminal(tree) + "\n"
+    routes = {topic.name: topic for topic in command_topics(tree)}
+    assert {name for name, topic in routes.items() if topic.action != "detail"} == {
         "backtrace",
         *_PUBLIC_ROUTES,
     }
-    for command in commands._COMMAND_DESCRIPTIONS:
-        assert f"rtt {command}" in commands._HELP
-    for command in commands._DETAIL_DESCRIPTIONS:
-        assert f"rtt {command}" in commands._HELP
-    for alias, public_command in commands._COMMAND_ALIASES.items():
-        assert alias in commands._HELP
-        assert f"-> rtt {public_command}" in commands._HELP
-    assert "Run 'rtt help <topic>'" in commands._HELP
+    for command, topic in routes.items():
+        assert f"rtt {command}" in output
+        for alias in topic.aliases:
+            assert alias in output
+            assert f"-> rtt {command}" in output
+    assert "Run 'rtt help <topic>'" in output
 
 
 def test_help_topic_documents_fields_tips_config_and_limits(capsys):
     """List, detail, heap and printer nodes expose structured sections."""
-    commands._invoke_command("help threads")
+    commands._RUNTIME._invoke_command("help threads")
     threads = capsys.readouterr().out
-    commands._invoke_command("help thread")
+    commands._RUNTIME._invoke_command("help thread")
     thread = capsys.readouterr().out
-    commands._invoke_command("help heap")
+    commands._RUNTIME._invoke_command("help heap")
     heap = capsys.readouterr().out
 
     for output in (threads, thread, heap):
@@ -139,12 +144,12 @@ def test_help_topic_documents_fields_tips_config_and_limits(capsys):
 def test_unknown_or_extra_arguments_refer_to_help(monkeypatch):
     """Rejected input directs users to the complete command reference."""
     warnings: list[str] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
 
-    commands._invoke_command("events extra")
-    commands._invoke_command("help extra")
-    commands._invoke_command("unknown")
-    commands._invoke_command("pretty-printers timer")
+    commands._RUNTIME._invoke_command("events extra")
+    commands._RUNTIME._invoke_command("help extra")
+    commands._RUNTIME._invoke_command("unknown")
+    commands._RUNTIME._invoke_command("pretty-printers timer")
 
     assert warnings == [commands._USAGE] * 4
     assert "rtt help" in commands._USAGE
@@ -169,12 +174,12 @@ def test_singular_commands_route_to_object_detail(
     """``rtt <object> <name>`` dispatches to the detail renderer."""
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "render_object_detail",
         lambda kind, obj_name: calls.append((kind, obj_name)),
     )
 
-    commands._invoke_command(f"{command} {name}")
+    commands._RUNTIME._invoke_command(f"{command} {name}")
 
     assert calls == [(expected_kind, name)]
 
@@ -182,25 +187,27 @@ def test_singular_commands_route_to_object_detail(
 def test_watch_routes_cover_list_add_and_drop(monkeypatch):
     """``rtt watch`` lists, adds kinds/singletons and drops them."""
     calls: list = []
-    monkeypatch.setattr(commands, "render_watch_list", lambda: calls.append("list"))
     monkeypatch.setattr(
-        commands,
+        core_commands, "render_watch_list", lambda: calls.append("list")
+    )
+    monkeypatch.setattr(
+        core_commands,
         "add_watch",
         lambda label, kind, target: calls.append((label, kind, target)) or None,
     )
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "remove_watch",
         lambda kind, target: calls.append(("unwatch", kind, target)) or True,
     )
-    monkeypatch.setattr(commands, "clear_watches", lambda: calls.append("clear"))
-    monkeypatch.setattr(commands, "info", lambda _message: None)
+    monkeypatch.setattr(core_commands, "clear", lambda: calls.append("clear"))
+    monkeypatch.setattr(core_commands, "info", lambda _message: None)
 
-    commands._invoke_command("watch")
-    commands._invoke_command("watch threads")
-    commands._invoke_command("watch semaphore work_sem")
-    commands._invoke_command("unwatch semaphore work_sem")
-    commands._invoke_command("unwatch --all")
+    commands._RUNTIME._invoke_command("watch")
+    commands._RUNTIME._invoke_command("watch threads")
+    commands._RUNTIME._invoke_command("watch semaphore work_sem")
+    commands._RUNTIME._invoke_command("unwatch semaphore work_sem")
+    commands._RUNTIME._invoke_command("unwatch --all")
 
     assert calls == [
         "list",
@@ -214,17 +221,19 @@ def test_watch_routes_cover_list_add_and_drop(monkeypatch):
 def test_watch_rejections_and_missing_drops_warn(monkeypatch):
     """Bad watch shapes and unknown drops degrade to usage diagnostics."""
     warnings: list[str] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
-    monkeypatch.setattr(commands, "add_watch", lambda _label, _kind, _target: "refused")
-    monkeypatch.setattr(commands, "remove_watch", lambda _kind, _target: False)
-    monkeypatch.setattr(commands, "info", lambda _message: None)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
+    monkeypatch.setattr(
+        core_commands, "add_watch", lambda _label, _kind, _target: "refused"
+    )
+    monkeypatch.setattr(core_commands, "remove_watch", lambda _kind, _target: False)
+    monkeypatch.setattr(core_commands, "info", lambda _message: None)
 
-    commands._invoke_command("watch bogus")
-    commands._invoke_command("watch threads extra")
-    commands._invoke_command("watch thread")
-    commands._invoke_command("watch semaphore work_sem")
-    commands._invoke_command("unwatch")
-    commands._invoke_command("unwatch threads")
+    commands._RUNTIME._invoke_command("watch bogus")
+    commands._RUNTIME._invoke_command("watch threads extra")
+    commands._RUNTIME._invoke_command("watch thread")
+    commands._RUNTIME._invoke_command("watch semaphore work_sem")
+    commands._RUNTIME._invoke_command("unwatch")
+    commands._RUNTIME._invoke_command("unwatch threads")
 
     assert warnings[0].startswith("usage: rtthread watch")
     assert warnings[1].startswith("usage: rtthread watch")
@@ -242,17 +251,11 @@ def test_watch_completion_delegates_after_watch_words(monkeypatch):
         seen.append((sorted(spec.kind_words), text, word))
         return ["threads"]
 
-    monkeypatch.setattr(commands, "complete_watch", fake_complete)
-    monkeypatch.setattr(
-        commands,
-        "_object_names",
-        lambda kind: ["work_sem"] if kind == "semaphore" else [],
-    )
+    monkeypatch.setattr(core_commands, "complete_watch", fake_complete)
 
-    assert commands._complete("watch ", "") == ["threads"]
+    assert commands._RUNTIME.complete("watch ", "") == ["threads"]
     assert "threads" in seen[0][0] and "semaphores" in seen[0][0]
-    assert commands._complete("watch semaphore ", "") == ["threads"]
-    assert commands._watch_spec().backtrace_word == "backtrace"
+    assert commands._RUNTIME.complete("watch semaphore ", "") == ["threads"]
 
 
 def test_watch_backtrace_routes_add_drop_and_reject(monkeypatch):
@@ -261,31 +264,29 @@ def test_watch_backtrace_routes_add_drop_and_reject(monkeypatch):
     warnings: list[str] = []
     infos: list[str] = []
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "add_watch",
         lambda label, kind, target, **kw: (
             calls.append((label, kind, target, kw.get("max_depth"))) or None
         ),
     )
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "remove_watch",
         lambda kind, target: calls.append(("unwatch", kind, target)) or True,
     )
-    from core import commands as core_commands
 
-    monkeypatch.setattr(commands, "warn", warnings.append)
     monkeypatch.setattr(core_commands, "warn", warnings.append)
-    monkeypatch.setattr(commands, "info", infos.append)
+    monkeypatch.setattr(core_commands, "info", infos.append)
 
-    commands._invoke_command("watch backtrace")
-    commands._invoke_command("watch bt worker1 --max-depth 8")
-    commands._invoke_command("watch bt --max-depth=12")
-    commands._invoke_command("unwatch backtrace")
-    commands._invoke_command("unwatch bt worker1")
-    commands._invoke_command("watch bt a b")
-    commands._invoke_command("watch bt --unknown")
-    commands._invoke_command("unwatch bt a b")
+    commands._RUNTIME._invoke_command("watch backtrace")
+    commands._RUNTIME._invoke_command("watch bt worker1 --max-depth 8")
+    commands._RUNTIME._invoke_command("watch bt --max-depth=12")
+    commands._RUNTIME._invoke_command("unwatch backtrace")
+    commands._RUNTIME._invoke_command("unwatch bt worker1")
+    commands._RUNTIME._invoke_command("watch bt a b")
+    commands._RUNTIME._invoke_command("watch bt --unknown")
+    commands._RUNTIME._invoke_command("unwatch bt a b")
 
     assert calls == [
         ("rtt backtrace", "backtrace", None, 32),
@@ -305,14 +306,15 @@ def test_watch_backtrace_routes_add_drop_and_reject(monkeypatch):
     assert warnings[2].startswith("usage: rtthread unwatch")
 
 
-def test_singular_command_without_name_refers_to_help(monkeypatch):
-    """A bare singular object name without a detail argument is rejected."""
+@pytest.mark.parametrize("argument", ["thread", "thread worker idle"])
+def test_singular_command_requires_one_name_token(monkeypatch, argument):
+    """Detail accepts one object name token."""
     warnings: list[str] = []
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
-    monkeypatch.setattr(commands, "render_object_detail", calls.append)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
+    monkeypatch.setattr(core_commands, "render_object_detail", calls.append)
 
-    commands._invoke_command("thread")
+    commands._RUNTIME._invoke_command(argument)
 
     assert calls == []
     assert warnings == [commands._USAGE]
@@ -320,17 +322,21 @@ def test_singular_command_without_name_refers_to_help(monkeypatch):
 
 def test_help_documents_singular_detail_syntax(capsys):
     """Help lists every singular detail form and points to topic lookup."""
-    commands._invoke_command("help")
+    commands._RUNTIME._invoke_command("help")
 
     help_output = capsys.readouterr().out
-    for command in commands._SINGULAR_COMMANDS:
+    for command in (
+        topic.name
+        for topic in command_topics(commands.build_help_tree())
+        if topic.action == "detail"
+    ):
         assert f"rtt {command}" in help_output
     assert "Run 'rtt help <topic>'" in help_output
 
 
 def test_complete_suggests_commands_for_the_first_word():
     """The first argument completes against the command vocabulary."""
-    candidates = commands._complete("sem", "sem")
+    candidates = commands._RUNTIME.complete("sem", "sem")
 
     assert "semaphores" in candidates
     assert "semaphore" in candidates
@@ -339,7 +345,7 @@ def test_complete_suggests_commands_for_the_first_word():
 
 def test_complete_commands_filters_by_prefix():
     """Command completion honours the partial prefix."""
-    candidates = commands._complete("ev", "ev")
+    candidates = commands._RUNTIME.complete("ev", "ev")
 
     assert "events" in candidates
     assert "event" in candidates
@@ -357,7 +363,7 @@ def test_complete_object_names_walks_live_kernel(monkeypatch):
         lambda _kind, _layout: ["worker1", "worker2", "main"],
     )
 
-    candidates = commands._complete("thread wor", "wor")
+    candidates = commands._RUNTIME.complete("thread wor", "wor")
 
     assert candidates == ["worker1", "worker2"]
 
@@ -374,7 +380,7 @@ def test_complete_object_names_uses_the_command_semantic_kind(monkeypatch):
         lambda kind, _layout: seen_kinds.append(kind) or [],
     )
 
-    commands._complete("messagequeue test", "test")
+    commands._RUNTIME.complete("messagequeue test", "test")
 
     assert seen_kinds == ["msgqueue"]
 
@@ -388,7 +394,7 @@ def test_complete_object_names_degrades_without_rtthread_adapter(monkeypatch):
         lambda _kind, _layout: (_ for _ in ()).throw(AssertionError("unused")),
     )
 
-    assert commands._complete("semaphore tes", "tes") == []
+    assert commands._RUNTIME.complete("semaphore tes", "tes") == []
 
 
 def test_complete_object_names_degrades_on_traversal_failure(monkeypatch):
@@ -401,7 +407,7 @@ def test_complete_object_names_degrades_on_traversal_failure(monkeypatch):
 
     monkeypatch.setattr(commands, "iter_object_names", broken)
 
-    assert commands._complete("semaphore tes", "tes") == []
+    assert commands._RUNTIME.complete("semaphore tes", "tes") == []
 
 
 def test_command_entry_guard_contains_unexpected_renderer_errors(monkeypatch):
@@ -413,12 +419,12 @@ def test_command_entry_guard_contains_unexpected_renderer_errors(monkeypatch):
     monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "render_tasks",
         lambda: (_ for _ in ()).throw(ValueError("corrupt task list")),
     )
 
-    assert commands._invoke_command("threads") is None
+    assert commands._RUNTIME._invoke_command("threads") is None
     assert errors == ["_invoke_command: ValueError: corrupt task list"]
 
 
@@ -435,7 +441,7 @@ def test_complete_plural_list_command_does_not_walk_objects(monkeypatch):
         lambda _kind, _layout: (_ for _ in ()).throw(AssertionError("unused")),
     )
 
-    candidates = commands._complete("sema", "sema")
+    candidates = commands._RUNTIME.complete("sema", "sema")
 
     assert "semaphores" in candidates
     assert "semaphore" in candidates
@@ -476,7 +482,7 @@ def test_render_heap_prints_basics_and_verdict_free_of_removed_rows(monkeypatch)
         lambda *_args, **_kw: (_ for _ in ()).throw(AssertionError("no table")),
     )
 
-    commands.render_heap()
+    core_commands.render_heap()
 
     assert printed == [
         [("Algorithm", "small_mem"), ("Blocks", "12 used, 5 free, 17 total")]
@@ -494,7 +500,7 @@ def test_render_heap_degrades_to_na_without_a_walk(monkeypatch):
     monkeypatch.setattr(core_commands, "active", lambda: adapter)
     monkeypatch.setattr(core_commands, "print_detail", printed.append)
 
-    commands.render_heap()
+    core_commands.render_heap()
 
     assert dict(printed[0])["Blocks"] == "N/A"
     assert "Holes" not in dict(printed[0])
@@ -515,7 +521,7 @@ def test_render_heap_degrades_an_adapter_without_heap_report(monkeypatch):
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
     monkeypatch.setattr(commands, "active", lambda: object())
 
-    commands.render_heap()
+    core_commands.render_heap()
 
     assert errors and "render_heap" in errors[0]
 
@@ -539,17 +545,30 @@ def test_register_commands_resumes_after_alias_failure(monkeypatch):
         if alias_attempts == 1:
             raise RuntimeError("alias registration interrupted")
 
-    fake_gdb = type("FakeGdb", (), {"execute": staticmethod(execute)})()
-    monkeypatch.setattr(commands, "gdb", fake_gdb)
-    monkeypatch.setattr(
-        commands,
-        "RtThreadCommand",
-        lambda: calls.append("command"),
-        raising=False,
-    )
-    monkeypatch.setattr(commands, "info", lambda _message: None)
-    monkeypatch.setattr(commands, "_command_registered", False)
-    monkeypatch.setattr(commands, "_alias_registered", False)
+    class FakeCommand:
+        def __init__(self, name, command_class):
+            assert name == "rtthread"
+            assert (
+                type(self).__doc__
+                == "RT-Thread command tree. Run `rtt help` for available commands."
+            )
+            assert command_class == 0
+            assert callable(getattr(self, "complete", None))
+            calls.append("command")
+
+    fake_gdb = type(
+        "FakeGdb",
+        (),
+        {
+            "execute": staticmethod(execute),
+            "Command": FakeCommand,
+            "COMMAND_USER": 0,
+        },
+    )()
+    monkeypatch.setattr(core_commands, "gdb", fake_gdb)
+    monkeypatch.setattr(core_commands, "info", lambda _message: None)
+    monkeypatch.setattr(commands._RUNTIME, "_command_registered", False)
+    monkeypatch.setattr(commands._RUNTIME, "_alias_registered", False)
 
     with pytest.raises(RuntimeError, match="alias registration interrupted"):
         commands.register_commands()

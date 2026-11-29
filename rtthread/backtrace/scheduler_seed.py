@@ -11,10 +11,13 @@ switch handlers.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 
+from core.backtrace.scheduler_seed import (
+    SchedulerSeed,
+    frame_in_bounds,
+    saved_core_matches,
+)
 from core.backtrace.unwind import SeedFrame
-from core.backtrace.unwind_arm import FaultPrecision
 from core.backtrace.unwind_riscv import (
     MSTATUS_MPP_MACHINE,
     MSTATUS_MPP_MASK,
@@ -66,21 +69,6 @@ _REQUIRED_RISCV_LIVE_REGS = frozenset(
     reg for reg, _name in RISCV_CONVENTION.live_registers
 )
 _RISCV_CALLEE_FILL_REGS = (5, 6, 7, 8, 9, *range(18, 28))
-
-
-@dataclass(frozen=True)
-class SchedulerSeed:
-    """Validated seed resolved at one proven scheduler transition stage."""
-
-    seed: SeedFrame
-    stage: str
-    owner: str
-    evidence: str
-    fault: FaultPrecision | None = None
-
-
-def _in_bounds(low: int, high: int, start: int, end: int) -> bool:
-    return low <= start <= end <= high
 
 
 def _sw_size(context: SavedStackContext) -> int:
@@ -144,32 +132,6 @@ def _select_effective_context(
     return ctx, exc_return, "ok"
 
 
-def _saved_core_matches(
-    *,
-    read: Reader,
-    top: int,
-    context: SavedStackContext,
-    registers: Mapping[int, int],
-    low: int,
-    high: int,
-    endian: Endian,
-    check_regs: tuple[int, ...] = _CORE_REGS,
-) -> bool:
-    offsets = dict(context.registers)
-    for register in check_regs:
-        saved = read_slot(
-            read,
-            top + offsets[register],
-            context.pointer_size,
-            endian,
-            stack_low=low,
-            stack_high=high,
-        )
-        if saved is None or saved != registers.get(register):
-            return False
-    return True
-
-
 def _save_written_core_matches(
     *,
     profile: SchedulerProfile,
@@ -208,7 +170,7 @@ def _save_written_core_matches(
         check_regs = tuple(range(6, 12))
     else:
         check_regs = _CORE_REGS
-    return _saved_core_matches(
+    return saved_core_matches(
         read=read,
         top=top,
         context=context,
@@ -235,7 +197,7 @@ def _decode_hw_frame(
     source: str,
 ) -> tuple[SeedFrame | None, str]:
     frame_bytes = _HW_FPU_BYTES if fpu_extended else _HW_BASIC_BYTES
-    if not _in_bounds(low, high, hw_sp, hw_sp + frame_bytes):
+    if not frame_in_bounds(low, high, hw_sp, frame_bytes):
         return None, "scheduler-frame-outside-task-stack"
     registers: dict[int, int] = {
         register: core_regs[register]
@@ -415,7 +377,7 @@ def _resolve_old_thread(
         if live_exc == 14:
             return "scheduler-stage-ambiguous:PendSV_Handler"
         if live_exc == 0:
-            if not _in_bounds(low, high, live_sp, live_sp) or live_sp != live_psp:
+            if not frame_in_bounds(low, high, live_sp, 0) or live_sp != live_psp:
                 return "scheduler-psp-inconsistent"
             seed = SeedFrame(
                 pc=live_pc & ~1,
@@ -425,7 +387,7 @@ def _resolve_old_thread(
                 root_pc=(thread_entry & ~1) if thread_entry else None,
             )
             return SchedulerSeed(seed, stage_name, "old", stage_detail)
-        if live_psp is None or not _in_bounds(low, high, live_psp, live_psp):
+        if live_psp is None or not frame_in_bounds(low, high, live_psp, 0):
             return "exception-task-context-conflict"
         regs = dict(live_regs)
         regs[13] = live_sp
@@ -618,7 +580,7 @@ def _resolve_new_thread(
             return "scheduler-restore-window-inconsistent"
     elif live_psp != expected_hw_sp:
         return "scheduler-psp-inconsistent"
-    if not _saved_core_matches(
+    if not saved_core_matches(
         read=read,
         top=thread_sp,
         context=context,
@@ -870,7 +832,7 @@ def _riscv_restore_from_frame(
     epc_override: int | None = None,
 ) -> tuple[SeedFrame | None, str]:
     mask = u_xlen_mask(profile.xlen)
-    if not _in_bounds(low, high, frame_base, frame_base + profile.frame_bytes):
+    if not frame_in_bounds(low, high, frame_base, profile.frame_bytes):
         return None, "scheduler-frame-outside-task-stack"
     decoded, reason = decode_profile_slots(
         context,
@@ -996,7 +958,7 @@ def _riscv_resolve_context_switch(
 
     target_sp_ptr = thread_addr + sp_offset
     need_bytes = 0 if stage.name == "context-switch-entry" else profile.frame_bytes
-    stack_ok = _in_bounds(low, high, snapshot.sp, snapshot.sp + need_bytes)
+    stack_ok = frame_in_bounds(low, high, snapshot.sp, need_bytes)
     is_from = False
     if stage.pc <= profile.switch_store_from_pc:
         if a0_val is not None:
@@ -1278,7 +1240,7 @@ def build_riscv_stage_seed(
             if s0 is None:
                 return "live-registers-unavailable"
             frame_base = s0 & mask
-        if not _in_bounds(low, high, frame_base, frame_base + profile.frame_bytes):
+        if not frame_in_bounds(low, high, frame_base, profile.frame_bytes):
             return "scheduler-frame-outside-task-stack"
         read_res = _riscv_read_slots(
             profile.trap_saved_slots,
@@ -1448,7 +1410,7 @@ def build_riscv_stage_seed(
             return saved("other", stage.name)
         if (snapshot.mstatus & MSTATUS_MPP_MASK) != MSTATUS_MPP_MACHINE:
             return "unsupported-exception-model"
-        if not _in_bounds(low, high, snapshot.sp, snapshot.sp):
+        if not frame_in_bounds(low, high, snapshot.sp, 0):
             return "scheduler-psp-inconsistent"
         if snapshot.mepc <= 0 or (snapshot.mepc & 1):
             return "exception-context-unproven"

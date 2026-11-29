@@ -10,15 +10,19 @@ task's recorded stack span.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
+from core.backtrace.scheduler_seed import (
+    SchedulerSeed,
+    frame_in_bounds,
+    saved_core_matches,
+)
 from core.backtrace.unwind import SeedFrame
 from core.backtrace.unwind_arm import (
     BASIC_EXC_RETURNS,
     EXC_RETURN_EXTENDED_THREAD_PROCESS,
     EXTENDED_EXC_RETURNS,
     ExceptionReturn,
-    FaultPrecision,
     decode_armv7m_exception_return,
 )
 from core.backtrace.unwind_riscv import (
@@ -54,21 +58,6 @@ _REQUIRED_RISCV_LIVE_REGS = frozenset(
 )
 
 
-@dataclass(frozen=True)
-class SchedulerSeed:
-    """An owner-consistent seed plus the evidence that selected it."""
-
-    seed: SeedFrame
-    stage: str
-    owner: str
-    evidence: str
-    fault: FaultPrecision | None = None
-
-
-def _in_bounds(low: int, high: int, address: int, size: int) -> bool:
-    return low <= address and address + size <= high
-
-
 _HARDWARE_XPSR_OFFSET = 0x1C
 _HARDWARE_FRAME_SIZE = 0x20
 
@@ -101,7 +90,7 @@ def _frame_restored_sp(
     if context.sp_offset != context.status_offset + (hw_size - _HARDWARE_XPSR_OFFSET):
         return None, "scheduler-frame-layout-unproven"
     frame_base = top + context.status_offset - _HARDWARE_XPSR_OFFSET
-    if not _in_bounds(low, high, frame_base, hw_size):
+    if not frame_in_bounds(low, high, frame_base, hw_size):
         return None, "scheduler-frame-outside-task-stack"
     alignment = bool(frame_xpsr & XPSR_ALIGN_BIT)
     restored = top + context.sp_offset
@@ -149,7 +138,7 @@ def _decode_frame(
 ) -> tuple[SeedFrame | None, int | None, str]:
     """Decode a saved core block plus the hardware frame above it."""
     span = context.context_span
-    if span is None or not _in_bounds(low, high, top, span[1]):
+    if span is None or not frame_in_bounds(low, high, top, span[1]):
         return None, None, "scheduler-frame-outside-task-stack"
     registers: dict[int, int] = {}
     for register, offset in context.registers:
@@ -240,31 +229,6 @@ def _decode_frame(
     if hardware_frame and (pc & 1):
         return None, xpsr, "scheduler-frame-pc-invalid"
     return candidate, xpsr, "ok"
-
-
-def _saved_core_matches(
-    *,
-    read: Reader,
-    top: int,
-    context: SavedStackContext,
-    registers: Mapping[int, int],
-    low: int,
-    high: int,
-    core_regs: tuple[int, ...] = _CORE_REGS,
-) -> bool:
-    offsets = dict(context.registers)
-    for register in core_regs:
-        saved = read_slot(
-            read,
-            top + offsets[register],
-            context.pointer_size,
-            "little",
-            stack_low=low,
-            stack_high=high,
-        )
-        if saved is None or saved != registers.get(register):
-            return False
-    return True
 
 
 def _saved_seed(
@@ -718,7 +682,7 @@ def build_stage_seed(
         return SchedulerSeed(resolved, stage.name, stage.owner, evidence)
 
     if stage.seed == "live-frame":
-        if not _in_bounds(task_low, task_high, psp, hw_size):
+        if not frame_in_bounds(task_low, task_high, psp, hw_size):
             return "scheduler-psp-outside-task-stack"
         seed, _frame_xpsr, reason = _decode_frame(
             top=psp - sw_size,
@@ -739,8 +703,9 @@ def build_stage_seed(
         saved_top = registers.get(0)
         if saved_top is None or saved_top != psp - sw_size:
             return "scheduler-saved-sp-inconsistent"
-        if not _saved_core_matches(
+        if not saved_core_matches(
             read=read,
+            endian="little",
             top=saved_top,
             context=effective,
             registers=registers,
@@ -791,14 +756,15 @@ def build_stage_seed(
     if stage.seed == "restore-buffer":
         if registers.get(0) != task_top + sw_size:
             return "scheduler-restore-window-inconsistent"
-        if not _saved_core_matches(
+        if not saved_core_matches(
             read=read,
+            endian="little",
             top=task_top,
             context=effective,
             registers=registers,
             low=task_low,
             high=task_high,
-            core_regs=match_regs,
+            check_regs=match_regs,
         ):
             return "scheduler-restore-window-inconsistent"
         seed, _frame_xpsr, reason = _decode_frame(
@@ -823,14 +789,15 @@ def build_stage_seed(
     if stage.seed == "live-frame-new":
         if psp != task_top + sw_size:
             return "scheduler-psp-inconsistent"
-        if not _saved_core_matches(
+        if not saved_core_matches(
             read=read,
+            endian="little",
             top=task_top,
             context=effective,
             registers=registers,
             low=task_low,
             high=task_high,
-            core_regs=match_regs,
+            check_regs=match_regs,
         ):
             return "scheduler-restore-window-inconsistent"
         exc_reg = 3 if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu") else 14
@@ -877,14 +844,15 @@ def build_stage_seed(
     if stage.seed == "first-start-buffer":
         if registers.get(0) != task_top + sw_size:
             return "scheduler-restore-window-inconsistent"
-        if not _saved_core_matches(
+        if not saved_core_matches(
             read=read,
+            endian="little",
             top=task_top,
             context=effective,
             registers=registers,
             low=task_low,
             high=task_high,
-            core_regs=match_regs,
+            check_regs=match_regs,
         ):
             return "scheduler-saved-buffer-inconsistent"
         seed, frame_xpsr, reason = _decode_frame(
@@ -928,14 +896,15 @@ def build_stage_seed(
     if stage.seed == "first-start-live":
         if psp != task_top + sw_size:
             return "scheduler-psp-inconsistent"
-        if not _saved_core_matches(
+        if not saved_core_matches(
             read=read,
+            endian="little",
             top=task_top,
             context=effective,
             registers=registers,
             low=task_low,
             high=task_high,
-            core_regs=match_regs,
+            check_regs=match_regs,
         ):
             return "scheduler-saved-buffer-inconsistent"
         exc_reg = 2 if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu") else 14
@@ -1215,7 +1184,7 @@ def build_riscv_stage_seed(
         return "exception-context-unproven"
 
     if stage.name == "trap-entry":
-        if not _in_bounds(task_low, task_high, snapshot.sp, 0):
+        if not frame_in_bounds(task_low, task_high, snapshot.sp, 0):
             return "scheduler-psp-outside-task-stack"
         regs = {reg: val & mask for reg, val in snapshot.registers.items()}
         regs[2] = snapshot.sp & mask
@@ -1229,7 +1198,7 @@ def build_riscv_stage_seed(
 
     if stage.name == "trap-prologue-saving":
         live_sp = snapshot.sp & mask
-        if not _in_bounds(task_low, task_high, live_sp, profile.frame_bytes):
+        if not frame_in_bounds(task_low, task_high, live_sp, profile.frame_bytes):
             return "scheduler-frame-outside-task-stack"
         restored_sp = (live_sp + profile.frame_bytes) & mask
         regs: dict[int, int] = {}
@@ -1262,7 +1231,7 @@ def build_riscv_stage_seed(
     if stage.name == "trap-prologue-tcb-written":
         if snapshot.sp != task_top:
             return "scheduler-saved-sp-inconsistent"
-        if not _in_bounds(task_low, task_high, task_top, profile.frame_bytes):
+        if not frame_in_bounds(task_low, task_high, task_top, profile.frame_bytes):
             return "scheduler-frame-outside-task-stack"
         regs = {}
         for reg, offset, _done_pc in profile.trap_saved_slots:

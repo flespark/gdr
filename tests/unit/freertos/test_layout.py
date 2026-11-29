@@ -793,18 +793,22 @@ def test_detect_version_returns_none_when_nothing_exported(monkeypatch):
     assert version.detect_target_version() is None
 
 
-def test_check_target_rejects_a_target_mismatch(monkeypatch):
+@pytest.mark.parametrize("allow_unverified", [False, True])
+def test_check_target_rejects_a_target_mismatch(monkeypatch, allow_unverified):
     """A mismatch refuses registration; the GDB session keeps running."""
     warnings: list[str] = []
     monkeypatch.setattr(version, "warn", warnings.append)
     monkeypatch.setattr(version, "detect_target_version", lambda: (10, 5, 0))
-    monkeypatch.setattr(version, "symbol_exists", lambda _name: True)
+    monkeypatch.setattr(version, "symbol_exists", lambda _name: False)
 
-    verdict = version.check_target("10.3.1")
+    verdict = version.check_target("10.3.1", allow_unverified=allow_unverified)
 
     assert not verdict.accepted
     assert verdict.code == "version_mismatch"
-    assert "version mismatch" in warnings[-1]
+    assert warnings == [
+        "FreeRTOS version mismatch: requested 10.3.1, but target exports 10.5.0"
+    ]
+    assert verdict.message == warnings[0]
 
 
 def test_check_target_refuses_a_target_without_any_marker(monkeypatch):

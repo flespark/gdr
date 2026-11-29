@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 
+import freertos.backtrace.unwind_context as unwind_context
 import freertos.backtrace.unwind_gdb as bridge
 from core.backtrace.unwind import UnwindResult
 from core.backtrace.unwind_arm import armv6m_exception_transition
@@ -14,6 +15,11 @@ from tests.unit.freertos.test_backtrace_gdb import (
     _live_gdb,
     _LiveFrame,
 )
+
+
+def _patch_gdb_read(monkeypatch, name, value):
+    monkeypatch.setattr(bridge, name, value)
+    monkeypatch.setattr(unwind_context, name, value)
 
 
 def _port(monkeypatch, *, version="11.1.0", cpuid=0x410CC200, **symbols):
@@ -31,8 +37,8 @@ def _port(monkeypatch, *, version="11.1.0", cpuid=0x410CC200, **symbols):
         return cpuid.to_bytes(4, "little") if isinstance(cpuid, int) else cpuid
 
     del version
-    monkeypatch.setattr(bridge, "read_bytes", read)
-    monkeypatch.setattr(bridge, "linker_symbol_address", values.get)
+    _patch_gdb_read(monkeypatch, "read_bytes", read)
+    _patch_gdb_read(monkeypatch, "linker_symbol_address", values.get)
     return reads
 
 
@@ -42,7 +48,7 @@ def test_m0_capacity_requires_fixed_zero_vectors_and_explicit_count(
     monkeypatch, cpuid, version
 ):
     reads = _port(monkeypatch, version=version, cpuid=cpuid)
-    assert bridge._armv6m_port_limit() == 47
+    assert unwind_context._armv6m_port_limit() == 47
     assert reads == [(0xE000ED00, 4)]
 
 
@@ -64,14 +70,14 @@ def test_m0_capacity_requires_fixed_zero_vectors_and_explicit_count(
 )
 def test_unproven_m0_port_evidence_fails_closed(monkeypatch, changes):
     _port(monkeypatch, **changes)
-    assert bridge._armv6m_port_limit() is None
+    assert unwind_context._armv6m_port_limit() is None
 
 
 def test_m0_capacity_agnostic_tiers_resolve_without_gdr_symbols(monkeypatch):
     from types import SimpleNamespace
 
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, size: (
             (0x410CC200).to_bytes(4, "little")
@@ -82,8 +88,10 @@ def test_m0_capacity_agnostic_tiers_resolve_without_gdr_symbols(monkeypatch):
 
     # Sub-tier 2a: CMSIS __Vectors + __Vectors_End without __gdr_* symbols.
     symbols = {"__Vectors": 0, "__Vectors_End": (16 + 28) * 4}
-    monkeypatch.setattr(bridge, "linker_symbol_address", lambda name: symbols.get(name))
-    assert bridge._armv6m_port_limit() == 16 + 28 - 1
+    _patch_gdb_read(
+        monkeypatch, "linker_symbol_address", lambda name: symbols.get(name)
+    )
+    assert unwind_context._armv6m_port_limit() == 16 + 28 - 1
 
     # Sub-tier 2b: Dedicated .isr_vector section at 0x0.
     symbols = {}
@@ -97,7 +105,7 @@ def test_m0_capacity_agnostic_tiers_resolve_without_gdr_symbols(monkeypatch):
             symbols=(),
         ),
     )
-    assert bridge._armv6m_port_limit(elf=elf) == 16 + 20 - 1
+    assert unwind_context._armv6m_port_limit(elf=elf) == 16 + 20 - 1
 
     # Sub-tier 2c: g_pfnVectors at 0x0 + first executable symbol after vector table.
     symbols = {"g_pfnVectors": 0}
@@ -109,7 +117,7 @@ def test_m0_capacity_agnostic_tiers_resolve_without_gdr_symbols(monkeypatch):
             symbols=(SimpleNamespace(start=(16 + 16) * 4),),
         ),
     )
-    assert bridge._armv6m_port_limit(elf=elf_code) == 16 + 16 - 1
+    assert unwind_context._armv6m_port_limit(elf=elf_code) == 16 + 16 - 1
 
     # Fails closed when first executable symbol is beyond max Armv6-M vector size.
     elf_far = cast(
@@ -120,15 +128,15 @@ def test_m0_capacity_agnostic_tiers_resolve_without_gdr_symbols(monkeypatch):
             symbols=(SimpleNamespace(start=0x400),),
         ),
     )
-    assert bridge._armv6m_port_limit(elf=elf_far) is None
+    assert unwind_context._armv6m_port_limit(elf=elf_far) is None
 
 
 @pytest.mark.parametrize("ipsr", [0, 1, 4, 6, 12, 48, 511, -1])
 def test_invalid_fixed_vector_indices_do_not_read_memory(monkeypatch, ipsr):
-    monkeypatch.setattr(
-        bridge, "read_bytes", lambda *_: pytest.fail("invalid vector read")
+    _patch_gdb_read(
+        monkeypatch, "read_bytes", lambda *_: pytest.fail("invalid vector read")
     )
-    assert bridge._armv6m_vector_entry(ipsr) is None
+    assert unwind_context._armv6m_vector_entry(ipsr) is None
 
 
 @pytest.mark.parametrize(
@@ -145,15 +153,15 @@ def test_fixed_vector_requires_readable_thumb_target(monkeypatch, raw, expected)
         assert (address, size) == (24 * 4, 4)
         return raw
 
-    monkeypatch.setattr(bridge, "read_bytes", read)
-    assert bridge._armv6m_vector_entry(24) == expected
+    _patch_gdb_read(monkeypatch, "read_bytes", read)
+    assert unwind_context._armv6m_vector_entry(24) == expected
 
 
 @pytest.mark.parametrize("ipsr", [1, 4, 5, 6, 7, 12, 13, 64, 511])
 def test_m0_live_seed_rejects_reserved_ipsr(monkeypatch, ipsr):
     frame = _LiveFrame(sp=0x3000, msp=0x3000, psp=0x2100, xpsr=0x01000000 | ipsr)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    seed, reason = bridge._live_seed_detail("arm", "armv6-m")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    seed, reason = unwind_context._live_seed_detail("arm", "armv6-m")
     assert seed is None and reason == "exception-number-invalid"
 
 
@@ -172,9 +180,11 @@ def test_m0_live_seed_rejects_reserved_ipsr(monkeypatch, ipsr):
 )
 def test_m0_policy_refuses_unverified_handlers_before_unwind(monkeypatch, ipsr, reason):
     adapter, _ = _handler_session(monkeypatch, isa="armv6-m", exception_number=ipsr)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000))
-    monkeypatch.setattr(bridge, "_armv6m_port_limit", lambda: 47)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_armv6m_port_limit", lambda: 47)
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == reason and report.frames == []
 
@@ -193,21 +203,25 @@ def test_m0_missing_ownership_proof_never_unwinds(
     monkeypatch, state, bounds, limit, reason
 ):
     adapter, _ = _handler_session(monkeypatch, isa="armv6-m")
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: state)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: bounds)
-    monkeypatch.setattr(bridge, "_armv6m_port_limit", lambda: limit)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: state)
+    monkeypatch.setattr(unwind_context, "_irq_stack_bounds", lambda: bounds)
+    monkeypatch.setattr(unwind_context, "_armv6m_port_limit", lambda: limit)
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == reason and report.frames == []
 
 
 def test_m0_live_routing_uses_own_hook_alignment_and_vector_proof(monkeypatch):
     adapter, _ = _handler_session(monkeypatch, isa="armv6-m")
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000))
-    monkeypatch.setattr(bridge, "_armv6m_port_limit", lambda: 47)
-    monkeypatch.setattr(bridge, "_armv6m_vector_entry", lambda _: 0x1004)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_armv6m_port_limit", lambda: 47)
+    monkeypatch.setattr(unwind_context, "_armv6m_vector_entry", lambda _: 0x1004)
     for name in ("_ccr_stkalign", "_external_exception_limit", "_vector_entry"):
-        monkeypatch.setattr(bridge, name, lambda *_: pytest.fail("v7-M register path"))
+        monkeypatch.setattr(
+            unwind_context, name, lambda *_: pytest.fail("v7-M register path")
+        )
 
     def unwind(seed, _metadata, **kwargs):
         assert seed.at_exception_entry
@@ -246,10 +260,12 @@ def test_m0_live_routing_uses_own_hook_alignment_and_vector_proof(monkeypatch):
 )
 def test_installed_m0_hook_checks_restored_handler_policy(monkeypatch, ipsr, reason):
     adapter, _ = _handler_session(monkeypatch, isa="armv6-m")
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000))
-    monkeypatch.setattr(bridge, "_armv6m_port_limit", lambda: 47)
-    monkeypatch.setattr(bridge, "_armv6m_vector_entry", lambda _: None)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_armv6m_port_limit", lambda: 47)
+    monkeypatch.setattr(unwind_context, "_armv6m_vector_entry", lambda _: None)
 
     def unwind(_seed, _metadata, **kwargs):
         segments = {segment.ident: segment for segment in kwargs["segments"]}

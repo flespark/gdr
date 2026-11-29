@@ -6,13 +6,14 @@ from typing import cast
 
 import pytest
 
+import rtthread.backtrace.unwind_context as unwind_context
 import rtthread.backtrace.unwind_gdb as bridge
+from core.backtrace.scheduler_seed import SchedulerSeed
 from core.backtrace.unwind import SeedFrame, UnwindFrame, UnwindMetadata, UnwindResult
 from core.backtrace.unwind_cfi import CfiTable
 from core.elf import ElfImage
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import Thread
-from rtthread.backtrace.scheduler_seed import SchedulerSeed
 from rtthread.backtrace.unwind import (
     ARMV7EM_FPU,
     ARMV7EM_INTEGER,
@@ -49,8 +50,8 @@ def test_unverified_context_never_reads_target_stack(monkeypatch, isa, context):
             "unverified-port",
         ),
     )
-    monkeypatch.setattr(
-        bridge, "read_bytes", lambda *_args: pytest.fail("unverified context read")
+    _patch_gdb_read(
+        monkeypatch, "read_bytes", lambda *_args: pytest.fail("unverified context read")
     )
     report = bridge.backtrace(SimpleNamespace(layout=object()), "worker")
     assert report.architecture == isa and report.stop_reason == "unverified-port"
@@ -72,12 +73,17 @@ def test_verified_port_still_needs_task_bounds(monkeypatch, base, size):
         "_backtrace_context",
         lambda: StackContextSelection("riscv64", "riscv", RISCV64_INTEGER, "ok"),
     )
-    monkeypatch.setattr(
-        bridge, "read_bytes", lambda *_args: pytest.fail("unbounded read")
+    _patch_gdb_read(
+        monkeypatch, "read_bytes", lambda *_args: pytest.fail("unbounded read")
     )
     report = bridge.backtrace(SimpleNamespace(layout=object()), "worker")
     assert report.stop_reason == "stack-bounds-unavailable"
     assert report.frames == [] and not report.complete
+
+
+def _patch_gdb_read(monkeypatch, name, value):
+    monkeypatch.setattr(bridge, name, value)
+    monkeypatch.setattr(unwind_context, name, value)
 
 
 def test_unverified_port_selection_precedes_stack_watermark_reads(monkeypatch):
@@ -92,8 +98,8 @@ def test_unverified_port_selection_precedes_stack_watermark_reads(monkeypatch):
         "_backtrace_context",
         lambda: StackContextSelection("armv7-m", "arm", None, "unverified-port"),
     )
-    monkeypatch.setattr(
-        bridge, "read_bytes", lambda *_args: pytest.fail("unverified stack read")
+    _patch_gdb_read(
+        monkeypatch, "read_bytes", lambda *_args: pytest.fail("unverified stack read")
     )
     report = bridge.backtrace(SimpleNamespace(layout=object()), "worker")
     assert report.stop_reason == "unverified-port"
@@ -113,8 +119,8 @@ def test_verified_arm_port_selection_precedes_stack_watermark_reads(monkeypatch)
             "armv8-m.mainline", "arm", None, "unverified-port"
         ),
     )
-    monkeypatch.setattr(
-        bridge, "read_bytes", lambda *_args: pytest.fail("stack watermark read")
+    _patch_gdb_read(
+        monkeypatch, "read_bytes", lambda *_args: pytest.fail("stack watermark read")
     )
     report = bridge.backtrace(SimpleNamespace(layout=object()), "worker")
     assert report.stop_reason == "unverified-port"
@@ -137,7 +143,7 @@ def test_stack_direction_inference_reads_only_recorded_edges(
         reads.append((address, size))
         return low_edge if address == 0x2000 else high_edge
 
-    monkeypatch.setattr(bridge, "read_bytes", read)
+    _patch_gdb_read(monkeypatch, "read_bytes", read)
     assert bridge._stack_growth(0x2000, 0x2100) is expected
     assert reads == [(0x2000, 16), (0x20F0, 16)]
 
@@ -158,10 +164,10 @@ def test_symbols_and_source_use_lookup_pc_without_changing_resume_pc(monkeypatch
         lambda: StackContextSelection("riscv64", "riscv", RISCV64_INTEGER, "ok"),
     )
     monkeypatch.setattr(bridge, "get_current_thread", lambda: None)
-    monkeypatch.setattr(bridge, "eval_identifier", lambda _name: None)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (8, "little"))
+    _patch_gdb_read(monkeypatch, "eval_identifier", lambda _name: None)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (8, "little"))
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "decode_backtrace_context",
         lambda *_args, **_kwargs: (SeedFrame(0x1004, 0x2040, {2: 0x2040}), "ok"),
     )
@@ -281,13 +287,13 @@ def _arm_current(monkeypatch, *, pending=0, exception=24, psp=0x2080):
         lambda: StackContextSelection("armv7-m", "arm", ARMV7M_INTEGER, "ok"),
     )
     monkeypatch.setattr(bridge, "get_current_thread", lambda: 0x4000)
-    monkeypatch.setattr(bridge, "value_address", lambda value: value)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(monkeypatch, "value_address", lambda value: value)
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: pending if name == "rt_thread_switch_interrupt_flag" else None,
     )
-    monkeypatch.setattr(bridge, "read_int", lambda value: value)
+    _patch_gdb_read(monkeypatch, "read_int", lambda value: value)
     seed = SeedFrame(
         0x1100,
         0x3080,
@@ -296,13 +302,15 @@ def _arm_current(monkeypatch, *, pending=0, exception=24, psp=0x2080):
         process_sp=psp,
         exception_number=exception,
     )
-    monkeypatch.setattr(bridge, "_live_seed_detail", lambda *_args: (seed, "ok"))
+    monkeypatch.setattr(
+        unwind_context, "_live_seed_detail", lambda *_args: (seed, "ok")
+    )
     monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: None)
     symbols = {"__StackLimit": 0x3000, "__StackTop": 0x3400}
     words = {0xE000ED08: 0x1000, 0xE000E004: 0, 0xE000ED14: 1 << 9, 0x1060: 0x1101}
-    monkeypatch.setattr(bridge, "linker_symbol_address", symbols.get)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(monkeypatch, "linker_symbol_address", symbols.get)
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, size: words.get(address, 0).to_bytes(size, "little"),
     )
@@ -316,7 +324,9 @@ def _arm_current(monkeypatch, *, pending=0, exception=24, psp=0x2080):
 def test_pending_arm_switch_cannot_select_a_task_seed(monkeypatch, pending, reason):
     adapter = _arm_current(monkeypatch, pending=pending)
     monkeypatch.setattr(
-        bridge, "_live_seed_detail", lambda *_args: pytest.fail("unstable owner read")
+        unwind_context,
+        "_live_seed_detail",
+        lambda *_args: pytest.fail("unstable owner read"),
     )
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == reason and report.frames == []
@@ -402,40 +412,6 @@ def test_arm_systick_tick_is_admitted_as_a_proven_periodic_interrupt(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "number,reason",
-    [
-        (2, None),
-        (12, None),
-        (15, None),
-        (24, None),
-        (11, "scheduler-transition-unproven"),
-        (14, "scheduler-transition-unproven"),
-        (3, "exception-frame-type-unproven"),
-        (1, "exception-number-invalid"),
-    ],
-)
-def test_systick_aware_guard_admits_system_and_external_exceptions(number, reason):
-    assert bridge._systick_aware_guard(number, 0x1000) == reason
-    assert bridge._systick_aware_guard(12, 0x1000, "armv6-m") == (
-        "exception-number-invalid"
-    )
-    assert bridge._systick_aware_guard(2, 0x1000, "armv6-m") is None
-
-
-@pytest.mark.parametrize(
-    "number,limit,reason",
-    [
-        (15, 15, None),
-        (24, 47, None),
-        (48, 47, "exception-number-unimplemented"),
-        (11, 47, "scheduler-transition-unproven"),
-    ],
-)
-def test_systick_capacity_guard_keeps_external_bounds(number, limit, reason):
-    assert bridge._systick_capacity_guard(limit, "armv7-m")(number, 0x1000) == reason
-
-
-@pytest.mark.parametrize(
     "control,psplim,tz,reason",
     [
         (2, 0, 0, "ok"),
@@ -451,17 +427,19 @@ def test_armv8m_current_seed_requires_integer_single_security_context(
 ):
     seed = SeedFrame(0x1000, 0x2080, {13: 0x2080}, source="current", process_sp=0x2080)
     monkeypatch.setattr(
-        bridge, "_core_live_seed_detail", lambda *_args, **_kwargs: (seed, "ok")
+        unwind_context, "_core_live_seed_detail", lambda *_args, **_kwargs: (seed, "ok")
     )
     frame = SimpleNamespace(
         read_register=lambda name: {"control": control, "psplim": psplim}[name]
     )
     monkeypatch.setattr(
-        bridge, "gdb", SimpleNamespace(newest_frame=lambda: frame, error=RuntimeError)
+        unwind_context,
+        "gdb",
+        SimpleNamespace(newest_frame=lambda: frame, error=RuntimeError),
     )
-    monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
-    monkeypatch.setattr(bridge, "read_int", lambda _value: tz)
-    result, actual = bridge._live_seed_detail("arm", "armv8-m.mainline", None)
+    _patch_gdb_read(monkeypatch, "eval_identifier", lambda name: name)
+    _patch_gdb_read(monkeypatch, "read_int", lambda _value: tz)
+    result, actual = unwind_context._live_seed_detail("arm", "armv8-m.mainline", None)
     assert actual == reason
     assert (result is not None) == (reason == "ok")
 
@@ -491,17 +469,19 @@ def test_armv8m_current_seed_admits_in_bounds_aligned_psplim(
         process_sp=psp,
     )
     monkeypatch.setattr(
-        bridge, "_core_live_seed_detail", lambda *_args, **_kwargs: (seed, "ok")
+        unwind_context, "_core_live_seed_detail", lambda *_args, **_kwargs: (seed, "ok")
     )
     frame = SimpleNamespace(
         read_register=lambda name: {"control": 2, "psplim": psplim}[name]
     )
     monkeypatch.setattr(
-        bridge, "gdb", SimpleNamespace(newest_frame=lambda: frame, error=RuntimeError)
+        unwind_context,
+        "gdb",
+        SimpleNamespace(newest_frame=lambda: frame, error=RuntimeError),
     )
-    monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
-    monkeypatch.setattr(bridge, "read_int", lambda _value: 0)
-    result, actual = bridge._live_seed_detail(
+    _patch_gdb_read(monkeypatch, "eval_identifier", lambda name: name)
+    _patch_gdb_read(monkeypatch, "read_int", lambda _value: 0)
+    result, actual = unwind_context._live_seed_detail(
         "arm", "armv8-m.mainline", None, 0x2000, 0x2400
     )
     assert actual == reason
@@ -511,7 +491,7 @@ def test_armv8m_current_seed_admits_in_bounds_aligned_psplim(
 def test_armv8m_missing_extension_registers_refuse_the_live_seed(monkeypatch):
     seed = SeedFrame(0x1000, 0x2080, {13: 0x2080}, source="current", process_sp=0x2080)
     monkeypatch.setattr(
-        bridge, "_core_live_seed_detail", lambda *_args, **_kwargs: (seed, "ok")
+        unwind_context, "_core_live_seed_detail", lambda *_args, **_kwargs: (seed, "ok")
     )
 
     def read(_name):
@@ -519,9 +499,11 @@ def test_armv8m_missing_extension_registers_refuse_the_live_seed(monkeypatch):
 
     frame = SimpleNamespace(read_register=read)
     monkeypatch.setattr(
-        bridge, "gdb", SimpleNamespace(newest_frame=lambda: frame, error=RuntimeError)
+        unwind_context,
+        "gdb",
+        SimpleNamespace(newest_frame=lambda: frame, error=RuntimeError),
     )
-    assert bridge._live_seed_detail("arm", "armv8-m.mainline", None) == (
+    assert unwind_context._live_seed_detail("arm", "armv8-m.mainline", None) == (
         None,
         "live-registers-unavailable",
     )
@@ -559,14 +541,14 @@ def _saved_report(monkeypatch, thread, selection, memory):
     monkeypatch.setattr(bridge, "value_to_thread", lambda *_args, **_kwargs: thread)
     monkeypatch.setattr(bridge, "_backtrace_context", lambda: selection)
     monkeypatch.setattr(bridge, "get_current_thread", lambda: None)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: 0 if name == "rt_thread_switch_interrupt_flag" else None,
     )
-    monkeypatch.setattr(bridge, "read_int", lambda value: value)
-    monkeypatch.setattr(bridge, "read_bytes", memory.read)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
+    _patch_gdb_read(monkeypatch, "read_int", lambda value: value)
+    _patch_gdb_read(monkeypatch, "read_bytes", memory.read)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
     monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: None)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda _pc: None)
     monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
@@ -701,8 +683,8 @@ def test_arm_precise_fault_preserves_failure_or_marks_synchronous_fault(
         0xE000ED28: 0x00010000,
         0xE000ED2C: 0,
     }
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, size: words.get(address, 0).to_bytes(size, "little"),
     )
@@ -748,7 +730,9 @@ def test_apply_hardfault_trampoline_recovers_psp_software_frame_and_refuses_bad_
         software_bytes=36,
         r4_offset=4,
     )
-    monkeypatch.setattr(bridge, "analyze_hardfault_trampoline", lambda _elf: profile)
+    monkeypatch.setattr(
+        unwind_context, "analyze_hardfault_trampoline", lambda _elf: profile
+    )
     meta = UnwindMetadata(
         elf=cast(ElfImage, SimpleNamespace(pointer_size=4, endian="little")),
         arch="arm",
@@ -800,7 +784,7 @@ def test_apply_hardfault_trampoline_recovers_psp_software_frame_and_refuses_bad_
             evidence="basic",
         )
 
-    updated_meta, wrapped = bridge._apply_hardfault_trampoline(
+    updated_meta, wrapped = unwind_context._apply_hardfault_trampoline(
         seed, meta, "exception:3", base_hook
     )
     assert updated_meta is not None and len(updated_meta.cfi_tables) == 1
@@ -970,17 +954,17 @@ def test_current_pc_backtrace_tracks_outgoing_pendsv_and_boot(monkeypatch):
         stages={0x3100: SchedulerStage("pendsv-entry", "PendSV_Handler", "entry")},
     )
     monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
-    monkeypatch.setattr(bridge, "build_scheduler_profile", lambda _elf: profile)
-    monkeypatch.setattr(bridge, "member_offset", lambda _t, _f: 8)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(monkeypatch, "build_scheduler_profile", lambda _elf: profile)
+    _patch_gdb_read(monkeypatch, "member_offset", lambda _t, _f: 8)
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: {
             "rt_thread_switch_interrupt_flag": 1,
             "rt_interrupt_from_thread": 0x5008,
         }.get(name),
     )
-    monkeypatch.setattr(bridge, "read_int", lambda val: val)
+    _patch_gdb_read(monkeypatch, "read_int", lambda val: val)
     monkeypatch.setattr(
         bridge,
         "find_thread",
@@ -995,8 +979,8 @@ def test_current_pc_backtrace_tracks_outgoing_pendsv_and_boot(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(
                 0x3100,
@@ -1010,9 +994,9 @@ def test_current_pc_backtrace_tracks_outgoing_pendsv_and_boot(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_scheduler_decision",
-        lambda **_kwargs: bridge.SchedulerSeed(
+        lambda **_kwargs: SchedulerSeed(
             SeedFrame(0x1234, 0x20005100, {}, source="current"),
             "pendsv-entry",
             "old",
@@ -1027,8 +1011,8 @@ def test_current_pc_backtrace_tracks_outgoing_pendsv_and_boot(monkeypatch):
 
     # Pre-scheduler boot unwind when rt_current_thread is None.
     monkeypatch.setattr(bridge, "get_current_thread", lambda: None)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: 0 if name == "rt_thread_switch_interrupt_flag" else None,
     )
@@ -1037,23 +1021,23 @@ def test_current_pc_backtrace_tracks_outgoing_pendsv_and_boot(monkeypatch):
         14: 0x0,
         15: 0x1004,
     }
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, size: (
             b"\x00\x00\x00\x00" if address == 0x20001FE0 and size == 4 else None
         ),
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x1004, 0x20001FE0, 0x20001FE0, 0, 0x01000000, boot_regs),
             "ok",
         ),
     )
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "linker_symbol_address",
         lambda name: {"_sstack": 0x20001000, "_estack": 0x20002000}.get(name),
     )
@@ -1174,8 +1158,8 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
         lambda: StackContextSelection("armv7-m", "arm", ARMV7M_INTEGER, "ok"),
     )
     monkeypatch.setattr(bridge, "get_current_thread", lambda: new_val)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "value_address",
         lambda v: (
             v
@@ -1198,19 +1182,19 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
         "value_to_thread",
         lambda v, *_args, **_kwargs: next(t for val, t in threads.values() if val is v),
     )
-    monkeypatch.setattr(bridge, "member_offset", lambda _t, _f: 8)
+    _patch_gdb_read(monkeypatch, "member_offset", lambda _t, _f: 8)
     monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
-    monkeypatch.setattr(bridge, "build_scheduler_profile", lambda _elf: profile)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(monkeypatch, "build_scheduler_profile", lambda _elf: profile)
+    _patch_gdb_read(
+        monkeypatch,
         "linker_symbol_address",
         {"__StackLimit": 0x203FC000, "__StackTop": 0x20400000}.get,
     )
-    monkeypatch.setattr(bridge, "arm_ccr_stkalign", lambda **_kw: True)
-    monkeypatch.setattr(bridge, "member_offset", lambda _t, _f: 8)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
-    monkeypatch.setattr(bridge, "read_bytes", mem.read)
-    monkeypatch.setattr(bridge, "read_int", lambda val: val)
+    monkeypatch.setattr(unwind_context, "arm_ccr_stkalign", lambda **_kw: True)
+    _patch_gdb_read(monkeypatch, "member_offset", lambda _t, _f: 8)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
+    _patch_gdb_read(monkeypatch, "read_bytes", mem.read)
+    _patch_gdb_read(monkeypatch, "read_int", lambda val: val)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda pc: f"sym_{pc:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
     monkeypatch.setattr(
@@ -1237,8 +1221,8 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
         14: 0xFFFFFFFD,
         15: 0x3100,
     }
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: {
             "rt_thread_switch_interrupt_flag": 1,
@@ -1248,8 +1232,8 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
         }.get(name),
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x3100, 0x203FF000, 0x203FF000, 0x28A0, 0x0100000E, regs),
             "ok",
@@ -1267,8 +1251,8 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
     assert [f.pc for f in bridge.backtrace(adapter, "other").frames] == [0x1300, 0x1200]
 
     # 2. pendsv-psp-written: current (new) bridges PendSV_Handler -> new_pc; old stays saved.
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: {
             "rt_thread_switch_interrupt_flag": 0,
@@ -1279,8 +1263,8 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
     )
     written_regs = dict(regs) | {15: 0x3134}
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(
                 0x3134, 0x203FF000, 0x203FF000, 0x20A0, 0x0100000E, written_regs
@@ -1299,8 +1283,8 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
 
     # 3. pendsv-entry first start (from_ptr == 0, unstarted new): bridges PendSV_Handler -> entry.
     _write_saved(0x2080, pc=0x1100, fill=0xDEADBEEF)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: {
             "rt_thread_switch_interrupt_flag": 1,
@@ -1310,8 +1294,8 @@ def test_pendsv_scheduler_stages_bridge_only_active_owner(monkeypatch):
         }.get(name),
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x3100, 0x203FF000, 0x203FF000, 0, 0x0100000E, regs),
             "ok",
@@ -1459,8 +1443,8 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
         lambda: StackContextSelection("armv7-m", "arm", ARMV7M_INTEGER, "ok"),
     )
     monkeypatch.setattr(bridge, "get_current_thread", lambda: new_val)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "value_address",
         lambda v: (
             v
@@ -1482,21 +1466,21 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
         lambda v, *_args, **_kwargs: next(t for val, t in threads.values() if val is v),
     )
     monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
-    monkeypatch.setattr(bridge, "build_scheduler_profile", lambda _elf: profile)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(monkeypatch, "build_scheduler_profile", lambda _elf: profile)
+    _patch_gdb_read(
+        monkeypatch,
         "linker_symbol_address",
         lambda name: {"_sstack": 0x20001000, "_estack": 0x20002000}.get(name),
     )
-    monkeypatch.setattr(bridge, "arm_ccr_stkalign", lambda **_kw: True)
-    monkeypatch.setattr(bridge, "member_offset", lambda _t, _f: 8)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
-    monkeypatch.setattr(bridge, "read_bytes", mem.read)
-    monkeypatch.setattr(bridge, "read_int", lambda val: val)
+    monkeypatch.setattr(unwind_context, "arm_ccr_stkalign", lambda **_kw: True)
+    _patch_gdb_read(monkeypatch, "member_offset", lambda _t, _f: 8)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
+    _patch_gdb_read(monkeypatch, "read_bytes", mem.read)
+    _patch_gdb_read(monkeypatch, "read_int", lambda val: val)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda pc: f"sym_{pc:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: {
             "rt_thread_switch_interrupt_flag": 0,
@@ -1510,8 +1494,8 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
     # 1. Pre-first-task Boot MSP when rt_current_thread already points to new_t.
     boot_regs = {i: i for i in range(13)} | {13: 0x20001FE0, 14: 0x0, 15: 0x1014}
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x1014, 0x20001FE0, 0x20001FE0, 0, 0x01000000, boot_regs),
             "ok",
@@ -1527,8 +1511,8 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
     # Inside rt_hw_context_switch_to keeps scheduler-stage-ambiguous contract.
     sw_regs = boot_regs | {15: 0x1080}
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x1080, 0x20001FE0, 0x20001FE0, 0, 0x01000000, sw_regs),
             "ok",
@@ -1549,8 +1533,8 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
         exception_number=0,
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(
                 0x1490,
@@ -1564,7 +1548,7 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        bridge, "_live_seed_detail", lambda *_args: (old_live_seed, "ok")
+        unwind_context, "_live_seed_detail", lambda *_args: (old_live_seed, "ok")
     )
     sched_cur = bridge.backtrace(adapter)
     assert sched_cur.task == "old" and sched_cur.source == "current"
@@ -1584,8 +1568,8 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
         exception_number=0,
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(
                 0x1510,
@@ -1599,7 +1583,7 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        bridge, "_live_seed_detail", lambda *_args: (bad_live_seed, "ok")
+        unwind_context, "_live_seed_detail", lambda *_args: (bad_live_seed, "ok")
     )
     overflow = bridge.backtrace(adapter)
     assert overflow.complete is False and overflow.task == "new"

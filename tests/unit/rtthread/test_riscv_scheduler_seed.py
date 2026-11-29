@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
+import rtthread.backtrace.unwind_context as unwind_context
 import rtthread.backtrace.unwind_gdb as bridge
+from core.backtrace.scheduler_seed import SchedulerSeed
 from core.backtrace.unwind import UnwindMetadata
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
 from core.backtrace.unwind_riscv import MSTATUS_MPP_MACHINE, RiscvSnapshot
@@ -26,7 +28,6 @@ from rtthread.backtrace.riscv_scheduler_switch import (
     classify_riscv_stage,
 )
 from rtthread.backtrace.scheduler_seed import (
-    SchedulerSeed,
     build_riscv_stage_seed,
 )
 from rtthread.backtrace.unwind import RISCV32_INTEGER, RISCV64_INTEGER
@@ -68,6 +69,11 @@ _OTHER_ADDR = 0x80012000
 _OTHER_LOW = 0x80012100
 _OTHER_HIGH = 0x80012900
 _OTHER_SP = 0x80012700
+
+
+def _patch_gdb_read(monkeypatch, name, value):
+    monkeypatch.setattr(bridge, name, value)
+    monkeypatch.setattr(unwind_context, name, value)
 
 
 def _enc_i(opcode: int, rd: int, fn3: int, rs1: int, imm: int) -> int:
@@ -898,8 +904,8 @@ def test_rtthread_riscv_bridge_routes_current_and_pending_trap_owner(monkeypatch
         "get_current_thread",
         lambda: None if state["current"] is None else tokens[state["current"]],
     )
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "value_address",
         lambda val: (
             _THREAD_EXIT
@@ -909,11 +915,11 @@ def test_rtthread_riscv_bridge_routes_current_and_pending_trap_owner(monkeypatch
     )
     monkeypatch.setattr(bridge, "_backtrace_context", lambda: _selection(64))
     monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (8, "little"))
-    monkeypatch.setattr(bridge, "member_offset", lambda *_args: _SP_OFFSET)
-    monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (8, "little"))
+    _patch_gdb_read(monkeypatch, "member_offset", lambda *_args: _SP_OFFSET)
+    _patch_gdb_read(monkeypatch, "eval_identifier", lambda name: name)
+    _patch_gdb_read(
+        monkeypatch,
         "read_int",
         lambda expr: {
             "rt_thread_switch_interrupt_flag": state["flag"],
@@ -922,21 +928,21 @@ def test_rtthread_riscv_bridge_routes_current_and_pending_trap_owner(monkeypatch
             "rt_interrupt_nest": state["nest"],
         }.get(expr),
     )
-    monkeypatch.setattr(bridge, "read_bytes", mem.read)
+    _patch_gdb_read(monkeypatch, "read_bytes", mem.read)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_riscv_irq_stack_bounds",
         lambda _elf, *, hart_id=0: (_IRQ_LOW, _IRQ_HIGH, "symbol:irq"),  # noqa: ARG005
     )
     monkeypatch.setattr(
-        bridge,
-        "_riscv_snapshot",
+        unwind_context,
+        "riscv_snapshot",
         lambda *, xlen=64: (state["snap"], "ok"),  # noqa: ARG005
     )
     monkeypatch.setattr(
-        bridge, "_riscv_call_args", lambda _xlen: (state["a0"], state["a1"])
+        unwind_context, "riscv_call_args", lambda _xlen: (state["a0"], state["a1"])
     )
 
     # 1. rtt bt inside rt_hw_context_switch entry picks old_t despite rt_current_thread == new_t.

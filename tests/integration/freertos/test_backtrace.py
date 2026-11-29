@@ -210,6 +210,7 @@ def _trace_active(session, task: str) -> dict:
 def _internal_reason(session, body: str) -> str:
     output = session.run_python(
         f"""
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 from core.adapter import active
 {body}
@@ -702,12 +703,12 @@ def test_real_handler_without_linker_bounds_is_refused(gdb_session):
         reason = _internal_reason(
             gdb_session,
             """
-original = bt._irq_stack_bounds
-bt._irq_stack_bounds = lambda: None
+original = ctx._irq_stack_bounds
+ctx._irq_stack_bounds = lambda: None
 try:
     report = bt.backtrace(active(), "gdr_irq")
 finally:
-    bt._irq_stack_bounds = original
+    ctx._irq_stack_bounds = original
 print(f"REASON={report.stop_reason} frames={len(report.frames)}")
 """,
         )
@@ -1548,33 +1549,34 @@ def test_ehabi_only_isr_entry_leaf_fallback_and_elf_vector_fallback(gdb_session)
                 """
 import dataclasses, json
 from core.adapter import active
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 
-orig_meta = bt._unwind_metadata
+orig_meta = ctx.unwind_metadata
 def ehabi_only(adapter):
     meta = orig_meta(adapter)
     if meta is None:
         return None
     return dataclasses.replace(meta, cfi_tables=())
 
-bt._unwind_metadata = ehabi_only
+ctx.unwind_metadata = ehabi_only
 try:
     exidx_rep = bt.backtrace(active(), "gdr_irq")
 finally:
-    bt._unwind_metadata = orig_meta
+    ctx.unwind_metadata = orig_meta
 
-orig_read = bt.read_bytes
+orig_read = ctx.read_bytes
 def mask_vector_mmio(address, size):
     if address < 0x200 or 0xE000E000 <= address <= 0xE000EFFF:
         if address in (0xE000E004, 0xE000ED08) or address < 0x200:
             return None
     return orig_read(address, size)
 
-bt.read_bytes = mask_vector_mmio
+ctx.read_bytes = mask_vector_mmio
 try:
     vec_rep = bt.backtrace(active(), "gdr_irq")
 finally:
-    bt.read_bytes = orig_read
+    ctx.read_bytes = orig_read
 
 print(json.dumps({
     "exidx_complete": exidx_rep.complete,
@@ -2002,14 +2004,15 @@ def test_riscv_scheduler_profile_and_sync_fault_fail_closed(gdb_session):
                 f"""
 import json
 from core.adapter import active
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 
-original = bt.build_riscv_scheduler_profile
-bt.build_riscv_scheduler_profile = lambda _elf: (None, "scheduler-profile-mismatch:test")
+original = ctx.build_riscv_scheduler_profile
+ctx.build_riscv_scheduler_profile = lambda _elf: (None, "scheduler-profile-mismatch:test")
 try:
     report = bt.backtrace(active(), {switch_task!r})
 finally:
-    bt.build_riscv_scheduler_profile = original
+    ctx.build_riscv_scheduler_profile = original
 print(json.dumps({{"complete": report.complete, "stop_reason": report.stop_reason}}))
 """
             )
@@ -2029,9 +2032,10 @@ print(json.dumps({{"complete": report.complete, "stop_reason": report.stop_reaso
                 f"""
 import dataclasses, json
 from core.adapter import active
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 
-original = bt._riscv_snapshot
+original = ctx.riscv_snapshot
 def forced_cause(cause):
     def _wrap(*, xlen=32):
         snap, reason = original(xlen=xlen)
@@ -2040,18 +2044,18 @@ def forced_cause(cause):
         return dataclasses.replace(snap, mcause=cause), "ok"
     return _wrap
 
-bt._riscv_snapshot = forced_cause(2)
+ctx.riscv_snapshot = forced_cause(2)
 try:
     snap, _ = original(xlen={_XLEN})
     report = bt.backtrace(active(), {fault_task!r})
 finally:
-    bt._riscv_snapshot = original
+    ctx.riscv_snapshot = original
 
-bt._riscv_snapshot = forced_cause(24)
+ctx.riscv_snapshot = forced_cause(24)
 try:
     refused = bt.backtrace(active(), {fault_task!r})
 finally:
-    bt._riscv_snapshot = original
+    ctx.riscv_snapshot = original
 
 print(json.dumps({{
     "complete": report.complete,
@@ -2083,21 +2087,22 @@ print(json.dumps({{
                 f"""
 import dataclasses, json
 from core.adapter import active
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 
-original = bt._riscv_snapshot
+original = ctx.riscv_snapshot
 def forced_illegal(*, xlen=32):
     snap, reason = original(xlen=xlen)
     if snap is None:
         return None, reason
     return dataclasses.replace(snap, mcause=2, mtval=0xDEADBEEF), "ok"
 
-bt._riscv_snapshot = forced_illegal
+ctx.riscv_snapshot = forced_illegal
 try:
     snap, _ = original(xlen={_XLEN})
     report = bt.backtrace(active(), {fault_task!r})
 finally:
-    bt._riscv_snapshot = original
+    ctx.riscv_snapshot = original
 print(json.dumps({{
     "complete": report.complete,
     "stop_reason": report.stop_reason,
@@ -2203,17 +2208,18 @@ print(json.dumps({
                 f"""
 import gdb, json
 from core.adapter import active
+import freertos.backtrace.unwind_context as ctx
 import freertos.backtrace.unwind_gdb as bt
 
 sp_now = int(gdb.newest_frame().read_register("psp"))
-orig = bt._read_armv8m_regs
+orig = ctx.read_armv8m_regs
 try:
-    bt._read_armv8m_regs = lambda: ((sp_now + 0x100) & ~7, {live_info["control"]})
+    ctx.read_armv8m_regs = lambda _gdb: ((sp_now + 0x100) & ~7, {live_info["control"]})
     above_rep = bt.backtrace(active(), "gdr_spin")
-    bt._read_armv8m_regs = lambda: ({live_info["psplim"]}, {live_info["control"] | 1})
+    ctx.read_armv8m_regs = lambda _gdb: ({live_info["psplim"]}, {live_info["control"] | 1})
     unpriv_rep = bt.backtrace(active(), "gdr_spin")
 finally:
-    bt._read_armv8m_regs = orig
+    ctx.read_armv8m_regs = orig
 print(json.dumps({{
     "above_complete": above_rep.complete,
     "above_reason": above_rep.stop_reason,

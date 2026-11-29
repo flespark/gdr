@@ -1,10 +1,10 @@
-"""GDB-facing pre-scheduler and RTOS-agnostic live stack backtraces."""
+"""GDB-facing task, pre-scheduler, and live stack backtraces."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 from ..adapter import BacktraceReport, build_backtrace_report
 from ..elf import (
@@ -15,6 +15,7 @@ from ..elf import (
     cpu_of,
     resolve_symbol_or_elf,
 )
+from ..formatting import SourceLoc
 from ..gdb_bridge import (
     linker_symbol_address,
     loaded_object_path,
@@ -22,6 +23,7 @@ from ..gdb_bridge import (
     read_bytes,
     source_location_at,
 )
+from ..stack_frame_parser import StackContextSelection
 from .unwind import (
     SeedFrame,
     UnwindFrame,
@@ -29,7 +31,17 @@ from .unwind import (
     UnwindResult,
     unwind_chain,
 )
-from .unwind_segments import SegmentTransition, StackSegment
+from .unwind_segments import (
+    ExceptionDetector,
+    ExceptionHook,
+    SegmentTransition,
+    StackSegment,
+    TransitionGuard,
+)
+
+if TYPE_CHECKING:
+    from .unwind_arm import ArmHandlerSetup, FaultPrecision
+    from .unwind_riscv import RiscvTrapSetup
 
 try:
     import gdb
@@ -365,6 +377,241 @@ def unwind_task_or_scheduler_stage(
         exception_hook=exception_hook,
         exception_guard=exception_guard,
         stkalign=stkalign,
+    )
+
+
+def selected_core(gdb_module: Any) -> int:
+    """Return the selected GDB thread's zero-based core index, or zero."""
+    if gdb_module is not None:
+        try:
+            thread = gdb_module.selected_thread()
+            if thread is not None and (number := int(thread.num)) >= 1:
+                return number - 1
+        except (gdb_module.error, AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+    return 0
+
+
+def read_armv8m_regs(gdb_module: Any) -> tuple[int | None, int | None]:
+    """Read PSPLIM and CONTROL together from the selected GDB frame."""
+    if gdb_module is not None:
+        try:
+            frame = gdb_module.newest_frame()
+            return int(frame.read_register("psplim")), int(
+                frame.read_register("control")
+            )
+        except (
+            KeyError,
+            gdb_module.error,
+            AttributeError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ):
+            pass
+    return None, None
+
+
+class TaskIdentity(Protocol):
+    name: str
+    address: int
+
+
+_Task = TypeVar("_Task", bound=TaskIdentity)
+
+
+def stop_report(
+    task: TaskIdentity | None,
+    architecture: str,
+    abi: str | None,
+    max_depth: int,
+    reason: str,
+    message: str,
+    *,
+    source: str = "current",
+    bounds: str = "recorded",
+    target: str = "",
+    address: int | None = None,
+) -> BacktraceReport:
+    """Describe a refused unwind without emitting any frames."""
+    return BacktraceReport(
+        task=(task.name or target) if task is not None else target,
+        address=address
+        if address is not None
+        else (task.address if task is not None else 0),
+        architecture=architecture,
+        method="none",
+        source=source,
+        complete=False,
+        stop_reason=reason,
+        truncated=False,
+        max_depth=max_depth,
+        bounds=bounds,
+        frames=[],
+        messages=[message],
+        abi=abi,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskUnwindContext(Generic[_Task]):
+    """Task identity, verified stack bounds, and image evidence for one unwind."""
+
+    task: _Task
+    target: str
+    selection: StackContextSelection
+    low: int
+    high: int
+    metadata: UnwindMetadata | None
+    max_depth: int
+    bounds: str = "recorded"
+
+    @property
+    def architecture(self) -> str:
+        return self.selection.isa or "unknown"
+
+    @property
+    def stop_source(self) -> str:
+        return "current"
+
+    def stop(
+        self, reason: str, message: str, *, source: str | None = None
+    ) -> BacktraceReport:
+        """Report the task and evidence available at a refused unwind step."""
+        return stop_report(
+            self.task,
+            self.architecture,
+            self.selection.abi,
+            self.max_depth,
+            reason,
+            message,
+            source=self.stop_source if source is None else source,
+            bounds=self.bounds,
+            target=self.target,
+        )
+
+    def task_segment(self, *, owner: str | None = None) -> StackSegment:
+        """Build the process segment from the task's recorded stack bounds."""
+        return StackSegment(
+            ident=f"task:{self.task.address:#x}",
+            owner=self.task.name if owner is None else owner,
+            low=self.low,
+            high=self.high,
+            source="task-recorded",
+            stack="process",
+            kind="task",
+        )
+
+
+@dataclass(frozen=True)
+class HandlerSetup:
+    """Validated seed, segments, and transition callbacks for a task unwind."""
+
+    seed: SeedFrame
+    fault: FaultPrecision | None
+    segments: tuple[StackSegment, ...] | None = None
+    current_segment: str | None = None
+    detector: ExceptionDetector | None = None
+    hook: ExceptionHook | None = None
+    guard: TransitionGuard | None = None
+    stkalign: bool = True
+    metadata: UnwindMetadata | None = None
+    scheduler_handler: SchedulerHandlerContext | None = None
+
+    @classmethod
+    def process_stack(
+        cls,
+        seed: SeedFrame,
+        fault: FaultPrecision | None,
+        segment: StackSegment,
+        metadata: UnwindMetadata | None,
+        scheduler_handler: SchedulerHandlerContext | None = None,
+    ) -> HandlerSetup:
+        """Start on a proven task segment, optionally through a scheduler frame."""
+        return cls(
+            seed,
+            fault,
+            (segment,),
+            segment.ident,
+            metadata=metadata,
+            scheduler_handler=scheduler_handler,
+        )
+
+    @classmethod
+    def exception_stack(
+        cls,
+        setup: ArmHandlerSetup | RiscvTrapSetup,
+        task_segment: StackSegment,
+        metadata: UnwindMetadata | None,
+        *,
+        stkalign: bool = True,
+    ) -> HandlerSetup:
+        """Start on the exception segment and retain the task transition hooks."""
+        return cls(
+            seed=setup.seed,
+            fault=setup.fault,
+            segments=(task_segment, setup.exception_segment),
+            current_segment=setup.exception_segment.ident,
+            detector=setup.exception_detector,
+            hook=setup.exception_hook,
+            guard=setup.exception_guard,
+            stkalign=stkalign,
+            metadata=metadata,
+        )
+
+
+def task_exit_root(seed: SeedFrame, exit_pc: int | None) -> SeedFrame:
+    """Use a proven task-exit PC as the root of a started task's unwind."""
+    if seed.source == "unstarted" or exit_pc is None:
+        return seed
+    return replace(seed, root_pc=exit_pc, root_reason="task-exit")
+
+
+def unwind_task_report(
+    ctx: TaskUnwindContext,
+    handler: HandlerSetup,
+    *,
+    read: Reader,
+    symbol_lookup: Callable[[int], str | None],
+    source_lookup: Callable[[int], SourceLoc | None],
+    unwinder: Callable[..., UnwindResult],
+    evidence: str | None = None,
+    allow_frame_pointer: bool = True,
+    messages: Sequence[str] = (),
+) -> BacktraceReport:
+    """Run the bounded task driver and symbolize only the recovered frames."""
+    result = unwind_task_or_scheduler_stage(
+        handler.seed,
+        handler.metadata,
+        read=read,
+        max_depth=ctx.max_depth,
+        stack_low=ctx.low,
+        stack_high=ctx.high,
+        scheduler_handler=handler.scheduler_handler,
+        allow_frame_pointer=allow_frame_pointer,
+        segments=handler.segments,
+        current_segment=handler.current_segment,
+        exception_detector=handler.detector,
+        exception_hook=handler.hook,
+        exception_guard=handler.guard,
+        stkalign=handler.stkalign,
+        evidence=evidence or "",
+        unwinder=unwinder,
+    )
+    return build_backtrace_report(
+        task=ctx.task.name or ctx.target,
+        address=ctx.task.address,
+        architecture=ctx.architecture,
+        abi=ctx.selection.abi,
+        source=handler.seed.source,
+        bounds=ctx.bounds,
+        max_depth=ctx.max_depth,
+        result=result,
+        metadata=handler.metadata,
+        symbol_lookup=symbol_lookup,
+        source_lookup=source_lookup,
+        initial_messages=messages,
+        fault=handler.fault,
     )
 
 

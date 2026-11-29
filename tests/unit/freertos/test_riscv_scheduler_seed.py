@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
+import freertos.backtrace.unwind_context as unwind_context
 import freertos.backtrace.unwind_gdb as bridge
+from core.backtrace.scheduler_seed import SchedulerSeed
 from core.backtrace.unwind import SeedFrame, UnwindMetadata
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
 from core.backtrace.unwind_riscv import (
@@ -23,7 +25,6 @@ from freertos.backtrace.riscv_scheduler_switch import (
     classify_riscv_stage,
 )
 from freertos.backtrace.scheduler_seed import (
-    SchedulerSeed,
     build_riscv_stage_seed,
 )
 from freertos.backtrace.unwind import RISCV32_INTEGER, RISCV64_INTEGER
@@ -54,6 +55,11 @@ _NEW_TOP = 0x80012500
 _ISR_LOW = 0x8001E000
 _ISR_HIGH = 0x8001F000
 _ISR_SP = 0x8001EFE0
+
+
+def _patch_gdb_read(monkeypatch, name, value):
+    monkeypatch.setattr(bridge, name, value)
+    monkeypatch.setattr(unwind_context, name, value)
 
 
 def _enc_i(opcode: int, rd: int, fn3: int, rs1: int, imm: int) -> int:
@@ -753,7 +759,7 @@ def test_gdb_bridge_current_pc_tracks_old_and_new_tasks_across_riscv_switch(
         layout=layout, _context_selection=lambda: selection, _unwind_cache=None
     )
 
-    monkeypatch.setattr(bridge, "active", lambda: adapter)
+    monkeypatch.setattr(unwind_context, "active", lambda: adapter)
     monkeypatch.setattr(bridge, "_task_value_by_address", lambda _adapter, addr: addr)
     monkeypatch.setattr(bridge, "task_state", lambda _val, _layout: ("Running", 0))
     monkeypatch.setattr(
@@ -766,31 +772,31 @@ def test_gdb_bridge_current_pc_tracks_old_and_new_tasks_across_riscv_switch(
         "current_tasks",
         lambda _layout: [(0, state["current"])] if state["current"] else [],
     )
-    monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: state["running"])
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: meta)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: state["running"])
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "read_int",
         lambda expr: state["current"] if expr == "pxCurrentTCB" else None,
     )
-    monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
-    monkeypatch.setattr(bridge, "read_bytes", mem.read)
-    monkeypatch.setattr(bridge, "_exit_pc", lambda: _EXIT_PC)
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda name: name)
+    _patch_gdb_read(monkeypatch, "read_bytes", mem.read)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: _EXIT_PC)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)
     monkeypatch.setattr(
-        bridge,
-        "_riscv_isr_stack_bounds",
+        unwind_context,
+        "riscv_isr_stack_bounds",
         lambda _elf: (_ISR_LOW, _ISR_HIGH, "symbol:isr_stack"),
     )
     monkeypatch.setattr(
-        bridge,
-        "_riscv_snapshot",
+        unwind_context,
+        "riscv_snapshot",
         lambda *, xlen=32: (state["snap"], "ok"),  # noqa: ARG005
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_live_seed_detail",
         lambda _arch, _isa: (
             SeedFrame(

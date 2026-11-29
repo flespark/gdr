@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import freertos.backtrace.unwind_context as unwind_context
 import freertos.backtrace.unwind_gdb as bridge
 from core import gdb_bridge
 from core.backtrace.unwind import SeedFrame, UnwindMetadata
@@ -25,6 +26,11 @@ from freertos.adapter import FreeRtosTask
 from freertos.backtrace.unwind import RISCV32_INTEGER
 from freertos.layout import FreeRtosConfig, build_layout
 from freertos.stack_frame_profile import analyze_riscv_trap_profile
+
+
+def _patch_gdb_read(monkeypatch, name, value):
+    monkeypatch.setattr(bridge, name, value)
+    monkeypatch.setattr(unwind_context, name, value)
 
 
 def _trap_span() -> RiscvTrapSpan:
@@ -147,33 +153,35 @@ def _setup_frt_session(
         registers={1: ra, 2: 0x8001FFE0, 8: 0x80020000},
     )
     state = {"tcb": 0x80010000, "running": True}
-    monkeypatch.setattr(bridge, "active", lambda: adapter)
+    monkeypatch.setattr(unwind_context, "active", lambda: adapter)
     monkeypatch.setattr(bridge, "find_task", lambda _target, _layout: object())
     monkeypatch.setattr(bridge, "task_state", lambda _value, _layout: ("Running", None))
     monkeypatch.setattr(bridge, "value_to_task", lambda *_args, **_kwargs: task)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, 0x80010000)])
-    monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: state["running"])
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: meta)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: state["running"])
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "read_int",
         lambda expr: state["tcb"] if expr == "pxCurrentTCB" else None,
     )
-    monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
-    monkeypatch.setattr(bridge, "read_bytes", _read_bytes)
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda name: name)
+    _patch_gdb_read(monkeypatch, "read_bytes", _read_bytes)
     monkeypatch.setattr(gdb_bridge, "read_bytes", _read_bytes)
-    monkeypatch.setattr(bridge, "_exit_pc", lambda: 0x80004000)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x80004000)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)
     monkeypatch.setattr(
-        bridge,
-        "_riscv_isr_stack_bounds",
+        unwind_context,
+        "riscv_isr_stack_bounds",
         lambda _elf: (0x8001F000, 0x80020000, "symbol:isr_stack"),
     )
-    monkeypatch.setattr(bridge, "analyze_riscv_trap_profile", lambda _elf: _trap_span())
+    _patch_gdb_read(
+        monkeypatch, "analyze_riscv_trap_profile", lambda _elf: _trap_span()
+    )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_live_seed_detail",
         lambda _arch, _isa: (
             SeedFrame(
@@ -186,12 +194,12 @@ def _setup_frt_session(
         ),
     )
     monkeypatch.setattr(
-        bridge,
-        "_riscv_snapshot",
+        unwind_context,
+        "riscv_snapshot",
         lambda *, xlen=32: (snap, "ok"),  # noqa: ARG005
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_live_seed_detail",
         lambda _arch, _isa: (
             SeedFrame(
@@ -268,7 +276,7 @@ def test_freertos_riscv_refuses_tcb_mismatch_and_unverified_span(monkeypatch):
     assert bridge.backtrace(adapter, "spin").stop_reason == "scheduler-not-running"
 
     adapter, _ = _setup_frt_session(monkeypatch)
-    monkeypatch.setattr(bridge, "analyze_riscv_trap_profile", lambda _elf: None)
+    _patch_gdb_read(monkeypatch, "analyze_riscv_trap_profile", lambda _elf: None)
     assert bridge.backtrace(adapter, "spin").stop_reason == "exception-model-unverified"
 
 
@@ -414,14 +422,14 @@ def test_freertos_riscv_port_yield_from_isr_separates_old_and_new_tasks(monkeypa
         layout=layout, _context_selection=lambda: selection, _unwind_cache=None
     )
 
-    monkeypatch.setattr(bridge, "active", lambda: adapter)
+    monkeypatch.setattr(unwind_context, "active", lambda: adapter)
     monkeypatch.setattr(bridge, "find_task", lambda key, _l: tokens_by_name.get(key))
     monkeypatch.setattr(
         bridge,
         "iter_tasks",
         lambda _l: [("tok_old", "Ready", None), ("tok_new", "Running", 0)],
     )
-    monkeypatch.setattr(bridge, "value_address", lambda tok: addr_by_token[tok])
+    _patch_gdb_read(monkeypatch, "value_address", lambda tok: addr_by_token[tok])
     monkeypatch.setattr(
         bridge,
         "task_state",
@@ -431,36 +439,38 @@ def test_freertos_riscv_port_yield_from_isr_separates_old_and_new_tasks(monkeypa
         bridge, "value_to_task", lambda tok, *_a, **_kw: tasks_by_token[tok]
     )
     monkeypatch.setattr(bridge, "current_tasks", lambda _l: [(0, new_task.address)])
-    monkeypatch.setattr(bridge, "_unwind_metadata", lambda _a: meta)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _a: meta)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "read_int",
         lambda expr: new_task.address if expr == "pxCurrentTCB" else None,
     )
-    monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
-    monkeypatch.setattr(bridge, "read_bytes", _read)
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda name: name)
+    _patch_gdb_read(monkeypatch, "read_bytes", _read)
     monkeypatch.setattr(gdb_bridge, "read_bytes", _read)
-    monkeypatch.setattr(bridge, "_exit_pc", lambda: 0x80004000)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x80004000)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)
     monkeypatch.setattr(
-        bridge,
-        "_riscv_isr_stack_bounds",
+        unwind_context,
+        "riscv_isr_stack_bounds",
         lambda _elf: (0x8001F000, 0x80020000, "symbol:isr_stack"),
     )
-    monkeypatch.setattr(bridge, "analyze_riscv_trap_profile", lambda _elf: _trap_span())
-    monkeypatch.setattr(
-        bridge, "build_riscv_scheduler_profile", lambda _elf: (None, "none")
+    _patch_gdb_read(
+        monkeypatch, "analyze_riscv_trap_profile", lambda _elf: _trap_span()
+    )
+    _patch_gdb_read(
+        monkeypatch, "build_riscv_scheduler_profile", lambda _elf: (None, "none")
     )
     monkeypatch.setattr(
-        bridge,
-        "_riscv_snapshot",
+        unwind_context,
+        "riscv_snapshot",
         lambda *, xlen=32: (snap, "ok"),  # noqa: ARG005
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_live_seed_detail",
         lambda _arch, _isa: (
             SeedFrame(

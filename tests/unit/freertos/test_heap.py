@@ -1007,9 +1007,11 @@ def test_render_heap_warns_without_adapter(monkeypatch):
 
 def test_help_mentions_no_owner_attribution():
     """The heap topic explains the allocator ownership limitation."""
-    output = commands.render_terminal(commands._HELP_TREE, ("heap",))
+    from core.help import render_terminal
 
-    assert commands._COMMAND_DESCRIPTIONS["heap"] == "Inspect the FreeRTOS allocator"
+    output = render_terminal(commands.build_help_tree(), ("heap",))
+
+    assert "Inspect the FreeRTOS allocator" in output
     assert "no owner field" in output
     assert "not implemented" not in output
 

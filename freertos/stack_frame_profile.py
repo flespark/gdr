@@ -57,22 +57,10 @@ def select_context(
     """Select a verified profile, retaining explicit missing/conflict reasons."""
     cpu = cpu_of(elf)
     if cpu.reason != "ok":
-        return _selection_result(cpu, None, cpu.reason)
+        return StackContextSelection.from_cpu(cpu, None, cpu.reason)
     if cpu.family == "riscv":
         return _select_riscv_context(elf, cpu, smp=smp, mpu=mpu)
     return _select_arm_context(elf, cpu, smp=smp, mpu=mpu, macros=macros)
-
-
-def _selection_result(
-    cpu: Cpu,
-    context: SavedStackContext | None,
-    reason: str,
-    evidence: tuple[str, ...] = (),
-    alt_context: SavedStackContext | None = None,
-) -> StackContextSelection:
-    return StackContextSelection(
-        cpu.isa, cpu.family, context, reason, evidence, cpu.abi, alt_context
-    )
 
 
 # --- RISC-V -----------------------------------------------------------------
@@ -152,19 +140,23 @@ def _select_riscv_context(
 ) -> StackContextSelection:
     """Select and verify the RISC-V integer profile from compiled code."""
     if cpu.isa not in ("riscv32", "riscv64"):
-        return _selection_result(cpu, None, "unverified-port")
+        return StackContextSelection.from_cpu(cpu, None, "unverified-port")
     if smp or mpu:
-        return _selection_result(cpu, None, "unsupported-extension-context")
+        return StackContextSelection.from_cpu(
+            cpu, None, "unsupported-extension-context"
+        )
     analysis = analyze_riscv_trap_blocks(elf)
     if isinstance(analysis, str) or not _riscv_verify_switch_parts(elf, analysis):
-        return _selection_result(cpu, None, "unrecognizable-stack-frame-layout")
+        return StackContextSelection.from_cpu(
+            cpu, None, "unrecognizable-stack-frame-layout"
+        )
     context = build_riscv_saved_context(
         cast(Isa, cpu.isa),
         elf.pointer_size,
         gpr_offsets=analysis.prologue.gpr_offsets,
         frame_bytes=analysis.prologue.frame_bytes,
     )
-    return _selection_result(
+    return StackContextSelection.from_cpu(
         cpu,
         context,
         "ok",
@@ -1025,7 +1017,7 @@ def _select_arm_context(
             and ARMV7M_CM4F_BASIC.verified
             and ARMV7M_CM4F_FPU.verified
         ):
-            return _selection_result(
+            return StackContextSelection.from_cpu(
                 cpu,
                 ARMV7M_CM4F_BASIC,
                 "ok",
@@ -1043,15 +1035,17 @@ def _select_arm_context(
                 macros or {}, mpu=False, allow_fpu=True
             )
             if reason is not None:
-                return _selection_result(cpu, None, reason)
+                return StackContextSelection.from_cpu(cpu, None, reason)
             if not (ARMV8M_MAINLINE_INTEGER.verified and ARMV8M_MAINLINE_FPU.verified):
-                return _selection_result(cpu, None, "unverified-port")
+                return StackContextSelection.from_cpu(cpu, None, "unverified-port")
             if any(
                 elf.symbol_address(name) is None
                 for name in ("PendSV_Handler", "pxPortInitialiseStack", "prvSetupFPU")
             ):
-                return _selection_result(cpu, None, "unrecognizable-stack-frame-layout")
-            return _selection_result(
+                return StackContextSelection.from_cpu(
+                    cpu, None, "unrecognizable-stack-frame-layout"
+                )
+            return StackContextSelection.from_cpu(
                 cpu,
                 ARMV8M_MAINLINE_INTEGER,
                 "ok",
@@ -1063,22 +1057,24 @@ def _select_arm_context(
                 alt_context=ARMV8M_MAINLINE_FPU,
             )
         if cpu.abi == "aapcs32-vfp":
-            return _selection_result(
+            return StackContextSelection.from_cpu(
                 cpu, None, "unsupported-extension-context", ("aapcs32-vfp ABI",)
             )
     context = _arm_profile(cpu.isa, smp=smp, mpu=mpu)
     if context is None or not context.verified:
-        return _selection_result(cpu, None, "unverified-port")
+        return StackContextSelection.from_cpu(cpu, None, "unverified-port")
     if any(
         elf.symbol_address(name) is None
         for name in ("PendSV_Handler", "pxPortInitialiseStack")
     ):
-        return _selection_result(cpu, None, "unrecognizable-stack-frame-layout")
+        return StackContextSelection.from_cpu(
+            cpu, None, "unrecognizable-stack-frame-layout"
+        )
     if cpu.isa == "armv8-m.mainline":
         reason = _arm_configuration_evidence(macros or {}, mpu=mpu)
         if reason is not None:
-            return _selection_result(cpu, None, reason)
-    return _selection_result(
+            return StackContextSelection.from_cpu(cpu, None, reason)
+    return StackContextSelection.from_cpu(
         cpu,
         context,
         "ok",

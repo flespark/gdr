@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 import freertos.adapter as adapter_module
 import freertos.commands as commands
+from core import commands as core_commands
+from core.help import command_topics, render_terminal
 from freertos.layout import (
     FreeRtosConfig,
     build_layout,
@@ -43,9 +43,11 @@ _PUBLIC_ROUTES = {
 def test_public_commands_reach_their_semantic_renderer(command, expected, monkeypatch):
     """Every documented command reaches exactly one normalized renderer."""
     calls: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(commands, "render_tasks", lambda: calls.append(("tasks", None)))
     monkeypatch.setattr(
-        commands, "render_system", lambda: calls.append(("system", None))
+        core_commands, "render_tasks", lambda: calls.append(("tasks", None))
+    )
+    monkeypatch.setattr(
+        core_commands, "render_system", lambda: calls.append(("system", None))
     )
 
     def render_objects(kind: str = ""):
@@ -53,24 +55,26 @@ def test_public_commands_reach_their_semantic_renderer(command, expected, monkey
         # kind; that renderer asks the adapter for its provenance summary.
         calls.append(("objects", kind))
 
-    monkeypatch.setattr(commands, "render_objects", render_objects)
+    monkeypatch.setattr(core_commands, "render_objects", render_objects)
     monkeypatch.setattr(
-        commands, "render_system", lambda: calls.append(("system", None))
-    )
-    monkeypatch.setattr(commands, "render_heap", lambda: calls.append(("heap", None)))
-    monkeypatch.setattr(
-        commands, "render_checks", lambda _args: calls.append(("check", None))
+        core_commands, "render_system", lambda: calls.append(("system", None))
     )
     monkeypatch.setattr(
-        commands, "render_watch_list", lambda: calls.append(("watch", None))
+        core_commands, "render_heap", lambda: calls.append(("heap", None))
+    )
+    monkeypatch.setattr(
+        commands._RUNTIME, "render_check", lambda _args: calls.append(("check", None))
+    )
+    monkeypatch.setattr(
+        core_commands, "render_watch_list", lambda: calls.append(("watch", None))
     )
     # Reason: bare ``unwatch`` has no renderer to reach; it degrades to the
     # usage diagnostic, so the warn path stands in for the route here.
     monkeypatch.setattr(
-        commands, "warn", lambda _message: calls.append(("unwatch", None))
+        core_commands, "warn", lambda _message: calls.append(("unwatch", None))
     )
 
-    commands._invoke_command(command)
+    commands._RUNTIME._invoke_command(command)
 
     assert calls == [expected]
 
@@ -89,14 +93,16 @@ def test_public_commands_reach_their_semantic_renderer(command, expected, monkey
 def test_command_aliases_share_the_public_route(alias, public_command, monkeypatch):
     """Aliases dispatch through the same semantic route as their long form."""
     calls: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(commands, "render_tasks", lambda: calls.append(("tasks", None)))
     monkeypatch.setattr(
-        commands,
+        core_commands, "render_tasks", lambda: calls.append(("tasks", None))
+    )
+    monkeypatch.setattr(
+        core_commands,
         "render_objects",
         lambda kind="": calls.append(("objects", kind or None)),
     )
 
-    commands._invoke_command(alias)
+    commands._RUNTIME._invoke_command(alias)
 
     assert calls == [_PUBLIC_ROUTES[public_command]]
 
@@ -104,31 +110,31 @@ def test_command_aliases_share_the_public_route(alias, public_command, monkeypat
 @pytest.mark.parametrize("argument", ("", "help", "HELP"))
 def test_help_lists_every_command_and_alias(argument, capsys):
     """Help is available explicitly and for an empty command line."""
-    commands._invoke_command(argument)
+    commands._RUNTIME._invoke_command(argument)
 
-    assert capsys.readouterr().out == f"{commands._HELP}\n"
-    assert set(commands._COMMAND_DESCRIPTIONS) == {
-        "help",
+    tree = commands.build_help_tree()
+    output = capsys.readouterr().out
+    assert output == render_terminal(tree) + "\n"
+    routes = {topic.name: topic for topic in command_topics(tree)}
+    assert {name for name, topic in routes.items() if topic.action != "detail"} == {
         "backtrace",
         *_PUBLIC_ROUTES,
     }
-    for command in commands._COMMAND_DESCRIPTIONS:
-        assert f"frt {command}" in commands._HELP
-    for command in commands._DETAIL_DESCRIPTIONS:
-        assert f"frt {command}" in commands._HELP
-    for alias, public_command in commands._COMMAND_ALIASES.items():
-        assert alias in commands._HELP
-        assert f"-> frt {public_command}" in commands._HELP
-    assert "Run 'frt help <topic>'" in commands._HELP
+    for command, topic in routes.items():
+        assert f"frt {command}" in output
+        for alias in topic.aliases:
+            assert alias in output
+            assert f"-> frt {command}" in output
+    assert "Run 'frt help <topic>'" in output
 
 
 def test_help_topic_documents_fields_tips_config_and_limits(capsys):
     """Every command is a detailed topic, including list and detail forms."""
-    commands._invoke_command("help tasks")
+    commands._RUNTIME._invoke_command("help tasks")
     tasks = capsys.readouterr().out
-    commands._invoke_command("help task")
+    commands._RUNTIME._invoke_command("help task")
     task = capsys.readouterr().out
-    commands._invoke_command("help heap")
+    commands._RUNTIME._invoke_command("help heap")
     heap = capsys.readouterr().out
 
     for output in (tasks, task, heap):
@@ -144,9 +150,9 @@ def test_help_topic_documents_fields_tips_config_and_limits(capsys):
 def test_help_extra_args_rejected(monkeypatch):
     """``help extra`` is not a valid detail command and refers to usage."""
     warnings: list[str] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
 
-    commands._invoke_command("help extra")
+    commands._RUNTIME._invoke_command("help extra")
 
     assert warnings == [commands._USAGE]
 
@@ -154,11 +160,11 @@ def test_help_extra_args_rejected(monkeypatch):
 def test_unknown_or_extra_arguments_refer_to_help(monkeypatch):
     """Rejected input directs users to the complete command reference."""
     warnings: list[str] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
 
-    commands._invoke_command("tasks extra")
-    commands._invoke_command("unknown")
-    commands._invoke_command("pretty-printers timer")
+    commands._RUNTIME._invoke_command("tasks extra")
+    commands._RUNTIME._invoke_command("unknown")
+    commands._RUNTIME._invoke_command("pretty-printers timer")
 
     assert warnings == [commands._USAGE] * 3
     assert "frt help" in commands._USAGE
@@ -187,12 +193,12 @@ def test_singular_commands_route_to_object_detail(
     """``frt <object> <name>`` dispatches to the detail renderer."""
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "render_object_detail",
         lambda kind, obj_name: calls.append((kind, obj_name)),
     )
 
-    commands._invoke_command(f"{command} {name}")
+    commands._RUNTIME._invoke_command(f"{command} {name}")
 
     assert calls == [(expected_kind, name)]
 
@@ -201,10 +207,10 @@ def test_singular_command_without_name_refers_to_help(monkeypatch):
     """A bare singular object name without a detail argument is rejected."""
     warnings: list[str] = []
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
-    monkeypatch.setattr(commands, "render_object_detail", calls.append)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
+    monkeypatch.setattr(core_commands, "render_object_detail", calls.append)
 
-    commands._invoke_command("task")
+    commands._RUNTIME._invoke_command("task")
 
     assert calls == []
     assert warnings == [commands._USAGE]
@@ -212,7 +218,7 @@ def test_singular_command_without_name_refers_to_help(monkeypatch):
 
 def test_complete_suggests_commands_for_the_first_word():
     """The first argument completes against the command vocabulary."""
-    candidates = commands._complete("ta", "ta")
+    candidates = commands._RUNTIME.complete("ta", "ta")
 
     assert "tasks" in candidates
     assert "task" in candidates
@@ -221,7 +227,7 @@ def test_complete_suggests_commands_for_the_first_word():
 
 def test_complete_commands_filters_by_prefix():
     """Command completion honours the partial prefix."""
-    candidates = commands._complete("se", "se")
+    candidates = commands._RUNTIME.complete("se", "se")
 
     assert "semaphores" in candidates
     assert "semaphore" in candidates
@@ -239,7 +245,7 @@ def test_complete_singular_second_arg_walks_objects(monkeypatch):
         lambda _layout: ["worker1", "worker2", "main"],
     )
 
-    candidates = commands._complete("task wor", "wor")
+    candidates = commands._RUNTIME.complete("task wor", "wor")
 
     assert candidates == ["worker1", "worker2"]
 
@@ -253,7 +259,7 @@ def test_complete_object_names_degrade_without_freertos_adapter(monkeypatch):
         lambda _layout: (_ for _ in ()).throw(AssertionError("unused")),
     )
 
-    assert commands._complete("task tes", "tes") == []
+    assert commands._RUNTIME.complete("task tes", "tes") == []
 
 
 def test_complete_object_names_degrade_on_traversal_failure(monkeypatch):
@@ -267,7 +273,7 @@ def test_complete_object_names_degrade_on_traversal_failure(monkeypatch):
 
     monkeypatch.setattr(commands, "iter_task_names", broken)
 
-    assert commands._complete("task tes", "tes") == []
+    assert commands._RUNTIME.complete("task tes", "tes") == []
 
 
 def test_complete_plural_list_command_does_not_walk_objects(monkeypatch):
@@ -283,7 +289,7 @@ def test_complete_plural_list_command_does_not_walk_objects(monkeypatch):
         lambda _layout: (_ for _ in ()).throw(AssertionError("unused")),
     )
 
-    candidates = commands._complete("sema", "sema")
+    candidates = commands._RUNTIME.complete("sema", "sema")
 
     assert "semaphores" in candidates
     assert "semaphore" in candidates
@@ -298,34 +304,13 @@ def test_command_entry_guard_contains_unexpected_renderer_errors(monkeypatch):
     monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "render_tasks",
         lambda: (_ for _ in ()).throw(ValueError("corrupt task list")),
     )
 
-    assert commands._invoke_command("tasks") is None
+    assert commands._RUNTIME._invoke_command("tasks") is None
     assert errors == ["_invoke_command: ValueError: corrupt task list"]
-
-
-def test_command_class_does_not_pass_a_completer_class():
-    """FreeRtosCommand must not pass a completer_class to its base.
-
-    Passing any completer_class (e.g. ``gdb.COMPLETE_COMMAND``) makes GDB skip
-    the Python ``complete()`` method entirely, so subcommand and task-name
-    completion would silently never run. Unit tests import the module outside
-    GDB, where the class does not even exist, so the contract is asserted on
-    the module source -- the only artifact that exists in both worlds.
-    """
-    code_lines = [
-        line
-        for line in Path(commands.__file__).read_text().splitlines()
-        if not line.lstrip().startswith("#")
-    ]
-    source = "\n".join(code_lines)
-
-    assert "gdb.COMPLETE_" not in source, "a completer_class disables complete()"
-    assert 'super().__init__("freertos", gdb.COMMAND_USER)' in source
-    assert "def complete(" in source
 
 
 def test_singular_command_accepts_a_name_containing_spaces(monkeypatch):
@@ -337,14 +322,14 @@ def test_singular_command_accepts_a_name_containing_spaces(monkeypatch):
     """
     calls: list[tuple[str, str]] = []
     warnings: list[str] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "render_object_detail",
         lambda kind, obj_name: calls.append((kind, obj_name)),
     )
 
-    commands._invoke_command("task Tmr Svc")
+    commands._RUNTIME._invoke_command("task Tmr Svc")
 
     assert calls == [("task", "Tmr Svc")]
     assert warnings == []
@@ -353,25 +338,27 @@ def test_singular_command_accepts_a_name_containing_spaces(monkeypatch):
 def test_watch_routes_cover_list_add_and_drop(monkeypatch):
     """``frt watch`` lists, adds kinds/singletons and drops them."""
     calls: list = []
-    monkeypatch.setattr(commands, "render_watch_list", lambda: calls.append("list"))
     monkeypatch.setattr(
-        commands,
+        core_commands, "render_watch_list", lambda: calls.append("list")
+    )
+    monkeypatch.setattr(
+        core_commands,
         "add_watch",
         lambda label, kind, target: calls.append((label, kind, target)) or None,
     )
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "remove_watch",
         lambda kind, target: calls.append(("unwatch", kind, target)) or True,
     )
-    monkeypatch.setattr(commands, "clear_watches", lambda: calls.append("clear"))
-    monkeypatch.setattr(commands, "info", lambda _message: None)
+    monkeypatch.setattr(core_commands, "clear", lambda: calls.append("clear"))
+    monkeypatch.setattr(core_commands, "info", lambda _message: None)
 
-    commands._invoke_command("watch")
-    commands._invoke_command("watch tasks")
-    commands._invoke_command("watch task Tmr Svc")
-    commands._invoke_command("unwatch task Tmr Svc")
-    commands._invoke_command("unwatch --all")
+    commands._RUNTIME._invoke_command("watch")
+    commands._RUNTIME._invoke_command("watch tasks")
+    commands._RUNTIME._invoke_command("watch task Tmr Svc")
+    commands._RUNTIME._invoke_command("unwatch task Tmr Svc")
+    commands._RUNTIME._invoke_command("unwatch --all")
 
     assert calls == [
         "list",
@@ -390,11 +377,10 @@ def test_watch_completion_delegates_after_watch_words(monkeypatch):
         seen.append((sorted(spec.kind_words), text, word))
         return ["tasks"]
 
-    monkeypatch.setattr(commands, "complete_watch", fake_complete)
+    monkeypatch.setattr(core_commands, "complete_watch", fake_complete)
 
-    assert commands._complete("watch ", "") == ["tasks"]
+    assert commands._RUNTIME.complete("watch ", "") == ["tasks"]
     assert "tasks" in seen[0][0] and "queues" in seen[0][0]
-    assert commands._watch_spec().backtrace_word == "backtrace"
 
 
 def test_watch_backtrace_routes_preserve_spaces_and_max_depth(monkeypatch):
@@ -403,30 +389,28 @@ def test_watch_backtrace_routes_preserve_spaces_and_max_depth(monkeypatch):
     warnings: list[str] = []
     infos: list[str] = []
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "add_watch",
         lambda label, kind, target, **kw: (
             calls.append((label, kind, target, kw.get("max_depth"))) or None
         ),
     )
     monkeypatch.setattr(
-        commands,
+        core_commands,
         "remove_watch",
         lambda kind, target: calls.append(("unwatch", kind, target)) or True,
     )
-    from core import commands as core_commands
 
-    monkeypatch.setattr(commands, "warn", warnings.append)
     monkeypatch.setattr(core_commands, "warn", warnings.append)
-    monkeypatch.setattr(commands, "info", infos.append)
+    monkeypatch.setattr(core_commands, "info", infos.append)
 
-    commands._invoke_command("watch backtrace")
-    commands._invoke_command("watch bt Tmr Svc --max-depth 8")
-    commands._invoke_command("watch bt --max-depth=12")
-    commands._invoke_command("unwatch backtrace")
-    commands._invoke_command("unwatch bt Tmr Svc")
-    commands._invoke_command("watch bt --unknown")
-    commands._invoke_command("watch bt Tmr Svc --max-depth abc")
+    commands._RUNTIME._invoke_command("watch backtrace")
+    commands._RUNTIME._invoke_command("watch bt Tmr Svc --max-depth 8")
+    commands._RUNTIME._invoke_command("watch bt --max-depth=12")
+    commands._RUNTIME._invoke_command("unwatch backtrace")
+    commands._RUNTIME._invoke_command("unwatch bt Tmr Svc")
+    commands._RUNTIME._invoke_command("watch bt --unknown")
+    commands._RUNTIME._invoke_command("watch bt Tmr Svc --max-depth abc")
 
     assert calls == [
         ("frt backtrace", "backtrace", None, 32),
@@ -450,10 +434,10 @@ def test_plural_command_with_extra_words_still_rejected(monkeypatch):
     """Only singular detail commands consume trailing words as a name."""
     warnings: list[str] = []
     calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(commands, "warn", warnings.append)
-    monkeypatch.setattr(commands, "render_object_detail", calls.append)
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
+    monkeypatch.setattr(core_commands, "render_object_detail", calls.append)
 
-    commands._invoke_command("tasks Tmr Svc")
+    commands._RUNTIME._invoke_command("tasks Tmr Svc")
 
     assert calls == []
     assert warnings == [commands._USAGE]
@@ -527,7 +511,7 @@ def test_complete_second_arg_walks_discovered_object_names(monkeypatch):
         ],
     )
 
-    candidates = commands._complete("queue gdr_", "gdr_")
+    candidates = commands._RUNTIME.complete("queue gdr_", "gdr_")
 
     assert candidates == ["gdr_other", "gdr_queue"]
 
@@ -764,17 +748,30 @@ def test_register_commands_resumes_after_alias_failure(monkeypatch):
         if alias_attempts == 1:
             raise RuntimeError("alias registration interrupted")
 
-    fake_gdb = type("FakeGdb", (), {"execute": staticmethod(execute)})()
-    monkeypatch.setattr(commands, "gdb", fake_gdb)
-    monkeypatch.setattr(
-        commands,
-        "FreeRtosCommand",
-        lambda: calls.append("command"),
-        raising=False,
-    )
-    monkeypatch.setattr(commands, "info", lambda _message: None)
-    monkeypatch.setattr(commands, "_command_registered", False)
-    monkeypatch.setattr(commands, "_alias_registered", False)
+    class FakeCommand:
+        def __init__(self, name, command_class):
+            assert name == "freertos"
+            assert (
+                type(self).__doc__
+                == "FreeRTOS command tree. Run `frt help` for available commands."
+            )
+            assert command_class == 0
+            assert callable(getattr(self, "complete", None))
+            calls.append("command")
+
+    fake_gdb = type(
+        "FakeGdb",
+        (),
+        {
+            "execute": staticmethod(execute),
+            "Command": FakeCommand,
+            "COMMAND_USER": 0,
+        },
+    )()
+    monkeypatch.setattr(core_commands, "gdb", fake_gdb)
+    monkeypatch.setattr(core_commands, "info", lambda _message: None)
+    monkeypatch.setattr(commands._RUNTIME, "_command_registered", False)
+    monkeypatch.setattr(commands._RUNTIME, "_alias_registered", False)
 
     with pytest.raises(RuntimeError, match="alias registration interrupted"):
         commands.register_commands()

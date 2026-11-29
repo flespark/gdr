@@ -18,7 +18,7 @@ known limits in [`boundary.md`](boundary.md).
 ## Layering
 
 ```text
-                     gdr.py  (entry: arg parse, bootstrap, register)
+                     gdr.py  (entry: arg parse, adapter selection, registration)
                         |
         +---------------+----------------+
         |                                |
@@ -28,7 +28,9 @@ known limits in [`boundary.md`](boundary.md).
   version.py / gdb_bridge.py          adapter.py / diagnostics.py
   layout.py / heapmap.py / help.py    commands.py / views.py
   gdb_macros.py / source_paths.py
-  printers.py
+  printers.py                         backtrace/unwind_gdb.py
+  backtrace/unwind_gdb.py              backtrace/unwind_context.py
+  backtrace/scheduler_seed.py
 ```
 
 ### `core/` — RTOS-agnostic core
@@ -42,11 +44,11 @@ known limits in [`boundary.md`](boundary.md).
 | `formatting.py` | Pure optional/address/symbol/table formatting plus RTOS-neutral derived values (wrap-safe timer expiry, fill-byte watermark, waiter cells). No GDB dependency. |
 | `layout.py` | Generic `StructLayout` / `StructField` / `ListHook` dataclasses, field access, and list traversal. |
 | `printers.py` | GDB terminal width, output, and layout-driven pretty-printers. Type matching uses `strip_typedefs().unqualified().tag` so typedef-spelled values resolve. |
-| `version.py` | RTOS-neutral version parsing/decoding, `TargetVerdict`, and the `ProbeCandidate` registry behind `gdr probe`. |
+| `version.py` | Version parsing and decoding, evidence-gated initialization verdicts, and the probe registry behind `gdr probe`. |
 | `adapter.py` | `RtosAdapter` protocol, presentation dataclasses (`Cell`, `ColumnSpec`, `ObjectTable`, `ObjectDetail`, `SystemSummary`, `HeapReport`, `CheckFinding`), and the active session. |
 | `object_ref.py` | Shared three-tier kernel object reference resolver (name, static/dynamic symbol, explicit address) with duplicate-conflict reporting. |
 | `api.py` | Neutral verb layer (`tasks`/`objects`/`detail`/`backtrace`/`system`/`heap`/`snapshot`/`check`/`table`/`heap-dump`; `probe` and current-context `backtrace` also run pre-init) over the same collectors the text renderers use, plus the JSON envelope and GDB convenience functions for evaluate and file transport. |
-| `commands.py` | Shared collectors and guarded text renderers, the stop-time watch set, and convenience functions (`$gdr_task`, `$gdr_tasks`, `$gdr_object`). |
+| `commands.py` | HelpTree-driven command dispatch and completion, retryable registration, shared collectors and renderers, stop-time watches, and convenience functions (`$gdr_task`, `$gdr_tasks`, `$gdr_object`). |
 | `heapmap.py` | Heap-block layout to grid, owner palette, PNG and inline-terminal frames, including the dependency-free bitmap lettering for legends. Pure; no GDB import. |
 | `elf.py` | Bounded ELF sections, `PT_GNU_EH_FRAME` resolution, code symbols, common binary encodings, and Arm/RISC-V CPU ISA/ABI attributes (`RegisterConvention`). |
 | `insn_arm.py` | Bounded ARM/A32 instruction decoder with normalized mnemonic/operand evidence for instruction-leaf proofs and compiled port checks. |
@@ -54,7 +56,8 @@ known limits in [`boundary.md`](boundary.md).
 | `insn_thumb.py` | Bounded Arm Thumb/Thumb-2 instruction and stream decoder for port evidence checks. |
 | `stack_frame_parser.py` | Immutable saved-frame profiles with buffer spans, explicit slot aliases, bounded slot readers, typed xPSR/CPSR decoding and synthetic/file-only/live validation tiers. |
 | `backtrace/unwind.py` | Pure bounded task unwind driver: seed validation, EHABI/CFI/instruction-leaf/frame-pointer selection, stack-segment/PC/progress validation, evidence-gated transitions, per-frame method and stop reason. |
-| `backtrace/unwind_gdb.py` | GDB-facing live-register seed readers, cached ELF unwind metadata, M-profile/RISC-V live stack bounds, and RTOS-agnostic ``live_backtrace`` orchestration. |
+| `backtrace/unwind_gdb.py` | GDB-facing live-register seed readers, ELF unwind metadata cache, M-profile/RISC-V boot stack bounds, and task and standalone live backtrace assembly. |
+| `backtrace/scheduler_seed.py` | Scheduler-stage seed records, frame bounds and saved-register comparisons. |
 | `backtrace/unwind_segments.py` | RTOS-neutral stack-segment ownership, transition evidence and independent exception-depth/read budgets. |
 | `backtrace/unwind_arm.py` | Shared eight-word Arm M-profile integer frame recovery, Armv6-M/Armv7-M exception policies, SCB/VTOR/vector-table readers, agnostic MSP/vector-capacity resolvers and handler-mode unwind setup. |
 | `backtrace/unwind_riscv.py` | Shared RISC-V Machine-mode trap frame recovery, generic trap-block prologue/epilogue/store analysis, IRQ stack bounds resolution and handler-mode unwind setup. |
@@ -72,14 +75,15 @@ known limits in [`boundary.md`](boundary.md).
 | `navigation.py` | Registry/current-thread/tick symbols, type codes, timer traversal, halted system-heap snapshot. Returns raw `gdb.Value`. |
 | `stackpc.py` | Last PC from the version-specific frame, retaining the Cortex-A9 path. Verified RV64 uses the selected saved-context profile. |
 | `stack_frame_profile.py` | ISA selection and decoded Arm/RISC-V save/restore/initial-context evidence (register bitmaps, SP switch, LWP header) without fixed instruction-stream fingerprints; unverified profiles remain gated. |
-| `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure RT-Thread saved-context layouts and GDB-facing orchestration for integer Arm M/A-profile and RV32/RV64 contexts. Arm M-profile handler contexts use shared segment/exception validation; proven scheduler transitions select owner-consistent seeds per stage. Verified configurations and extension limits live in [RT-Thread boundaries](boundaries/rtthread.md#rt-thread-backtrace-matrix). |
+| `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts for integer Arm M/A-profile and RV32/RV64, thread selection, and backtrace entry. See [RT-Thread boundaries](boundaries/rtthread.md#rt-thread-backtrace-matrix). |
+| `backtrace/unwind_context.py` | Bounded live and saved seeds, libcpu scheduler evidence, and Arm and RISC-V handler setup. |
 | `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`armv6-m`, `armv7-m`, `armv7e-m-fpu`, single-Secure-state `armv8m-integer`/`fpu`) scheduler transition profiles (`rt_hw_context_switch`, `PendSV_Handler`, `rt_hw_context_switch_to`) and stage classification. |
 | `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V scheduler/trap transition profiles and stage classification (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt`; distinguishing `virt64` `stacked-epc` from `e310` `deferred-mepc`). |
 | `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified Arm M-profile and RISC-V scheduler/trap stages. |
 | `adapter.py` | Intermediate models, value conversion, task/object tables, detail dispatch, system summaries. |
 | `views.py` | Column contracts, object detail pairs, typed navigation cells, and heap views. |
 | `diagnostics.py` | Bounded raw-memory walks, IPC and heap verdicts, and `rtt check`. |
-| `commands.py` | The `rtthread` / `rtt` router, completion, and structured help tree. |
+| `commands.py` | The `rtthread` / `rtt` help tree, command configuration, and live name discovery. |
 
 ### `freertos/` — FreeRTOS adapter
 
@@ -89,8 +93,9 @@ known limits in [`boundary.md`](boundary.md).
 | `navigation.py` | Scheduler-list traversal and six-channel object discovery (MPU pool, registry, active lists, symbols, waiter hosts, user addresses). |
 | `stackpc.py` | Last PC projection from the selected saved-context profile. |
 | `stack_frame_profile.py` | ISA/ABI, symbol, configuration and compiled save-layout/trap-frame evidence for verified M-profile (`aapcs32`/`aapcs32-vfp`) and RISC-V (`10.3.x–11.3.1`) profile selection. |
-| `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts (Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline SMP/MPU, RV32, RV64) and GDB-facing seed/task orchestration; basic and FPU handler-frame transitions use ISA-specific validation and verified port evidence. |
-| `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ`) transition profiles and instruction-relative stage classification; GDB-facing collection remains in `backtrace/unwind_gdb.py`. |
+| `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts, task selection, and backtrace entry. See [FreeRTOS boundaries](boundaries/freertos.md#freertos-backtrace-matrix). |
+| `backtrace/unwind_context.py` | Bounded live and saved seeds, port scheduler evidence, and Arm and RISC-V handler setup. |
+| `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ`) transition profiles and instruction-relative stage classification. |
 | `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V scheduler/trap transition profiles and CFG-partitioned stage classification (`xPortStartFirstTask`, trap handlers, `vTaskSwitchContext`) across `10.3.x–11.3.1` port variants. |
 | `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified Arm M-profile (basic/FPU) and RISC-V scheduler/trap stages. |
 | `objects.py` | Per-kind decode: software timers, event groups, stream/message buffers. |
@@ -98,7 +103,7 @@ known limits in [`boundary.md`](boundary.md).
 | `adapter.py` | Task/object models, conversion, tables, summaries, `RtosAdapter` implementation. |
 | `views.py` | Column contracts, vertical detail builders, merged detail tables. |
 | `diagnostics.py` | Bounded consistency checks and `frt check`. |
-| `commands.py` | The `freertos` / `frt` router, completion, and structured help tree. |
+| `commands.py` | The `freertos` / `frt` help tree, command configuration, and live name discovery. |
 
 ## Runtime data flows
 
@@ -135,8 +140,8 @@ gdr backtrace [--max-depth N] [--json] / pre-init gdr api backtrace
   -> core.backtrace.unwind_gdb (live registers, stack/vector bounds, core.elf)
 rtt/frt backtrace [<task>] / post-init gdr api backtrace
   -> active adapter (backtrace/unwind_gdb.py)
-  -> saved task profile (backtrace/unwind.py + stack_frame_profile.py)
-     or live/handler/scheduler seed (backtrace/scheduler_seed.py / unwind_arm.py / unwind_riscv.py)
+  -> bounded task context and seed (backtrace/unwind_context.py)
+  -> core.backtrace.unwind_gdb (task driver and report assembly)
   -> core.elf (ELF sections, sized symbols, CPU attributes, code bytes)
   -> core.backtrace.unwind (strict EHABI -> CFI -> leaf -> gap-only FP, segments, budgets)
   -> frames + method + complete/stop_reason + messages

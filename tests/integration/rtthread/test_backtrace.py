@@ -671,13 +671,13 @@ def test_fpu_switch_request_window_refuses_unverified_profile_live(gdb_session):
     _stop_symbol(gdb_session, "PendSV_Handler")
     data = _envelope(
         gdb_session.run_python("""
-import rtthread.backtrace.unwind_gdb as bridge
-original = bridge.build_scheduler_profile
+import rtthread.backtrace.unwind_context as ctx
+original = ctx.build_scheduler_profile
 try:
-    bridge.build_scheduler_profile = lambda _elf: None
+    ctx.build_scheduler_profile = lambda _elf: None
     print(gdb.execute('gdr api backtrace worker_fpu --json', to_string=True))
 finally:
-    bridge.build_scheduler_profile = original
+    ctx.build_scheduler_profile = original
 """)
     )
     assert not data["complete"], data
@@ -724,13 +724,13 @@ def test_switch_request_window_refuses_unverified_profile_live(gdb_session):
     gdb_session.run("continue", timeout=60)
     data = _envelope(
         gdb_session.run_python("""
-import rtthread.backtrace.unwind_gdb as bridge
-original = bridge.build_scheduler_profile
+import rtthread.backtrace.unwind_context as ctx
+original = ctx.build_scheduler_profile
 try:
-    bridge.build_scheduler_profile = lambda _elf: None
+    ctx.build_scheduler_profile = lambda _elf: None
     print(gdb.execute('gdr api backtrace gdr_irq --json', to_string=True))
 finally:
-    bridge.build_scheduler_profile = original
+    ctx.build_scheduler_profile = original
 """)
     )
     assert not data["complete"], data
@@ -798,8 +798,8 @@ def test_pending_switch_refuses_task_ownership_without_writing_the_target(gdb_se
     result = _json_line(
         gdb_session.run_python("""
 import json
-import rtthread.backtrace.unwind_gdb as bridge
-original = bridge.read_int
+import rtthread.backtrace.unwind_context as ctx
+original = ctx.read_int
 targets = {
     int(gdb.parse_and_eval(f"&{name}"))
     for name in (
@@ -809,14 +809,14 @@ targets = {
     )
 }
 try:
-    bridge.read_int = lambda value: (
+    ctx.read_int = lambda value: (
         1
         if getattr(value, "address", None) is not None and int(value.address) in targets
         else original(value)
     )
     print(gdb.execute('gdr api backtrace gdr_irq --json', to_string=True))
 finally:
-    bridge.read_int = original
+    ctx.read_int = original
 """)
     )
     assert result["ok"] is True, json.dumps(result)
@@ -829,13 +829,13 @@ def test_partial_msp_override_cannot_enable_an_unbounded_walk(gdb_session):
     _stop_symbol(gdb_session, "gdr_irq_single_stop")
     result = _json_line(
         gdb_session.run_python("""
-import rtthread.backtrace.unwind_gdb as bridge
-original = bridge.linker_symbol_address
+import rtthread.backtrace.unwind_context as ctx
+original = ctx.linker_symbol_address
 try:
-    bridge.linker_symbol_address = lambda name: 0x203fc000 if name == '__gdr_irq_stack_low' else None
+    ctx.linker_symbol_address = lambda name: 0x203fc000 if name == '__gdr_irq_stack_low' else None
     print(gdb.execute('gdr api backtrace gdr_irq --json', to_string=True))
 finally:
-    bridge.linker_symbol_address = original
+    ctx.linker_symbol_address = original
 """)
     )
     assert result["data"]["stop_reason"] == "exception-stack-bounds-unavailable", result
@@ -1286,9 +1286,10 @@ print(json.dumps({"mepc": int(frame.read_register("mepc")) & mask}))
                 """
 import dataclasses, json
 from core.adapter import active
+import rtthread.backtrace.unwind_context as ctx
 import rtthread.backtrace.unwind_gdb as bt
 
-orig = bt._riscv_snapshot
+orig = ctx.riscv_snapshot
 def forced(cause):
     def _wrap(*, xlen=32):
         snap, reason = orig(xlen=xlen)
@@ -1297,17 +1298,17 @@ def forced(cause):
         return dataclasses.replace(snap, mcause=cause, mtval=0x1234), "ok"
     return _wrap
 
-bt._riscv_snapshot = forced(2)
+ctx.riscv_snapshot = forced(2)
 try:
     rep = bt.backtrace(active(), "worker3")
 finally:
-    bt._riscv_snapshot = orig
+    ctx.riscv_snapshot = orig
 
-bt._riscv_snapshot = forced(24)
+ctx.riscv_snapshot = forced(24)
 try:
     bad = bt.backtrace(active(), "worker3")
 finally:
-    bt._riscv_snapshot = orig
+    ctx.riscv_snapshot = orig
 
 print(json.dumps({
     "complete": rep.complete,
@@ -1593,14 +1594,15 @@ def test_riscv_trap_nested_e310_and_broken_profile_fail_closed(gdb_session):
                 """
 import json
 from core.adapter import active
+import rtthread.backtrace.unwind_context as ctx
 import rtthread.backtrace.unwind_gdb as bt
 
-original = bt.build_riscv_scheduler_profile
-bt.build_riscv_scheduler_profile = lambda _elf: (None, "scheduler-profile-mismatch:test")
+original = ctx.build_riscv_scheduler_profile
+ctx.build_riscv_scheduler_profile = lambda _elf: (None, "scheduler-profile-mismatch:test")
 try:
     report = bt.backtrace(active(), "worker3")
 finally:
-    bt.build_riscv_scheduler_profile = original
+    ctx.build_riscv_scheduler_profile = original
 print(json.dumps({"complete": report.complete, "stop_reason": report.stop_reason}))
 """
             )
@@ -1616,18 +1618,19 @@ print(json.dumps({"complete": report.complete, "stop_reason": report.stop_reason
                     """
 import json
 from core.adapter import active
+import rtthread.backtrace.unwind_context as ctx
 import rtthread.backtrace.unwind_gdb as bt
 
-orig_eval = bt.eval_identifier
-orig_read = bt.read_int
+orig_eval = ctx.eval_identifier
+orig_read = ctx.read_int
 nest_token = object()
-bt.eval_identifier = lambda name: nest_token if name == "rt_interrupt_nest" else orig_eval(name)
-bt.read_int = lambda val: 1 if val is nest_token else orig_read(val)
+ctx.eval_identifier = lambda name: nest_token if name == "rt_interrupt_nest" else orig_eval(name)
+ctx.read_int = lambda val: 1 if val is nest_token else orig_read(val)
 try:
     report = bt.backtrace(active(), "worker3")
 finally:
-    bt.eval_identifier = orig_eval
-    bt.read_int = orig_read
+    ctx.eval_identifier = orig_eval
+    ctx.read_int = orig_read
 print(json.dumps({"complete": report.complete, "stop_reason": report.stop_reason}))
 """
                 )
@@ -1653,9 +1656,10 @@ def test_riscv_synchronous_fault_unwinds_and_unknown_cause_fails_closed(gdb_sess
                 f"""
 import dataclasses, json
 from core.adapter import active
+import rtthread.backtrace.unwind_context as ctx
 import rtthread.backtrace.unwind_gdb as bt
 
-orig_snap = bt._riscv_snapshot
+orig_snap = ctx.riscv_snapshot
 def forced_cause(cause):
     def _wrap(*, xlen=32):
         snap, reason = orig_snap(xlen=xlen)
@@ -1665,17 +1669,17 @@ def forced_cause(cause):
     return _wrap
 
 real_snap, _ = orig_snap(xlen={xlen})
-bt._riscv_snapshot = forced_cause(2)
+ctx.riscv_snapshot = forced_cause(2)
 try:
     sync_rep = bt.backtrace(active(), "worker3")
 finally:
-    bt._riscv_snapshot = orig_snap
+    ctx.riscv_snapshot = orig_snap
 
-bt._riscv_snapshot = forced_cause(24)
+ctx.riscv_snapshot = forced_cause(24)
 try:
     bad_rep = bt.backtrace(active(), "worker3")
 finally:
-    bt._riscv_snapshot = orig_snap
+    ctx.riscv_snapshot = orig_snap
 
 print(json.dumps({{
     "mepc": real_snap.mepc if real_snap is not None else None,

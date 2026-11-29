@@ -141,8 +141,11 @@ def test_all_rtt_commands_are_available(rtt_outputs):
         _assert_clean_command_output(output)
 
 
-def test_rtt_help_lists_commands_and_aliases(rtt_outputs):
+def test_rtt_help_lists_commands_and_aliases(gdb, rtt_outputs):
     """The runtime help is the complete command and alias reference."""
+    assert gdb.run("help rtthread").strip().splitlines()[-1] == (
+        "RT-Thread command tree. Run `rtt help` for available commands."
+    )
     output = rtt_outputs["help"]
     for command in _PUBLIC_COMMANDS:
         assert f"rtt {command}" in output

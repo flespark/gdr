@@ -16,6 +16,7 @@ from .elf import (
     ARM_CONVENTION,
     MAX_FRAME_READ,
     RISCV_CONVENTION,
+    Cpu,
     CpuFamily,
     Endian,
     Reader,
@@ -238,6 +239,18 @@ class StackContextSelection:
     evidence: tuple[str, ...] = ()
     abi: str | None = None
     alt_context: SavedStackContext | None = None
+
+    @classmethod
+    def from_cpu(
+        cls,
+        cpu: Cpu,
+        context: SavedStackContext | None,
+        reason: str,
+        evidence: tuple[str, ...] = (),
+        alt_context: SavedStackContext | None = None,
+    ) -> StackContextSelection:
+        """Record a saved-frame decision with its ELF CPU and ABI evidence."""
+        return cls(cpu.isa, cpu.family, context, reason, evidence, cpu.abi, alt_context)
 
     @property
     def convention(self) -> RegisterConvention | None:

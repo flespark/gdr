@@ -54,10 +54,13 @@ from core.version import (
     TargetVerdict,
     Version,
     VersionEncoding,
+    VersionPolicy,
     VersionRange,
+    check_target_verdict,
     decode_version,
     format_version,
-    parse_version,
+    read_version_triplet,
+    validate_target_version,
     version_in_ranges,
 )
 
@@ -1003,22 +1006,21 @@ TARGET_VERSION_SYMBOLS: tuple[tuple[str, tuple[VersionEncoding, ...]], ...] = (
 )
 
 
-def validate_version(version: str) -> Version | None:
-    """Validate the RT-Thread version argument accepted by this adapter.
+_VERSION_POLICY = VersionPolicy(
+    "RT-Thread",
+    SUPPORTED_RANGES,
+    (
+        "invalid RT-Thread version: {value!r}",
+        "expected full RT-Thread version form, e.g. 4.0.5",
+    ),
+    "currently verified: 3.1.0 through 3.1.5, and 4.0.0 through 4.1.1",
+    "target RT-Thread version not exported; the requested version is unverified",
+)
 
-    ``None`` (already warned) on failure; callers abort the init on ``None``
-    instead of raising ``SystemExit``, which would kill the whole session.
-    """
-    parsed = parse_version(version)
-    if parsed is None:
-        warn(f"invalid RT-Thread version: {version!r}")
-        warn("expected full RT-Thread version form, e.g. 4.0.5")
-        return None
-    if not version_in_ranges(parsed, SUPPORTED_RANGES):
-        warn(f"unsupported RT-Thread version: {version!r}")
-        warn("currently verified: 3.1.0 through 3.1.5, and 4.0.0 through 4.1.1")
-        return None
-    return parsed
+
+def validate_version(version: str) -> Version | None:
+    """Validate the adapter version and report invalid or unsupported arguments."""
+    return validate_target_version(version, _VERSION_POLICY, warn)
 
 
 def _version_triplet() -> Version | None:
@@ -1028,14 +1030,15 @@ def _version_triplet() -> Version | None:
     those releases export no packed ``RT_VER_NUM``, and their
     ``RTTHREAD_VERSION`` is a multi-line expression.
     """
-    components: list[int] = []
-    for name in _VERSION_TRIPLET:
-        value = read_macro_int_in_source(name, _VERSION_MACRO_SOURCE)
-        if value is None:
-            return None
-        components.append(value)
-    candidate: Version = (components[0], components[1], components[2])
-    return candidate if version_in_ranges(candidate, SUPPORTED_RANGES) else None
+    candidate = read_version_triplet(
+        _VERSION_TRIPLET,
+        lambda name: read_macro_int_in_source(name, _VERSION_MACRO_SOURCE),
+    )
+    return (
+        candidate
+        if candidate is not None and version_in_ranges(candidate, SUPPORTED_RANGES)
+        else None
+    )
 
 
 def detect_target_version() -> Version | None:
@@ -1057,74 +1060,19 @@ def detect_target_version() -> Version | None:
 
 
 def check_target(version: str, *, allow_unverified: bool = False) -> TargetVerdict:
-    """Decide whether *version* may register this adapter on this target.
-
-    The presence markers are ``navigation.PROBE_MARKERS``, the same table
-    ``gdr probe`` matches, so the probe and this gate cannot disagree about
-    what counts as evidence for "this target runs RT-Thread".
-
-    Refused when the argument is invalid or unsupported, when the target
-    exports a different version, or when no marker matched at all. That last
-    refusal is what keeps a symbol-less or wrong-target session from
-    registering an adapter whose every read would be empty; *allow_unverified*
-    is the escape hatch for a deliberately modified kernel, and it records the
-    override as the verdict's note rather than hiding it.
-
-    A target that shows markers but exports no version constant is *accepted*
-    with a note: the user asserted the version, which is exactly the flow the
-    plugin's detection wizard needs.
-    """
-    expected = validate_version(version)
-    if expected is None:
-        return TargetVerdict(
-            code="unsupported_version",
-            message=f"invalid or unsupported RT-Thread version: {version!r}",
-        )
+    """Evaluate the requested version against the same evidence as the probe."""
     from rtthread.navigation import PROBE_MARKERS
 
-    markers = tuple(name for name in PROBE_MARKERS if symbol_exists(name))
-    detected = detect_target_version()
-    if detected is not None and detected != expected:
-        message = (
-            f"RT-Thread version mismatch: requested {version}, "
-            f"but target exports {format_version(detected)}"
-        )
-        warn(message)
-        return TargetVerdict(code="version_mismatch", message=message)
-    if not markers:
-        if not allow_unverified:
-            # NOTE: `load` writes the target memory but gives GDB no symbol
-            # table, so a remote session that only ran `load` fails here with
-            # a message that reads as if loading were the fix. Name `file`
-            # only when GDB really has no symbol file; otherwise the image
-            # is most likely stripped or a different RTOS.
-            if loaded_object_path() is None:
-                message = (
-                    "no RT-Thread symbol matched on this target; GDB has no "
-                    "symbol file loaded -- run `file <elf>` first (`load` "
-                    "only writes the target memory), or pass "
-                    "--allow-unverified to register anyway"
-                )
-            else:
-                message = (
-                    "no RT-Thread symbol matched on this target; load the image "
-                    "first, or pass --allow-unverified to register anyway"
-                )
-            warn(message)
-            return TargetVerdict(code="no_target_evidence", message=message)
-        note = (
-            "no RT-Thread symbol matched; registration was forced with "
-            "--allow-unverified"
-        )
-        warn(note)
-        return TargetVerdict(version=expected, note=note, markers=markers)
-    if detected is None:
-        note = (
-            "target RT-Thread version not exported; the requested version is unverified"
-        )
-        warn(note)
-        return TargetVerdict(version=expected, note=note, markers=markers)
-    return TargetVerdict(version=expected, markers=markers)
+    return check_target_verdict(
+        version,
+        _VERSION_POLICY,
+        markers=PROBE_MARKERS,
+        has_symbol=symbol_exists,
+        detect_version=detect_target_version,
+        object_path=loaded_object_path,
+        warn=warn,
+        allow_unverified=allow_unverified,
+    )
 
 
 # ---------------------------------------------------------------------------

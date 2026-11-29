@@ -6,13 +6,14 @@ from dataclasses import dataclass
 
 import pytest
 
+from core.backtrace.scheduler_seed import SchedulerSeed
 from core.elf import SHF_EXECINSTR, CodeSymbol, ElfImage, ElfSection
 from core.stack_frame_parser import StackContextSelection
 from rtthread.backtrace.arm_scheduler_switch import (
     build_profile,
     classify_stage,
 )
-from rtthread.backtrace.scheduler_seed import SchedulerSeed, build_stage_seed
+from rtthread.backtrace.scheduler_seed import build_stage_seed
 from rtthread.backtrace.unwind import (
     ARMV6M_INTEGER,
     ARMV7EM_FPU,

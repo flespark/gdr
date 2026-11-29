@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import pytest
 
+import freertos.backtrace.unwind_context as unwind_context
 import freertos.backtrace.unwind_gdb as bridge
 import freertos.stack_frame_profile as ports
 from core.backtrace import unwind_gdb as core_unwind_gdb
@@ -32,6 +33,11 @@ from freertos.backtrace.unwind import (
     RISCV32_INTEGER,
 )
 from freertos.layout import FreeRtosConfig, build_layout
+
+
+def _patch_gdb_read(monkeypatch, name, value):
+    monkeypatch.setattr(bridge, name, value)
+    monkeypatch.setattr(unwind_context, name, value)
 
 
 def _elf(symbols=lambda name: None if name == "vPortEnableVFP" else 0x1000):
@@ -69,9 +75,9 @@ def _session(monkeypatch, *, isa="armv7-m", smp=False, mpu=False):
     monkeypatch.setattr(bridge, "task_state", lambda _value, _layout: ("Blocked", None))
     monkeypatch.setattr(bridge, "value_to_task", lambda *_args, **_kwargs: task)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [])
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (4, "little"))
-    monkeypatch.setattr(bridge, "_exit_pc", lambda: 0x1200)
-    monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: None)
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x1200)
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: None)
     return adapter, task
 
 
@@ -122,8 +128,8 @@ def _live_gdb(frame):
 
 @pytest.mark.parametrize("missing", ["xpsr", "msp", "psp"])
 def test_live_arm_seed_refuses_incomplete_exception_registers(monkeypatch, missing):
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(_LiveFrame(missing=missing)))
-    seed, reason = bridge._live_seed_detail("arm")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(_LiveFrame(missing=missing)))
+    seed, reason = unwind_context._live_seed_detail("arm")
     assert seed is None
     assert reason == "exception-registers-unavailable"
 
@@ -132,7 +138,7 @@ def test_live_arm_seed_refuses_incomplete_exception_registers(monkeypatch, missi
 def test_incomplete_live_exception_state_reaches_the_report_gate(monkeypatch, missing):
     adapter, task = _session(monkeypatch)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(_LiveFrame(missing=missing)))
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(_LiveFrame(missing=missing)))
     monkeypatch.setattr(
         bridge, "unwind_chain", lambda *_args, **_kwargs: pytest.fail("unsafe unwind")
     )
@@ -143,8 +149,8 @@ def test_incomplete_live_exception_state_reaches_the_report_gate(monkeypatch, mi
 
 
 def test_live_arm_thread_seed_reads_every_register(monkeypatch):
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(_LiveFrame()))
-    seed, reason = bridge._live_seed_detail("arm")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(_LiveFrame()))
+    seed, reason = unwind_context._live_seed_detail("arm")
     assert reason == "ok" and seed is not None
     assert seed.pc == 0x1004 and seed.sp == 0x20004000
     assert seed.exception_number == 0 and seed.process_sp == 0x20004000
@@ -160,8 +166,8 @@ def test_live_arm_thread_seed_reads_every_register(monkeypatch):
 @pytest.mark.parametrize("ipsr", [24, 25, 511])
 def test_live_arm_handler_seed_keeps_a_valid_exception_state(monkeypatch, ipsr):
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000000 | ipsr, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    seed, reason = bridge._live_seed_detail("arm", "armv7-m")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    seed, reason = unwind_context._live_seed_detail("arm", "armv7-m")
     assert reason == "ok" and seed is not None
     assert seed.exception_number == ipsr and seed.process_sp == 0x20004000
 
@@ -169,8 +175,8 @@ def test_live_arm_handler_seed_keeps_a_valid_exception_state(monkeypatch, ipsr):
 @pytest.mark.parametrize("ipsr", [1, 7, 8, 9, 10, 13])
 def test_live_arm_seed_refuses_an_architecturally_invalid_ipsr(monkeypatch, ipsr):
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000000 | ipsr, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    seed, reason = bridge._live_seed_detail("arm", "armv7-m")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    seed, reason = unwind_context._live_seed_detail("arm", "armv7-m")
     assert seed is None and reason == "exception-number-invalid"
 
 
@@ -179,12 +185,12 @@ def test_live_invalid_ipsr_reaches_the_report_gate(monkeypatch, ipsr):
     adapter, task = _session(monkeypatch)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000000 | ipsr, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
     monkeypatch.setattr(
         bridge, "unwind_chain", lambda *_args, **_kwargs: pytest.fail("unsafe unwind")
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_exception_guard",
         lambda *_args: pytest.fail("invalid IPSR reached the exception guard"),
     )
@@ -199,12 +205,14 @@ def test_live_system_exceptions_nmi_and_debugmon_are_admitted(monkeypatch, ipsr)
     adapter, task = _session(monkeypatch)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000000 | ipsr, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000))
-    monkeypatch.setattr(bridge, "_external_exception_limit", lambda: 47)
-    monkeypatch.setattr(bridge, "_ccr_stkalign", lambda: True)
-    monkeypatch.setattr(bridge, "_vector_entry", lambda _number: 0x1004)
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_external_exception_limit", lambda: 47)
+    monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: True)
+    monkeypatch.setattr(unwind_context, "_vector_entry", lambda _number: 0x1004)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda _pc: None)
     monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
     monkeypatch.setattr(
@@ -226,15 +234,15 @@ def test_live_system_exceptions_nmi_and_debugmon_are_admitted(monkeypatch, ipsr)
 
 def test_live_handler_seed_requires_profile_evidence(monkeypatch):
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000018, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    seed, reason = bridge._live_seed_detail("arm")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    seed, reason = unwind_context._live_seed_detail("arm")
     assert seed is None and reason == "unsupported-exception-model"
 
 
 def test_live_armv8_seed_does_not_apply_armv7_reserved_numbers(monkeypatch):
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000007, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    seed, reason = bridge._live_seed_detail("arm", "armv8-m.mainline")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    seed, reason = unwind_context._live_seed_detail("arm", "armv8-m.mainline")
     assert reason == "ok" and seed is not None
     assert seed.exception_number == 7
 
@@ -243,12 +251,12 @@ def test_armv8_live_handler_seed_keeps_the_unsupported_profile_gate(monkeypatch)
     adapter, task = _session(monkeypatch, isa="armv8-m.mainline", smp=True)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000007, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
     monkeypatch.setattr(
         bridge, "unwind_chain", lambda *_args, **_kwargs: pytest.fail("unsafe unwind")
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_external_exception_limit",
         lambda: pytest.fail("Armv8-M seed read the Armv7-M ICTR gate"),
     )
@@ -261,13 +269,15 @@ def _live_handler_report(monkeypatch, ipsr, *, ictr_raw=b"\x00\x00\x00\x00"):
     adapter, task = _session(monkeypatch)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
     frame = _LiveFrame(sp=0x203FFFD0, xpsr=0x01000000 | ipsr, msp=0x203FFFD0)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000))
-    monkeypatch.setattr(bridge, "_ccr_stkalign", lambda: True)
-    monkeypatch.setattr(bridge, "_vector_entry", lambda _number: None)
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
     monkeypatch.setattr(
-        bridge,
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: True)
+    monkeypatch.setattr(unwind_context, "_vector_entry", lambda _number: None)
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, _size: ictr_raw if address == 0xE000E004 else None,
     )
@@ -326,33 +336,33 @@ def test_live_unusable_ictr_fails_closed(monkeypatch, ictr_raw):
     ],
 )
 def test_external_exception_limit_reads_only_ictr(monkeypatch, raw, limit):
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, _size: (
             raw if address == 0xE000E004 else pytest.fail("unexpected target read")
         ),
     )
-    assert bridge._external_exception_limit() == limit
+    assert unwind_context._external_exception_limit() == limit
 
 
 @pytest.mark.parametrize("ipsr", [24, 25, 47])
 def test_capacity_guard_admits_implemented_external_numbers(ipsr):
-    assert bridge._capacity_exception_guard(47)(ipsr, 0x1000) is None
+    assert unwind_context._capacity_exception_guard(47)(ipsr, 0x1000) is None
 
 
 @pytest.mark.parametrize("ipsr", [48, 511])
 def test_capacity_guard_refuses_unimplemented_external_numbers(ipsr):
     assert (
-        bridge._capacity_exception_guard(47)(ipsr, 0x1000)
+        unwind_context._capacity_exception_guard(47)(ipsr, 0x1000)
         == "exception-number-unimplemented"
     )
 
 
 def test_capacity_guard_uses_the_supplied_target_limit():
-    assert bridge._capacity_exception_guard(79)(79, 0x1000) is None
+    assert unwind_context._capacity_exception_guard(79)(79, 0x1000) is None
     assert (
-        bridge._capacity_exception_guard(79)(80, 0x1000)
+        unwind_context._capacity_exception_guard(79)(80, 0x1000)
         == "exception-number-unimplemented"
     )
 
@@ -389,7 +399,7 @@ def test_restored_unimplemented_external_ipsr_stops_before_transition(ipsr):
         current_segment=irq.ident,
         exception_detector=armv7m_exception_return_candidate,
         exception_hook=armv7m_exception_transition,
-        exception_guard=bridge._capacity_exception_guard(47),
+        exception_guard=unwind_context._capacity_exception_guard(47),
     )
     assert [frame.pc for frame in result.frames] == [0x1004]
     assert result.stop_reason == "exception-number-unimplemented"
@@ -401,8 +411,8 @@ def test_restored_unimplemented_external_ipsr_stops_before_transition(ipsr):
 )
 def test_live_arm_handler_seed_rejects_an_empty_stack_pointer(monkeypatch, msp, psp):
     frame = _LiveFrame(sp=msp, xpsr=0x01000018, msp=msp, psp=psp)
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
-    seed, reason = bridge._live_seed_detail("arm")
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
+    seed, reason = unwind_context._live_seed_detail("arm")
     assert seed is None and reason == "live-registers-unavailable"
 
 
@@ -466,8 +476,8 @@ def test_m33_fpu_profile_and_live_saved_gates(monkeypatch):
 
     adapter, task = _session(monkeypatch, isa="armv8-m.mainline")
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "gdb",
         _live_gdb(
             _LiveFrame(
@@ -479,11 +489,11 @@ def test_m33_fpu_profile_and_live_saved_gates(monkeypatch):
         bridge, "unwind_chain", lambda *_a, **_k: pytest.fail("unsafe unwind")
     )
 
-    monkeypatch.setattr(bridge, "_read_armv8m_regs", lambda: (0x2004, 0x02))
+    monkeypatch.setattr(unwind_context, "read_armv8m_regs", lambda _gdb: (0x2004, 0x02))
     bad_psplim = bridge.backtrace(adapter, "worker")
     assert bad_psplim.stop_reason == "unsupported-extension-context"
 
-    monkeypatch.setattr(bridge, "_read_armv8m_regs", lambda: (0x2000, 0x03))
+    monkeypatch.setattr(unwind_context, "read_armv8m_regs", lambda _gdb: (0x2000, 0x03))
     unpriv = bridge.backtrace(adapter, "worker")
     assert unpriv.stop_reason == "unsupported-extension-context"
 
@@ -503,7 +513,7 @@ def test_m33_fpu_profile_and_live_saved_gates(monkeypatch):
         called["fpu"] = kwargs["fpu"]
         return SeedFrame(0x1004, 0x2150, {13: 0x2150}), "ok"
 
-    monkeypatch.setattr(bridge, "decode_cm33_saved_context", fake_cm33)
+    monkeypatch.setattr(unwind_context, "decode_cm33_saved_context", fake_cm33)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda pc: f"fn_{pc:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
     monkeypatch.setattr(
@@ -767,7 +777,7 @@ def _cm4f_saved_report(monkeypatch, *, fpu_frame: bool):
     memory[base + 20] = 0x1200
     memory[base + 24] = 0x1000
     memory[base + 28] = 0x01000000
-    monkeypatch.setattr(bridge, "read_bytes", memory.read)
+    _patch_gdb_read(monkeypatch, "read_bytes", memory.read)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [])
     seeds = []
 
@@ -805,7 +815,7 @@ def test_cm4f_wiring_refuses_foreign_exc_return_slot(monkeypatch):
     adapter._context_selection = lambda: _cm4f_live_selection()
     memory = _WordMemory()
     memory[task.top_of_stack + 32] = 0x12345678
-    monkeypatch.setattr(bridge, "read_bytes", memory.read)
+    _patch_gdb_read(monkeypatch, "read_bytes", memory.read)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [])
     monkeypatch.setattr(
         bridge, "unwind_chain", lambda *_args, **_kwargs: pytest.fail("unsafe unwind")
@@ -852,7 +862,9 @@ def test_mpu_decode_receives_context_and_task_bounds_without_entry_evidence(
 ):
     adapter, task = _session(monkeypatch, isa="armv8-m.mainline", mpu=True)
     task.top_of_stack = 0x3080
-    monkeypatch.setattr(bridge, "saved_context_bounds", lambda *_args: (0x3000, 0x3100))
+    monkeypatch.setattr(
+        unwind_context, "saved_context_bounds", lambda *_args: (0x3000, 0x3100)
+    )
     seen = {}
 
     def decode(context, top, read, **kwargs):
@@ -875,7 +887,7 @@ def test_mpu_decode_receives_context_and_task_bounds_without_entry_evidence(
             "cfi",
         )
 
-    monkeypatch.setattr(bridge, "decode_backtrace_context", decode)
+    monkeypatch.setattr(unwind_context, "decode_backtrace_context", decode)
     monkeypatch.setattr(bridge, "unwind_chain", unwind)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda pc: f"function_{pc:x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda pc: f"source_{pc:x}")
@@ -896,11 +908,15 @@ def test_mpu_decode_receives_context_and_task_bounds_without_entry_evidence(
 def test_other_running_core_never_uses_selected_core_registers(monkeypatch):
     adapter, task = _session(monkeypatch, isa="armv8-m.mainline", smp=True)
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(1, task.address)])
-    monkeypatch.setattr(
-        bridge, "gdb", SimpleNamespace(selected_thread=lambda: SimpleNamespace(num=1))
+    _patch_gdb_read(
+        monkeypatch,
+        "gdb",
+        SimpleNamespace(selected_thread=lambda: SimpleNamespace(num=1)),
     )
     monkeypatch.setattr(
-        bridge, "_live_seed_detail", lambda *_args: pytest.fail("wrong core registers")
+        unwind_context,
+        "_live_seed_detail",
+        lambda *_args: pytest.fail("wrong core registers"),
     )
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == "smp-no-context" and report.frames == []
@@ -916,14 +932,14 @@ def test_riscv_pre_scheduler_backtrace_accepts_freertos_linker_stack_top(monkeyp
         pc=lambda: 0x1004, read_register=lambda name: 0x2000 if name == "sp" else 0
     )
     gdb = _live_gdb(frame)
-    monkeypatch.setattr(bridge, "gdb", gdb)
+    _patch_gdb_read(monkeypatch, "gdb", gdb)
     monkeypatch.setattr(core_unwind_gdb, "gdb", gdb)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: False)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: False)
     monkeypatch.setattr(bridge, "lookup_symbol_at", {0x1004: "boot"}.get)
     monkeypatch.setattr(bridge, "source_location_at", lambda _address: None)
-    monkeypatch.setattr(bridge, "read_bytes", lambda _address, _size: None)
-    monkeypatch.setattr(
-        bridge, "linker_symbol_address", {"__freertos_irq_stack_top": 0x2100}.get
+    _patch_gdb_read(monkeypatch, "read_bytes", lambda _address, _size: None)
+    _patch_gdb_read(
+        monkeypatch, "linker_symbol_address", {"__freertos_irq_stack_top": 0x2100}.get
     )
     report = bridge.backtrace(adapter, max_depth=1)
     assert (report.task, report.source, report.bounds) == (
@@ -933,7 +949,7 @@ def test_riscv_pre_scheduler_backtrace_accepts_freertos_linker_stack_top(monkeyp
     )
     assert [(frame.pc, frame.symbol) for frame in report.frames] == [(0x1004, "boot")]
 
-    monkeypatch.setattr(bridge, "linker_symbol_address", lambda _name: None)
+    _patch_gdb_read(monkeypatch, "linker_symbol_address", lambda _name: None)
     unavailable = bridge.backtrace(adapter, max_depth=1)
     assert unavailable.stop_reason == "stack-bounds-unavailable"
     assert unavailable.frames == []
@@ -942,29 +958,29 @@ def test_riscv_pre_scheduler_backtrace_accepts_freertos_linker_stack_top(monkeyp
 @pytest.mark.parametrize("value", [0, 0x1234, None])
 def test_exit_variable_uses_its_value_not_its_storage_address(monkeypatch, value):
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "eval_identifier",
         lambda name: value if name == "xTaskReturnAddress" else None,
     )
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "value_address",
         lambda _value: pytest.fail("variable storage is not code"),
     )
-    assert bridge._exit_pc() == value
+    assert unwind_context.exit_pc() == value
 
 
 def test_exit_function_uses_its_code_address(monkeypatch):
     function = object()
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "eval_identifier",
         lambda name: function if name == "prvTaskExitError" else None,
     )
-    monkeypatch.setattr(
-        bridge, "value_address", lambda value: 0x1234 if value is function else 0
+    _patch_gdb_read(
+        monkeypatch, "value_address", lambda value: 0x1234 if value is function else 0
     )
-    assert bridge._exit_pc() == 0x1234
+    assert unwind_context.exit_pc() == 0x1234
 
 
 def test_irq_bounds_require_both_explicit_linker_symbols(monkeypatch):
@@ -972,17 +988,19 @@ def test_irq_bounds_require_both_explicit_linker_symbols(monkeypatch):
         "__gdr_irq_stack_low": 0x203FC000,
         "__gdr_irq_stack_top": 0x20400000,
     }
-    monkeypatch.setattr(bridge, "linker_symbol_address", lambda name: values.get(name))
-    assert bridge._irq_stack_bounds() == (0x203FC000, 0x20400000)
+    _patch_gdb_read(monkeypatch, "linker_symbol_address", lambda name: values.get(name))
+    assert unwind_context._irq_stack_bounds() == (0x203FC000, 0x20400000)
     del values["__gdr_irq_stack_top"]
-    assert bridge._irq_stack_bounds() is None
+    assert unwind_context._irq_stack_bounds() is None
 
 
 def test_irq_bounds_agnostic_tiers_resolve_cmsis_sections_and_vector_msp(monkeypatch):
     # Tier 2: CMSIS / GCC standard stack symbols (__StackLimit..__StackTop).
     symbols = {"__StackLimit": 0x2001C000, "__StackTop": 0x20020000}
-    monkeypatch.setattr(bridge, "linker_symbol_address", lambda name: symbols.get(name))
-    assert bridge._irq_stack_bounds() == (0x2001C000, 0x20020000)
+    _patch_gdb_read(
+        monkeypatch, "linker_symbol_address", lambda name: symbols.get(name)
+    )
+    assert unwind_context._irq_stack_bounds() == (0x2001C000, 0x20020000)
 
     # Tier 3: Dedicated ELF stack section (.stack) when only _estack is exported.
     symbols = {"_estack": 0x20020000}
@@ -991,17 +1009,17 @@ def test_irq_bounds_agnostic_tiers_resolve_cmsis_sections_and_vector_msp(monkeyp
     elf.section_bounds = lambda name: (
         (0x2001E000, 0x20020000) if name == ".stack" else None
     )
-    assert bridge._irq_stack_bounds(elf=elf) == (0x2001E000, 0x20020000)
+    assert unwind_context._irq_stack_bounds(elf=elf) == (0x2001E000, 0x20020000)
 
     # Tier 4a: Vector-table word 0 (via VTOR) + standard low symbol (_sstack).
     symbols = {"_sstack": 0x2001F000}
     memory = _WordMemory({0xE000ED08: 0x08000000, 0x08000000: 0x20020000})
-    monkeypatch.setattr(bridge, "read_bytes", memory.read)
-    assert bridge._irq_stack_bounds(isa="armv7-m") == (0x2001F000, 0x20020000)
+    _patch_gdb_read(monkeypatch, "read_bytes", memory.read)
+    assert unwind_context._irq_stack_bounds(isa="armv7-m") == (0x2001F000, 0x20020000)
 
     # Tier 4b: Vector-table word 0 + halted live_msp with non-overlapping task stack.
     symbols = {}
-    assert bridge._irq_stack_bounds(
+    assert unwind_context._irq_stack_bounds(
         isa="armv7-m",
         live_msp=0x2001FF80,
         task_bounds=(0x20001000, 0x20002000),
@@ -1009,8 +1027,8 @@ def test_irq_bounds_agnostic_tiers_resolve_cmsis_sections_and_vector_msp(monkeyp
 
     # Armv6-M vector word 0 at 0x0 + halted live_msp.
     memory_v6m = _WordMemory({0x0: 0x20008000})
-    monkeypatch.setattr(bridge, "read_bytes", memory_v6m.read)
-    assert bridge._irq_stack_bounds(
+    _patch_gdb_read(monkeypatch, "read_bytes", memory_v6m.read)
+    assert unwind_context._irq_stack_bounds(
         isa="armv6-m",
         live_msp=0x20007F00,
         task_bounds=(0x20001000, 0x20002000),
@@ -1018,7 +1036,7 @@ def test_irq_bounds_agnostic_tiers_resolve_cmsis_sections_and_vector_msp(monkeyp
 
     # Overlap with task_bounds must fail closed.
     assert (
-        bridge._irq_stack_bounds(
+        unwind_context._irq_stack_bounds(
             isa="armv7-m",
             live_msp=0x2001FF80,
             task_bounds=(0x2001F000, 0x20020000),
@@ -1039,7 +1057,7 @@ def _handler_session(monkeypatch, *, exception_number=24, isa="armv7-m"):
         exception_number=exception_number,
     )
     monkeypatch.setattr(
-        bridge, "_live_seed_detail", lambda _arch, _isa=None: (seed, "ok")
+        unwind_context, "_live_seed_detail", lambda _arch, _isa=None: (seed, "ok")
     )
     monkeypatch.setattr(
         bridge, "unwind_chain", lambda *_a, **_k: pytest.fail("unproven")
@@ -1055,17 +1073,17 @@ def _handler_session(monkeypatch, *, exception_number=24, isa="armv7-m"):
 )
 def test_handler_mode_refuses_unverified_isa_profiles(monkeypatch, isa, reason):
     adapter, _task = _handler_session(monkeypatch, isa=isa)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == reason and report.frames == []
 
 
 def test_handler_mode_refuses_missing_interrupt_bounds(monkeypatch):
     adapter, _task = _handler_session(monkeypatch)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: None)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "_irq_stack_bounds", lambda: None)
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_external_exception_limit",
         lambda: pytest.fail("capacity read without an IRQ stack span"),
     )
@@ -1099,16 +1117,18 @@ def test_handler_mode_precise_fault_preserves_failure_or_marks_synchronous_fault
     monkeypatch, complete, raw_reason, expected_reason
 ):
     adapter, _task = _handler_session(monkeypatch, exception_number=6)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000))
-    monkeypatch.setattr(bridge, "_external_exception_limit", lambda: 47)
-    monkeypatch.setattr(bridge, "_ccr_stkalign", lambda: True)
-    monkeypatch.setattr(bridge, "_vector_entry", lambda _n: None)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_external_exception_limit", lambda: 47)
+    monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: True)
+    monkeypatch.setattr(unwind_context, "_vector_entry", lambda _n: None)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda _pc: None)
     monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
     words = {0xE000ED28: 0x00010000, 0xE000ED2C: 0}
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, size: words.get(address, 0).to_bytes(size, "little"),
     )
@@ -1132,30 +1152,37 @@ def test_handler_mode_precise_fault_preserves_failure_or_marks_synchronous_fault
 
 @pytest.mark.parametrize("ipsr", [1, 7, 8, 9, 10, 13])
 def test_exception_guard_refuses_architecturally_invalid_numbers(ipsr):
-    assert bridge._exception_guard(ipsr, 0x1000) == "exception-number-invalid"
+    assert unwind_context._exception_guard(ipsr, 0x1000) == "exception-number-invalid"
 
 
 @pytest.mark.parametrize("ipsr", [2, 12, 15, 16, 24, 25, 511])
 def test_exception_guard_admits_system_and_the_architectural_external_range(ipsr):
-    assert bridge._exception_guard(ipsr, 0x1000) is None
+    assert unwind_context._exception_guard(ipsr, 0x1000) is None
 
 
 def test_exception_guard_refuses_debugmon_on_armv6m():
-    assert bridge._exception_guard(2, 0x1000, "armv6-m") is None
-    assert bridge._exception_guard(12, 0x1000, "armv6-m") == "exception-number-invalid"
+    assert unwind_context._exception_guard(2, 0x1000, "armv6-m") is None
+    assert (
+        unwind_context._exception_guard(12, 0x1000, "armv6-m")
+        == "exception-number-invalid"
+    )
 
 
 def test_exception_guard_preserves_scheduler_and_fault_refusals():
-    assert bridge._exception_guard(14, 0x1000) == "scheduler-transition-unproven"
-    assert bridge._exception_guard(11, 0x1000) == "scheduler-transition-unproven"
-    assert bridge._exception_guard(3, 0x1000) == "exception-frame-type-unproven"
-    assert bridge._exception_guard(6, 0x1000) == "exception-frame-type-unproven"
-    assert bridge._exception_guard(0, 0x1000) is None
+    assert (
+        unwind_context._exception_guard(14, 0x1000) == "scheduler-transition-unproven"
+    )
+    assert (
+        unwind_context._exception_guard(11, 0x1000) == "scheduler-transition-unproven"
+    )
+    assert unwind_context._exception_guard(3, 0x1000) == "exception-frame-type-unproven"
+    assert unwind_context._exception_guard(6, 0x1000) == "exception-frame-type-unproven"
+    assert unwind_context._exception_guard(0, 0x1000) is None
 
 
 def test_handler_mode_refuses_an_unreadable_scheduler_state(monkeypatch):
     adapter, _task = _handler_session(monkeypatch)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: None)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: None)
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == "scheduler-state-unavailable"
     assert report.frames == []
@@ -1163,7 +1190,7 @@ def test_handler_mode_refuses_an_unreadable_scheduler_state(monkeypatch):
 
 def test_handler_mode_refuses_a_stopped_scheduler(monkeypatch):
     adapter, _task = _handler_session(monkeypatch)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: False)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: False)
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == "scheduler-not-running"
     assert report.frames == []
@@ -1171,8 +1198,8 @@ def test_handler_mode_refuses_a_stopped_scheduler(monkeypatch):
 
 def test_handler_mode_refuses_an_msp_outside_the_linker_span(monkeypatch):
     adapter, _task = _handler_session(monkeypatch)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x1000, 0x2000))
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "_irq_stack_bounds", lambda: (0x1000, 0x2000))
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == "exception-stack-outside-bounds"
     assert report.frames == []
@@ -1180,10 +1207,12 @@ def test_handler_mode_refuses_an_msp_outside_the_linker_span(monkeypatch):
 
 def test_handler_mode_refuses_unreadable_stkalign(monkeypatch):
     adapter, _task = _handler_session(monkeypatch)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000))
-    monkeypatch.setattr(bridge, "_external_exception_limit", lambda: 47)
-    monkeypatch.setattr(bridge, "_ccr_stkalign", lambda: None)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_external_exception_limit", lambda: 47)
+    monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: None)
     report = bridge.backtrace(adapter, "worker")
     assert report.stop_reason == "exception-alignment-unavailable"
     assert report.frames == []
@@ -1242,7 +1271,7 @@ def _scheduler_snapshot(pc, *, xpsr=0x0100000E, lr=0xFFFFFFFD, psp=0x2080, r0=No
     registers.update({13: 0x203FF000, 14: lr, 15: pc})
     if r0 is not None:
         registers[0] = r0
-    return bridge._ArmSnapshot(
+    return unwind_context._ArmSnapshot(
         pc=pc,
         sp=0x203FF000,
         msp=0x203FF000,
@@ -1269,11 +1298,13 @@ def _scheduler_report(
     task.top_of_stack = task_top
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
     monkeypatch.setattr(
-        bridge, "build_scheduler_profile", lambda _elf: (_scheduler_profile(), "ok")
+        unwind_context,
+        "build_scheduler_profile",
+        lambda _elf: (_scheduler_profile(), "ok"),
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             (snapshot, "ok")
             if snapshot is not None
@@ -1283,22 +1314,24 @@ def _scheduler_report(
             )
         ),
     )
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: running)
-    monkeypatch.setattr(bridge, "_irq_stack_bounds", lambda: bounds)
-    monkeypatch.setattr(bridge, "_ccr_stkalign", lambda: stkalign)
-    monkeypatch.setattr(
-        bridge, "read_bytes", memory.read if memory is not None else lambda *_a: None
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: running)
+    monkeypatch.setattr(unwind_context, "_irq_stack_bounds", lambda: bounds)
+    monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: stkalign)
+    _patch_gdb_read(
+        monkeypatch,
+        "read_bytes",
+        memory.read if memory is not None else lambda *_a: None,
     )
-    monkeypatch.setattr(bridge, "eval_identifier", lambda _name: 1)
-    monkeypatch.setattr(bridge, "read_int", lambda _value: task.address)
-    monkeypatch.setattr(bridge, "_exit_pc", lambda: 0x1200)
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda _name: 1)
+    monkeypatch.setattr(unwind_context, "read_int", lambda _value: task.address)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x1200)
     elf = SimpleNamespace(
         function_containing=lambda address: (
             SimpleNamespace(start=entry_pc) if address == entry_pc else None
         )
     )
     monkeypatch.setattr(
-        bridge, "_unwind_metadata", lambda _adapter: SimpleNamespace(elf=elf)
+        unwind_context, "unwind_metadata", lambda _adapter: SimpleNamespace(elf=elf)
     )
     monkeypatch.setattr(
         bridge, "unwind_chain", lambda *_args, **_kwargs: pytest.fail("unsafe unwind")
@@ -1400,7 +1433,7 @@ def test_scheduler_report_refuses_first_start_without_entry_evidence(
         psp = top + 0x20
     if stage_name == "svc-exception-return":
         registers[14] = 0xFFFFFFFD
-    snapshot = bridge._ArmSnapshot(
+    snapshot = unwind_context._ArmSnapshot(
         pc=stage_pc,
         sp=0x203FF000,
         msp=0x203FF000,
@@ -1468,14 +1501,14 @@ def test_current_pc_backtrace_delegates_to_running_task_and_handles_boot(monkeyp
     monkeypatch.setattr(
         bridge, "iter_tasks", lambda _layout: [(current_val, "Running", 0)]
     )
-    monkeypatch.setattr(bridge, "value_address", lambda _val: task.address)
+    _patch_gdb_read(monkeypatch, "value_address", lambda _val: task.address)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda pc: f"fn_{pc:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
     frame = _LiveFrame(
         pc=0x1004, sp=0x20004000, xpsr=0x01000000, msp=0x203FF000, psp=0x20004000
     )
-    monkeypatch.setattr(bridge, "gdb", _live_gdb(frame))
+    _patch_gdb_read(monkeypatch, "gdb", _live_gdb(frame))
     monkeypatch.setattr(
         bridge,
         "unwind_chain",
@@ -1502,7 +1535,7 @@ def test_current_pc_backtrace_delegates_to_running_task_and_handles_boot(monkeyp
     from core.backtrace.unwind_cfi import CfaRule, CfiRow, RegisterRule
     from core.elf import EM_ARM, CodeSymbol, ElfImage, ElfSection
 
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: False)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: False)
     boot_elf = ElfImage(
         pointer_size=4,
         endian="little",
@@ -1533,29 +1566,29 @@ def test_current_pc_backtrace_delegates_to_running_task_and_handles_boot(monkeyp
         return_register=14,
         frame_pointer_register=7,
     )
-    monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: meta)
     boot_regs = {index: index for index in range(13)} | {
         13: 0x20001FE0,
         14: 0x0,
         15: 0x1004,
     }
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "read_bytes",
         lambda address, size: (
             b"\x00\x00\x00\x00" if address == 0x20001FE0 and size == 4 else None
         ),
     )
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x1004, 0x20001FE0, 0x20001FE0, 0, 0x01000000, boot_regs),
             "ok",
         ),
     )
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "linker_symbol_address",
         lambda name: {"_sstack": 0x20001000, "_estack": 0x20002000}.get(name),
     )
@@ -1568,8 +1601,8 @@ def test_current_pc_backtrace_delegates_to_running_task_and_handles_boot(monkeyp
 
     # Pre-scheduler active handler refuses rather than guessing an exception boundary.
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x1004, 0x20001FE0, 0x20001FE0, 0, 0x01000003, boot_regs),
             "ok",
@@ -1581,8 +1614,8 @@ def test_current_pc_backtrace_delegates_to_running_task_and_handles_boot(monkeyp
     # Pre-scheduler boot unwinds MSP even when xTaskCreate already populated pxCurrentTCB.
     monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
     monkeypatch.setattr(
-        bridge,
-        "_arm_snapshot",
+        unwind_context,
+        "arm_snapshot",
         lambda: (
             ArmSnapshot(0x1004, 0x20001FE0, 0x20001FE0, 0, 0x01000000, boot_regs),
             "ok",
@@ -1596,7 +1629,7 @@ def test_current_pc_backtrace_delegates_to_running_task_and_handles_boot(monkeyp
     assert boot_with_tcb.stop_reason == "return-address-zero"
 
     # Early vTaskStartScheduler window (xSchedulerRunning=True, PSP still 0 on Thread MSP).
-    monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
     boot_before_svc = bridge.backtrace(adapter)
     assert boot_before_svc.task == "<current>"
     assert [frame.pc for frame in boot_before_svc.frames] == [0x1004]
@@ -1619,18 +1652,20 @@ def test_scheduler_switch_stages_include_pendsv_svc_and_switch_frames(monkeypatc
             bridge, "current_tasks", lambda _layout: [(0, task.address)]
         )
         monkeypatch.setattr(
-            bridge, "build_scheduler_profile", lambda _elf: (_scheduler_profile(), "ok")
+            unwind_context,
+            "build_scheduler_profile",
+            lambda _elf: (_scheduler_profile(), "ok"),
         )
-        monkeypatch.setattr(bridge, "_arm_snapshot", lambda: (snapshot, "ok"))
-        monkeypatch.setattr(bridge, "_scheduler_running", lambda: True)
+        monkeypatch.setattr(unwind_context, "arm_snapshot", lambda: (snapshot, "ok"))
+        monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
         monkeypatch.setattr(
-            bridge, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+            unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
         )
-        monkeypatch.setattr(bridge, "_ccr_stkalign", lambda: True)
-        monkeypatch.setattr(bridge, "read_bytes", mem.read)
-        monkeypatch.setattr(bridge, "eval_identifier", lambda _name: 1)
-        monkeypatch.setattr(bridge, "read_int", lambda _value: task.address)
-        monkeypatch.setattr(bridge, "_exit_pc", lambda: 0x1200)
+        monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: True)
+        _patch_gdb_read(monkeypatch, "read_bytes", mem.read)
+        monkeypatch.setattr(unwind_context, "eval_identifier", lambda _name: 1)
+        monkeypatch.setattr(unwind_context, "read_int", lambda _value: task.address)
+        monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x1200)
         symbols = {
             0x1000: "worker",
             0x1002: "worker_fn",
@@ -1652,7 +1687,7 @@ def test_scheduler_switch_stages_include_pendsv_svc_and_switch_frames(monkeypatc
             ),
         )
         monkeypatch.setattr(
-            bridge, "_unwind_metadata", lambda _adapter: SimpleNamespace(elf=elf)
+            unwind_context, "unwind_metadata", lambda _adapter: SimpleNamespace(elf=elf)
         )
 
         def _fake_unwind(seed, _meta, **_kwargs):
@@ -1699,7 +1734,7 @@ def test_scheduler_switch_stages_include_pendsv_svc_and_switch_frames(monkeypatc
         monkeypatch.setattr(
             bridge, "iter_tasks", lambda _layout: [(task_val, "Running", 0)]
         )
-        monkeypatch.setattr(bridge, "value_address", lambda _val: task.address)
+        _patch_gdb_read(monkeypatch, "value_address", lambda _val: task.address)
         monkeypatch.setattr(bridge, "unwind_chain", _fake_unwind)
         return bridge.backtrace(adapter)
 
@@ -1745,13 +1780,13 @@ def test_scheduler_switch_handler_unwind_failure_and_depth_limit():
     from core.backtrace.unwind_gdb import unwind_scheduler_stage
     from core.backtrace.unwind_segments import StackSegment
 
-    handler = bridge.build_arm_scheduler_handler(
+    handler = unwind_context.build_arm_scheduler_handler(
         _scheduler_snapshot(0x6004),
         stage_name="switch-before-update",
         bounds=(0x203FC000, 0x20400000),
         return_pc=0x3014,
     )
-    task_seed = bridge.SeedFrame(
+    task_seed = unwind_context.SeedFrame(
         pc=0x1002, sp=0x20A0, regs={13: 0x20A0}, source="saved"
     )
     task_seg = StackSegment(
@@ -1777,7 +1812,7 @@ def test_scheduler_switch_handler_unwind_failure_and_depth_limit():
     assert not failing.complete and failing.stop_reason == "no-unwind-info"
     assert len(failing.frames) == 1 and failing.transitions == ()
 
-    pendsv_handler = bridge.build_arm_scheduler_handler(
+    pendsv_handler = unwind_context.build_arm_scheduler_handler(
         _scheduler_snapshot(0x3000),
         stage_name="pendsv-entry",
         bounds=(0x203FC000, 0x20400000),

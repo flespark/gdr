@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import rtthread.backtrace.unwind_context as unwind_context
 import rtthread.backtrace.unwind_gdb as bridge
 from core.backtrace.unwind import SeedFrame, UnwindMetadata
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
@@ -23,6 +24,11 @@ from rtthread.adapter import Thread
 from rtthread.backtrace.unwind import RISCV32_INTEGER, RISCV64_INTEGER
 from rtthread.layout import RtConfig, build_layouts
 from rtthread.stack_frame_profile import analyze_riscv_trap_profile
+
+
+def _patch_gdb_read(monkeypatch, name, value):
+    monkeypatch.setattr(bridge, name, value)
+    monkeypatch.setattr(unwind_context, name, value)
 
 
 def _trap_span(*, epc_offset: int | None, word: int = 4) -> RiscvTrapSpan:
@@ -162,20 +168,20 @@ def _setup_rtt_session(
     monkeypatch.setattr(
         bridge, "get_current_thread", lambda: object() if is_current else None
     )
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "value_address",
         lambda val: thread.address if is_current and val is not None else 0,
     )
     monkeypatch.setattr(bridge, "_unwind_metadata", lambda _adapter: meta)
-    monkeypatch.setattr(bridge, "arch_or_default", lambda: (word, "little"))
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (word, "little"))
+    _patch_gdb_read(
+        monkeypatch,
         "eval_identifier",
         lambda name: None if name in ("rt_thread_exit", "_thread_exit") else name,
     )
-    monkeypatch.setattr(
-        bridge,
+    _patch_gdb_read(
+        monkeypatch,
         "read_int",
         lambda expr: {
             "rt_interrupt_nest": nest_count,
@@ -183,21 +189,21 @@ def _setup_rtt_session(
             "rt_interrupt_from_thread": from_thread,
         }.get(expr),
     )
-    monkeypatch.setattr(bridge, "read_bytes", _read_bytes)
+    _patch_gdb_read(monkeypatch, "read_bytes", _read_bytes)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_riscv_irq_stack_bounds",
         lambda _elf, *, hart_id=0: (0x8001F000, 0x80020000, "symbol:irq"),  # noqa: ARG005
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "analyze_riscv_trap_profile",
         lambda _elf: _trap_span(epc_offset=epc_offset, word=word),
     )
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "_live_seed_detail",
         lambda _arch, _isa, _root: (
             SeedFrame(
@@ -209,7 +215,11 @@ def _setup_rtt_session(
             "ok",
         ),
     )
-    monkeypatch.setattr(bridge, "_riscv_snapshot", lambda *, xlen=32: (snap, "ok"))  # noqa: ARG005
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_snapshot",
+        lambda *, xlen=32: (snap, "ok"),  # noqa: ARG005
+    )
     return adapter, layout
 
 
@@ -253,7 +263,7 @@ def test_rtthread_riscv_refuses_switch_flag_and_from_thread(monkeypatch):
     assert not report.complete
     assert report.stop_reason == "scheduler-profile-unsupported-image"
 
-    monkeypatch.setattr(bridge, "member_offset", lambda *_args: 12)
+    _patch_gdb_read(monkeypatch, "member_offset", lambda *_args: 12)
     sp_off = 12
     adapter_from, _ = _setup_rtt_session(
         monkeypatch,
@@ -264,7 +274,7 @@ def test_rtthread_riscv_refuses_switch_flag_and_from_thread(monkeypatch):
     )
     # Stub decode_saved_context so reaching unwind without refusal would be visible.
     monkeypatch.setattr(
-        bridge,
+        unwind_context,
         "decode_backtrace_context",
         lambda *_a, **_kw: (SeedFrame(0x80003010, 0x80011E00, {}), "ok"),
     )
