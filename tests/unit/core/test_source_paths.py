@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from core import gdb_bridge as bridge
+import core.source_paths as sources
 from core.formatting import SourceLoc, format_table
 from core.source_paths import (
     SourcePathResolver,
@@ -299,67 +299,6 @@ def test_file_prefix_map_detection_skips_remote_root_inference(tmp_path):
     )
 
 
-def test_gdb_bridge_infers_remote_root_and_skips_when_prefix_mapped(
-    monkeypatch, tmp_path
-):
-    ws = tmp_path / "sdk"
-    (ws / "portable" / "CM33").mkdir(parents=True)
-    (ws / "portable" / "CM33" / "port.c").write_text("", encoding="utf-8")
-
-    # 1) Remote ELF (no -ffile-prefix-map): fuzzy inference shortens remote path
-    remote_elf = tmp_path / "remote.elf"
-    remote_elf.write_bytes(
-        _build_synthetic_elf(
-            {
-                ".debug_str": b"GNU C11 -g\x00",
-                ".debug_line": _build_debug_line_v4(
-                    ["/builder/ws/FreeRTOS/portable/CM33"], [("port.c", 1)]
-                ),
-            }
-        )
-    )
-    monkeypatch.setattr(bridge, "loaded_object_path", lambda: str(remote_elf))
-    monkeypatch.setattr(bridge, "_current_cwd", lambda: str(ws))
-    monkeypatch.setattr(bridge, "_STARTUP_CWD", str(ws))
-    bridge.reset_loadable_ranges()
-
-    assert (
-        bridge.display_path("/builder/ws/FreeRTOS/portable/CM33/port.c")
-        == "portable/CM33/port.c"
-    )
-    assert (
-        bridge.display_path(
-            "/builder/toolchain/bin/../../../arm-none-eabi/include/stdint.h"
-        )
-        == "+arm-none-eabi/include/stdint.h"
-    )
-
-    # 2) Same layout, but ELF compiled with -ffile-prefix-map=...=.: skip remote root inference
-    mapped_elf = tmp_path / "mapped.elf"
-    mapped_elf.write_bytes(
-        _build_synthetic_elf(
-            {
-                ".debug_str": b"GNU C11 -ffile-prefix-map=/builder/ws/FreeRTOS=. -g\x00./portable/CM33/port.c\x00",
-                ".debug_line": _build_debug_line_v4(
-                    ["./portable/CM33"], [("port.c", 1)]
-                ),
-            }
-        )
-    )
-    monkeypatch.setattr(bridge, "loaded_object_path", lambda: str(mapped_elf))
-    bridge.reset_loadable_ranges()
-
-    resolver = bridge.source_path_resolver()
-    assert resolver.file_prefix_map is True
-    assert resolver.prefix_mappings == ()
-    assert (
-        bridge.format_source_loc(
-            SourceLoc("./build/./portable/CM33/port.c", 99, "./portable/CM33/port.c")
-        )
-        == "portable/CM33/port.c:99"
-    )
-
-
 @pytest.mark.skipif(
     shutil.which("arm-none-eabi-gcc") is None,
     reason="arm-none-eabi-gcc not installed",
@@ -389,3 +328,98 @@ def test_real_gcc_ffile_prefix_map_elf_detected(tmp_path):
     info = scan_elf_source_info(obj.read_bytes())
     assert info.file_prefix_map is True
     assert any(path.endswith("sub/hello.c") for path in info.paths)
+
+
+def test_display_paths_use_gdb_working_directory_and_ignore_editor_launch(
+    monkeypatch, tmp_path
+):
+    workspace = tmp_path / "workspace"
+    debugger_cwd = tmp_path / "gdb-cwd"
+    editor_cwd = workspace / "app"
+    elf = workspace / "build" / "app.elf"
+    launch = workspace / ".vscode" / "launch.json"
+    for directory in (debugger_cwd, editor_cwd, elf.parent, launch.parent):
+        directory.mkdir(parents=True)
+    elf.touch()
+    editor_source = editor_cwd / "main.c"
+    editor_source.touch()
+    gdb_source = debugger_cwd / "runnable.c"
+    gdb_source.touch()
+    monkeypatch.chdir(debugger_cwd)
+    monkeypatch.setattr(sources, "_STARTUP_CWD", str(debugger_cwd))
+    monkeypatch.setattr(sources, "loaded_object_path", lambda: str(elf))
+    sources.reset_source_caches()
+
+    expected = sources.display_path(str(editor_source))
+    launch.write_text(
+        '{"configurations":[{"cwd":"${workspaceFolder}/app",'
+        '"executable":"${workspaceFolder}/build/app.elf"}]}',
+        encoding="utf-8",
+    )
+    sources.reset_source_caches()
+
+    assert expected == editor_source.as_posix()
+    assert sources.display_path(str(editor_source)) == expected
+    assert sources.format_source_loc(
+        SourceLoc(str(gdb_source), 42, gdb_source.name)
+    ) == ("runnable.c:42")
+
+
+def test_loaded_elf_infers_remote_root_and_skips_when_prefix_mapped(
+    monkeypatch, tmp_path
+):
+    ws = tmp_path / "sdk"
+    (ws / "portable" / "CM33").mkdir(parents=True)
+    (ws / "portable" / "CM33" / "port.c").write_text("", encoding="utf-8")
+
+    # 1) Remote ELF (no -ffile-prefix-map): fuzzy inference shortens remote path
+    remote_elf = tmp_path / "remote.elf"
+    remote_elf.write_bytes(
+        _build_synthetic_elf(
+            {
+                ".debug_str": b"GNU C11 -g\x00",
+                ".debug_line": _build_debug_line_v4(
+                    ["/builder/ws/FreeRTOS/portable/CM33"], [("port.c", 1)]
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr(sources, "loaded_object_path", lambda: str(remote_elf))
+    monkeypatch.setattr(sources, "_current_cwd", lambda: str(ws))
+    monkeypatch.setattr(sources, "_STARTUP_CWD", str(ws))
+    sources.reset_source_caches()
+
+    assert (
+        sources.display_path("/builder/ws/FreeRTOS/portable/CM33/port.c")
+        == "portable/CM33/port.c"
+    )
+    assert (
+        sources.display_path(
+            "/builder/toolchain/bin/../../../arm-none-eabi/include/stdint.h"
+        )
+        == "+arm-none-eabi/include/stdint.h"
+    )
+
+    # 2) Same layout, but ELF compiled with -ffile-prefix-map=...=.: skip remote root inference
+    remote_elf.write_bytes(
+        _build_synthetic_elf(
+            {
+                ".debug_str": b"GNU C11 -ffile-prefix-map=/builder/ws/FreeRTOS=. -g\x00./portable/CM33/port.c\x00",
+                ".debug_line": _build_debug_line_v4(
+                    ["./portable/CM33"], [("port.c", 1)]
+                ),
+            }
+        )
+    )
+    assert sources.source_path_resolver().file_prefix_map is False
+    sources.reset_source_caches()
+
+    resolver = sources.source_path_resolver()
+    assert resolver.file_prefix_map is True
+    assert resolver.prefix_mappings == ()
+    assert (
+        sources.format_source_loc(
+            SourceLoc("./build/./portable/CM33/port.c", 99, "./portable/CM33/port.c")
+        )
+        == "portable/CM33/port.c:99"
+    )

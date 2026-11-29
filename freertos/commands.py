@@ -17,10 +17,10 @@ from core.commands import (
     format_backtrace_watch_label,
     invoke_backtrace_command,
     parse_backtrace_max_depth,
+    parse_heap_dump_options,
     remove_watch,
     render_heap,
     render_heap_dump,
-    render_heap_dump_options,
     render_object_detail,
     render_objects,
     render_system,
@@ -30,7 +30,7 @@ from core.commands import (
 from core.commands import (
     clear as clear_watches,
 )
-from core.gdb_bridge import gdb_command_guard, info, warn
+from core.gdb_bridge import gdb_command_guard
 from core.help import (
     CommandHelp,
     HelpField,
@@ -42,6 +42,10 @@ from core.help import (
     functions_topic,
     pretty_printer_topic,
     render_terminal,
+)
+from core.printers import (
+    info,
+    warn,
 )
 from freertos.adapter import FreeRtosAdapter, iter_task_names
 from freertos.diagnostics import render_checks
@@ -856,7 +860,7 @@ def _invoke_command(argument: str) -> None:
     elif command == "unwatch":
         _invoke_unwatch(argument)
     elif command == "heap" and len(args) >= 2 and args[1].lower() == "dump":
-        options, error = render_heap_dump_options(args[2:], _USAGE)
+        options, error = parse_heap_dump_options(args[2:], _USAGE)
         if error is not None:
             warn(error)
         else:

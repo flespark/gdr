@@ -352,7 +352,7 @@ def test_object_detail_task_uses_thread_builder(monkeypatch):
         adapter_module, "value_to_thread", lambda _value, _layout: thread
     )
     monkeypatch.setattr(
-        adapter_module.diagnostics, "thread_detail", lambda _thread: detail_pairs
+        adapter_module.views, "thread_detail", lambda _thread: detail_pairs
     )
 
     detail = adapter.object_detail("task", "worker1")
@@ -499,7 +499,7 @@ def test_timer_detail_includes_tick_detail(monkeypatch):
     monkeypatch.setattr(adapter_module, "value_to_timer", lambda _v, _l: timer)
     monkeypatch.setattr(adapter_module, "get_tick", lambda: 100)
     monkeypatch.setattr(
-        adapter_module.diagnostics,
+        adapter_module.views,
         "timer_detail",
         lambda _timer: [("Name", "heartbeat")],
     )
@@ -1340,7 +1340,7 @@ def test_event_detail_pairs_each_waiter_with_its_wait_condition(monkeypatch):
     fields = {("name",): "waiter1", ("event_set",): 0x5, ("event_info",): 0x02}
 
     monkeypatch.setattr(
-        adapter_module.diagnostics, "event_detail", lambda _event: [("Set", "0x1")]
+        adapter_module.views, "event_detail", lambda _event: [("Set", "0x1")]
     )
     monkeypatch.setattr(adapter_module, "value_to_event", lambda _v, _l: object())
     monkeypatch.setattr(adapter_module, "_ipc_detail_pairs", lambda *_a, **_k: [])
@@ -1368,7 +1368,7 @@ def test_event_detail_without_thread_layout_keeps_the_base_pairs(monkeypatch):
     """A build with no rt_thread layout still renders the event itself."""
     layout = KernelLayout(structs={"struct rt_event": StructLayout("struct rt_event")})
     monkeypatch.setattr(
-        adapter_module.diagnostics, "event_detail", lambda _event: [("Set", "0x1")]
+        adapter_module.views, "event_detail", lambda _event: [("Set", "0x1")]
     )
     monkeypatch.setattr(adapter_module, "value_to_event", lambda _v, _l: object())
     monkeypatch.setattr(adapter_module, "_ipc_detail_pairs", lambda *_a, **_k: [])

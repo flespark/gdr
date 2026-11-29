@@ -19,7 +19,7 @@ from core.formatting import (
     format_address,
     format_optional_bytes,
     format_optional_int,
-    waiter_cell,
+    format_waiters,
 )
 from core.gdb_bridge import (
     lookup_symbol,
@@ -370,10 +370,10 @@ def waiter_summary(names: list[str] | None) -> str:
     names-first format would lose the diagnostics count exactly when it
     matters most.  ``None`` (unreadable) renders ``N/A``; an empty list
     renders ``0``.  The cell format lives in
-    :func:`core.formatting.waiter_cell`; this name is kept as the adapter-facing
+    :func:`core.formatting.format_waiters`; this name is kept as the adapter-facing
     seam its callers and unit tests use.
     """
-    return waiter_cell(names)
+    return format_waiters(names)
 
 
 def locks_cell(rx_lock: int | None, tx_lock: int | None) -> str:
@@ -746,13 +746,7 @@ def waiter_records(names, adapter, cache):
                 else task.address
                 if task
                 else None,
-                "source": {
-                    "file": source.fullname,
-                    "name": source.name,
-                    "line": source.line,
-                }
-                if source
-                else None,
+                "source": source.to_dict() if source is not None else None,
             }
         )
     return records

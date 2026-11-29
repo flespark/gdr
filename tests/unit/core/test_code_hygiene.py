@@ -15,7 +15,6 @@ _PRODUCTION_ROOTS = (_ROOT / "core", _FREERTOS_DIR, _RTTHREAD_DIR)
 # purpose (all other _*_ERRORS must resolve to core.gdb_bridge.TARGET_ACCESS_ERRORS):
 #   freertos.layout._PROBE_ERRORS           config probing (gdb.error + attr errors)
 #   freertos.navigation._TRAVERSAL_ERRORS   list walks exclude AttributeError
-#   freertos.navigation._COMMAND_ERRORS     gdb.execute probes (narrow)
 _KEEP_ERRORS_TUPLES = {
     "freertos/layout.py",
     "freertos/navigation.py",

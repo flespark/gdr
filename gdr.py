@@ -33,13 +33,7 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.gdb_bridge import (  # noqa: E402
-    configure_non_tty_width,
-    gdb_command_guard,
-    info,
-    print_table,
-    warn,
-)
+from core.gdb_bridge import gdb_command_guard  # noqa: E402
 from core.help import (  # noqa: E402
     CommandHelp,
     HelpField,
@@ -49,7 +43,13 @@ from core.help import (  # noqa: E402
     pretty_printer_topic,
     render_terminal,
 )
-from core.layout import register_printers  # noqa: E402
+from core.printers import (  # noqa: E402
+    configure_non_tty_width,
+    info,
+    print_table,
+    register_printers,
+    warn,
+)
 from core.version import TargetVerdict  # noqa: E402
 
 
@@ -577,9 +577,20 @@ def _register_transport_functions() -> None:
     human convenience functions (which return target values and need an active
     adapter) stay in the setup path.
     """
-    from core.commands import register_api_functions
+    from core.api import register_api_functions
 
     register_api_functions()
+
+
+def _reset_session_caches() -> None:
+    """Clear image and workspace caches after a session change."""
+    from core.gdb_bridge import reset_target_caches
+    from core.gdb_macros import reset_macro_cache
+    from core.source_paths import reset_source_caches
+
+    reset_target_caches()
+    reset_macro_cache()
+    reset_source_caches()
 
 
 def _reset_command() -> None:
@@ -589,12 +600,10 @@ def _reset_command() -> None:
     layout-derived lookup per session, so a re-init into a different RTOS
     would otherwise fold objects through the previous adapter's layout.
     """
-    from core.adapter import active, is_initialized, reset
-    from core.api import next_generation
+    from core.adapter import active, is_initialized, next_generation, reset
     from core.backtrace.unwind_gdb import reset_boot_metadata_cache
     from core.commands import clear as clear_watches
-    from core.gdb_bridge import reset_loadable_ranges
-    from core.layout import unregister_printers
+    from core.printers import unregister_printers
 
     reset_boot_metadata_cache()
     if not is_initialized():
@@ -604,7 +613,7 @@ def _reset_command() -> None:
     reset_adapter = getattr(adapter, "reset", None)
     if reset_adapter is not None:
         reset_adapter()
-    reset_loadable_ranges()
+    _reset_session_caches()
     unregister_printers()
     reset()
 
@@ -629,7 +638,7 @@ def _register_session_events() -> None:
 
     def on_stop(_event: object = None) -> None:
         try:
-            from core.api import next_generation
+            from core.adapter import next_generation
             from core.commands import render_watches
 
             next_generation()
@@ -645,13 +654,11 @@ def _register_session_events() -> None:
 
     def on_new_objfile(_event: object = None) -> None:
         try:
-            from core.adapter import active
-            from core.api import next_generation
+            from core.adapter import active, next_generation
             from core.backtrace.unwind_gdb import reset_boot_metadata_cache
-            from core.gdb_bridge import reset_loadable_ranges
 
             next_generation()
-            reset_loadable_ranges()
+            _reset_session_caches()
             reset_boot_metadata_cache()
             adapter = active()
             reset_adapter = getattr(adapter, "reset", None)
@@ -717,7 +724,8 @@ def _setup_rtthread(version: str, *, allow_unverified: bool = False) -> TargetVe
         The target verdict; ``accepted`` is false when nothing was registered.
     """
     from core.adapter import is_initialized, register
-    from core.commands import register_api_functions, register_functions
+    from core.api import register_api_functions
+    from core.commands import register_functions
     from rtthread.adapter import RtThreadAdapter
     from rtthread.commands import register_commands
     from rtthread.layout import build_layouts, check_target, detect_config
@@ -808,7 +816,8 @@ def _setup_freertos(version: str, *, allow_unverified: bool = False) -> TargetVe
         The target verdict; ``accepted`` is false when nothing was registered.
     """
     from core.adapter import is_initialized, register
-    from core.commands import register_api_functions, register_functions
+    from core.api import register_api_functions
+    from core.commands import register_functions
     from freertos.adapter import FreeRtosAdapter
     from freertos.commands import register_commands
     from freertos.layout import build_layout, check_target, detect_config

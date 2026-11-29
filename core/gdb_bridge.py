@@ -1,7 +1,6 @@
 """GDB Python API wrappers.
 
-Centralises all direct ``gdb.*`` calls so the rest of the codebase can be
-written against stable, typed helpers with uniform error handling.
+Reads symbols, types, and memory from the halted inferior and guards GDB invocations.
 
 The module is importable outside GDB. Helpers requiring a live session
 raise ``RuntimeError`` when GDB is unavailable unless their contract
@@ -10,61 +9,22 @@ specifies a fallback.
 
 from __future__ import annotations
 
-import contextlib
 import functools
-import json
-import os
 import platform
 import re
-import shutil
-import struct
 import sys
 import traceback as _traceback
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from io import StringIO
-from pathlib import Path
 from typing import Any, Literal
+
+from .constants import GDR_DEBUG, GDR_MAX_CSTRING_LENGTH, GDR_PROPAGATE_EXCEPTION
+from .formatting import SourceLoc
 
 try:
     import gdb
 except ImportError:
     gdb = None  # type: ignore[assignment]
-
-from core.constants import (
-    GDR_DEBUG,
-    GDR_DEFAULT_TERMINAL_WIDTH,
-    GDR_MAX_CSTRING_LENGTH,
-    GDR_PROPAGATE_EXCEPTION,
-)
-from core.elf import (
-    macro_definitions_from_elf as macro_definitions_from_elf,
-)
-from core.elf import (
-    parse_integer_literal as parse_integer_literal,
-)
-from core.elf import (
-    scan_definitions as scan_definitions,
-)
-from core.elf import (
-    section_payloads as section_payloads,
-)
-from core.formatting import ElasticMode, SourceLoc, format_table
-from core.source_paths import (
-    ElfSourceInfo,
-    SourcePathResolver,
-    collect_local_source_files,
-    infer_elf_prefix_mappings,
-    inspect_elf_sources,
-    is_abs_path,
-    normalize_path,
-    relative_under_root,
-)
-
-try:
-    _STARTUP_CWD = os.getcwd()
-except OSError:
-    _STARTUP_CWD = ""
 
 
 @dataclass(frozen=True)
@@ -106,6 +66,8 @@ def _gdb_execute(command: str) -> str:
         return ""
     verb = command.strip().split(" ", 1)[0]
     if verb not in _ALLOWED_GDB_COMMANDS:
+        from .printers import err
+
         err(f"refusing a GDB command outside the allowlist: {verb!r}")
         return ""
     try:
@@ -225,29 +187,9 @@ def read_uint_at(
     if endian is None:
         _, endian = arch_or_default()
     raw = read_bytes(address, size)
-    if raw is None:
+    if raw is None or len(raw) != size:
         return None
     return int.from_bytes(raw, byteorder=endian)
-
-
-def is_debug() -> bool:
-    """Whether verbose diagnostics are enabled.
-
-    Reflects :data:`core.constants.GDR_DEBUG`.  When true, :func:`err`
-    formatting and the guards use the full :func:`show_last_exception`
-    diagnostic instead of a one-line message.
-    """
-    return GDR_DEBUG
-
-
-def propagate_exception() -> bool:
-    """Whether a debug-mode diagnostic should re-raise after printing.
-
-    Reflects :data:`core.constants.GDR_PROPAGATE_EXCEPTION`.  Only meaningful
-    together with :func:`is_debug`; lets a reported bug be re-raised for GDB
-    to surface.
-    """
-    return GDR_PROPAGATE_EXCEPTION
 
 
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -259,31 +201,6 @@ def is_plain_identifier(name: str) -> bool:
     return bool(_IDENTIFIER.fullmatch(name))
 
 
-def parse_user_address(text: str) -> int | None:
-    """Parse an explicit ``0x``-hex or decimal address literal.
-
-    Shared by the RTOS adapters so ``<name-or-address>`` means the same
-    everywhere: a name wins over a decimal reading (a numeric object name
-    is resolved as a symbol first), digits fall back to an address only
-    when the symbol lookup fails. Returns ``None`` for anything that is
-    not an address literal, including zero (a null selector resolves to
-    nothing, never to the null object).
-    """
-    cleaned = text.strip()
-    if not cleaned:
-        return None
-    try:
-        if cleaned.lower().startswith("0x"):
-            address = int(cleaned, 16)
-        elif cleaned.isdecimal():
-            address = int(cleaned, 10)
-        else:
-            return None
-    except ValueError:
-        return None
-    return address or None
-
-
 _SYMBOL_AT_CACHE_LIMIT = 4096
 _symbol_cache_owner: tuple[int, int] | None = None
 _symbol_cache: dict[str, Any] = {}
@@ -291,10 +208,7 @@ _symbols_cache: dict[str, tuple[Any, ...]] = {}
 _symbol_at_cache: dict[int, str | None] = {}
 
 
-def reset_symbol_caches() -> None:
-    """Clear session-scoped GDB symbol descriptor and address caches."""
-    global _symbol_cache_owner
-    _symbol_cache_owner = None
+def _clear_symbol_caches() -> None:
     _symbol_cache.clear()
     _symbols_cache.clear()
     _symbol_at_cache.clear()
@@ -304,9 +218,7 @@ def _sync_symbol_cache_owner() -> None:
     global _symbol_cache_owner
     owner = (id(gdb), id(_gdb_execute))
     if _symbol_cache_owner != owner:
-        _symbol_cache.clear()
-        _symbols_cache.clear()
-        _symbol_at_cache.clear()
+        _clear_symbol_caches()
         _symbol_cache_owner = owner
 
 
@@ -473,69 +385,19 @@ def source_definition_at(addr: int) -> SourceLoc | None:
     return source_location_at(addr)
 
 
-def format_code_address(address: int | None) -> str:
-    """Render a target code address as ``<symbol+offset>`` or hex.
+def format_code_address(
+    address: int | None,
+    *,
+    symbol_lookup: Callable[[int], str | None] | None = None,
+    show_zero: bool = False,
+) -> str:
+    """Render a target code address as a resolved symbol or hexadecimal."""
+    from .formatting import format_symbol_or_address
 
-    Combines :func:`lookup_symbol_at` with the pure address formatter, so
-    callers that touch GDB (symbol resolution) never inline the two-step
-    dance.  ``None`` / zero addresses render as plain hex.
-    """
-    symbol = lookup_symbol_at(address) if address else None
-    from core.formatting import format_symbol_or_address
-
-    return format_symbol_or_address(address, symbol)
-
-
-def macro_defined(name: str) -> bool:
-    """Return whether GDB defines the macro named by a single C identifier."""
-    if not is_plain_identifier(name):
-        return False
-    _ensure_gdb()
-    try:
-        output = _gdb_execute(f"info macro {name}")
-    except gdb.error:
-        return False
-    return "#define" in output
-
-
-def read_macro_text(name: str) -> str | None:
-    """Read a preprocessor macro's expansion text, or ``None``.
-
-    Parses GDB's ``info macro NAME`` output. Returns the raw expansion with
-    surrounding double quotes stripped, so a string-valued macro (which
-    ``info macro`` prints as a quoted literal, ``#define NAME "text"``) yields
-    the bare text a caller can parse. ``None`` when the macro is not defined
-    in the current source context or *name* is not a plain identifier.
-
-    Args:
-        name: A single C identifier naming the macro.
-        The macro is read from the current source context. Use
-            :func:`read_macro_text_in_source` when a specific compilation unit
-            must be selected first.
-    """
-    if not is_plain_identifier(name):
-        return None
-    _ensure_gdb()
-    command = f"info macro {name}"
-    try:
-        output = _gdb_execute(command)
-    except gdb.error:
-        return None
-    marker = f"#define {name}"
-    for line in output.splitlines():
-        stripped = line.lstrip()
-        if not stripped.startswith(marker):
-            continue
-        expansion = stripped[len(marker) :].strip()
-        # NOTE: string-valued macros print as a quoted literal; strip the
-        # outer quotes so callers get bare text to parse.
-        if len(expansion) >= 2 and expansion[0] == '"' and expansion[-1] == '"':
-            return expansion[1:-1]
-        return expansion
-    return None
-
-
-_elf_macro_cache: dict[str, dict[str, str]] = {}
+    lookup = lookup_symbol_at if symbol_lookup is None else symbol_lookup
+    return format_symbol_or_address(
+        address, lookup(address) if address else None, show_zero=show_zero
+    )
 
 
 def loaded_object_path() -> str | None:
@@ -553,65 +415,6 @@ def loaded_object_path() -> str | None:
     except caught:
         return None
     return filename if isinstance(filename, str) and filename else None
-
-
-def read_macro_int_from_elf(name: str) -> int | None:
-    """Read an integer macro from the loaded ELF's macro table, or ``None``.
-
-    The table is parsed once per session: the macro definitions of one image
-    cannot change while it stays loaded, and ``reset_loadable_ranges`` drops the
-    cache on a reconnect or a reflash.
-    """
-    path = loaded_object_path()
-    if path is None:
-        return None
-    table = _elf_macro_cache.get(path)
-    if table is None:
-        table = macro_definitions_from_elf(path)
-        _elf_macro_cache[path] = table
-    text = table.get(name)
-    if text is None:
-        return None
-    return parse_integer_literal(text)
-
-
-def read_macro_text_in_source(name: str, source: str) -> str | None:
-    """Read a macro after temporarily selecting a GDB source location.
-
-    GDB's macro lookup is scoped to the current source location. Selecting a
-    known kernel function is therefore the portable way to read a macro from
-    another compilation unit without driving the inferior.
-    """
-    if not is_plain_identifier(name) or not source.strip():
-        return None
-    _ensure_gdb()
-    saved_source: str | None = None
-    saved_listsize: str | None = None
-    try:
-        source_info = _gdb_execute("info source")
-        # NOTE: GDB prints ``Current source file is <path>.`` with a
-        # trailing sentence period; the path itself usually contains dots
-        # (``main.c``), so a non-greedy stop-at-dot capture would truncate it.
-        match = re.search(r"Current source file is (.+)$", source_info, re.MULTILINE)
-        if match:
-            saved_source = match.group(1).strip().removesuffix(".")
-        saved_listsize = _gdb_execute("show listsize")
-        _gdb_execute("set listsize 1")
-        _gdb_execute(f"list {source}")
-        return read_macro_text(name)
-    except (gdb.error, ValueError, AttributeError):
-        return None
-    finally:
-        if saved_listsize:
-            try:
-                match = re.search(r"(?:listsize is|default is) (.+?)\.", saved_listsize)
-                if match:
-                    _gdb_execute(f"set listsize {match.group(1)}")
-            except gdb.error:
-                pass
-        if saved_source:
-            with contextlib.suppress(gdb.error):
-                _gdb_execute(f"list {saved_source}:1")
 
 
 def symbol_exists(name: str) -> bool:
@@ -730,36 +533,13 @@ def linker_symbol_address(name: str) -> int | None:
         return None
 
 
-def read_macro_int(name: str) -> int | None:
-    """Read a preprocessor macro or integer constant as ``int``.
-
-    Uses :func:`eval_identifier` so GDB performs the expansion, including
-    nested arithmetic such as packed version macros.
-    """
-    return read_int(eval_identifier(name))
-
-
-def read_macro_int_in_source(name: str, source: str) -> int | None:
-    """Read an integer macro after selecting a known GDB source location.
-
-    Try GDB's current source context and the loaded ELF macro table first.
-    For the source-scoped lookup, pass a function in a compilation unit
-    that includes the macro definition. GDB's source view is restored
-    after the lookup. Return ``None`` if no integer value is available.
-    """
-    value = read_macro_int(name)
-    if value is not None:
-        return value
-    # NOTE: ELF macro lookup works even when the DWARF source paths are absent.
-    from_elf = read_macro_int_from_elf(name)
-    if from_elf is not None:
-        return from_elf
-    text = read_macro_text_in_source(name, source)
-    return parse_integer_literal(text) if text is not None else None
-
-
 _SECTION_RANGE_RE = re.compile(r"0x([0-9a-fA-F]+)\s*-\s*0x([0-9a-fA-F]+)")
 _loadable_ranges_cache: tuple[tuple[int, int], ...] | None = None
+
+
+def list_variables() -> str:
+    """Return GDB's variable declarations, or an empty string if unavailable."""
+    return _gdb_execute("info variables")
 
 
 def loadable_ranges() -> tuple[tuple[int, int], ...]:
@@ -768,7 +548,7 @@ def loadable_ranges() -> tuple[tuple[int, int], ...]:
     An empty result means the map is unknown (unit tests, or GDB not ready),
     so callers skip the range check rather than inventing a RAM window.  The
     section map is static once a target is loaded, so the result is cached
-    per session; :func:`reset_loadable_ranges` forces a fresh read (e.g.
+    per session; :func:`reset_target_caches` forces a fresh read (e.g.
     after reconnecting GDB to a different image).
     """
     global _loadable_ranges_cache
@@ -790,29 +570,19 @@ def loadable_ranges() -> tuple[tuple[int, int], ...]:
     return _loadable_ranges_cache
 
 
-_source_roots_cache: dict[tuple[str | None, str], tuple[str, ...]] = {}
-_source_resolver_cache: dict[
-    tuple[str | None, str, tuple[str, ...]], SourcePathResolver
-] = {}
-
-
-def reset_loadable_ranges() -> None:
-    """Clear session-scoped bridge caches (sections, macros, paths, symbols)."""
-    global _loadable_ranges_cache
+def reset_target_caches() -> None:
+    """Drop loadable ranges and cached symbols when the image changes."""
+    global _loadable_ranges_cache, _symbol_cache_owner
     _loadable_ranges_cache = None
-    # NOTE: a new image means new macro definitions; the table is keyed by the
-    # objfile path, which a reflash may reuse.
-    _elf_macro_cache.clear()
-    _source_roots_cache.clear()
-    _source_resolver_cache.clear()
-    reset_symbol_caches()
+    _symbol_cache_owner = None
+    _clear_symbol_caches()
 
 
 def array_item(value, index):
     """Return ``value[index]`` safely, or ``None`` on any access error."""
     try:
         return value[index]
-    except (IndexError, TypeError, ValueError, AttributeError):
+    except TARGET_ACCESS_ERRORS:
         return None
 
 
@@ -876,416 +646,24 @@ def read_bytes(addr: int, size: int) -> bytes | None:
         return None
 
 
-def make_pointer_array(values: list[gdb.Value]) -> gdb.Value:
-    """Build a host-side ``gdb.Value`` array of pointers to *values*.
+def is_debug() -> bool:
+    """Whether verbose diagnostics are enabled.
 
-    Convenience functions can only return a ``gdb.Value``. Packing target
-    addresses into a typed pointer array lets ``$gdr_tasks()`` expose every
-    thread while remaining usable from native GDB expressions
-    (``$gdr_tasks()[i]``, ``*$gdr_tasks()[i]``).
-
-    Args:
-        values: Struct values or pointers from the inferior.
-
-    Returns:
-        A ``T *[]`` array value, or ``0`` when *values* is empty / unusable.
+    Reflects :data:`core.constants.GDR_DEBUG`.  When true, :func:`core.printers.err`
+    formatting and the guards use the full :func:`show_last_exception`
+    diagnostic instead of a one-line message.
     """
-    _ensure_gdb()
-    if not values:
-        return gdb.Value(0)
-
-    arch = get_arch_info()
-    if arch is None or arch.ptrsize not in (4, 8):
-        return gdb.Value(0)
-
-    pointers: list[int] = []
-    elem_type: gdb.Type | None = None
-    for val in values:
-        vtype = val.type.strip_typedefs()
-        try:
-            if vtype.code == gdb.TYPE_CODE_PTR:
-                pointers.append(int(val))
-                if elem_type is None:
-                    elem_type = vtype
-            else:
-                addr = val.address
-                if addr is None:
-                    continue
-                pointers.append(int(addr))
-                if elem_type is None:
-                    elem_type = vtype.pointer()
-        except (TypeError, ValueError, gdb.error):
-            continue
-
-    if not pointers or elem_type is None:
-        return gdb.Value(0)
-
-    # NOTE: gdb.Value(buffer, type) builds a host-side value without writing
-    # inferior memory — required for read-only embedded targets.
-    endian = "<" if arch.endian == "little" else ">"
-    fmt = "I" if arch.ptrsize == 4 else "Q"
-    mask = (1 << (arch.ptrsize * 8)) - 1
-    buf = b"".join(struct.pack(f"{endian}{fmt}", ptr & mask) for ptr in pointers)
-    # type: ignore[arg-type] - gdb.Value accepts a buffer plus an array type;
-    # the stub only declares the scalar overloads.
-    return gdb.Value(buf, elem_type.array(len(pointers) - 1))  # type: ignore[arg-type]
+    return GDR_DEBUG
 
 
-def _has_tty() -> bool:
-    """Return whether standard output is attached to a controlling TTY."""
-    with contextlib.suppress(OSError):
-        return os.isatty(1)
-    return False
+def propagate_exception() -> bool:
+    """Whether a debug-mode diagnostic should re-raise after printing.
 
-
-def configure_non_tty_width() -> None:
-    """Clear GDB's 80-column non-TTY fallback on MI/pipe sessions."""
-    if gdb is None or _has_tty():
-        return
-    if os.environ.get("COLUMNS") == "80":
-        os.environ.pop("COLUMNS", None)
-    with contextlib.suppress(Exception):
-        if gdb.parameter("width") == 80:
-            _gdb_execute("set width 0")
-
-
-def _gdb_width() -> int | None:
-    """Return GDB's ``width`` parameter when it is a positive int.
-
-    ``gdb.parameter("width")`` reports ``0`` for ``unlimited``; ``None`` or a
-    non-positive value means "no explicit width", so callers fall through to
-    terminal probing.  On non-TTY pipes (such as VSCode MI sessions), GDB
-    pins ``width`` to ``80`` even after ``set width 0``; ignore that pipe
-    default so :func:`terminal_width` uses ``COLUMNS`` or the 120-column
-    default instead.
+    Reflects :data:`core.constants.GDR_PROPAGATE_EXCEPTION`.  Only meaningful
+    together with :func:`is_debug`; lets a reported bug be re-raised for GDB
+    to surface.
     """
-    if gdb is None:
-        return None
-    try:
-        value = gdb.parameter("width")
-    except Exception:
-        return None
-    if not isinstance(value, int) or value <= 0:
-        return None
-    if value == 80 and not _has_tty():
-        return None
-    return value
-
-
-def _system_columns() -> int | None:
-    """Return the detected terminal column count, or ``None`` when unknown."""
-    try:
-        size = shutil.get_terminal_size(fallback=(GDR_DEFAULT_TERMINAL_WIDTH, 24))
-    except (OSError, ValueError):
-        return None
-    columns = size.columns
-    return columns if isinstance(columns, int) and columns > 0 else None
-
-
-def terminal_width() -> int:
-    """Return the effective terminal width for list rendering.
-
-    Priority:
-    1. ``gdb.parameter("width")`` when it is a positive int (``set width N``);
-    2. ``shutil.get_terminal_size`` columns when GDB width is unlimited/None;
-    3. fallback to 120.
-
-    Terminal probing is separate from pure formatting (:func:`format_table`)
-    so unit tests can pin 80/100/120/160-character behavior.
-    """
-    gdb_width = _gdb_width()
-    if gdb_width is not None:
-        return gdb_width
-    return _system_columns() or GDR_DEFAULT_TERMINAL_WIDTH
-
-
-def _strip_jsonc(text: str) -> str:
-    """Strip ``//`` comments, ``/* */`` comments and trailing commas from JSONC."""
-    out: list[str] = []
-    index = 0
-    length = len(text)
-    in_string = False
-    while index < length:
-        ch = text[index]
-        if in_string:
-            out.append(ch)
-            if ch == "\\" and index + 1 < length:
-                out.append(text[index + 1])
-                index += 2
-                continue
-            if ch == '"':
-                in_string = False
-            index += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            index += 1
-        elif ch == "/" and index + 1 < length and text[index + 1] == "/":
-            index += 2
-            while index < length and text[index] not in "\r\n":
-                index += 1
-        elif ch == "/" and index + 1 < length and text[index + 1] == "*":
-            index += 2
-            while index + 1 < length and text[index : index + 2] != "*/":
-                index += 1
-            index += 2
-        else:
-            out.append(ch)
-            index += 1
-    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
-
-
-def _resolve_workspace_expr(value: object, workspace: Path) -> str | None:
-    """Expand ``${workspaceFolder}`` in a launch attribute when fully concrete."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    expanded = value.replace("${workspaceFolder}", str(workspace)).replace(
-        "${workspaceRoot}", str(workspace)
-    )
-    if "${" in expanded:
-        return None
-    return os.path.normpath(expanded)
-
-
-def _launch_json_roots(
-    start_dirs: Sequence[Path], *, elf_path: str | None
-) -> tuple[str, ...]:
-    """Extract resolved ``cwd`` and workspace roots from ancestor ``launch.json``."""
-    elf_real = os.path.realpath(elf_path) if elf_path else None
-    seen_files: set[Path] = set()
-    matched: list[str] = []
-    fallback: list[str] = []
-    workspaces: list[str] = []
-    for base in start_dirs:
-        for candidate in (base, *base.parents):
-            launch = candidate / ".vscode" / "launch.json"
-            if not launch.is_file():
-                continue
-            resolved = launch.resolve()
-            if resolved in seen_files:
-                continue
-            seen_files.add(resolved)
-            workspaces.append(str(candidate))
-            try:
-                raw = json.loads(_strip_jsonc(launch.read_text(encoding="utf-8")))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                continue
-            configs = raw.get("configurations") if isinstance(raw, dict) else None
-            if not isinstance(configs, list):
-                continue
-            for cfg in configs:
-                if not isinstance(cfg, dict):
-                    continue
-                cwd = _resolve_workspace_expr(cfg.get("cwd"), candidate)
-                if cwd is None:
-                    continue
-                exe = _resolve_workspace_expr(
-                    cfg.get("executable") or cfg.get("program"), candidate
-                )
-                is_match = (
-                    elf_real is not None
-                    and exe is not None
-                    and os.path.realpath(exe) == elf_real
-                )
-                (matched if is_match else fallback).append(cwd)
-    ordered = [*matched, *fallback, *workspaces]
-    return tuple(dict.fromkeys(ordered))
-
-
-def _current_cwd() -> str:
-    try:
-        return os.getcwd()
-    except OSError:
-        return _STARTUP_CWD
-
-
-def source_roots() -> tuple[str, ...]:
-    """Return ordered workspace/cwd roots for shortening DWARF paths."""
-    elf_path = loaded_object_path()
-    cwd = _current_cwd()
-    key = (elf_path, cwd)
-    cached = _source_roots_cache.get(key)
-    if cached is not None:
-        return cached
-    starts: list[Path] = []
-    if elf_path:
-        starts.append(Path(os.path.abspath(elf_path)).parent)
-    if cwd:
-        starts.append(Path(cwd))
-    if _STARTUP_CWD and cwd != _STARTUP_CWD:
-        starts.append(Path(_STARTUP_CWD))
-    roots: list[str] = list(_launch_json_roots(starts, elf_path=elf_path))
-    roots.extend(dir_path for dir_path in (cwd, _STARTUP_CWD) if dir_path)
-    deduped: list[str] = []
-    seen_real: set[str] = set()
-    for root in roots:
-        real = os.path.realpath(root)
-        if real not in seen_real:
-            seen_real.add(real)
-            deduped.append(os.path.normpath(root))
-    result = tuple(deduped)
-    _source_roots_cache[key] = result
-    return result
-
-
-def _build_search_dirs(
-    roots: tuple[str, ...], elf_path: str | None, cwd: str
-) -> tuple[str, ...]:
-    """Collect candidate local base directories for expanding ``../`` paths."""
-    dirs: list[str] = []
-    if elf_path:
-        dirs.append(str(Path(os.path.abspath(elf_path)).parent))
-    for root in roots:
-        if not root or not os.path.isdir(root):
-            continue
-        dirs.append(root)
-        try:
-            with os.scandir(root) as entries:
-                subdirs = sorted(
-                    entry.path
-                    for entry in entries
-                    if entry.is_dir(follow_symlinks=False)
-                    and not entry.name.startswith(".")
-                )
-        except OSError:
-            subdirs = []
-        dirs.extend(subdirs[:32])
-    if cwd:
-        dirs.append(cwd)
-    if _STARTUP_CWD and cwd != _STARTUP_CWD:
-        dirs.append(_STARTUP_CWD)
-    return tuple(dict.fromkeys(dirs))
-
-
-def source_path_resolver() -> SourcePathResolver:
-    """Return a cached :class:`SourcePathResolver` for the active ELF and workspace."""
-    elf_path = loaded_object_path()
-    cwd = _current_cwd()
-    roots = source_roots()
-    key = (elf_path, cwd, roots)
-    cached = _source_resolver_cache.get(key)
-    if cached is not None:
-        return cached
-    elf_info = inspect_elf_sources(elf_path) if elf_path else ElfSourceInfo()
-    mappings: tuple[tuple[str, str], ...] = ()
-    if not elf_info.file_prefix_map and elf_info.paths:
-        unmatched = [
-            path
-            for path in elf_info.paths
-            if is_abs_path(normalize_path(path))
-            and not any(relative_under_root(path, root) is not None for root in roots)
-        ]
-        if unmatched:
-            basenames = frozenset(
-                Path(path.replace("\\", "/")).name for path in unmatched if path
-            )
-            local_files = collect_local_source_files(roots, target_basenames=basenames)
-            mappings = infer_elf_prefix_mappings(unmatched, local_files, roots)
-    resolver = SourcePathResolver(
-        roots,
-        mappings,
-        search_dirs=_build_search_dirs(roots, elf_path, cwd),
-        file_prefix_map=elf_info.file_prefix_map,
-    )
-    _source_resolver_cache[key] = resolver
-    return resolver
-
-
-def display_path(path: str) -> str:
-    """Shorten *path* via workspace roots, remote SDK matching, and ``../`` expansion."""
-    return source_path_resolver().resolve_path(path)
-
-
-def format_source_loc(source: SourceLoc | None) -> str:
-    """Render *source* concisely using relative workspace paths when available."""
-    if source is None:
-        return ""
-    return source_path_resolver().resolve_source_location(source)
-
-
-def print_table(
-    rows: list[list[str]],
-    headers: list[str],
-    *,
-    elastic: Sequence[str] | Mapping[str, ElasticMode] = (),
-    elastic_modes: Mapping[str, ElasticMode] | None = None,
-    width: int | None = None,
-) -> None:
-    """Print a formatted ASCII table to GDB stdout in one write.
-
-    Args:
-        rows: List of row lists; each row should have ``len(headers)`` cells.
-        headers: Column header strings.
-        elastic: Elastic headers or priority mapping from header to mode
-            (``full`` / ``left`` / ``right``).
-        elastic_modes: Optional per-header modes overriding ``elastic``'s
-            default ``left`` mode when ``elastic`` is a sequence.
-        width: Explicit terminal width; ``None`` probes the active width.
-    """
-    _ensure_gdb()
-    if width is None:
-        width = terminal_width()
-    # NOTE: one write prevents asynchronous GDB output from splitting rows.
-    gdb.write(
-        format_table(
-            rows,
-            headers,
-            elastic=elastic,
-            elastic_modes=elastic_modes,
-            width=width,
-        )
-    )
-
-
-def print_detail(pairs: Sequence[tuple[str, str]]) -> None:
-    """Print a vertical ``Key: Value`` detail block to GDB stdout in one write.
-
-    Keys are right-aligned to a shared column so the colons line up vertically,
-    which makes values easier to scan.  Args:
-        pairs: Ordered ``(key, value)`` pairs describing one object.
-    """
-    _ensure_gdb()
-    output = StringIO()
-    if pairs:
-        width = max(len(key) for key, _value in pairs)
-        for key, value in pairs:
-            output.write(f"{key:>{width}}: {value}\n")
-    gdb.write(output.getvalue())
-
-
-def warn(msg: str) -> None:
-    """Print a warning-prefixed message to GDB stderr."""
-    _ensure_gdb()
-    gdb.write(f"[gdr] warning: {msg}\n", stream=gdb.STDERR)
-
-
-def err(msg: str) -> None:
-    """Print an error-prefixed message to GDB stderr.
-
-    Distinct from :func:`warn` in severity: ``warn`` is for recoverable
-    degradation (e.g. symbol not found), ``err`` is for a command that
-    failed outright.
-    """
-    _ensure_gdb()
-    gdb.write(f"[gdr] error: {msg}\n", stream=gdb.STDERR)
-
-
-def info(msg: str) -> None:
-    """Print an info-prefixed message to GDB stdout."""
-    _ensure_gdb()
-    gdb.write(f"[gdr] {msg}\n")
-
-
-def write_stdout(text: str) -> None:
-    """Write raw text to GDB stdout without any prefix or wrapping.
-
-    Used for terminal escape sequences (inline images). ``gdb.write`` passes the
-    bytes through unchanged, which the pty check in the heap-dump spike confirmed
-    for a 20 KB base64 payload at 80 columns.
-    """
-    _ensure_gdb()
-    gdb.write(text)
+    return GDR_PROPAGATE_EXCEPTION
 
 
 def format_exception(e: BaseException) -> str:
@@ -1314,23 +692,18 @@ def _source_line(filename: str, lineno: int) -> str:
 
 
 def show_last_exception() -> None:
-    """Print a full diagnostic for the exception currently being handled.
+    """Print the active exception, reversed stacktrace, and runtime versions.
 
-    Print a full diagnostic for the exception currently being handled: an
-    exception banner, the reversed stacktrace with one source line per frame,
-    and the runtime environment (GDB and Python versions, platform).  Call
-    only from inside an ``except`` block (it reads ``sys.exc_info()``).
-
-    Deliberately does not print GDB command history via ``_gdb_execute("show
-    commands")``: history is noisy over remote sessions (see
-    :func:`format_exception`).
+    Call from an exception handler so ``sys.exc_info()`` supplies the traceback.
     """
+    from . import printers
+
     _ensure_gdb()
     _exc_type, exc_value, exc_traceback = sys.exc_info()
     # NOTE: test exc_value (not the type) so the value is narrowed to a real
     # exception for format_exception below; the triple is all-or-nothing.
     if exc_value is None:
-        err("show_last_exception() called outside of an exception handler")
+        printers.err("show_last_exception() called outside of an exception handler")
         return
 
     lines: list[str] = [""]
@@ -1351,7 +724,7 @@ def show_last_exception() -> None:
         f"{sys.version_info.micro:d}"
     )
     lines.append(f"OS: {platform.system()} {platform.release()} ({platform.machine()})")
-    gdb.write("\n".join(lines) + "\n")
+    printers.write_stdout("\n".join(lines) + "\n")
 
 
 def gdb_command_guard(func):
@@ -1362,8 +735,8 @@ def gdb_command_guard(func):
     guard such errors bubble up as GDB "Python Exception" noise and abort
     the rest of the command.  With it:
 
-    * ``gdb.error`` / ``gdb.MemoryError`` → :func:`warn` (recoverable).
-    * any other ``Exception`` → :func:`err` one-liner, or
+    * ``gdb.error`` / ``gdb.MemoryError`` → :func:`core.printers.warn` (recoverable).
+    * any other ``Exception`` → :func:`core.printers.err` one-liner, or
       :func:`show_last_exception` plus an optional re-raise when
       :data:`core.constants.GDR_DEBUG` is set (see :func:`is_debug` /
       :func:`propagate_exception`).
@@ -1383,6 +756,8 @@ def gdb_command_guard(func):
         try:
             return func(*args, **kwargs)
         except target_errors as e:
+            from .printers import warn
+
             warn(f"{func.__name__}: {format_exception(e)}")
             return None
         except Exception as e:
@@ -1391,6 +766,8 @@ def gdb_command_guard(func):
                 if propagate_exception():
                     raise
             else:
+                from .printers import err
+
                 err(f"{func.__name__}: {format_exception(e)}")
             return None
 

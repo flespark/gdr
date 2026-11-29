@@ -27,6 +27,7 @@ from core.elf import RISCV_CONVENTION, Endian, Reader
 from core.stack_frame_parser import (
     SavedStackContext,
     StackContextSelection,
+    armv8m_psplim_valid,
     decode_profile_slots,
     read_slot,
 )
@@ -40,7 +41,6 @@ from .unwind import (
     ARMV7EM_EXC_RETURN_SLOT,
     ARMV8M_MAINLINE_BASIC_EXC_RETURN,
     ARMV8M_MAINLINE_EXTENDED_EXC_RETURN,
-    _armv8m_psplim_valid,
     decode_armv7em_saved_context,
     decode_armv8m_mainline_saved_context,
     decode_saved_context,
@@ -136,7 +136,7 @@ def _select_effective_context(
     if (
         ctx is None
         or header[0] != 0
-        or not _armv8m_psplim_valid(header[2], stack_low=low, sp=top + ctx.sp_offset)
+        or not armv8m_psplim_valid(header[2], stack_low=low, sp=top + ctx.sp_offset)
         or header[3] is None
         or header[3] & 1
     ):
@@ -196,7 +196,7 @@ def _save_written_core_matches(
         if (
             registers.get(2) != 0
             or registers.get(3) != sw_meta
-            or not _armv8m_psplim_valid(
+            or not armv8m_psplim_valid(
                 saved_psplim, stack_low=low, sp=top + context.sp_offset
             )
             or registers.get(4) != saved_psplim
@@ -370,7 +370,7 @@ def _check_restored_state(
         # bit 1 (SPSEL) and bit 2 (FPCA) while rejecting nPRIV (bit 0) or
         # extension bits outside 0..2.
         if (
-            not _armv8m_psplim_valid(live_psplim, stack_low=stack_low, sp=expected_sp)
+            not armv8m_psplim_valid(live_psplim, stack_low=stack_low, sp=expected_sp)
             or (expected_psplim is not None and live_psplim != expected_psplim)
             or live_control is None
             or (live_control & ~0x6) != 0

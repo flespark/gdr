@@ -161,7 +161,7 @@ unverified).
    - `-g` emits `.debug_frame` (used alongside `.ARM.exidx` and required for
      entry/no-EHABI sites) plus kernel struct debug types.
    - `-g3 -gdwarf-4` emits DWARF-4 `.debug_macro` / `.debug_str` rather than
-     legacy DWARF-2 `.debug_macinfo` (which `core/gdb_bridge.py` does not scan)
+     legacy DWARF-2 `.debug_macinfo` (which the ELF macro reader does not scan)
      so `gdr init` / `gdr probe` can verify kernel version/config macros, and
      keeps `.debug_frame` within supported CIE versions `1`/`3`/`4`.
 3. **Unwind tables (`-funwind-tables`)**: Emits `.ARM.exidx`/`.ARM.extab` on Arm

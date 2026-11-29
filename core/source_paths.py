@@ -1,18 +1,10 @@
-"""Pure ELF/DWARF source-path inference, local expansion, and shortening.
+"""Source path resolution for GDB's loaded ELF and working directory.
 
-Resolves debug-info file paths against local SDK/workspace roots without any GDB
-or target dependency:
-
-1. Detects GCC/Clang ``-ffile-prefix-map=<dir>=.`` compilation (via explicit
-   producer flags or DWARF ``.`` / ``./`` relative compilation units) and skips
-   remote SDK-root inference when paths were already prefix-mapped at compile
-   time.
-2. When an ELF was compiled elsewhere, infers ``(elf_root, local_root)`` pairs
-   by fuzzy suffix-consensus matching between ELF source paths and files inside
-   local workspace/SDK roots.
-3. For paths containing ``../`` traversal segments, attempts local filesystem
-   expansion after SDK-root truncation; when local expansion still fails,
-   truncates through the final ``../`` and prepends ``+``.
+ELF and DWARF metadata identify prefix-mapped builds. For other builds,
+matching local source paths under the GDB process working directories can
+identify an SDK root from the debug paths. Bounded local searches expand
+parent traversal. Unresolved traversal displays the tail after the last
+parent segment with a `+` prefix.
 """
 
 from __future__ import annotations
@@ -25,8 +17,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.elf import MAX_ELF_BYTES, iter_elf_section_headers
+from core.elf import (
+    MAX_ELF_BYTES,
+    iter_elf_section_headers,
+    read_cstring_at,
+    read_uleb128,
+)
 from core.formatting import SourceLoc
+from core.gdb_bridge import loaded_object_path
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
 _PARENT_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
@@ -175,30 +173,6 @@ def _segs_equal(
     return tuple(left) == tuple(right)
 
 
-def _decode_cstr_at(data: bytes, offset: int) -> tuple[str | None, int]:
-    if offset < 0 or offset >= len(data):
-        return None, len(data)
-    end = data.find(b"\x00", offset)
-    if end < 0:
-        return None, len(data)
-    return data[offset:end].decode("utf-8", errors="replace"), end + 1
-
-
-def _read_uleb128(data: bytes, offset: int) -> tuple[int | None, int]:
-    result = 0
-    shift = 0
-    while offset < len(data):
-        byte = data[offset]
-        offset += 1
-        result |= (byte & 0x7F) << shift
-        if not (byte & 0x80):
-            return result, offset
-        shift += 7
-        if shift > 63:
-            return None, len(data)
-    return None, len(data)
-
-
 def _is_prefix_mapped_rel(text: str) -> bool:
     if text == ".":
         return False
@@ -260,7 +234,7 @@ def _scan_debug_line_v2_v4(blob: bytes, endian: str) -> tuple[list[str], bool]:
             if blob[cursor] == 0:
                 cursor += 1
                 break
-            entry, cursor = _decode_cstr_at(blob, cursor)
+            entry, cursor = read_cstring_at(blob, cursor)
             if entry is None:
                 break
             include_dirs.append(entry)
@@ -269,12 +243,12 @@ def _scan_debug_line_v2_v4(blob: bytes, endian: str) -> tuple[list[str], bool]:
         while cursor < unit_end:
             if blob[cursor] == 0:
                 break
-            fname, cursor = _decode_cstr_at(blob, cursor)
+            fname, cursor = read_cstring_at(blob, cursor)
             if fname is None:
                 break
-            dir_idx, cursor = _read_uleb128(blob, cursor)
-            _, cursor = _read_uleb128(blob, cursor)
-            _, cursor = _read_uleb128(blob, cursor)
+            dir_idx, cursor = read_uleb128(blob, cursor, len(blob)) or (None, len(blob))
+            _, cursor = read_uleb128(blob, cursor, len(blob)) or (None, len(blob))
+            _, cursor = read_uleb128(blob, cursor, len(blob)) or (None, len(blob))
             if dir_idx is None:
                 break
             if dir_idx == 0:
@@ -305,7 +279,7 @@ def scan_elf_source_info(data: bytes) -> ElfSourceInfo:
     wanted = {".debug_str", ".debug_line_str", ".debug_line"}
     payloads: dict[str, bytes] = {}
     for header in table.headers:
-        sec_name, _ = _decode_cstr_at(table.names, header.name_offset)
+        sec_name, _ = read_cstring_at(table.names, header.name_offset)
         if sec_name in wanted and header.offset and header.size:
             payloads[sec_name] = data[header.offset : header.offset + header.size]
     if not payloads:
@@ -788,3 +762,107 @@ def _tail_after_prefix(raw_unified: str, prefix: str) -> str | None:
     if lhs.startswith(sep_rhs):
         return r_clean[len(sep_rhs) :]
     return None
+
+
+try:
+    _STARTUP_CWD = os.getcwd()
+except OSError:
+    _STARTUP_CWD = ""
+
+
+_source_resolver_cache: dict[tuple[str | None, str], SourcePathResolver] = {}
+
+
+def reset_source_caches() -> None:
+    """Discard cached source path resolvers after a session change."""
+    _source_resolver_cache.clear()
+
+
+def _current_cwd() -> str:
+    try:
+        return os.getcwd()
+    except OSError:
+        return _STARTUP_CWD
+
+
+def _source_roots(cwd: str) -> tuple[str, ...]:
+    """Return the current and original working directories of the GDB process."""
+    roots: list[str] = []
+    seen: set[str] = set()
+    for root in (cwd, _STARTUP_CWD):
+        if not root:
+            continue
+        real = os.path.realpath(root)
+        if real not in seen:
+            seen.add(real)
+            roots.append(os.path.normpath(root))
+    return tuple(roots)
+
+
+def _build_search_dirs(roots: tuple[str, ...], elf_path: str | None) -> tuple[str, ...]:
+    """Collect candidate local base directories for expanding ``../`` paths."""
+    dirs: list[str] = []
+    if elf_path:
+        dirs.append(str(Path(os.path.abspath(elf_path)).parent))
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        dirs.append(root)
+        try:
+            with os.scandir(root) as entries:
+                subdirs = sorted(
+                    entry.path
+                    for entry in entries
+                    if entry.is_dir(follow_symlinks=False)
+                    and not entry.name.startswith(".")
+                )
+        except OSError:
+            subdirs = []
+        dirs.extend(subdirs[:32])
+    return tuple(dict.fromkeys(dirs))
+
+
+def source_path_resolver() -> SourcePathResolver:
+    """Return a cached resolver for the loaded ELF and GDB working directory."""
+    elf_path = loaded_object_path()
+    cwd = _current_cwd()
+    key = (elf_path, cwd)
+    cached = _source_resolver_cache.get(key)
+    if cached is not None:
+        return cached
+    roots = _source_roots(cwd)
+    elf_info = inspect_elf_sources(elf_path) if elf_path else ElfSourceInfo()
+    mappings: tuple[tuple[str, str], ...] = ()
+    if not elf_info.file_prefix_map and elf_info.paths:
+        unmatched = [
+            path
+            for path in elf_info.paths
+            if is_abs_path(normalize_path(path))
+            and not any(relative_under_root(path, root) is not None for root in roots)
+        ]
+        if unmatched:
+            basenames = frozenset(
+                Path(path.replace("\\", "/")).name for path in unmatched if path
+            )
+            local_files = collect_local_source_files(roots, target_basenames=basenames)
+            mappings = infer_elf_prefix_mappings(unmatched, local_files, roots)
+    resolver = SourcePathResolver(
+        roots,
+        mappings,
+        search_dirs=_build_search_dirs(roots, elf_path),
+        file_prefix_map=elf_info.file_prefix_map,
+    )
+    _source_resolver_cache[key] = resolver
+    return resolver
+
+
+def display_path(path: str) -> str:
+    """Shorten *path* relative to GDB roots, remote SDK matching, and ``../`` expansion."""
+    return source_path_resolver().resolve_path(path)
+
+
+def format_source_loc(source: SourceLoc | None) -> str:
+    """Render *source* concisely using paths relative to GDB's working directory when available."""
+    if source is None:
+        return ""
+    return source_path_resolver().resolve_source_location(source)

@@ -33,7 +33,7 @@ from ..elf import (
     Endian,
     Reader,
     _read_sleb,
-    _read_uleb,
+    read_uleb128,
 )
 
 
@@ -769,7 +769,7 @@ def _parse_cie(
         if index + 2 > end or data[index] != address_size or data[index + 1] != 0:
             return "cfi-cie-address-size-unsupported"
         index += 2
-    code = _read_uleb(data, index, end)
+    code = read_uleb128(data, index, end)
     if code is None:
         return "cfi-malformed-cie"
     code_alignment, index = code
@@ -783,13 +783,13 @@ def _parse_cie(
         return_register = data[index]
         index += 1
     else:
-        decoded = _read_uleb(data, index, end)
+        decoded = read_uleb128(data, index, end)
         if decoded is None:
             return "cfi-malformed-cie"
         return_register, index = decoded
     fde_encoding: int | None = None
     if augmentation.startswith("z"):
-        decoded = _read_uleb(data, index, end)
+        decoded = read_uleb128(data, index, end)
         if decoded is None:
             return "cfi-malformed-cie"
         aug_length, index = decoded
@@ -857,7 +857,7 @@ def _encoded_pointer_skip(
         return index
     fmt = encoding & 0x0F
     if fmt == DW_EH_PE_ULEB128:
-        decoded = _read_uleb(data, index, end)
+        decoded = read_uleb128(data, index, end)
         return None if decoded is None else decoded[1]
     if fmt == DW_EH_PE_SLEB128:
         decoded = _read_sleb(data, index, end)
@@ -927,7 +927,7 @@ def _decode_encoded_pointer(
         value = int.from_bytes(data[index : index + size], endian, signed=True)
         index += size
     elif fmt == DW_EH_PE_ULEB128:
-        decoded = _read_uleb(data, index, end)
+        decoded = read_uleb128(data, index, end)
         if decoded is None:
             return None
         value, index = decoded
@@ -1034,7 +1034,7 @@ def _parse_fde(
         return "cfi-fde-range-invalid"
     failure = None
     if cie.augmentation.startswith("z"):
-        decoded = _read_uleb(data, index, end)
+        decoded = read_uleb128(data, index, end)
         if decoded is None:
             failure = "cfi-malformed-fde"
         else:
@@ -1095,7 +1095,7 @@ def _read_expression_block(
     data: bytes, index: int, end: int
 ) -> tuple[bytes, int] | str:
     """Read a ULEB128-sized CFI expression block with bounded length."""
-    decoded = _read_uleb(data, index, end)
+    decoded = read_uleb128(data, index, end)
     if decoded is None:
         return "cfi-truncated-uleb"
     length, index = decoded
@@ -1138,7 +1138,7 @@ def _run_cfi(
             location += low * code_alignment
             continue
         if high == 0x80:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             offset, index = decoded
@@ -1201,25 +1201,25 @@ def _run_cfi(
             row = state_stack.pop()
             continue
         if opcode == 0x07:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             reg, index = decoded
             row.registers[reg] = RegisterRule(kind="undefined")
             continue
         if opcode == 0x08:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             reg, index = decoded
             row.registers[reg] = RegisterRule(kind="same")
             continue
         if opcode == 0x09:
-            reg = _read_uleb(instructions, index, len(instructions))
+            reg = read_uleb128(instructions, index, len(instructions))
             if reg is None:
                 return "cfi-truncated-uleb"
             reg_value, index = reg
-            source = _read_uleb(instructions, index, len(instructions))
+            source = read_uleb128(instructions, index, len(instructions))
             if source is None:
                 return "cfi-truncated-uleb"
             source_value, index = source
@@ -1228,11 +1228,11 @@ def _run_cfi(
             )
             continue
         if opcode == 0x0C:
-            reg = _read_uleb(instructions, index, len(instructions))
+            reg = read_uleb128(instructions, index, len(instructions))
             if reg is None:
                 return "cfi-truncated-uleb"
             reg_value, index = reg
-            offset = _read_uleb(instructions, index, len(instructions))
+            offset = read_uleb128(instructions, index, len(instructions))
             if offset is None:
                 return "cfi-truncated-uleb"
             offset_value, index = offset
@@ -1242,7 +1242,7 @@ def _run_cfi(
             )
             continue
         if opcode == 0x0D:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             if row.cfa.expression is not None or row.cfa.register is None:
@@ -1254,7 +1254,7 @@ def _run_cfi(
             )
             continue
         if opcode == 0x0E:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             if row.cfa.expression is not None or row.cfa.register is None:
@@ -1276,7 +1276,7 @@ def _run_cfi(
             )
             continue
         if opcode in (0x10, 0x16):
-            reg = _read_uleb(instructions, index, len(instructions))
+            reg = read_uleb128(instructions, index, len(instructions))
             if reg is None:
                 return "cfi-truncated-uleb"
             reg_value, index = reg
@@ -1290,11 +1290,11 @@ def _run_cfi(
             )
             continue
         if opcode in (0x05, 0x11):
-            reg = _read_uleb(instructions, index, len(instructions))
+            reg = read_uleb128(instructions, index, len(instructions))
             if reg is None:
                 return "cfi-truncated-uleb"
             reg_value, index = reg
-            offset = (_read_sleb if opcode == 0x11 else _read_uleb)(
+            offset = (_read_sleb if opcode == 0x11 else read_uleb128)(
                 instructions, index, len(instructions)
             )
             if offset is None:
@@ -1305,7 +1305,7 @@ def _run_cfi(
             )
             continue
         if opcode == 0x12:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             reg, index = decoded
@@ -1331,7 +1331,7 @@ def _run_cfi(
             )
             continue
         if opcode == 0x06:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             reg, index = decoded
@@ -1342,11 +1342,11 @@ def _run_cfi(
                 row.registers[reg] = restored
             continue
         if opcode in (0x14, 0x15):
-            reg = _read_uleb(instructions, index, len(instructions))
+            reg = read_uleb128(instructions, index, len(instructions))
             if reg is None:
                 return "cfi-truncated-uleb"
             reg_value, index = reg
-            offset = (_read_sleb if opcode == 0x15 else _read_uleb)(
+            offset = (_read_sleb if opcode == 0x15 else read_uleb128)(
                 instructions, index, len(instructions)
             )
             if offset is None:
@@ -1357,17 +1357,17 @@ def _run_cfi(
             )
             continue
         if opcode == 0x2E:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "cfi-truncated-uleb"
             _value, index = decoded
             continue
         if opcode == 0x2F:
-            reg = _read_uleb(instructions, index, len(instructions))
+            reg = read_uleb128(instructions, index, len(instructions))
             if reg is None:
                 return "cfi-truncated-uleb"
             reg_value, index = reg
-            offset = _read_uleb(instructions, index, len(instructions))
+            offset = read_uleb128(instructions, index, len(instructions))
             if offset is None:
                 return "cfi-truncated-uleb"
             offset_value, index = offset

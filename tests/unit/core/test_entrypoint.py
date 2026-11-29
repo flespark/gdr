@@ -74,7 +74,7 @@ def test_setup_rtthread_passes_the_parsed_version_to_layout_builder(monkeypatch)
         ),
     )
     monkeypatch.setattr("core.commands.register_functions", lambda: None)
-    monkeypatch.setattr("core.commands.register_api_functions", lambda: None)
+    monkeypatch.setattr("core.api.register_api_functions", lambda: None)
     monkeypatch.setattr("rtthread.commands.register_commands", lambda: None)
     monkeypatch.setattr("core.adapter.register", lambda _adapter, **_kwargs: None)
     monkeypatch.setattr(entrypoint, "register_printers", lambda _layout: None)
@@ -126,7 +126,7 @@ def test_setup_rtthread_commits_only_after_all_registration_steps(
     )
     monkeypatch.setattr("core.commands.register_functions", lambda: step("functions"))
     monkeypatch.setattr(
-        "core.commands.register_api_functions", lambda: step("api_functions")
+        "core.api.register_api_functions", lambda: step("api_functions")
     )
     monkeypatch.setattr("rtthread.commands.register_commands", lambda: step("commands"))
 
@@ -171,7 +171,7 @@ def test_setup_freertos_activates_adapter_last(monkeypatch):
         "core.commands.register_functions", lambda: events.append("functions")
     )
     monkeypatch.setattr(
-        "core.commands.register_api_functions", lambda: events.append("api_functions")
+        "core.api.register_api_functions", lambda: events.append("api_functions")
     )
     monkeypatch.setattr(
         "freertos.commands.register_commands", lambda: events.append("commands")
@@ -194,6 +194,7 @@ def test_invoke_command_guards_setup_errors(monkeypatch):
     """An unexpected ``gdr init`` failure surfaces as an error, never a traceback."""
     entrypoint = _load_entrypoint()
     from core import gdb_bridge as bridge
+    from core import printers
 
     errors: list[str] = []
 
@@ -201,7 +202,7 @@ def test_invoke_command_guards_setup_errors(monkeypatch):
         raise ValueError("broken layout probe")
 
     monkeypatch.setattr(entrypoint, "_setup_rtos", _broken_setup)
-    monkeypatch.setattr(bridge, "err", errors.append)
+    monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
 
     assert entrypoint._invoke_command("init rtthread 4.0.5") is None
@@ -646,10 +647,10 @@ def test_reset_command_clears_the_semantic_session(monkeypatch):
     monkeypatch.setattr("core.adapter.active", lambda: _Adapter())
     monkeypatch.setattr("core.adapter.reset", lambda: resets.append("session"))
     monkeypatch.setattr(
-        "core.layout.unregister_printers", lambda: resets.append("printers")
+        "core.printers.unregister_printers", lambda: resets.append("printers")
     )
-    monkeypatch.setattr("core.gdb_bridge.reset_loadable_ranges", lambda: None)
-    monkeypatch.setattr("core.api.next_generation", lambda: 1)
+    monkeypatch.setattr("core.gdb_bridge.reset_target_caches", lambda: None)
+    monkeypatch.setattr("core.adapter.next_generation", lambda: 1)
 
     entrypoint._reset_command()
 
@@ -686,8 +687,8 @@ def test_gdr_backtrace_command_supports_text_json_and_arg_guards(monkeypatch, ca
         STDERR=2,
         write=lambda text, _stream=None: sys.stdout.write(text),
     )
-    monkeypatch.setattr("core.gdb_bridge.gdb", fake_gdb)
-    monkeypatch.setattr("core.gdb_bridge.terminal_width", lambda: 120)
+    monkeypatch.setattr("core.printers.gdb", fake_gdb)
+    monkeypatch.setattr("core.printers.terminal_width", lambda: 120)
     monkeypatch.setattr("core.commands.warn", warnings.append)
     monkeypatch.setattr(
         "core.backtrace.unwind_gdb.live_backtrace",
@@ -725,7 +726,7 @@ def test_gdr_backtrace_refused_when_rtos_adapter_is_active(monkeypatch, capsys):
         STDERR=2,
         write=lambda text, _stream=None: sys.stdout.write(text),
     )
-    monkeypatch.setattr("core.gdb_bridge.gdb", fake_gdb)
+    monkeypatch.setattr("core.printers.gdb", fake_gdb)
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
     monkeypatch.setattr(
         "core.backtrace.unwind_gdb.live_backtrace",

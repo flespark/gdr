@@ -306,7 +306,7 @@ def test_freertos_and_rtthread_arm_and_riscv_profile_selection():
 
 
 def test_riscv_route_and_initial_stack_helpers():
-    from core.backtrace.unwind_riscv import riscv_route_epc_store
+    from core.insn_riscv import riscv_route_epc_store
     from freertos.stack_frame_profile import (
         _riscv_initial_stack,
         _riscv_slots_include,

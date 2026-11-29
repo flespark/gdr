@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-import core.layout as printers
+import core.printers as printers
 import freertos.layout as layout_module
 import freertos.layout as probe_module
 import freertos.layout as version
@@ -690,7 +690,9 @@ def test_detect_version_from_macro_triplet(monkeypatch):
         "tskKERNEL_VERSION_MINOR": 3,
         "tskKERNEL_VERSION_BUILD": 1,
     }
-    monkeypatch.setattr(version, "read_macro_int", lambda name: values.get(name))
+    monkeypatch.setattr(
+        version, "read_macro_int_in_source", lambda name, _source: values.get(name)
+    )
     monkeypatch.setattr(version, "read_macro_text", lambda _name, **_kwargs: None)
     _stub_cu_fallback(monkeypatch)
     monkeypatch.setattr(version, "lookup_symbol", lambda _name: None)
@@ -705,11 +707,12 @@ def test_detect_version_switches_to_kernel_source_context(monkeypatch):
         "tskKERNEL_VERSION_MINOR": "1",
         "tskKERNEL_VERSION_BUILD": "0",
     }
-    monkeypatch.setattr(version, "read_macro_int", lambda _name: None)
     monkeypatch.setattr(
         version,
-        "read_macro_text_in_source",
-        lambda name, source: values[name] if source == "vTaskStartScheduler" else None,
+        "read_macro_int_in_source",
+        lambda name, source: (
+            int(values[name]) if source == "vTaskStartScheduler" else None
+        ),
     )
     monkeypatch.setattr(version, "read_macro_text", lambda _name: None)
     monkeypatch.setattr(version, "lookup_symbol", lambda _name: None)
@@ -727,7 +730,9 @@ def test_detect_version_switches_to_kernel_source_context(monkeypatch):
 )
 def test_detect_version_from_version_number_string(monkeypatch, text, expected):
     """The tskKERNEL_VERSION_NUMBER string macro is parsed with the V/+ forms."""
-    monkeypatch.setattr(version, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(
+        version, "read_macro_int_in_source", lambda _name, _source: None
+    )
     monkeypatch.setattr(version, "read_macro_text", lambda _name, **_kwargs: text)
     _stub_cu_fallback(monkeypatch)
     monkeypatch.setattr(version, "lookup_symbol", lambda _name: None)
@@ -736,7 +741,9 @@ def test_detect_version_from_version_number_string(monkeypatch, text, expected):
 
 
 def test_detect_version_rejects_invalid_string(monkeypatch):
-    monkeypatch.setattr(version, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(
+        version, "read_macro_int_in_source", lambda _name, _source: None
+    )
     monkeypatch.setattr(version, "read_macro_text", lambda _name, **_kwargs: "unknown")
     _stub_cu_fallback(monkeypatch)
     monkeypatch.setattr(version, "lookup_symbol", lambda _name: None)
@@ -746,7 +753,9 @@ def test_detect_version_rejects_invalid_string(monkeypatch):
 
 def test_detect_version_from_gdr_symbol_decimal_fallback(monkeypatch):
     """gdr_freertos_version_num (decimal MMmmpp) is the last-resort escape hatch."""
-    monkeypatch.setattr(version, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(
+        version, "read_macro_int_in_source", lambda _name, _source: None
+    )
     monkeypatch.setattr(version, "read_macro_text", lambda _name, **_kwargs: None)
     _stub_cu_fallback(monkeypatch)
     monkeypatch.setattr(
@@ -759,7 +768,9 @@ def test_detect_version_from_gdr_symbol_decimal_fallback(monkeypatch):
 
 
 def test_detect_version_from_gdr_symbol_packed_hex_fallback(monkeypatch):
-    monkeypatch.setattr(version, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(
+        version, "read_macro_int_in_source", lambda _name, _source: None
+    )
     monkeypatch.setattr(version, "read_macro_text", lambda _name, **_kwargs: None)
     _stub_cu_fallback(monkeypatch)
     monkeypatch.setattr(
@@ -772,7 +783,9 @@ def test_detect_version_from_gdr_symbol_packed_hex_fallback(monkeypatch):
 
 
 def test_detect_version_returns_none_when_nothing_exported(monkeypatch):
-    monkeypatch.setattr(version, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(
+        version, "read_macro_int_in_source", lambda _name, _source: None
+    )
     monkeypatch.setattr(version, "read_macro_text", lambda _name, **_kwargs: None)
     _stub_cu_fallback(monkeypatch)
     monkeypatch.setattr(version, "lookup_symbol", lambda _name: None)

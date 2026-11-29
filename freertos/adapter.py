@@ -27,20 +27,19 @@ from core.adapter import (
     count_cell,
     number_cell,
     raw_cell,
-    sections_from_pairs,
     symbol_cell,
     text_cell,
     waiters_cell,
 )
 from core.backtrace.unwind import ElfImage, UnwindMetadata
 from core.backtrace.unwind_gdb import arm_boot_state
+from core.elf import macro_definitions_from_elf
 from core.formatting import fill_watermark, format_address
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     arch_or_default,
     loaded_object_path,
     lookup_symbol_at,
-    macro_definitions_from_elf,
     read_bytes,
     read_cstring,
     read_int,
@@ -518,15 +517,6 @@ def value_to_timer_object(
     if layout.config.trace_facility:
         obj.timer_number = read_int(read_field(value, tl, "number"))
     return obj
-
-
-def _detail(pairs: list[tuple[str, str]], *, found: bool = True) -> ObjectDetail:
-    """Wrap a flat detail block, adding its grouped verdict rows.
-
-    ``pairs`` stays the complete flat view the text renderer prints, so the
-    section adds per-row severity without changing terminal output.
-    """
-    return ObjectDetail(pairs=pairs, found=found, sections=sections_from_pairs(pairs))
 
 
 _context_cache: tuple[tuple[str, bool, bool], StackContextSelection] | None = None
@@ -1050,7 +1040,9 @@ class FreeRtosAdapter(RtosAdapter):
             if value is None:
                 return ObjectDetail(found=False)
             task = value_to_task(value, *task_state(value, self.layout), self.layout)
-            return _detail(task_detail(task, self.layout, tcb_value=value))
+            return ObjectDetail.from_pairs(
+                task_detail(task, self.layout, tcb_value=value)
+            )
         if kind not in ("timer", "eventgroup", "streambuffer", *_QUEUE_FAMILY_KINDS):
             return None
         if (
@@ -1069,13 +1061,13 @@ class FreeRtosAdapter(RtosAdapter):
             found = res.value
             value = _cast_object(found.address, found.kind, self.layout)
         if kind == "timer":
-            return _detail(
+            return ObjectDetail.from_pairs(
                 timer_detail(
                     value_to_timer_object(value, found, self.layout), value, self.layout
                 )
             )
         if kind == "eventgroup":
-            return _detail(
+            return ObjectDetail.from_pairs(
                 event_group_detail(
                     value_to_event_group_object(value, found, self.layout),
                     value,
@@ -1083,7 +1075,7 @@ class FreeRtosAdapter(RtosAdapter):
                 )
             )
         if kind == "streambuffer":
-            return _detail(
+            return ObjectDetail.from_pairs(
                 stream_buffer_detail(
                     value_to_stream_buffer_object(value, found, self.layout),
                     value,
@@ -1104,7 +1096,7 @@ class FreeRtosAdapter(RtosAdapter):
             if kind == "semaphore"
             else mutex_detail(obj, value, self.layout)
         )
-        return _detail(pairs)
+        return ObjectDetail.from_pairs(pairs)
 
     def detail_table(self, kind: str) -> ObjectTable | None:
         """Every discovered object with typed detail cells and diagnostics."""

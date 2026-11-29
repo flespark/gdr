@@ -18,15 +18,18 @@ from core.gdb_bridge import (
     lookup_symbol,
     lookup_type,
     read_int,
-    read_macro_int,
-    read_macro_text,
-    read_macro_text_in_source,
     symbol_exists,
     type_field_names,
     type_size,
-    warn,
+)
+from core.gdb_macros import (
+    read_macro_int,
+    read_macro_int_in_source,
+    read_macro_text,
+    read_macro_text_in_source,
 )
 from core.layout import StructField, StructLayout
+from core.printers import warn
 from core.version import (
     ProbeCandidate,
     TargetVerdict,
@@ -889,20 +892,6 @@ def validate_version(value: str) -> Version | None:
     return parsed
 
 
-def _macro_int_in_kernel_cu(name: str) -> int | None:
-    """Read an integer macro from the FreeRTOS kernel compilation unit."""
-    value = read_macro_int(name)
-    if value is not None:
-        return value
-    text = read_macro_text_in_source(name, "vTaskStartScheduler")
-    if text is None:
-        return None
-    try:
-        return int(text, 0)
-    except ValueError:
-        return None
-
-
 def _macro_triplet() -> Version | None:
     """Read the tskKERNEL_VERSION_MAJOR/_MINOR/_BUILD integer macros.
 
@@ -912,7 +901,7 @@ def _macro_triplet() -> Version | None:
     """
     components: list[int] = []
     for name in _VERSION_TRIPLET:
-        value = _macro_int_in_kernel_cu(name)
+        value = read_macro_int_in_source(name, "vTaskStartScheduler")
         if value is None:
             return None
         components.append(value)

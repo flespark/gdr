@@ -34,11 +34,12 @@ from core.gdb_bridge import (
     loaded_object_path,
     lookup_symbol,
     read_int,
-    read_macro_int,
-    read_macro_int_in_source,
     symbol_exists,
     type_field_names,
-    warn,
+)
+from core.gdb_macros import (
+    read_macro_int,
+    read_macro_int_in_source,
 )
 from core.layout import (
     KernelLayout,
@@ -47,6 +48,7 @@ from core.layout import (
     StructField,
     StructLayout,
 )
+from core.printers import warn
 from core.version import (
     ProbeCandidate,
     TargetVerdict,
@@ -198,8 +200,6 @@ def _probe_cpu_count(lookup_symbol) -> int | None:
                 return high - low + 1
         except (gdb.error, AttributeError, TypeError, ValueError):
             continue
-
-    from core.gdb_bridge import read_macro_int
 
     count = read_macro_int("RT_CPUS_NR")
     if count is not None and count > 0:
@@ -375,7 +375,12 @@ def detect_config() -> RtConfig:
     Raises:
         RuntimeError: if not running inside GDB.
     """
-    from core.gdb_bridge import lookup_symbol, lookup_type, macro_defined, symbol_exists
+    from core.gdb_bridge import (
+        lookup_symbol,
+        lookup_type,
+        symbol_exists,
+    )
+    from core.gdb_macros import macro_defined
 
     cfg = RtConfig()
 
@@ -1016,18 +1021,6 @@ def validate_version(version: str) -> Version | None:
     return parsed
 
 
-def _version_macro_int(name: str) -> int | None:
-    """Read one version macro, preferring the compilation-unit-scoped read.
-
-    Version ordinals are legitimately ``0``, so the result is tested with
-    ``is not None`` rather than truthiness.
-    """
-    value = read_macro_int(name)
-    if value is not None:
-        return value
-    return read_macro_int_in_source(name, _VERSION_MACRO_SOURCE)
-
-
 def _version_triplet() -> Version | None:
     """The ``RT_VERSION``/``RT_SUBVERSION``/``RT_REVISION`` triplet, or ``None``.
 
@@ -1037,7 +1030,7 @@ def _version_triplet() -> Version | None:
     """
     components: list[int] = []
     for name in _VERSION_TRIPLET:
-        value = _version_macro_int(name)
+        value = read_macro_int_in_source(name, _VERSION_MACRO_SOURCE)
         if value is None:
             return None
         components.append(value)
@@ -1053,7 +1046,6 @@ def detect_target_version() -> Version | None:
     for expression, encodings in TARGET_VERSION_SYMBOLS:
         detected = decode_version(
             read_int(lookup_symbol(expression))
-            or read_macro_int(expression)
             or read_macro_int_in_source(expression, _VERSION_MACRO_SOURCE)
             or 0,
             encodings,

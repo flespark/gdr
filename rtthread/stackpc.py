@@ -27,7 +27,7 @@ from typing import Literal
 
 from core.insn_arm import decode_arm_word
 from core.insn_riscv import EvidenceError, riscv_code_decoder
-from core.stack_frame_parser import StackContextSelection
+from core.stack_frame_parser import StackContextSelection, read_slot
 from rtthread.backtrace.unwind import (
     ARMV7EM_EXC_RETURN_SLOT,
     ARMV8M_MAINLINE_BASIC_EXC_RETURN,
@@ -158,10 +158,9 @@ def decode_saved_pc(
     """
     if sp == 0:
         return None
-    raw = read(sp + layout.offset, layout.width)
-    if raw is None or len(raw) != layout.width:
+    pc = read_slot(read, sp + layout.offset, layout.width, endian)
+    if pc is None:
         return None
-    pc = _word(raw, endian)
     if pc == 0:
         return None
     if entry != 0 and pc == entry:
@@ -192,27 +191,27 @@ def decode_verified_saved_pc(
         return None
     if selection.alt_context is not None and selection.alt_context.verified:
         if selection.isa == "armv7e-m":
-            raw_flag = read(sp + ARMV7EM_EXC_RETURN_SLOT, 4)
-            if raw_flag is None or len(raw_flag) != 4:
+            flag = read_slot(read, sp + ARMV7EM_EXC_RETURN_SLOT, 4, endian)
+            if flag is None:
                 return None
-            flag = _word(raw_flag, endian)
             if flag == 1:
                 context = selection.alt_context
             elif flag != 0:
                 return None
         elif selection.isa == "armv8-m.mainline":
-            raw_lr = read(sp + ARMV8M_MAINLINE_EXC_RETURN_SLOT, 4)
-            if raw_lr is None or len(raw_lr) != 4:
+            exc_return = read_slot(
+                read, sp + ARMV8M_MAINLINE_EXC_RETURN_SLOT, 4, endian
+            )
+            if exc_return is None:
                 return None
-            exc_return = _word(raw_lr, endian)
             if exc_return == ARMV8M_MAINLINE_EXTENDED_EXC_RETURN:
                 context = selection.alt_context
             elif exc_return != ARMV8M_MAINLINE_BASIC_EXC_RETURN:
                 return None
-    raw = read(sp + context.pc_offset, context.pointer_size)
-    if raw is None or len(raw) != context.pointer_size:
+    code = read_slot(read, sp + context.pc_offset, context.pointer_size, endian)
+    if code is None:
         return None
-    code = _word(raw, endian) & ~1
+    code &= ~1
     if code == 0:
         return None
     if entry != 0 and code == (entry & ~1):
@@ -220,9 +219,7 @@ def decode_verified_saved_pc(
     if not symbolised(code):
         return None
     if context.status_offset is not None and context.status_kind == "xpsr":
-        xpsr_raw = read(sp + context.status_offset, 4)
-        if xpsr_raw is None or len(xpsr_raw) != 4:
-            return None
-        if not (_word(xpsr_raw, endian) & (1 << 24)):
+        xpsr = read_slot(read, sp + context.status_offset, 4, endian)
+        if xpsr is None or not (xpsr & (1 << 24)):
             return None
     return SavedPc(code, "interrupt")

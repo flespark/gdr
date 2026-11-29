@@ -42,20 +42,22 @@ from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     arch_or_default,
-    info,
     lookup_symbol,
     lookup_type,
-    print_table,
     read_bytes,
     read_int,
     read_uint_at,
     safe_dereference,
     type_size,
     value_address,
-    warn,
 )
 from core.layout import member_offset, read_field
 from core.object_ref import ObjectCandidate, resolve_object_ref
+from core.printers import (
+    info,
+    print_table,
+    warn,
+)
 from freertos.heap import heap_snapshot
 from freertos.navigation import (
     DiscoveredObject,

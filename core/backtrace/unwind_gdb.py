@@ -6,13 +6,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
-from ..adapter import BacktraceReport, live_boot_backtrace_report
+from ..adapter import BacktraceReport, build_backtrace_report
 from ..elf import (
     Arch,
     Cpu,
     ElfImage,
     Reader,
     cpu_of,
+    resolve_symbol_or_elf,
 )
 from ..gdb_bridge import (
     linker_symbol_address,
@@ -432,9 +433,7 @@ def _resolve_boot_riscv_bounds(
         "__stack_end__",
         *extra_irq_stack_top_symbols,
     ):
-        top = symbol_lookup(name)
-        if top is None and elf is not None:
-            top = elf.symbol_address(name)
+        top = resolve_symbol_or_elf(name, symbol_lookup, elf)
         if (
             top is not None
             and 0 < seed.sp <= top
@@ -613,6 +612,81 @@ def live_boot_unwind(
         allow_frame_pointer=isa != "armv7-a",
     )
     return result, result.stop_reason, "", "recorded"
+
+
+def live_boot_backtrace_report(
+    *,
+    architecture: str,
+    abi: str | None,
+    family: str,
+    max_depth: int,
+    metadata,
+    symbol_lookup,
+    source_lookup,
+    linker_lookup,
+    read,
+    hart_id: int = 0,
+    arm_snapshot_reader=None,
+    extra_irq_stack_top_symbols: tuple[str, ...] = (),
+) -> BacktraceReport:
+    """Build a bounded live backtrace report before the RTOS scheduler starts."""
+    if family not in ("arm", "riscv"):
+        return BacktraceReport(
+            task="<current>",
+            address=0,
+            architecture=architecture or "unknown",
+            method="none",
+            source="current",
+            complete=False,
+            stop_reason="unsupported-architecture",
+            truncated=False,
+            max_depth=max_depth,
+            bounds="unknown",
+            frames=[],
+            messages=[f"unsupported architecture family {family!r}"],
+            abi=abi,
+        )
+    arch: Arch = "arm" if family == "arm" else "riscv"
+    result, stop_reason, message, bounds = live_boot_unwind(
+        arch,
+        architecture,
+        metadata,
+        max_depth=max_depth,
+        hart_id=hart_id,
+        read=read,
+        symbol_lookup=linker_lookup,
+        arm_snapshot_reader=arm_snapshot_reader,
+        extra_irq_stack_top_symbols=extra_irq_stack_top_symbols,
+    )
+    if result is None:
+        return BacktraceReport(
+            task="<current>",
+            address=0,
+            architecture=architecture or "unknown",
+            method="none",
+            source="current",
+            complete=False,
+            stop_reason=stop_reason,
+            truncated=False,
+            max_depth=max_depth,
+            bounds=bounds,
+            frames=[],
+            messages=[message],
+            abi=abi,
+        )
+    return build_backtrace_report(
+        task="<current>",
+        address=0,
+        architecture=architecture or "unknown",
+        abi=abi,
+        source="current",
+        bounds=bounds,
+        max_depth=max_depth,
+        result=result,
+        metadata=metadata,
+        symbol_lookup=symbol_lookup,
+        source_lookup=source_lookup,
+    )
 
 
 def live_backtrace(

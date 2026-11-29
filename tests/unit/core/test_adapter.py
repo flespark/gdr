@@ -40,7 +40,7 @@ from core.api import (
     object_table_to_dict,
 )
 from core.formatting import SourceLoc
-from core.gdb_bridge import parse_user_address
+from core.object_ref import parse_user_address
 
 
 def _dict_list(value: object) -> list[dict[str, object]]:

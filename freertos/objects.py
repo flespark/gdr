@@ -26,12 +26,12 @@ from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.formatting import (
     format_address,
     format_optional_int,
-    format_symbol_or_address,
     format_table,
 )
 from core.formatting import timer_expires_in as derive_timer_expires_in
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
+    format_code_address,
     get_arch_info,
     lookup_symbol,
     lookup_symbol_at,
@@ -44,9 +44,9 @@ from core.gdb_bridge import (
     type_field_names,
     type_size,
     value_address,
-    warn,
 )
 from core.layout import read_field, value_at
+from core.printers import warn
 from freertos.layout import FreeRtosLayout
 from freertos.navigation import (
     current_tasks,
@@ -294,7 +294,7 @@ def callback_cell(callback: int | None) -> str:
     """Render the Callback cell: ``<symbol>`` when resolvable, else hex."""
     if not callback:
         return "-"
-    return format_symbol_or_address(callback, lookup_symbol_at(callback))
+    return format_code_address(callback, symbol_lookup=lookup_symbol_at)
 
 
 def id_cell(value: int | None) -> str:
@@ -505,7 +505,7 @@ def _callback_value(cmd: TimerCommand) -> str:
     p2 = cmd.callback_parameter2
     if fn is None and p1 is None and p2 is None:
         return "pended callback"
-    fn_cell = format_symbol_or_address(fn, lookup_symbol_at(fn)) if fn else "-"
+    fn_cell = format_code_address(fn, symbol_lookup=lookup_symbol_at) if fn else "-"
     parts = [fn_cell]
     if p1 is not None:
         parts.append(f"p1={p1:#x}")

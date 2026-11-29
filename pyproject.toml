@@ -163,10 +163,9 @@ testpaths = ["tests"]
 addopts = "-ra"
 
 # ---------------------------------------------------------------------------
-# Coverage: every module in core/, rtthread/, freertos/ except the low-level
-# GDB/DWARF bridge and raw target-memory walkers (core.gdb_bridge, core.layout,
-# rtthread.navigation, freertos.navigation), whose live gdb.Value/DWARF/memory
-# walks belong to the QEMU integration suite.
+# NOTE: Layout and navigation depend on target types and memory. The QEMU
+# integration suite verifies live traversal in core.layout, rtthread.navigation,
+# and freertos.navigation.
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 branch = true
@@ -177,6 +176,10 @@ source = [
     "core.constants",
     "core.elf",
     "core.formatting",
+    "core.gdb_bridge",
+    "core.gdb_macros",
+    "core.printers",
+    "core.source_paths",
     "core.heapmap",
     "core.help",
     "core.insn_arm",

@@ -217,9 +217,6 @@ def decode_armv7em_saved_context(
     )
 
 
-_armv8m_psplim_valid = armv8m_psplim_valid
-
-
 def decode_armv8m_mainline_saved_context(
     top: int,
     read: Reader,
@@ -253,7 +250,7 @@ def decode_armv8m_mainline_saved_context(
         return None, "unsupported-extension-context"
     if (
         header[0] != 0
-        or not _armv8m_psplim_valid(
+        or not armv8m_psplim_valid(
             header[2], stack_low=stack_low, sp=top + context.sp_offset
         )
         or header[3] is None
@@ -315,7 +312,7 @@ def decode_saved_context(
         psplim = header[2]
         if (
             header[0] != 0
-            or not _armv8m_psplim_valid(
+            or not armv8m_psplim_valid(
                 psplim, stack_low=stack_low, sp=sp + context.sp_offset
             )
             or header[3] is None
@@ -347,7 +344,7 @@ def decode_saved_context(
     registers = decoded.registers
     code_pc = decoded.code_pc
     caller_sp = decoded.sp
-    if psplim is not None and not _armv8m_psplim_valid(
+    if psplim is not None and not armv8m_psplim_valid(
         psplim, stack_low=stack_low, sp=caller_sp
     ):
         return None, "unsupported-extension-context"

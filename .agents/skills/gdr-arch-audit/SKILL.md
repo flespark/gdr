@@ -41,11 +41,15 @@ If a single-peer module gains a second peer, rename the first peer symmetrically
 
 Before keeping a new helper function or data structure inside an adapter or subpackage, check whether a shared primitive already exists in `core/`:
 
-- [`core/gdb_bridge.py`](../../../core/gdb_bridge.py): `eval_identifier`, `lookup_symbol`, `lookup_symbols`, `lookup_symbol_at`, `symbol_exists`, `lookup_type`, `type_size`, `array_bound`, `type_field_names`, `safe_int`, `value_address`, `safe_dereference`, `read_int`, `read_uint_at`, `read_cstring`, `read_bytes`, `array_item`, `make_pointer_array`, `linker_symbol_address`, `read_macro_int`, `read_macro_int_from_elf`, `read_macro_text`, `parse_user_address`, `source_location_at`, `source_definition_at`, `format_code_address`, `print_table`, `print_detail`, `warn`, `err`, `info`, `gdb_command_guard`, `gdb_function_guard`.
-- [`core/layout.py`](../../../core/layout.py): `StructField`, `StructLayout`, `ListHook`, `ObjectTypeInfo`, `KernelLayout`, `member_offset`, `container_of`, `value_at`, `read_field`, `read_field_at`, `resolve_list_head`, `iter_list`, `LayoutPrinter`, `register_printers`, `unregister_printers`.
-- [`core/formatting.py`](../../../core/formatting.py): `SourceLoc`, `format_optional_int`, `format_optional_bytes`, `format_address`, `format_symbol_or_address`, `format_table`, `timer_expires_in`, `fill_watermark`, `waiter_cell`.
-- [`core/object_ref.py`](../../../core/object_ref.py): `ObjectCandidate`, `ObjectResolution`, `resolve_object_ref`, `resolve_or_legacy`, `symbol_addresses_for`, `symbol_value_address`, `format_ambiguity_message`.
-- [`core/backtrace/unwind_gdb.py`](../../../core/backtrace/unwind_gdb.py): `cached_unwind_metadata`, `live_seed`, `live_seed_detail`, `SchedulerHandlerContext`, `build_arm_scheduler_handler`, `unwind_scheduler_stage`, `unwind_task_or_scheduler_stage`, `arm_boot_state`, `live_boot_unwind`, `live_backtrace`.
+- [`core/gdb_bridge.py`](../../../core/gdb_bridge.py): symbol and type lookup, `arch_or_default`, `get_arch_info`, `loaded_object_path`, `loadable_ranges`, `list_variables`, `read_int`, `read_uint_at`, `safe_dereference`, `array_item`, `TARGET_ACCESS_ERRORS`, and command/function exception guards.
+- [`core/gdb_macros.py`](../../../core/gdb_macros.py): `macro_defined`, `read_macro_int`, `read_macro_int_in_source`, `read_macro_text`, and `read_macro_text_in_source`.
+- [`core/printers.py`](../../../core/printers.py) and [`core/help.py`](../../../core/help.py): terminal output and width detection, layout-driven pretty-printers, structured help, and help rendering.
+- [`core/source_paths.py`](../../../core/source_paths.py): GDB and ELF/DWARF source path resolution and session caching.
+- [`core/layout.py`](../../../core/layout.py): `StructField`, `StructLayout`, `member_offset`, `value_at`, `read_field`, `read_field_at`, `resolve_list_head`, and `iter_list`. Printer registration belongs to [`core/printers.py`](../../../core/printers.py).
+- [`core/adapter.py`](../../../core/adapter.py), [`core/commands.py`](../../../core/commands.py), and [`core/formatting.py`](../../../core/formatting.py): typed cell and detail builders, shared command parsers and renderers, address and source formatting, `fill_watermark`, and `format_waiters`.
+- [`core/object_ref.py`](../../../core/object_ref.py) and [`core/version.py`](../../../core/version.py): object reference resolution, version parsing and decoding, and target verdicts.
+- [`core/elf.py`](../../../core/elf.py), [`core/stack_frame_parser.py`](../../../core/stack_frame_parser.py), and the [Thumb](../../../core/insn_thumb.py) and [RISC-V](../../../core/insn_riscv.py) decoders: ELF evidence, bounded slot readers, ISA checks, and control-flow analysis.
+- [`core/backtrace/`](../../../core/backtrace/): live and saved seed contracts, unwind metadata, exception and trap adapters, stack segments, and the bounded unwind driver.
 
 Apply three rules:
 

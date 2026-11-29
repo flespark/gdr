@@ -6,7 +6,7 @@ import struct
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from ..elf import MAX_EHABI_OPCODES, Endian, Reader, _prel31, _read_uleb
+from ..elf import MAX_EHABI_OPCODES, Endian, Reader, _prel31, read_uleb128
 
 
 @dataclass(frozen=True)
@@ -289,7 +289,7 @@ def unwind_ehabi(
             if failure is not None:
                 return failure
         elif opcode == 0xB2:
-            decoded = _read_uleb(instructions, index, len(instructions))
+            decoded = read_uleb128(instructions, index, len(instructions))
             if decoded is None:
                 return "ehabi-truncated-uleb"
             value, index = decoded

@@ -6,8 +6,8 @@ from core.constants import GDR_DEFAULT_TERMINAL_WIDTH as DEFAULT_WIDTH
 from core.formatting import (
     fill_watermark,
     format_table,
+    format_waiters,
     timer_expires_in,
-    waiter_cell,
 )
 
 
@@ -177,13 +177,13 @@ def test_fill_watermark_counts_from_high_end():
 
 
 def test_waiter_cell_count_always_leads():
-    assert waiter_cell(None) == "N/A"
-    assert waiter_cell([], available=False) == "N/A"
-    assert waiter_cell([], available=True) == "0"
-    assert waiter_cell(["a"]) == "1@a"
-    assert waiter_cell(["a", "b"]) == "2@a,b"
+    assert format_waiters(None) == "N/A"
+    assert format_waiters([], available=False) == "N/A"
+    assert format_waiters([], available=True) == "0"
+    assert format_waiters(["a"]) == "1@a"
+    assert format_waiters(["a", "b"]) == "2@a,b"
     # unavailable list must not fabricate 0
-    assert waiter_cell(None, available=False) == "N/A"
+    assert format_waiters(None, available=False) == "N/A"
 
 
 def test_right_compressed_and_full_elastic_modes_preserve_file_tails():

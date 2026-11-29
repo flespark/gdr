@@ -25,6 +25,8 @@ from core.adapter import (
     ObjectDetail,
     ObjectTable,
     SystemSummary,
+    next_generation,
+    system_summary_pairs,
 )
 from core.api import (
     backtrace_to_dict,
@@ -35,7 +37,6 @@ from core.api import (
     object_table_to_dict,
     pack_envelope,
     reassemble_chunks,
-    system_summary_pairs,
     system_summary_to_dict,
     transport_plan,
 )
@@ -538,7 +539,7 @@ def test_generation_bumps_and_rides_in_the_envelope(session):
     before = api.api_call("system")["generation"]
     assert isinstance(before, int)
 
-    assert api.next_generation() == before + 1
+    assert next_generation() == before + 1
     assert api.api_call("system")["generation"] == before + 1
 
 
@@ -587,7 +588,7 @@ def test_chunk_frames_stay_frozen_until_the_generation_changes(session):
 
     assert api.chunk_response(1, "tasks") == api.chunk_response(1, "tasks")
 
-    api.next_generation()
+    next_generation()
     fresh_meta = api.transport_response("tasks")
     fresh_total = json.loads(fresh_meta)["total"]
     fresh = reassemble_chunks(

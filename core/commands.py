@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import struct
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -21,23 +22,29 @@ from core.adapter import (
     ObjectTable,
     RtosAdapter,
     active,
+    current_generation,
+    system_summary_pairs,
 )
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
-    display_path,
-    format_source_loc,
     gdb_command_guard,
     gdb_function_guard,
-    info,
+    get_arch_info,
     is_debug,
-    make_pointer_array,
+    read_cstring,
+)
+from core.object_ref import ObjectResolution
+from core.printers import (
+    info,
     print_detail,
     print_table,
-    read_cstring,
     warn,
     write_stdout,
 )
-from core.object_ref import ObjectResolution
+from core.source_paths import (
+    display_path,
+    format_source_loc,
+)
 
 BACKTRACE_COLUMN_SPECS: tuple[ColumnSpec, ...] = (
     ColumnSpec("#", align="right"),
@@ -253,8 +260,6 @@ def render_system() -> None:
     if adapter is None:
         warn("run `gdr init <rtos> <version>` first")
         return
-    from core.api import system_summary_pairs
-
     print_detail(system_summary_pairs(adapter.system_summary()))
 
 
@@ -296,7 +301,7 @@ class HeapDumpOptions:
     row_bytes: int | None = None
 
 
-def render_heap_dump_options(
+def parse_heap_dump_options(
     words: list[str], usage: str
 ) -> tuple[HeapDumpOptions | None, str | None]:
     """Split ``heap dump`` tail words into sizing flags.
@@ -425,8 +430,6 @@ def render_heap_dump(
 
 def _default_heap_image(rtos: str) -> str:
     """The default bitmap path: the generation keeps successive dumps apart."""
-    from core.api import current_generation
-
     return os.path.join(os.getcwd(), f"gdr-heap-{rtos}-gen{current_generation()}.png")
 
 
@@ -854,7 +857,6 @@ def _render_entry(adapter, entry: Watch) -> None:
 
 
 _registered_functions: set[str] = set()
-_registered_api_functions: set[str] = set()
 
 
 if gdb is not None:  # pragma: no cover - gdb.Function exists only in GDB
@@ -898,7 +900,7 @@ if gdb is not None:  # pragma: no cover - gdb.Function exists only in GDB
         def invoke(self):
             adapter = active()
             return (
-                make_pointer_array(list(adapter.iter_tasks()))
+                _make_pointer_array(list(adapter.iter_tasks()))
                 if adapter
                 else gdb.Value(0)
             )
@@ -933,68 +935,6 @@ if gdb is not None:  # pragma: no cover - gdb.Function exists only in GDB
             result = adapter.find_object(kind_text, target)
             return result if result is not None else gdb.Value(0)
 
-    class GdrJsonFunction(gdb.Function):
-        """Return one GDR API envelope for a verb as a JSON string.
-
-        Usage: ``p $gdr_json("tasks")``. Small envelopes ride inline;
-        larger ones return the chunked-transport meta frame, which the
-        caller feeds to ``$gdr_json_chunk``.
-        """
-
-        def __init__(self) -> None:
-            super().__init__("gdr_json")
-
-        @gdb_function_guard
-        def invoke(self, verb, *rest):
-            from core.api import transport_response
-
-            args = [read_cstring(arg) or "" for arg in rest]
-            return gdb.Value(transport_response(read_cstring(verb) or "", *args))
-
-    class GdrJsonChunkFunction(gdb.Function):
-        """Return one base64 frame of a GDR API envelope.
-
-        Usage: ``p $gdr_json_chunk(0, "tasks")`` for the meta frame, then
-        ``p $gdr_json_chunk(1, ...)`` up to the meta's ``total``.
-        """
-
-        def __init__(self) -> None:
-            super().__init__("gdr_json_chunk")
-
-        @gdb_function_guard
-        def invoke(self, index, verb, *rest):
-            from core.api import chunk_response
-
-            args = [read_cstring(arg) or "" for arg in rest]
-            try:
-                chunk_index = int(index)
-            except (TypeError, ValueError):
-                chunk_index = -1
-            return gdb.Value(
-                chunk_response(chunk_index, read_cstring(verb) or "", *args)
-            )
-
-    class GdrDumpFunction(gdb.Function):
-        """Write one GDR API envelope to a file.
-
-        Usage: ``p $gdr_dump("/tmp/gdr-probe.json", "probe")``. Returns the
-        number of bytes written, or -1 when the file could not be written: a
-        scalar result is what a plugin's file transport needs, because a plugin
-        that cannot carry a string through ``evaluate`` can still read a file.
-        """
-
-        def __init__(self) -> None:
-            super().__init__("gdr_dump")
-
-        @gdb_function_guard
-        def invoke(self, path, verb, *rest):
-            from core.api import dump_response
-
-            args = [read_cstring(arg) or "" for arg in rest]
-            return gdb.Value(
-                dump_response(read_cstring(path) or "", read_cstring(verb) or "", *args)
-            )
-
 
 def register_functions() -> None:
     """Register generic function names, resuming after a partial failure."""
@@ -1012,22 +952,55 @@ def register_functions() -> None:
         _registered_functions.add(name)
 
 
-def register_api_functions() -> None:
-    """Register the machine-readable API transport functions.
+def _make_pointer_array(values: list[gdb.Value]) -> gdb.Value:
+    """Build a host-side ``gdb.Value`` array of pointers to *values*.
 
-    Kept separate from :func:`register_functions` so the human convenience
-    functions and the plugin transport have independent registration
-    state; both are called once per adapter setup.
+    Convenience functions can only return a ``gdb.Value``. Packing target
+    addresses into a typed pointer array lets ``$gdr_tasks()`` expose every
+    thread while remaining usable from native GDB expressions
+    (``$gdr_tasks()[i]``, ``*$gdr_tasks()[i]``).
+
+    Args:
+        values: Struct values or pointers from the inferior.
+
+    Returns:
+        A ``T *[]`` array value, or ``0`` when *values* is empty / unusable.
     """
-    if gdb is None:
-        raise RuntimeError("not running inside GDB")
-    functions = (
-        ("gdr_json", GdrJsonFunction),
-        ("gdr_json_chunk", GdrJsonChunkFunction),
-        ("gdr_dump", GdrDumpFunction),
-    )
-    for name, function_type in functions:
-        if name in _registered_api_functions:
+    if not values:
+        return gdb.Value(0)
+
+    arch = get_arch_info()
+    if arch is None or arch.ptrsize not in (4, 8):
+        return gdb.Value(0)
+
+    pointers: list[int] = []
+    elem_type: gdb.Type | None = None
+    for val in values:
+        vtype = val.type.strip_typedefs()
+        try:
+            if vtype.code == gdb.TYPE_CODE_PTR:
+                pointers.append(int(val))
+                if elem_type is None:
+                    elem_type = vtype
+            else:
+                addr = val.address
+                if addr is None:
+                    continue
+                pointers.append(int(addr))
+                if elem_type is None:
+                    elem_type = vtype.pointer()
+        except (TypeError, ValueError, gdb.error):
             continue
-        function_type()
-        _registered_api_functions.add(name)
+
+    if not pointers or elem_type is None:
+        return gdb.Value(0)
+
+    # NOTE: gdb.Value(buffer, type) builds a host-side value without writing
+    # inferior memory — required for read-only embedded targets.
+    endian = "<" if arch.endian == "little" else ">"
+    fmt = "I" if arch.ptrsize == 4 else "Q"
+    mask = (1 << (arch.ptrsize * 8)) - 1
+    buf = b"".join(struct.pack(f"{endian}{fmt}", ptr & mask) for ptr in pointers)
+    # type: ignore[arg-type] - gdb.Value accepts a buffer plus an array type;
+    # the stub only declares the scalar overloads.
+    return gdb.Value(buf, elem_type.array(len(pointers) - 1))  # type: ignore[arg-type]

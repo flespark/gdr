@@ -99,7 +99,7 @@ def _patch_read_bytes(monkeypatch, mem: dict[int, bytes]):
     # image, whose VALUES are full blocks at their start address -- the two
     # fields of struct A_BLOCK_LINK sit at offsets 0 / ptrsize inside the
     # block, exactly as real read_field_at + member_offset would resolve.
-    def fake_read_field_at(addr, _type_name, _layout, field, width, endian):
+    def fake_read_field_at(addr, _layout, field, width, endian):
         raw = mem.get(addr)
         if raw is None:
             return None
@@ -128,9 +128,10 @@ def _minimal_geometry_probes(monkeypatch, size_t_width: int = 4, alignment: int 
 
     monkeypatch.setattr(heap, "type_size", fake_type_size)
     monkeypatch.setattr(heap, "symbol_exists", lambda _name: False)
-    monkeypatch.setattr(heap, "read_macro_int", lambda _name: None)
     monkeypatch.setattr(
-        heap, "read_macro_text_in_source", lambda *_args, **_kw: str(alignment)
+        heap,
+        "read_macro_int_in_source",
+        lambda name, _source: alignment if name == "portBYTE_ALIGNMENT" else None,
     )
     monkeypatch.setattr(heap, "get_arch_info", lambda: _ARCH)
     monkeypatch.setattr(heap, "value_address", lambda _value: 0)
@@ -238,8 +239,7 @@ def test_allocated_bitmask_from_size_t_width(monkeypatch, width, expected):
         lambda name: width if name == "size_t" else None,
     )
     monkeypatch.setattr(heap, "symbol_exists", lambda _name: False)
-    monkeypatch.setattr(heap, "read_macro_int", lambda _name: None)
-    monkeypatch.setattr(heap, "read_macro_text_in_source", lambda *_a, **_k: None)
+    monkeypatch.setattr(heap, "read_macro_int_in_source", lambda *_args: None)
     monkeypatch.setattr(heap, "get_arch_info", lambda: _ARCH)
 
     geom = heap.heap_geometry(build_layout(FreeRtosConfig(heap_kind=4), (11, 1, 0)))
@@ -297,9 +297,10 @@ def test_struct_size_falls_back_to_computation(monkeypatch):
     )
     monkeypatch.setattr(heap, "symbol_exists", lambda _name: False)
     monkeypatch.setattr(
-        heap, "read_macro_int", lambda name: 8 if name == "portBYTE_ALIGNMENT" else None
+        heap,
+        "read_macro_int_in_source",
+        lambda name, _source: 8 if name == "portBYTE_ALIGNMENT" else None,
     )
-    monkeypatch.setattr(heap, "read_macro_text_in_source", lambda *_a, **_k: "8")
     monkeypatch.setattr(heap, "get_arch_info", lambda: _ARCH)
 
     geom = heap.heap_geometry(build_layout(FreeRtosConfig(heap_kind=4), (11, 1, 0)))

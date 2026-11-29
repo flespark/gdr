@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import freertos.backtrace.unwind_gdb as bridge
+from core import gdb_bridge
 from core.backtrace.unwind import SeedFrame, UnwindMetadata
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
 from core.backtrace.unwind_riscv import (
@@ -161,6 +162,7 @@ def _setup_frt_session(
     )
     monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
     monkeypatch.setattr(bridge, "read_bytes", _read_bytes)
+    monkeypatch.setattr(gdb_bridge, "read_bytes", _read_bytes)
     monkeypatch.setattr(bridge, "_exit_pc", lambda: 0x80004000)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)
@@ -439,6 +441,7 @@ def test_freertos_riscv_port_yield_from_isr_separates_old_and_new_tasks(monkeypa
     )
     monkeypatch.setattr(bridge, "eval_identifier", lambda name: name)
     monkeypatch.setattr(bridge, "read_bytes", _read)
+    monkeypatch.setattr(gdb_bridge, "read_bytes", _read)
     monkeypatch.setattr(bridge, "_exit_pc", lambda: 0x80004000)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)

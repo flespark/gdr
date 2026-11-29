@@ -21,28 +21,21 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import active, verdict_severity
+from core.adapter import CheckFinding, active, verdict_severity
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
-from core.formatting import (
-    format_optional_bytes,
-    format_symbol_or_address,
-)
 from core.gdb_bridge import (
     arch_or_default,
     gdb_command_guard,
-    info,
     lookup_symbol,
-    lookup_symbol_at,
     lookup_type,
-    print_table,
     read_bytes,
     read_cstring,
     read_int,
-    read_macro_int,
+    read_uint_at,
     type_size,
     value_address,
-    warn,
 )
+from core.gdb_macros import read_macro_int
 from core.layout import (
     KernelLayout,
     StructLayout,
@@ -51,7 +44,12 @@ from core.layout import (
     read_field_at,
 )
 from core.object_ref import ObjectCandidate, resolve_object_ref
-from rtthread.layout import RT_TIMER_FLAG_ACTIVATED, ThreadState
+from core.printers import (
+    info,
+    print_table,
+    warn,
+)
+from rtthread.layout import RT_TIMER_FLAG_ACTIVATED
 from rtthread.navigation import (
     _symbol_object_addresses,
     active_timer_addresses,
@@ -63,56 +61,10 @@ from rtthread.navigation import (
 )
 
 if TYPE_CHECKING:
-    from rtthread.adapter import (
-        Event,
-        Mailbox,
-        MemoryPool,
-        MessageQueue,
-        Mutex,
-        Semaphore,
-        Thread,
-        Timer,
-    )
-
-# RT-Thread message-queue node header: ``struct rt_mq_message`` embeds a
-# single ``next`` pointer before the payload. Verified on 3.1.0/3.1.5/4.0.5/
-# 4.1.1: the payload starts right after the one-pointer node header.
-_MQ_HEADER_POINTERS = 1
+    pass
 
 
-# Bounds for any raw kernel-memory walk performed by detail diagnostics.
-def _symbol_or_hex(address: int) -> str:
-    """Render an address as ``<symbol+0>`` when symbolised, else hex."""
-    symbol = lookup_symbol_at(address) if address else None
-    return format_symbol_or_address(address, symbol)
-
-
-def _common_pairs(obj) -> list[tuple[str, str]]:
-    """Name, address, and semantic object type for any kernel object."""
-    return [
-        ("Name", obj.name),
-        ("Address", hex(obj.address)),
-        ("Type", type(obj).__name__),
-    ]
-
-
-def _read_ptr(value, layout, struct_name, field_name) -> int | None:
-    """Read a pointer-typed layout field from a raw object value."""
-    sl = layout.structs.get(struct_name)
-    if sl is None:
-        return None
-    return read_int(read_field(value, sl, field_name))
-
-
-def _read_slot(addr: int, ptrsize: int, endian: Literal["little", "big"]) -> str:
-    """Render one pointer-sized mailbox slot / pool link at *addr*."""
-    raw = read_bytes(addr, ptrsize)
-    if raw is None:
-        return "<invalid>"
-    return hex(int.from_bytes(raw, byteorder=endian))
-
-
-def _walk_list(
+def walk_linked_addresses(
     head: int | None, ptrsize: int, endian: Literal["little", "big"], max_count: int
 ) -> list[int]:
     """Walk a singly/doubly linked list of raw pointers, bounded and cycle-safe.
@@ -128,181 +80,11 @@ def _walk_list(
             break
         seen.add(node)
         nodes.append(node)
-        raw = read_bytes(node, ptrsize)
-        if raw is None:
-            break
-        node = int.from_bytes(raw, byteorder=endian)
+        node = read_uint_at(node, ptrsize, endian=endian)
     return nodes
 
 
-def thread_detail(thread: Thread) -> list[tuple[str, str]]:
-    """Detail pairs for a thread, including SMP CPU placement when known."""
-    try:
-        state = ThreadState(thread.state).name
-    except ValueError:
-        state = "Unknown"
-    pairs = _common_pairs(thread) + [
-        ("State", state),
-        ("Priority", str(thread.current_priority)),
-        ("BasePriority", str(thread.init_priority)),
-        ("SP", hex(thread.sp)),
-        ("Stack", hex(thread.stack_addr)),
-        ("StackSize", format_optional_bytes(thread.stack_size)),
-        ("Used", format_optional_bytes(thread.stack_used)),
-        ("HighWater", format_optional_bytes(thread.max_stack_used)),
-        ("Entry", _symbol_or_hex(thread.entry)),
-        # Error/remaining tick stay in detail; they must not widen the shared
-        # task table.
-        ("Error", str(thread.error)),
-        ("RemainingTick", str(thread.remaining_tick)),
-    ]
-    if thread.bind_cpu is not None:
-        pairs.append(("BindCPU", str(thread.bind_cpu)))
-    if thread.oncpu is not None:
-        pairs.append(("OnCPU", str(thread.oncpu)))
-    return pairs
-
-
-def timer_detail(timer: Timer) -> list[tuple[str, str]]:
-    """Detail pairs for a timer with its flag-derived state."""
-    return _common_pairs(timer) + [
-        ("State", "active" if timer.active else "inactive"),
-        ("Mode", "periodic" if timer.periodic else "one-shot"),
-        ("TimerType", "soft" if timer.soft_timer else "hard"),
-        ("InitTick", str(timer.init_tick)),
-        ("TimeoutTick", str(timer.timeout_tick)),
-        ("Callback", _symbol_or_hex(timer.callback)),
-        ("Parameter", _symbol_or_hex(timer.parameter)),
-    ]
-
-
-def semaphore_detail(semaphore: Semaphore) -> list[tuple[str, str]]:
-    """Detail pairs for a semaphore."""
-    return _common_pairs(semaphore) + [("Value", str(semaphore.value))]
-
-
-def mutex_detail(mutex: Mutex) -> list[tuple[str, str]]:
-    """Detail pairs for a mutex, including owner and priority inheritance."""
-    return _common_pairs(mutex) + [
-        ("Value", str(mutex.value)),
-        ("Hold", str(mutex.hold)),
-        ("Owner", mutex.owner or "N/A"),
-        ("OriginalPriority", str(mutex.original_priority)),
-    ]
-
-
-def event_detail(event: Event) -> list[tuple[str, str]]:
-    """Detail pairs for an event set."""
-    return _common_pairs(event) + [("Set", hex(event.set))]
-
-
-def mailbox_detail(
-    mailbox: Mailbox, value=None, layout: KernelLayout | None = None
-) -> list[tuple[str, str]]:
-    """Detail pairs for a mailbox: ring position plus FIFO message slots."""
-    pairs = _common_pairs(mailbox) + [
-        ("Entry", str(mailbox.entry)),
-        ("Size", str(mailbox.size)),
-        ("InOffset", str(mailbox.in_offset)),
-        ("OutOffset", str(mailbox.out_offset)),
-    ]
-    if value is not None and layout is not None:
-        pairs += _mailbox_slot_pairs(mailbox, value, layout)
-    return pairs
-
-
-def _mailbox_slot_pairs(
-    mailbox: Mailbox, value, layout: KernelLayout
-) -> list[tuple[str, str]]:
-    """Walk mailbox slots in FIFO order and validate the ring offsets."""
-    msg_pool = _read_ptr(value, layout, "struct rt_mailbox", "msg_pool")
-    checks: list[str] = []
-    if mailbox.size <= 0:
-        checks.append(f"size {mailbox.size} must be positive")
-    if mailbox.in_offset >= mailbox.size:
-        checks.append(f"in_offset {mailbox.in_offset} >= size {mailbox.size}")
-    if mailbox.out_offset >= mailbox.size:
-        checks.append(f"out_offset {mailbox.out_offset} >= size {mailbox.size}")
-    if mailbox.entry > mailbox.size:
-        checks.append(f"entry {mailbox.entry} > size {mailbox.size}")
-    pairs: list[tuple[str, str]] = [
-        ("OffsetCheck", "; ".join(checks) if checks else "ok")
-    ]
-    pairs.append(("MsgPool", hex(msg_pool) if msg_pool is not None else "N/A"))
-    if msg_pool is None:
-        pairs.append(("SlotCheck", "N/A"))
-        return pairs
-    ptrsize, endian = arch_or_default()
-    for i in range(mailbox.entry if mailbox.size > 0 else 0):
-        slot = (mailbox.out_offset + i) % mailbox.size
-        pairs.append(
-            (f"Slot[{slot}]", _read_slot(msg_pool + slot * ptrsize, ptrsize, endian))
-        )
-    return pairs
-
-
-def messagequeue_detail(
-    msgqueue: MessageQueue, value=None, layout: KernelLayout | None = None
-) -> list[tuple[str, str]]:
-    """Detail pairs for a message queue, including a node-consistency check."""
-    pairs = _common_pairs(msgqueue) + [
-        ("Entry", str(msgqueue.entry)),
-        ("MsgSize", str(msgqueue.msg_size)),
-        ("MaxMsgs", str(msgqueue.max_msgs)),
-    ]
-    if value is not None and layout is not None:
-        pairs += _messagequeue_node_pairs(msgqueue, value, layout)
-    return pairs
-
-
-def _messagequeue_node_pairs(
-    msgqueue: MessageQueue, value, layout: KernelLayout
-) -> list[tuple[str, str]]:
-    """Walk the active and free message nodes and validate their counts.
-
-    Nodes are ``struct rt_mq_message`` whose ``parent.next`` (the first
-    pointer) links to the next node; the payload follows the one-pointer
-    header. Active nodes form the head→tail chain, free nodes the free chain.
-    """
-    ptrsize, endian = arch_or_default()
-    head = _read_ptr(value, layout, "struct rt_messagequeue", "msg_queue_head")
-    free = _read_ptr(value, layout, "struct rt_messagequeue", "msg_queue_free")
-    pool = _read_ptr(value, layout, "struct rt_messagequeue", "msg_pool")
-    pairs: list[tuple[str, str]] = [
-        ("MsgPool", hex(pool) if pool is not None else "N/A")
-    ]
-
-    if head is not None:
-        active = _walk_list(head, ptrsize, endian, GDR_MAX_TRAVERSAL_COUNT)
-        header_bytes = ptrsize * _MQ_HEADER_POINTERS
-        payload_size = min(msgqueue.msg_size, 64)
-        for index, node in enumerate(active[: max(msgqueue.max_msgs, 1)]):
-            raw = read_bytes(node + header_bytes, payload_size)
-            payload = raw.hex() if raw is not None else "<invalid>"
-            pairs.append((f"Msg[{index}]", f"@{hex(node)} payload={payload}"))
-    else:
-        active = []
-    pairs.append(("ActiveNodes", str(len(active)) if head is not None else "N/A"))
-
-    if free is not None:
-        free_nodes = _walk_list(free, ptrsize, endian, GDR_MAX_TRAVERSAL_COUNT)
-        pairs.append(("FreeNodes", str(len(free_nodes))))
-    else:
-        free_nodes = []
-        pairs.append(("FreeNodes", "N/A"))
-
-    consistency = (
-        _messagequeue_consistency(
-            msgqueue.entry, len(active), len(free_nodes), msgqueue.max_msgs
-        )
-        if head is not None and free is not None
-        else "N/A (message-list pointers unavailable)"
-    )
-    pairs.append(("Consistency", consistency))
-    return pairs
-
-
-def _messagequeue_consistency(
+def messagequeue_consistency(
     entry: int, active_count: int, free_count: int, max_msgs: int
 ) -> str:
     """Return a human-readable consistency verdict for a message queue."""
@@ -318,59 +100,7 @@ def _messagequeue_consistency(
     return "mismatch: " + "; ".join(problems)
 
 
-def memorypool_detail(
-    pool: MemoryPool, value=None, layout: KernelLayout | None = None
-) -> list[tuple[str, str]]:
-    """Detail pairs for a memory pool, including free-list validation."""
-    pairs = _common_pairs(pool) + [
-        ("BlockSize", str(pool.block_size)),
-        ("Total", str(pool.block_total_count)),
-        ("Free", str(pool.block_free_count)),
-    ]
-    if value is not None and layout is not None:
-        pairs += _memorypool_block_pairs(pool, value, layout)
-    return pairs
-
-
-def _memorypool_block_pairs(
-    pool: MemoryPool, value, layout: KernelLayout
-) -> list[tuple[str, str]]:
-    """Show the pool range and validate block alignment and free count."""
-    ptrsize, _endian = arch_or_default()
-    start = _read_ptr(value, layout, "struct rt_mempool", "start_address")
-    pool_size = read_int(read_field(value, layout.structs["struct rt_mempool"], "size"))
-    block_list = _read_ptr(value, layout, "struct rt_mempool", "block_list")
-    pairs: list[tuple[str, str]] = [
-        ("StartAddress", hex(start) if start is not None else "N/A"),
-        ("PoolSize", str(pool_size) if pool_size is not None else "N/A"),
-        ("BlockList", hex(block_list) if block_list is not None else "N/A"),
-    ]
-
-    checks: list[str] = []
-    if pool.block_size <= 0 or pool.block_size % ptrsize != 0:
-        checks.append(f"block_size {pool.block_size} not {ptrsize}-aligned")
-    if start is not None and pool_size is not None and start + pool_size < start:
-        checks.append("pool size overflow")
-    pairs.append(("AlignmentCheck", "; ".join(checks) if checks else "ok"))
-
-    free_count = (
-        len(_walk_list(block_list, ptrsize, _endian, pool.block_total_count or 1))
-        if block_list
-        else 0
-    )
-    if free_count != pool.block_free_count:
-        pairs.append(
-            (
-                "FreeCountCheck",
-                f"listed {free_count} != cached {pool.block_free_count}",
-            )
-        )
-    else:
-        pairs.append(("FreeCountCheck", f"ok ({free_count})"))
-    return pairs
-
-
-# ---------------------------------------------------------------------------
+# ---
 # System-heap block walks (``rtt heap``)
 # ---------------------------------------------------------------------------
 #
@@ -529,19 +259,13 @@ def _walk_small_mem_chain(
         seen.add(addr)
         offset = addr - heap_ptr
         if used_from_pool_ptr:
-            pool_ptr = read_field_at(
-                addr, item_type, item_layout, "pool_ptr", ptrsize, endian
-            )
-            next_off = read_field_at(
-                addr, item_type, item_layout, "next", ptrsize, endian
-            )
+            pool_ptr = read_field_at(addr, item_layout, "pool_ptr", ptrsize, endian)
+            next_off = read_field_at(addr, item_layout, "next", ptrsize, endian)
             is_used = pool_ptr is not None and bool(pool_ptr & 0x1)
         else:
-            magic = read_field_at(addr, item_type, item_layout, "magic", 2, endian)
-            used_raw = read_field_at(addr, item_type, item_layout, "used", 2, endian)
-            next_off = read_field_at(
-                addr, item_type, item_layout, "next", ptrsize, endian
-            )
+            magic = read_field_at(addr, item_layout, "magic", 2, endian)
+            used_raw = read_field_at(addr, item_layout, "used", 2, endian)
+            next_off = read_field_at(addr, item_layout, "next", ptrsize, endian)
             is_used = used_raw is not None and bool(used_raw)
             if magic is not None and magic != HEAP_MAGIC:
                 corrupt = True
@@ -617,12 +341,8 @@ def _walk_small_mem(kl: KernelLayout) -> HeapWalk | None:
             base = int(system_heap)
         except (gdb.error, TypeError, ValueError):
             return None
-        heap_ptr = read_field_at(
-            base, "struct rt_small_mem", obj_layout, "heap_ptr", ptrsize, endian
-        )
-        heap_end = read_field_at(
-            base, "struct rt_small_mem", obj_layout, "heap_end", ptrsize, endian
-        )
+        heap_ptr = read_field_at(base, obj_layout, "heap_ptr", ptrsize, endian)
+        heap_end = read_field_at(base, obj_layout, "heap_end", ptrsize, endian)
         header_size = _header_size("struct rt_small_mem_item")
         item_type = "struct rt_small_mem_item"
         used_from_pool_ptr = True
@@ -696,12 +416,8 @@ def _walk_memheap(kl: KernelLayout) -> HeapWalk | None:
             truncated = True
             break
         seen.add(addr)
-        magic = read_field_at(
-            addr, "struct rt_memheap_item", item_layout, "magic", 4, endian
-        )
-        next_addr = read_field_at(
-            addr, "struct rt_memheap_item", item_layout, "next", ptrsize, endian
-        )
+        magic = read_field_at(addr, item_layout, "magic", 4, endian)
+        next_addr = read_field_at(addr, item_layout, "next", ptrsize, endian)
         if magic is None or next_addr is None:
             corrupt = True
             break
@@ -788,15 +504,9 @@ def _walk_slab_pages(kl: KernelLayout) -> HeapWalk | None:
             base = int(system_heap)
         except (gdb.error, TypeError, ValueError):
             return None
-        heap_start = read_field_at(
-            base, "struct rt_slab", slab_layout, "heap_start", ptrsize, endian
-        )
-        heap_end = read_field_at(
-            base, "struct rt_slab", slab_layout, "heap_end", ptrsize, endian
-        )
-        memusage = read_field_at(
-            base, "struct rt_slab", slab_layout, "memusage", ptrsize, endian
-        )
+        heap_start = read_field_at(base, slab_layout, "heap_start", ptrsize, endian)
+        heap_end = read_field_at(base, slab_layout, "heap_end", ptrsize, endian)
+        memusage = read_field_at(base, slab_layout, "memusage", ptrsize, endian)
     else:
         heap_start = read_int(lookup_symbol("heap_start"))
         heap_end = read_int(lookup_symbol("heap_end"))
@@ -825,11 +535,11 @@ def _walk_slab_pages(kl: KernelLayout) -> HeapWalk | None:
     run = 0
     corrupt = False
     for index in range(limit):
-        raw = read_bytes(memusage + index * 4, 4)
-        if raw is None:
+        usage = read_uint_at(memusage + index * 4, 4, endian=endian)
+        if usage is None:
             corrupt = True
             break
-        page_type = int.from_bytes(raw, byteorder=endian) & 0x3
+        page_type = usage & 0x3
         if page_type == PAGE_TYPE_FREE:
             free_pages += 1
             run += 1
@@ -1302,3 +1012,90 @@ def _thread_names(layout) -> list[tuple[object, str]]:
         (value, read_cstring(read_field(value, thread_layout, "name")) or "")
         for value in iter_threads(layout)
     ]
+
+
+@dataclass
+class HeapInfo:
+    """One snapshot+walk collection shared by ``rtt system`` and ``rtt heap``.
+
+    ``used``/``total`` are the snapshot counters, replaced by exact walk
+    bytes only when a closed small_mem/memheap walk is allowed to fill a
+    missing value. ``max_used`` stays snapshot-only. ``walk`` is the bounded
+    block walk, or ``None`` when the chain is unresolvable.
+    """
+
+    algorithm: str
+    used: int | None = None
+    total: int | None = None
+    max_used: int | None = None
+    from_walk: bool = False
+    walk: HeapWalk | None = None
+
+
+def heap_status(
+    walk: HeapWalk | None,
+    used: int | None = None,
+    total: int | None = None,
+) -> str | None:
+    """Classify heap health; a truncated walk is not a status value.
+
+    ``truncated`` only means the bounded walk hit ``GDR_MAX_TRAVERSAL_COUNT``.
+    ``overrun`` is used exceeding total. Corrupt walks win over overrun.
+    ``None`` means the system command should omit Heap status.
+    """
+    if walk is not None and walk.corrupt:
+        return "corrupt"
+    if used is not None and total is not None and used > total:
+        return "overrun"
+    if walk is None:
+        return None
+    return "good"
+
+
+def heap_accounting_finding(info: HeapInfo) -> CheckFinding:
+    """Cross-check the heap snapshot counters against exact chain accounting.
+
+    The walk reports exact chain bytes only when it closed cleanly, so this is
+    a real cross-check rather than a restated snapshot: a disagreement means
+    one of the two sources is stale or the chain is not the whole heap.
+
+    An overrun (used above total) is caught first because it needs no walk.
+    """
+    used, total = info.used, info.total
+    if used is not None and total is not None and used > total:
+        return CheckFinding(
+            "HeapAccounting", "fail", f"used {used} B exceeds total {total} B", "system"
+        )
+    walk = info.walk
+    if walk is None or walk.used_bytes is None or walk.total_bytes is None:
+        return CheckFinding(
+            "HeapAccounting", "skipped", "exact chain accounting unavailable", "system"
+        )
+    if used is None or total is None:
+        return CheckFinding(
+            "HeapAccounting", "skipped", "snapshot counters unavailable", "system"
+        )
+    if walk.used_bytes == used and walk.total_bytes == total:
+        return CheckFinding("HeapAccounting", "ok", scope="system")
+    return CheckFinding(
+        "HeapAccounting",
+        "fail",
+        f"snapshot used {used} B of {total} B != walk used {walk.used_bytes} B "
+        f"of {walk.total_bytes} B",
+        "system",
+    )
+
+
+def heap_chain_finding(walk: HeapWalk | None) -> CheckFinding:
+    """Verdict for the bounded block-chain walk."""
+    if walk is None:
+        return CheckFinding(
+            "HeapChain", "skipped", "block chain not resolvable", "system"
+        )
+    if walk.corrupt:
+        return CheckFinding("HeapChain", "fail", "the block chain is corrupt", "system")
+    if walk.truncated:
+        return CheckFinding(
+            "HeapChain", "skipped", "the walk hit the traversal bound", "system"
+        )
+    return CheckFinding("HeapChain", "ok", scope="system")

@@ -445,7 +445,7 @@ def iter_elf_section_headers(data: bytes) -> ElfSectionTable | None:
     """Parse the ELF header and section table, or ``None`` when malformed.
 
     This is the stateless, section-type-agnostic walk shared by
-    :meth:`ElfImage.from_bytes` and ``core.gdb_bridge.section_payloads``.
+    :meth:`ElfImage.from_bytes` and ``section_payloads``.
     Name resolution, the ELF-ident version check and per-section payload
     bounds stay with each caller so their contracts do not change.
     """
@@ -591,7 +591,8 @@ def _parse_gnu_eh_frame(
 # ---------------------------------------------------------------------------
 
 
-def _read_uleb(data: bytes, index: int, end: int) -> tuple[int, int] | None:
+def read_uleb128(data: bytes, index: int, end: int) -> tuple[int, int] | None:
+    """Decode a bounded unsigned LEB128 value and return its next offset."""
     value = 0
     shift = 0
     while index < end:
@@ -742,7 +743,7 @@ def file_attributes(
             cursor = name_end + 1
             while cursor < end:
                 subsection_start = cursor
-                decoded = _read_uleb(blob, cursor, end)
+                decoded = read_uleb128(blob, cursor, end)
                 if decoded is None:
                     return None
                 subsection_tag, cursor = decoded
@@ -776,7 +777,7 @@ def _parse_file_attribute_values(
     """Parse one file-scope attribute list, including nested Tag_File lists."""
     while cursor < end:
         item_start = cursor
-        decoded = _read_uleb(blob, cursor, end)
+        decoded = read_uleb128(blob, cursor, end)
         if decoded is None:
             return False
         tag, cursor = decoded
@@ -801,7 +802,7 @@ def _parse_file_attribute_values(
         if vendor == b"aeabi" and tag in (4, 5, 67):
             is_string = True
         elif vendor == b"aeabi" and tag in (32, 65):
-            decoded = _read_uleb(blob, cursor, end)
+            decoded = read_uleb128(blob, cursor, end)
             if decoded is None:
                 return False
             _compatibility, cursor = decoded
@@ -821,7 +822,7 @@ def _parse_file_attribute_values(
                 return False
             cursor = value_end + 1
         else:
-            decoded = _read_uleb(blob, cursor, end)
+            decoded = read_uleb128(blob, cursor, end)
             if decoded is None:
                 return False
             value, cursor = decoded
@@ -1012,14 +1013,29 @@ def parse_integer_literal(text: str) -> int | None:
         return None
 
 
-def _read_cstring(data: bytes, offset: int) -> str | None:
-    """Return the NUL-terminated string at *offset*, or ``None`` when out of range."""
-    if offset < 0 or offset >= len(data):
-        return None
+def read_cstring_at(data: bytes, offset: int) -> tuple[str | None, int]:
+    """Decode a terminated UTF-8 string and return its next offset."""
+    if not 0 <= offset < len(data):
+        return None, len(data)
     end = data.find(b"\x00", offset)
     if end < 0:
-        return None
-    return data[offset:end].decode("utf-8", errors="replace")
+        return None, len(data)
+    return data[offset:end].decode("utf-8", errors="replace"), end + 1
+
+
+def resolve_symbol_or_elf(
+    name: str, symbol_lookup: Callable[[str], int | None] | None, elf: ElfImage | None
+) -> int | None:
+    """Resolve a live linker label with the ELF symbol table as fallback."""
+    try:
+        value = symbol_lookup(name) if symbol_lookup is not None else None
+    except RuntimeError:
+        value = None
+    if value is not None:
+        return value
+    if elf is not None and callable(getattr(elf, "symbol_address", None)):
+        return elf.symbol_address(name)
+    return None
 
 
 def section_payloads(
@@ -1037,7 +1053,7 @@ def section_payloads(
         return {}
     sections: dict[str, bytes] = {}
     for header in table.headers:
-        name = _read_cstring(table.names, header.name_offset)
+        name, _ = read_cstring_at(table.names, header.name_offset)
         if name in names and header.offset and header.size:
             sections[name] = data[header.offset : header.offset + header.size]
     return sections

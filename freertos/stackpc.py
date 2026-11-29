@@ -12,7 +12,7 @@ from typing import Literal
 
 from core.backtrace.unwind_arm import BASIC_EXC_RETURNS, EXTENDED_EXC_RETURNS
 from core.elf import Reader
-from core.stack_frame_parser import SavedStackContext, StackContextSelection
+from core.stack_frame_parser import SavedStackContext, StackContextSelection, read_slot
 from freertos.backtrace.unwind import CM4F_EXC_RETURN_SLOT, CM33_EXC_RETURN_SLOT
 
 
@@ -50,10 +50,9 @@ def saved_pc_layout_for_task(
             if selection.isa == "armv8-m.mainline"
             else CM4F_EXC_RETURN_SLOT
         )
-        raw_lr = read(top_of_stack + exc_slot, 4)
-        if raw_lr is None or len(raw_lr) != 4:
+        saved_lr = read_slot(read, top_of_stack + exc_slot, 4, endian)
+        if saved_lr is None:
             return None
-        saved_lr = int.from_bytes(raw_lr, byteorder=endian)
         if saved_lr in EXTENDED_EXC_RETURNS:
             return pc_layout(selection.alt_context)
         if saved_lr in BASIC_EXC_RETURNS:
@@ -87,10 +86,9 @@ def decode_saved_pc(
     """
     if top_of_stack == 0:
         return None
-    raw = read(top_of_stack + layout.offset, layout.width)
-    if raw is None or len(raw) != layout.width:
+    pc = read_slot(read, top_of_stack + layout.offset, layout.width, endian)
+    if pc is None:
         return None
-    pc = int.from_bytes(raw, byteorder=endian)
     code = pc & ~1
     if code == 0:
         return None
@@ -100,10 +98,9 @@ def decode_saved_pc(
         return None
     if layout.status_offset is None:
         return SavedPc(code, "switched")
-    xpsr_raw = read(top_of_stack + layout.status_offset, 4)
-    if xpsr_raw is None or len(xpsr_raw) != 4:
+    xpsr = read_slot(read, top_of_stack + layout.status_offset, 4, endian)
+    if xpsr is None:
         return None
-    xpsr = int.from_bytes(xpsr_raw, byteorder=endian)
     if xpsr & (1 << 24):
         return SavedPc(code, "switched")
     return None

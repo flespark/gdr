@@ -292,9 +292,10 @@ def test_complete_plural_list_command_does_not_walk_objects(monkeypatch):
 def test_command_entry_guard_contains_unexpected_renderer_errors(monkeypatch):
     """A broken renderer cannot leak a Python exception out of the command edge."""
     from core import gdb_bridge as bridge
+    from core import printers
 
     errors: list[str] = []
-    monkeypatch.setattr(bridge, "err", errors.append)
+    monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
     monkeypatch.setattr(
         commands,

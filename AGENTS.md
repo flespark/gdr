@@ -13,16 +13,18 @@ pretty-printers, convenience functions and RTOS-specific command trees.
 ```text
 gdr.py                 entry point: parse args, load RTOS package, register
 core/                  RTOS-agnostic core (bounded modules; adapters mirror its layout)
-  gdb_bridge.py        GDB API wrappers, ELF/DWARF macro walk, error/output guards
+  gdb_bridge.py        GDB target access and command/function exception guards
+  gdb_macros.py        GDB and ELF macro queries with source context restoration
   constants.py         shared traversal, string/table defaults, envelope schema
   formatting.py        pure value/table formatting + derived diagnostics helpers
-  source_paths.py      ELF/DWARF prefix-map detection, SDK root inference, and path shortening
+  source_paths.py      GDB/ELF source path resolution and session cache
   version.py           version parsing/decoding + probe registry and verdicts
-  layout.py            generic StructLayout + accessors + pretty-printer registration
+  layout.py            generic StructLayout, field access, and list traversal
+  printers.py          GDB terminal width, output, and layout-driven pretty-printers
   help.py              structured help schema + terminal renderer (consumed by ci/scripts/gen_docs.py for Markdown docs)
   adapter.py           adapter protocol, tables, details and active session
   object_ref.py        shared kernel object reference resolver (name, symbol, address, ambiguity)
-  api.py               neutral verb layer + JSON envelope and chunked transport
+  api.py               neutral verbs, JSON envelopes, and GDB transport registration
   commands.py          shared collectors/renderers, watch set, convenience functions
   heapmap.py           heap grid, owner palette, PNG/inline frames, legend lettering
   elf.py               bounded ELF sections, symbols, encodings and CPU ISA/ABI evidence
@@ -46,8 +48,8 @@ rtthread/              RT-Thread 3.1.x/4.x adapter
   stackpc.py           last PC from the saved switch frame (pure; slot table + proofs)
   stack_frame_profile.py compiled save-layout evidence and profile selection
   adapter.py           intermediate models, value converters, summaries and tables
-  views.py             column contracts, detail-table cells, heap views/verdicts
-  diagnostics.py       bounded raw-memory walks (IPC, heap) + `rtt check`
+  views.py             column contracts, object detail builders, and heap views
+  diagnostics.py       bounded raw-memory walks, heap verdicts, and `rtt check`
   commands.py          routing, completion, and structured help tree
   backtrace/           RT-Thread backtrace subpackage
     unwind.py          saved-context layouts and seed decoding (pure)

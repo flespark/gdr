@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from ..elf import Reader
+from ..elf import Reader, resolve_symbol_or_elf
 from ..gdb_bridge import linker_symbol_address, read_bytes
 from .unwind import SeedFrame
 from .unwind_segments import (
@@ -808,20 +808,6 @@ _STANDARD_VECTOR_SECTIONS = (
 _ARMV6M_CPUID_PART_MASKS = frozenset((0x410CC200, 0x410CC600))
 
 
-def _symbol_or_elf(
-    name: str, symbol_lookup: Callable[[str], int | None], elf: Any
-) -> int | None:
-    try:
-        value = symbol_lookup(name)
-    except RuntimeError:
-        value = None
-    if value is not None:
-        return value
-    if elf is not None and callable(getattr(elf, "symbol_address", None)):
-        return elf.symbol_address(name)
-    return None
-
-
 def _safe_mem_read(read: Reader, address: int, size: int) -> bytes | None:
     try:
         return read(address, size)
@@ -848,7 +834,7 @@ def _elf_vector_section_bounds(
         (
             v
             for n in _STANDARD_VECTOR_BASE_SYMBOLS
-            if (v := _symbol_or_elf(n, symbol_lookup, elf)) is not None
+            if (v := resolve_symbol_or_elf(n, symbol_lookup, elf)) is not None
         ),
         None,
     )
@@ -856,7 +842,7 @@ def _elf_vector_section_bounds(
         (
             v
             for n in _STANDARD_VECTOR_END_SYMBOLS
-            if (v := _symbol_or_elf(n, symbol_lookup, elf)) is not None
+            if (v := resolve_symbol_or_elf(n, symbol_lookup, elf)) is not None
         ),
         None,
     )
@@ -1139,7 +1125,7 @@ def resolve_arm_irq_stack_bounds_detail(
     """
 
     def _lookup(name: str) -> int | None:
-        return _symbol_or_elf(name, symbol_lookup, elf)
+        return resolve_symbol_or_elf(name, symbol_lookup, elf)
 
     gdr_low = _lookup("__gdr_irq_stack_low")
     gdr_high = _lookup("__gdr_irq_stack_top")
@@ -1255,7 +1241,7 @@ def resolve_armv6m_vector_limit(
     """
 
     def _lookup(name: str) -> int | None:
-        return _symbol_or_elf(name, symbol_lookup, elf)
+        return resolve_symbol_or_elf(name, symbol_lookup, elf)
 
     cpuid = arm_cpuid(read=lambda addr, size: _safe_mem_read(read, addr, size))
     if cpuid is None or cpuid & 0xFF0FFFF0 not in _ARMV6M_CPUID_PART_MASKS:

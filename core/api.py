@@ -1,4 +1,4 @@
-"""GDR API envelope serialization (pure module, no ``gdb`` import).
+"""GDR API envelopes and GDB convenience-function transport.
 
 The envelope is the stable machine-readable contract between GDR and
 plugin-style clients. It carries a schema version independent of the GDR
@@ -18,6 +18,11 @@ import json
 import time
 from collections.abc import Callable, Sequence
 
+try:
+    import gdb
+except ImportError:
+    gdb = None  # type: ignore[assignment]
+
 from core import __version__ as GDR_VERSION
 from core.adapter import (
     BacktraceReport,
@@ -31,8 +36,10 @@ from core.adapter import (
     RtosAdapter,
     SystemSummary,
     active,
+    current_generation,
     default_capabilities,
     session_meta,
+    system_summary_pairs,
     verification_note,
 )
 from core.commands import (
@@ -50,13 +57,15 @@ from core.constants import (
     GDR_API_INLINE_LIMIT,
     GDR_API_SCHEMA_VERSION,
 )
-from core.formatting import SourceLoc, format_optional_bytes
+from core.formatting import SourceLoc
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     format_exception,
+    gdb_function_guard,
     is_debug,
     loaded_object_path,
     propagate_exception,
+    read_cstring,
     show_last_exception,
 )
 from core.heapmap import build_palette, grid_layout
@@ -162,7 +171,7 @@ def _source_to_dict(source: SourceLoc | None) -> dict[str, object] | None:
     """
     if source is None:
         return None
-    return {"file": source.fullname, "name": source.name, "line": source.line}
+    return source.to_dict()
 
 
 def object_detail_to_dict(detail: ObjectDetail) -> dict[str, object]:
@@ -226,39 +235,6 @@ def backtrace_to_dict(report: BacktraceReport) -> dict[str, object]:
         ],
         "messages": list(report.messages),
     }
-
-
-def system_summary_pairs(summary: SystemSummary) -> list[tuple[str, str]]:
-    """The normalized vertical key/value pairs of a system summary.
-
-    Lifted out of ``core.commands.render_system`` so the text renderer and
-    the JSON serializer share one ordering/formatting source of truth.
-    """
-    pairs: list[tuple[str, str]] = [
-        ("Current task", summary.current_task or "N/A"),
-        (
-            summary.task_count_label,
-            str(summary.task_count) if summary.task_count is not None else "N/A",
-        ),
-        (
-            "Tick count",
-            str(summary.tick_count) if summary.tick_count is not None else "N/A",
-        ),
-    ]
-    if summary.scheduler_state is not None:
-        pairs.append(("Scheduler state", summary.scheduler_state))
-    pairs.extend((state, str(count)) for state, count in summary.state_counts.items())
-    pairs.extend(
-        (kind, str(count)) for kind, count in sorted(summary.object_counts.items())
-    )
-    pairs.append(("Heap allocator", summary.heap_allocator or "N/A"))
-    if summary.heap_used is not None or summary.heap_total is not None:
-        pairs.append(("Heap used", format_optional_bytes(summary.heap_used)))
-        pairs.append(("Heap total", format_optional_bytes(summary.heap_total)))
-    if summary.heap_status is not None:
-        pairs.append(("Heap status", summary.heap_status))
-    pairs.extend(summary.extra_pairs)
-    return pairs
 
 
 def system_summary_to_dict(summary: SystemSummary) -> dict[str, object]:
@@ -434,8 +410,6 @@ def transport_plan(
 # ---------------------------------------------------------------------------
 
 
-_generation = 0
-
 _VerbResult = tuple[object, list[str]]
 _VerbHandler = Callable[[RtosAdapter, Sequence[str]], _VerbResult]
 _PreInitVerbHandler = Callable[[Sequence[str]], _VerbResult]
@@ -447,23 +421,6 @@ class ApiError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
-
-
-def next_generation() -> int:
-    """Bump and return the session generation counter.
-
-    Bumped on target stop, objfile load and session reset (see the
-    ``gdr.py`` event hooks); the envelope carries the value so a plugin can
-    drop responses that raced a newer stop.
-    """
-    global _generation
-    _generation += 1
-    return _generation
-
-
-def current_generation() -> int:
-    """The generation counter of the current session."""
-    return _generation
 
 
 def _tasks_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
@@ -924,3 +881,83 @@ def _chunk_snapshot(verb: str, args: Sequence[str]) -> str:
 
 def _elapsed_ms(start: float) -> float:
     return round((time.monotonic() - start) * 1000.0, 3)
+
+
+_registered_api_functions: set[str] = set()
+
+if gdb is not None:
+
+    class GdrJsonFunction(gdb.Function):
+        """Return one GDR API envelope for a verb as a JSON string.
+
+        Usage: ``p $gdr_json("tasks")``. Small envelopes ride inline;
+        larger ones return the chunked-transport meta frame, which the
+        caller feeds to ``$gdr_json_chunk``.
+        """
+
+        def __init__(self) -> None:
+            super().__init__("gdr_json")
+
+        @gdb_function_guard
+        def invoke(self, verb, *rest):
+            args = [read_cstring(arg) or "" for arg in rest]
+            return gdb.Value(transport_response(read_cstring(verb) or "", *args))
+
+    class GdrJsonChunkFunction(gdb.Function):
+        """Return one base64 frame of a GDR API envelope.
+
+        Usage: ``p $gdr_json_chunk(0, "tasks")`` for the meta frame, then
+        ``p $gdr_json_chunk(1, ...)`` up to the meta's ``total``.
+        """
+
+        def __init__(self) -> None:
+            super().__init__("gdr_json_chunk")
+
+        @gdb_function_guard
+        def invoke(self, index, verb, *rest):
+            args = [read_cstring(arg) or "" for arg in rest]
+            try:
+                chunk_index = int(index)
+            except (TypeError, ValueError):
+                chunk_index = -1
+            return gdb.Value(
+                chunk_response(chunk_index, read_cstring(verb) or "", *args)
+            )
+
+    class GdrDumpFunction(gdb.Function):
+        """Write one GDR API envelope to a file.
+
+        Usage: ``p $gdr_dump("/tmp/gdr-probe.json", "probe")``. Returns the
+        number of bytes written, or -1 when the file could not be written: a
+        scalar result is what a plugin's file transport needs, because a plugin
+        that cannot carry a string through ``evaluate`` can still read a file.
+        """
+
+        def __init__(self) -> None:
+            super().__init__("gdr_dump")
+
+        @gdb_function_guard
+        def invoke(self, path, verb, *rest):
+            args = [read_cstring(arg) or "" for arg in rest]
+            return gdb.Value(
+                dump_response(read_cstring(path) or "", read_cstring(verb) or "", *args)
+            )
+
+
+def register_api_functions() -> None:
+    """Register the machine-readable API transport functions.
+
+    Registration resumes after a partial failure.
+    """
+    if gdb is None:
+        raise RuntimeError("not running inside GDB")
+    functions = (
+        ("gdr_json", GdrJsonFunction),
+        ("gdr_json_chunk", GdrJsonChunkFunction),
+        ("gdr_dump", GdrDumpFunction),
+    )
+    for name, function_type in functions:
+        if name in _registered_api_functions:
+            continue
+        function_type()
+        _registered_api_functions.add(name)

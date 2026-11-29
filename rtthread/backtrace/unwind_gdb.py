@@ -13,7 +13,6 @@ from typing import Any
 from core.adapter import (
     BacktraceReport,
     build_backtrace_report,
-    live_boot_backtrace_report,
 )
 from core.backtrace.unwind import (
     ElfImage,
@@ -42,6 +41,7 @@ from core.backtrace.unwind_gdb import (
     arm_boot_state,
     build_arm_scheduler_handler,
     cached_unwind_metadata,
+    live_boot_backtrace_report,
     unwind_task_or_scheduler_stage,
 )
 from core.backtrace.unwind_gdb import live_seed_detail as _core_live_seed_detail
@@ -74,7 +74,7 @@ from core.gdb_bridge import (
 )
 from core.layout import member_offset
 from core.object_ref import resolve_or_legacy
-from core.stack_frame_parser import StackContextSelection
+from core.stack_frame_parser import StackContextSelection, armv8m_psplim_valid
 from rtthread.adapter import Thread, value_to_thread
 from rtthread.backtrace.arm_scheduler_switch import (
     ARM_SCHEDULER_SYMBOLS,
@@ -98,7 +98,6 @@ from rtthread.backtrace.scheduler_seed import (
     build_stage_seed,
 )
 from rtthread.backtrace.unwind import (
-    _armv8m_psplim_valid,
     apply_hardfault_trampoline,
     decode_armv7em_saved_context,
     decode_armv8m_mainline_saved_context,
@@ -109,10 +108,10 @@ from rtthread.backtrace.unwind import (
 from rtthread.backtrace.unwind import (
     decode_saved_context as decode_backtrace_context,
 )
-from rtthread.layout import RT_THREAD_STACK_FILL
 from rtthread.navigation import (
     find_thread,
     get_current_thread,
+    infer_stack_growth,
     iter_threads,
     resolve_thread,
 )
@@ -302,7 +301,7 @@ def _live_seed_detail(
         ):
             return None, "unsupported-extension-context"
         if not seed.exception_number:
-            if not _armv8m_psplim_valid(psplim, stack_low=stack_low, sp=seed.sp):
+            if not armv8m_psplim_valid(psplim, stack_low=stack_low, sp=seed.sp):
                 return None, "unsupported-extension-context"
         elif (
             stack_low is None
@@ -311,7 +310,7 @@ def _live_seed_detail(
                 seed.process_sp is not None
                 and stack_low <= seed.process_sp <= stack_high
             )
-        ) and not _armv8m_psplim_valid(psplim, stack_low=stack_low, sp=seed.process_sp):
+        ) and not armv8m_psplim_valid(psplim, stack_low=stack_low, sp=seed.process_sp):
             return None, "unsupported-extension-context"
     return seed, reason
 
@@ -729,12 +728,7 @@ def _stack_growth(low: int, high: int) -> bool | None:
         or len(high_edge) != edge
     ):
         return None
-    fill = bytes([RT_THREAD_STACK_FILL]) * edge
-    low_untouched = low_edge == fill
-    high_untouched = high_edge == fill
-    if low_untouched == high_untouched:
-        return None
-    return high_untouched
+    return infer_stack_growth(low_edge, high_edge)
 
 
 def _thread_from_sp_ptr(ptr: int | None, layout):

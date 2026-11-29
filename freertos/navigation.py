@@ -20,10 +20,10 @@ except ImportError:
 
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.gdb_bridge import (
-    _gdb_execute,
     array_bound,
     array_item,
     get_arch_info,
+    list_variables,
     loadable_ranges,
     lookup_symbol,
     lookup_symbols,
@@ -34,7 +34,6 @@ from core.gdb_bridge import (
     safe_int,
     type_size,
     value_address,
-    warn,
 )
 from core.layout import member_offset, read_field, value_at
 from core.object_ref import (
@@ -42,6 +41,7 @@ from core.object_ref import (
     resolve_object_ref,
     symbol_addresses_for,
 )
+from core.printers import warn
 from freertos.layout import (
     KIND_BY_HANDLE_TYPE,
     KIND_BY_STATIC_TYPE,
@@ -65,13 +65,6 @@ if gdb is not None:
     )
 else:
     _TRAVERSAL_ERRORS = (IndexError, TypeError, ValueError)
-
-# Errors expected from a `gdb.execute(...)` probe: the command may be rejected
-# by this GDB build or unavailable before a target is loaded.
-if gdb is not None:
-    _COMMAND_ERRORS: tuple[type[BaseException], ...] = (gdb.error, AttributeError)
-else:
-    _COMMAND_ERRORS = (AttributeError,)
 
 
 def _owner_task(pointer, layout: FreeRtosLayout):
@@ -680,7 +673,7 @@ def _info_variables_text() -> str:
     """Return ``info variables`` output, or ``""`` when unavailable."""
     if gdb is None:
         return ""
-    output = _gdb_execute("info variables")
+    output = list_variables()
     if not output:
         warn("symbol object scan failed: 'info variables' is unavailable")
     return output

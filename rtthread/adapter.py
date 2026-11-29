@@ -19,7 +19,12 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from core.formatting import format_optional_bytes, format_optional_int
+from core.formatting import (
+    fill_watermark,
+    format_optional_bytes,
+    format_optional_int,
+    format_waiters,
+)
 
 try:
     import gdb
@@ -48,7 +53,6 @@ from core.adapter import (
     merged_detail_table,
     number_cell,
     raw_cell,
-    sections_from_pairs,
     symbol_cell,
     text_cell,
     waiters_cell,
@@ -58,6 +62,7 @@ from core.formatting import timer_expires_in as derive_timer_expires_in
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     arch_or_default,
+    format_code_address,
     lookup_symbol_at,
     read_bytes,
     read_cstring,
@@ -67,7 +72,8 @@ from core.gdb_bridge import (
 )
 from core.layout import KernelLayout, read_field
 from core.object_ref import ObjectResolution
-from rtthread import diagnostics
+from rtthread import diagnostics, views
+from rtthread.diagnostics import HeapInfo
 from rtthread.layout import (
     RT_EVENT_FLAG_AND,
     RT_EVENT_FLAG_CLEAR,
@@ -88,6 +94,7 @@ from rtthread.navigation import (
     get_current_thread,
     get_heap_snapshot,
     get_tick,
+    infer_stack_growth,
     iter_objects,
     iter_suspend_threads,
     iter_threads,
@@ -115,12 +122,8 @@ from rtthread.views import (
     SEMAPHORE_SPECS,
     TIMER_SPECS,
     HeapDetail,
-    HeapInfo,
-    _heap_accounting_finding,
-    _heap_chain_finding,
-    _heap_detail_from_walk,
-    _heap_status,
     detail_cells,
+    heap_detail_from_walk,
     smp_columns_present,
     task_specs,
 )
@@ -232,22 +235,20 @@ class MemoryPool(KernelObject):
 
 def _infer_stack_grows_up(stack: bytes) -> bool | None:
     """Infer RT-Thread stack direction from its initialized boundary sentinels."""
-    if not stack:
-        return None
-    edge_size = min(len(stack), 16)
-    fill = bytes([RT_THREAD_STACK_FILL]) * edge_size
-    low_untouched = stack[:edge_size] == fill
-    high_untouched = stack[-edge_size:] == fill
-    if low_untouched == high_untouched:
-        return None
-    return high_untouched
+    edge = min(len(stack), 16)
+    return infer_stack_growth(stack[:edge], stack[-edge:])
 
 
 def _max_stack_used(stack: bytes, stack_grows_up: bool | None) -> int | None:
     if stack_grows_up is None:
         return None
-    fill = bytes([RT_THREAD_STACK_FILL])
-    return len(stack.rstrip(fill) if stack_grows_up else stack.lstrip(fill))
+    untouched = fill_watermark(
+        stack,
+        from_low=not stack_grows_up,
+        fill_byte=RT_THREAD_STACK_FILL,
+        require_fill=False,
+    )
+    return len(stack) - untouched if untouched is not None else len(stack)
 
 
 def value_to_thread(
@@ -410,15 +411,6 @@ def _cpu_or_none(raw: int | None, cpu_count: int | None) -> int | None:
     return raw
 
 
-def _detail(pairs: list[tuple[str, str]], *, found: bool = True) -> ObjectDetail:
-    """Wrap a flat detail block, adding its grouped verdict rows.
-
-    ``pairs`` remains the complete flat view the text renderer prints, so the
-    section adds severity without changing terminal output.
-    """
-    return ObjectDetail(pairs=pairs, found=found, sections=sections_from_pairs(pairs))
-
-
 def _ipc_policy(flag: int | None) -> str:
     """Decode an RT-Thread IPC object's scheduling policy from its flag."""
     if flag is None:
@@ -467,12 +459,12 @@ def _waiter_summary(
 
     The count always leads so truncation keeps the diagnostic count.
     """
-    if not available:
-        return "N/A"
-    names = suspend_thread_names(value, layout, struct_name, field_name)
-    if not names:
-        return "0"
-    return f"{len(names)}@{','.join(names)}"
+    names = (
+        suspend_thread_names(value, layout, struct_name, field_name)
+        if available
+        else None
+    )
+    return format_waiters(names)
 
 
 def _waiter_cell(
@@ -489,12 +481,12 @@ def _waiter_cell(
     target walk.  An empty list stays distinct from ``None``: the former means
     "nobody waits", the latter "this kernel has no such wait list".
     """
-    if not available:
-        return waiters_cell("N/A")
-    names = suspend_thread_names(value, layout, struct_name, field_name)
-    if not names:
-        return waiters_cell("0", [])
-    return waiters_cell(f"{len(names)}@{','.join(names)}", names)
+    names = (
+        suspend_thread_names(value, layout, struct_name, field_name)
+        if available
+        else None
+    )
+    return waiters_cell(format_waiters(names), names)
 
 
 def _count_cell(text: str | None) -> Cell:
@@ -567,7 +559,7 @@ def _event_detail_with_waiters(
     them with the waiter explains why the current ``event.set`` did not wake
     it.
     """
-    pairs = diagnostics.event_detail(value_to_event(value, layout))
+    pairs = views.event_detail(value_to_event(value, layout))
     pairs += _ipc_detail_pairs(
         value,
         layout,
@@ -595,11 +587,11 @@ def _event_detail_with_waiters(
 
 
 _DETAIL_BUILDERS: dict[str, tuple[Callable, Callable]] = {
-    "semaphore": (value_to_semaphore, diagnostics.semaphore_detail),
-    "mutex": (value_to_mutex, diagnostics.mutex_detail),
-    "mailbox": (value_to_mailbox, diagnostics.mailbox_detail),
-    "msgqueue": (value_to_messagequeue, diagnostics.messagequeue_detail),
-    "mempool": (value_to_mempool, diagnostics.memorypool_detail),
+    "semaphore": (value_to_semaphore, views.semaphore_detail),
+    "mutex": (value_to_mutex, views.mutex_detail),
+    "mailbox": (value_to_mailbox, views.mailbox_detail),
+    "msgqueue": (value_to_messagequeue, views.messagequeue_detail),
+    "mempool": (value_to_mempool, views.memorypool_detail),
 }
 
 
@@ -915,7 +907,6 @@ class RtThreadAdapter(RtosAdapter):
             )
             for value in iter_timers(self.layout):
                 timer = value_to_timer(value, self.layout)
-                callback = lookup_symbol_at(timer.callback) if timer.callback else None
                 expires_text = (
                     _timer_expires_in(timer.timeout_tick, current_tick)
                     if timer.active
@@ -946,7 +937,11 @@ class RtThreadAdapter(RtosAdapter):
                         number_cell(timer.timeout_tick),
                         _count_cell(expires_text),
                         raw_cell(
-                            f"<{callback}>" if callback else hex(timer.callback),
+                            format_code_address(
+                                timer.callback,
+                                symbol_lookup=lookup_symbol_at,
+                                show_zero=True,
+                            ),
                             timer.callback,
                         ),
                         text_cell(sources or "?"),
@@ -978,7 +973,7 @@ class RtThreadAdapter(RtosAdapter):
         if res.status != "found" or res.value is None:
             return ObjectDetail(found=False)
         pairs = self._detail_pairs_for(requested, res.value)
-        return _detail(pairs) if pairs is not None else None
+        return ObjectDetail.from_pairs(pairs) if pairs is not None else None
 
     def _detail_pairs_for(
         self, kind: str, value: gdb.Value
@@ -990,11 +985,11 @@ class RtThreadAdapter(RtosAdapter):
         properties.
         """
         if kind == "task":
-            return diagnostics.thread_detail(value_to_thread(value, self.layout))
+            return views.thread_detail(value_to_thread(value, self.layout))
         if kind == "timer":
             current_tick = get_tick()
             timer = value_to_timer(value, self.layout)
-            return diagnostics.timer_detail(timer) + [
+            return views.timer_detail(timer) + [
                 ("KernelTick", format_optional_int(current_tick)),
                 (
                     "ExpiresIn",
@@ -1242,7 +1237,7 @@ class RtThreadAdapter(RtosAdapter):
             heap_allocator=None if heap.algorithm == "none" else heap.algorithm,
             heap_used=heap.used,
             heap_total=heap.total,
-            heap_status=_heap_status(heap.walk, heap.used, heap.total),
+            heap_status=diagnostics.heap_status(heap.walk, heap.used, heap.total),
         )
 
     def _memtrace_enabled(self) -> bool:
@@ -1324,7 +1319,7 @@ class RtThreadAdapter(RtosAdapter):
         Blocks unavailable.
         """
         heap = info if info is not None else self.heap_info()
-        return _heap_detail_from_walk(heap.walk, heap.used, heap.total)
+        return heap_detail_from_walk(heap.walk, heap.used, heap.total)
 
     def capabilities(self) -> Capabilities:
         """Structured capability claims: kinds, columns and their gating.
@@ -1401,7 +1396,10 @@ class RtThreadAdapter(RtosAdapter):
                     "HeapChain", "skipped", "no system heap in this build", "system"
                 )
             ]
-        return [_heap_chain_finding(info.walk), _heap_accounting_finding(info)]
+        return [
+            diagnostics.heap_chain_finding(info.walk),
+            diagnostics.heap_accounting_finding(info),
+        ]
 
     def heap_map(self) -> HeapMap | None:
         """The heap's block layout for ``rtt heap dump``.

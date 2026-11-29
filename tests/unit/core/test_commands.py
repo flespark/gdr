@@ -11,6 +11,7 @@ import pytest
 
 import core.commands as commands
 import core.gdb_bridge as bridge
+import core.printers as printers
 from core import commands as watch_module
 from core.adapter import (
     ObjectDetail,
@@ -300,7 +301,7 @@ def test_shared_renderer_guard_contains_unexpected_adapter_errors(monkeypatch):
             raise ValueError("corrupt task list")
 
     monkeypatch.setattr(commands, "active", _BrokenAdapter)
-    monkeypatch.setattr(bridge, "err", errors.append)
+    monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
 
     assert commands.render_tasks() is None
@@ -443,7 +444,7 @@ def test_object_detail_warns_for_an_empty_name(monkeypatch):
 
 def test_heap_dump_options_defaults_to_bare_dump():
     """No tail words mean the default bitmap with no output path."""
-    options, error = commands.render_heap_dump_options([], "usage: x")
+    options, error = commands.parse_heap_dump_options([], "usage: x")
 
     assert error is None
     assert options == commands.HeapDumpOptions(path="", cell_px=None, max_px=None)
@@ -451,7 +452,7 @@ def test_heap_dump_options_defaults_to_bare_dump():
 
 def test_heap_dump_options_takes_path_and_both_flag_spellings():
     """A bare path plus space- and equals-form flags parse together."""
-    options, error = commands.render_heap_dump_options(
+    options, error = commands.parse_heap_dump_options(
         ["out.png", "--cell-pixel", "20", "--width=1600"], "usage: x"
     )
 
@@ -462,13 +463,13 @@ def test_heap_dump_options_takes_path_and_both_flag_spellings():
 def test_heap_dump_options_rejects_shapes_values_and_mismatches():
     """Unknown flags, missing values and a width narrower than one cell fail."""
     usage = "usage: x"
-    assert commands.render_heap_dump_options(["--bogus"], usage) == (None, usage)
-    assert commands.render_heap_dump_options(["--cell-pixel"], usage) == (None, usage)
-    assert commands.render_heap_dump_options(["a.png", "b.png"], usage) == (None, usage)
-    assert commands.render_heap_dump_options(["--width", "x"], usage)[0] is None
-    assert commands.render_heap_dump_options(["--cell-pixel", "0"], usage)[0] is None
-    assert commands.render_heap_dump_options(["--cell-pixel", "65"], usage)[0] is None
-    options, error = commands.render_heap_dump_options(
+    assert commands.parse_heap_dump_options(["--bogus"], usage) == (None, usage)
+    assert commands.parse_heap_dump_options(["--cell-pixel"], usage) == (None, usage)
+    assert commands.parse_heap_dump_options(["a.png", "b.png"], usage) == (None, usage)
+    assert commands.parse_heap_dump_options(["--width", "x"], usage)[0] is None
+    assert commands.parse_heap_dump_options(["--cell-pixel", "0"], usage)[0] is None
+    assert commands.parse_heap_dump_options(["--cell-pixel", "65"], usage)[0] is None
+    options, error = commands.parse_heap_dump_options(
         ["--width", "5", "--cell-pixel", "10"], usage
     )
     assert options is None
@@ -477,7 +478,7 @@ def test_heap_dump_options_rejects_shapes_values_and_mismatches():
 
 def test_heap_dump_options_takes_row_bytes():
     """Row-exact tiling composes with the other sizing flags."""
-    options, error = commands.render_heap_dump_options(
+    options, error = commands.parse_heap_dump_options(
         ["--row-bytes", "1024"], "usage: x"
     )
 
@@ -485,7 +486,7 @@ def test_heap_dump_options_takes_row_bytes():
     assert options == commands.HeapDumpOptions(
         path="", cell_px=None, max_px=None, row_bytes=1024
     )
-    bad, error = commands.render_heap_dump_options(["--row-bytes", "0"], "usage: x")
+    bad, error = commands.parse_heap_dump_options(["--row-bytes", "0"], "usage: x")
     assert bad is None
     assert error is not None
 

@@ -49,12 +49,12 @@ tests/
 `uv run pytest tests/unit --cov` enforces branch coverage
 across the runtime modules listed in `[tool.coverage.run]` of `pyproject.toml`
 (hardware-independent `core/`, `rtthread/`, and `freertos/` modules, ELF and
-instruction decoders, stack parsers, and `backtrace/` subpackages). The four
-direct `gdb.Value` / DWARF / target-memory traversal modules
-(`core/gdb_bridge.py`, `core/layout.py`, `rtthread/navigation.py`,
-`freertos/navigation.py`) are excluded from the host coverage gate because
-their primary risk is live target-type/memory drift; they are verified via
-focused unit tests plus closed-loop QEMU suites.
+instruction decoders, stack parsers, and `backtrace/` subpackages). Focused
+unit tests and closed-loop QEMU suites verify the layout and navigation
+modules (`core/layout.py`, `rtthread/navigation.py`, and
+`freertos/navigation.py`), where correctness depends on live target types and
+memory. Host coverage includes the GDB bridge and macro queries, source path
+resolution, terminal output, and printer registration.
 
 Locate existing unit tests and place new cases by following four conventions:
 
@@ -230,7 +230,7 @@ Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
 | --- | --- |
 | `test_printers.py` | One-line pretty-printer folds for `rt_thread`, `rt_semaphore`, `rt_mutex`, `rt_event`, `rt_mailbox`, `rt_messagequeue`, `rt_mempool`, and `rt_timer`; symbolic `ThreadState` names and timer/IPC flag decoding. |
 | `test_functions.py` | `$gdr_task`, `$gdr_tasks`, and `$gdr_object` returning native `gdb.Value` structs by name or address; version-aware `suspend_sender_thread` field presence on message queues. |
-| `test_commands.py` | Every `rtt` list and detail command (`threads`/`thread`, `semaphores`, `mutexes`, `events`, `mailboxes`, `msgqueues`, `mempools`, `timers`, `objects`, `system`, `heap`, `heap dump`, `check`, `watch`/`unwatch`), waiter chains (`count@names`), mailbox slot addresses, timer `Src` provenance (`registry+active`), and proven saved-frame `PC`. |
+| `test_commands.py` | Every `rtt` list and detail command (`threads`/`thread`, `semaphores`, `mutexes`, `events`, `mailboxes`, `msgqueues`, `mempools`, `timers`, `objects`, `system`, `heap`, `heap dump`, `check`, `watch`/`unwatch`), waiter chains (`count@names`), mailbox slot addresses, timer `Src` discovery channels (`registry+active`), and proven saved-frame `PC`. |
 | `test_api.py` | `$gdr_json`, `$gdr_json_chunk`, `$gdr_dump`, `gdr api <verb>`, `gdr probe` evidence, and `gdr reset` / `--force` / `--allow-unverified` session lifecycle. |
 | `test_startup.py` | Separate paused-at-reset QEMU session verifying that snapshots taken before kernel initialization safely stop on `NULL` timer-list heads instead of fabricating wrapped object addresses, and recover once the scheduler starts. |
 | `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386 and `worker_fpu` FPU frames on AN386/AN505), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding, real Arm M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` hook frames, `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, and unchanged target state. |

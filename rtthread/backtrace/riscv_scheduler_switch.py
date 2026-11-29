@@ -17,6 +17,7 @@ from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
     riscv_frame_accesses,
+    riscv_instruction_size,
     riscv_slot_map,
     riscv_stack_frame_size,
     riscv_store_completion_slots,
@@ -122,7 +123,7 @@ def _preserved_gpr_slots(word: int) -> dict[int, int]:
 
 def _insn_end(elf: ElfImage, last_pc: int) -> int:
     raw = elf.read_at(last_pc, 2)
-    size = 4 if raw is not None and (int.from_bytes(raw, "little") & 3) == 3 else 2
+    size = riscv_instruction_size(raw) if raw is not None else 2
     return last_pc + size
 
 

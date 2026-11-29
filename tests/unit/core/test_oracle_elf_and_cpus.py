@@ -15,8 +15,7 @@ from typing import Any
 import pytest
 from elftools.elf.elffile import ELFFile
 
-from core.elf import ElfImage, cpu_of, file_attributes
-from core.gdb_bridge import section_payloads
+from core.elf import ElfImage, cpu_of, file_attributes, section_payloads
 from tests.support.loader import cached_elfs, fixture_cache_root
 
 from .oracle_support import (

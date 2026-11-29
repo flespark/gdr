@@ -17,9 +17,11 @@ except ImportError:
     gdb = None  # type: ignore[assignment]
 
 from core.gdb_bridge import (
+    array_item,
     lookup_symbol,
     read_cstring,
     read_int,
+    safe_dereference,
     safe_int,
     value_address,
 )
@@ -38,7 +40,7 @@ from core.object_ref import (
     symbol_addresses_for,
     symbol_value_address,
 )
-from rtthread.layout import object_information_layout
+from rtthread.layout import RT_THREAD_STACK_FILL, object_information_layout
 
 
 def _object_code(kl: KernelLayout, name: str) -> int | None:
@@ -325,28 +327,14 @@ def iter_object_names(kind: str, kl: KernelLayout) -> Iterator[str]:
             yield name
 
 
-def _dereference_thread(ptr: gdb.Value | None) -> gdb.Value | None:
-    """Dereference a non-null RT-Thread handle safely."""
-    if ptr is None:
-        return None
-    try:
-        if int(ptr) == 0:
-            return None
-        return ptr.dereference()
-    except (gdb.error, gdb.MemoryError, TypeError, ValueError):
-        return None
-
-
 def _current_thread_from_cpu(cpu: gdb.Value | None) -> gdb.Value | None:
     """Read ``current_thread`` from an RT-Thread per-CPU descriptor."""
     if cpu is None:
         return None
     try:
         if cpu.type.strip_typedefs().code == gdb.TYPE_CODE_PTR:
-            if int(cpu) == 0:
-                return None
-            cpu = cpu.dereference()
-        return _dereference_thread(cpu["current_thread"])
+            cpu = safe_dereference(cpu)
+        return safe_dereference(array_item(cpu, "current_thread"))
     except (gdb.error, gdb.MemoryError, IndexError, TypeError, ValueError):
         return None
 
@@ -358,9 +346,9 @@ def _cpu_from_table(table: gdb.Value | None, cpu_id: int) -> gdb.Value | None:
     try:
         table_type = table.type.strip_typedefs()
         if table_type.code == gdb.TYPE_CODE_ARRAY:
-            return table[cpu_id]
+            return array_item(table, cpu_id)
         if table_type.code == gdb.TYPE_CODE_PTR and int(table) != 0:
-            return table[cpu_id]
+            return array_item(table, cpu_id)
     except (gdb.error, gdb.MemoryError, IndexError, TypeError, ValueError):
         pass
     return None
@@ -420,7 +408,7 @@ def get_current_thread() -> gdb.Value | None:
     Non-SMP kernels expose the scalar ``rt_current_thread``. SMP kernels keep
     the handle in the selected CPU's ``struct rt_cpu.current_thread``.
     """
-    current = _dereference_thread(lookup_symbol("rt_current_thread"))
+    current = safe_dereference(lookup_symbol("rt_current_thread"))
     if current is not None:
         return current
 
@@ -534,6 +522,16 @@ def read_scheduler_lock_nest(current: gdb.Value | None) -> int | None:
         return None
 
 
+def infer_stack_growth(low_edge: bytes, high_edge: bytes) -> bool | None:
+    """Infer stack growth from equally sized initialized boundary samples."""
+    if not low_edge or len(low_edge) != len(high_edge):
+        return None
+    fill = bytes([RT_THREAD_STACK_FILL]) * len(low_edge)
+    low_untouched = low_edge == fill
+    high_untouched = high_edge == fill
+    return high_untouched if low_untouched != high_untouched else None
+
+
 def get_tick() -> int | None:
     """Read the current RT-Thread kernel tick without resuming the inferior."""
     tick = lookup_symbol("rt_tick")
@@ -551,10 +549,10 @@ def get_tick() -> int | None:
             continue
         try:
             if cpu.type.strip_typedefs().code == gdb.TYPE_CODE_PTR:
-                if int(cpu) == 0:
-                    continue
-                cpu = cpu.dereference()
-            return int(cpu["tick"])
+                cpu = safe_dereference(cpu)
+            tick = read_int(array_item(cpu, "tick"))
+            if tick is not None:
+                return tick
         except (gdb.error, gdb.MemoryError, IndexError, TypeError, ValueError):
             continue
     return None
@@ -585,7 +583,7 @@ def _deref_system_heap() -> gdb.Value | None:
         return None
     try:
         if heap.type.strip_typedefs().code == gdb.TYPE_CODE_PTR and int(heap) != 0:
-            return heap.dereference()
+            return safe_dereference(heap)
         return heap
     except (gdb.error, gdb.MemoryError, TypeError, ValueError):
         return None

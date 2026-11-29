@@ -8,11 +8,11 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from .backtrace.unwind_segments import SegmentTransition, StackSegment
-from .elf import Arch
 from .formatting import (
     ElasticMode,
     SourceLoc,
     format_address,
+    format_optional_bytes,
     format_optional_int,
     format_symbol_or_address,
 )
@@ -166,83 +166,6 @@ def build_backtrace_report(
     )
 
 
-def live_boot_backtrace_report(
-    *,
-    architecture: str,
-    abi: str | None,
-    family: str,
-    max_depth: int,
-    metadata,
-    symbol_lookup,
-    source_lookup,
-    linker_lookup,
-    read,
-    hart_id: int = 0,
-    arm_snapshot_reader=None,
-    extra_irq_stack_top_symbols: tuple[str, ...] = (),
-) -> BacktraceReport:
-    """Build a bounded live backtrace report before the RTOS scheduler starts."""
-    from .backtrace.unwind_gdb import live_boot_unwind
-
-    if family not in ("arm", "riscv"):
-        return BacktraceReport(
-            task="<current>",
-            address=0,
-            architecture=architecture or "unknown",
-            method="none",
-            source="current",
-            complete=False,
-            stop_reason="unsupported-architecture",
-            truncated=False,
-            max_depth=max_depth,
-            bounds="unknown",
-            frames=[],
-            messages=[f"unsupported architecture family {family!r}"],
-            abi=abi,
-        )
-    arch: Arch = "arm" if family == "arm" else "riscv"
-    result, stop_reason, message, bounds = live_boot_unwind(
-        arch,
-        architecture,
-        metadata,
-        max_depth=max_depth,
-        hart_id=hart_id,
-        read=read,
-        symbol_lookup=linker_lookup,
-        arm_snapshot_reader=arm_snapshot_reader,
-        extra_irq_stack_top_symbols=extra_irq_stack_top_symbols,
-    )
-    if result is None:
-        return BacktraceReport(
-            task="<current>",
-            address=0,
-            architecture=architecture or "unknown",
-            method="none",
-            source="current",
-            complete=False,
-            stop_reason=stop_reason,
-            truncated=False,
-            max_depth=max_depth,
-            bounds=bounds,
-            frames=[],
-            messages=[message],
-            abi=abi,
-        )
-    return build_backtrace_report(
-        task="<current>",
-        address=0,
-        architecture=architecture or "unknown",
-        abi=abi,
-        source="current",
-        bounds=bounds,
-        max_depth=max_depth,
-        result=result,
-        metadata=metadata,
-        symbol_lookup=symbol_lookup,
-        source_lookup=source_lookup,
-    )
-
-
 @dataclass(frozen=True)
 class ColumnSpec:
     """Plugin-facing metadata for one list column.
@@ -350,7 +273,7 @@ class ObjectTable:
     """Adapter-provided rows for a reliably enumerable object kind.
 
     ``elastic`` lists the headers that may shrink when the natural table
-    width exceeds the terminal width (see ``core.gdb_bridge.print_table``),
+    width exceeds the terminal width (see ``core.printers.print_table``),
     ordered from first to last shrink priority. Adapters own this metadata so
     renderers never guess it from header text.
 
@@ -712,6 +635,13 @@ class ObjectDetail:
     # replacing the terminal output.
     sections: list[DetailSection] = field(default_factory=list)
 
+    @classmethod
+    def from_pairs(
+        cls, pairs: list[tuple[str, str]], *, found: bool = True
+    ) -> ObjectDetail:
+        """Preserve flat detail pairs and derive grouped verdict rows."""
+        return cls(pairs=pairs, found=found, sections=sections_from_pairs(pairs))
+
 
 @dataclass
 class HeapReport:
@@ -978,3 +908,52 @@ class RtosAdapter(Protocol):
         """
         del target, max_depth
         return None
+
+
+_generation = 0
+
+
+def next_generation() -> int:
+    """Bump and return the session generation counter.
+
+    Bumped on target stop, objfile load and session reset (see the
+    ``gdr.py`` event hooks); the envelope carries the value so a plugin can
+    drop responses that raced a newer stop.
+    """
+    global _generation
+    _generation += 1
+    return _generation
+
+
+def current_generation() -> int:
+    """The generation counter of the current session."""
+    return _generation
+
+
+def system_summary_pairs(summary: SystemSummary) -> list[tuple[str, str]]:
+    """Format a system summary as ordered key/value pairs."""
+    pairs: list[tuple[str, str]] = [
+        ("Current task", summary.current_task or "N/A"),
+        (
+            summary.task_count_label,
+            str(summary.task_count) if summary.task_count is not None else "N/A",
+        ),
+        (
+            "Tick count",
+            str(summary.tick_count) if summary.tick_count is not None else "N/A",
+        ),
+    ]
+    if summary.scheduler_state is not None:
+        pairs.append(("Scheduler state", summary.scheduler_state))
+    pairs.extend((state, str(count)) for state, count in summary.state_counts.items())
+    pairs.extend(
+        (kind, str(count)) for kind, count in sorted(summary.object_counts.items())
+    )
+    pairs.append(("Heap allocator", summary.heap_allocator or "N/A"))
+    if summary.heap_used is not None or summary.heap_total is not None:
+        pairs.append(("Heap used", format_optional_bytes(summary.heap_used)))
+        pairs.append(("Heap total", format_optional_bytes(summary.heap_total)))
+    if summary.heap_status is not None:
+        pairs.append(("Heap status", summary.heap_status))
+    pairs.extend(summary.extra_pairs)
+    return pairs

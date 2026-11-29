@@ -30,6 +30,10 @@ class SourceLoc(NamedTuple):
     line: int
     name: str
 
+    def to_dict(self) -> dict[str, object]:
+        """Return the resolved file, DWARF name, and line for JSON clients."""
+        return {"file": self.fullname, "name": self.name, "line": self.line}
+
 
 def format_optional_int(value: int | None) -> str:
     """Render an optional integer without treating zero as unavailable."""
@@ -45,14 +49,18 @@ def format_optional_bytes(value: int | None) -> str:
     return f"{value} B" if value is not None else "N/A"
 
 
-def format_address(address: int | None) -> str:
-    """Render a non-zero address in hexadecimal, or ``N/A``."""
-    return hex(address) if address else "N/A"
+def format_address(address: int | None, *, show_zero: bool = False) -> str:
+    """Render an address in hexadecimal. Zero is unavailable unless requested."""
+    return (
+        hex(address) if address is not None and (address != 0 or show_zero) else "N/A"
+    )
 
 
-def format_symbol_or_address(address: int | None, symbol: str | None = None) -> str:
+def format_symbol_or_address(
+    address: int | None, symbol: str | None = None, *, show_zero: bool = False
+) -> str:
     """Render a resolved symbol when available, otherwise an address."""
-    return f"<{symbol}>" if symbol else format_address(address)
+    return f"<{symbol}>" if symbol else format_address(address, show_zero=show_zero)
 
 
 def _natural_widths(rows: Sequence[Sequence[str]], headers: Sequence[str]) -> list[int]:
@@ -237,6 +245,7 @@ def fill_watermark(
     from_low: bool,
     word_bytes: int = 1,
     fill_byte: int = 0xA5,
+    require_fill: bool = True,
 ) -> int | None:
     """Count untouched fill bytes at the low/high end of a stack window.
 
@@ -246,23 +255,24 @@ def fill_watermark(
     when the window is empty or its first byte is not the fill byte (the
     build never prefills, or the stack grew past its watermark).  The caller
     decides growth direction (``from_low``) and fill byte; only the count is
-    shared.
+    shared. A caller with independently known fill and stack direction can
+    pass `require_fill=False` to report zero untouched bytes at a full stack.
     """
     if stack is None or not stack:
         return None
     marker = bytes([fill_byte])
     if from_low:
-        if stack[0] != fill_byte:
+        if require_fill and stack[0] != fill_byte:
             return None
         raw = len(stack.lstrip(marker))
     else:
-        if stack[-1] != fill_byte:
+        if require_fill and stack[-1] != fill_byte:
             return None
         raw = len(stack.rstrip(marker))
     return (len(stack) - raw) // word_bytes
 
 
-def waiter_cell(
+def format_waiters(
     names: Sequence[str] | None,
     *,
     available: bool = True,

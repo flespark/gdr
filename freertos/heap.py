@@ -16,8 +16,6 @@ without a GDB session, following ``freertos/timers.py``.
 
 from __future__ import annotations
 
-import contextlib
-import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -31,16 +29,15 @@ from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.formatting import format_optional_bytes
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
-    _gdb_execute,
     get_arch_info,
-    is_plain_identifier,
     lookup_symbol,
     read_int,
-    read_macro_int,
-    read_macro_text_in_source,
     symbol_exists,
     type_size,
     value_address,
+)
+from core.gdb_macros import (
+    read_macro_int_in_source,
 )
 from core.layout import read_field_at
 from freertos.layout import FreeRtosLayout
@@ -176,9 +173,6 @@ def _target_endian() -> Literal["little", "big"]:
     return "little" if info.endian == "little" else "big"
 
 
-_BLOCK_LINK_TYPE = "struct A_BLOCK_LINK"
-
-
 def _block_values(
     address: int,
     geom: HeapGeometry,
@@ -195,12 +189,8 @@ def _block_values(
     if width not in (4, 8):
         return None
     endian = _target_endian()
-    next_free = read_field_at(
-        address, _BLOCK_LINK_TYPE, block_layout, "next_free", width, endian
-    )
-    size = read_field_at(
-        address, _BLOCK_LINK_TYPE, block_layout, "block_size", width, endian
-    )
+    next_free = read_field_at(address, block_layout, "next_free", width, endian)
+    size = read_field_at(address, block_layout, "block_size", width, endian)
     if next_free is None or size is None:
         return None
     return next_free, size
@@ -209,65 +199,6 @@ def _block_values(
 # ---------------------------------------------------------------------------
 # geometry
 # ---------------------------------------------------------------------------
-
-
-def _port_alignment() -> int | None:
-    """Read ``portBYTE_ALIGNMENT`` (first from the current CU, then heap CU).
-
-    The macro is only in the DWARF macro table after a heap-CU source line
-    is selected (``-g3`` fixtures), so the text probe mirrors the version
-    probe in ``freertos.version``.
-    """
-    value = read_macro_int("portBYTE_ALIGNMENT")
-    if value is not None:
-        return value
-    text = read_macro_text_in_source("portBYTE_ALIGNMENT", "pvPortMalloc")
-    if text is None:
-        return None
-    try:
-        return int(text, 0)
-    except ValueError:
-        return None
-
-
-def _macro_int_in_heap_cu(name: str) -> int | None:
-    """Evaluate an integer macro defined in the heap manager's CU, or None.
-
-    GDB's macro table is scoped to the current source location, so a bare
-    ``read_macro_int`` misses heap_* macros unless the user happens to be
-    stopped in a CU that saw ``FreeRTOSConfig.h``.  This selects a function
-    every heap manager defines (``pvPortMalloc``), evaluates the identifier
-    there (GDB expands the macro, including references to other macros --
-    the fixture's ``configADJUSTED_HEAP_SIZE`` expands to a casted
-    expression), and restores the user's source view.
-    """
-    value = read_macro_int(name)
-    if value is not None:
-        return value
-    if gdb is None or not is_plain_identifier(name):
-        return None
-    saved_source: str | None = None
-    saved_listsize: str | None = None
-    try:
-        source_info = _gdb_execute("info source")
-        match = re.search(r"Current source file is (.+)$", source_info, re.MULTILINE)
-        if match:
-            saved_source = match.group(1).strip().removesuffix(".")
-        saved_listsize = _gdb_execute("show listsize")
-        _gdb_execute("set listsize 1")
-        _gdb_execute("list pvPortMalloc")
-        return read_macro_int(name)
-    except TARGET_ACCESS_ERRORS:
-        return None
-    finally:
-        if saved_listsize:
-            match = re.search(r"(?:listsize is|default is) (.+?)\.", saved_listsize)
-            if match:
-                with contextlib.suppress(*TARGET_ACCESS_ERRORS):
-                    _gdb_execute(f"set listsize {match.group(1)}")
-        if saved_source:
-            with contextlib.suppress(*TARGET_ACCESS_ERRORS):
-                _gdb_execute(f"list {saved_source}:1")
 
 
 def _heap_array_size() -> int | None:
@@ -282,7 +213,7 @@ def _heap_array_size() -> int | None:
         size = type_size(value.type)
         if size is not None:
             return size
-    return _macro_int_in_heap_cu("configTOTAL_HEAP_SIZE")
+    return read_macro_int_in_source("configTOTAL_HEAP_SIZE", "pvPortMalloc")
 
 
 def _adjusted_heap_size(alignment: int | None) -> int | None:
@@ -293,7 +224,7 @@ def _adjusted_heap_size(alignment: int | None) -> int | None:
     heap_1.c / heap_2.c).  The generic 8-byte port alignment is only ever
     assumed as a last resort, matching the ARM/RISC-V GCC ports.
     """
-    adjusted = _macro_int_in_heap_cu("configADJUSTED_HEAP_SIZE")
+    adjusted = read_macro_int_in_source("configADJUSTED_HEAP_SIZE", "pvPortMalloc")
     if adjusted is not None:
         return adjusted
     raw = _heap_array_size()
@@ -439,7 +370,7 @@ def heap_geometry(layout: FreeRtosLayout) -> HeapGeometry:
         algorithm = "heap_3" if symbol_exists("pvPortMalloc") else "none"
         return HeapGeometry(kind=None, algorithm=algorithm, version=version)
     pointer_bits = _pointer_bits()
-    alignment = _port_alignment()
+    alignment = read_macro_int_in_source("portBYTE_ALIGNMENT", "pvPortMalloc")
     canary_present = symbol_exists("xHeapCanary")
     canary = read_int(lookup_symbol("xHeapCanary")) or 0 if canary_present else 0
     mask = _allocated_bitmask(pointer_bits, kind, version)

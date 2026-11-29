@@ -16,7 +16,6 @@ from core.adapter import (
     BacktraceReport,
     active,
     build_backtrace_report,
-    live_boot_backtrace_report,
 )
 from core.backtrace.unwind import (
     ElfImage,
@@ -60,6 +59,7 @@ from core.backtrace.unwind_gdb import (
     arm_boot_state,
     build_arm_scheduler_handler,
     cached_unwind_metadata,
+    live_boot_backtrace_report,
     unwind_task_or_scheduler_stage,
 )
 from core.backtrace.unwind_gdb import (
@@ -75,6 +75,7 @@ from core.backtrace.unwind_riscv import (
     prepare_riscv_handler_unwind,
     resolve_riscv_irq_stack_bounds_detail,
     riscv_fault_precision,
+    u_xlen_mask,
 )
 from core.backtrace.unwind_riscv import (
     riscv_snapshot as _core_riscv_snapshot,
@@ -93,6 +94,7 @@ from core.gdb_bridge import (
     lookup_symbol_at,
     read_bytes,
     read_int,
+    read_uint_at,
     source_location_at,
     type_size,
     value_address,
@@ -629,7 +631,7 @@ def _resolve_riscv_interrupted_task(
     task still holds ``0(pxTopOfStack) == mepc`` for the active interrupt.
     """
     is_interrupt, _cause = _decode_riscv_mcause(snap.mcause, snap.xlen)
-    mask = (1 << snap.xlen) - 1
+    mask = u_xlen_mask(snap.xlen)
     expected_epc = (
         (snap.mepc & mask & ~1) if is_interrupt else ((snap.mepc + 4) & mask & ~1)
     )
@@ -1295,10 +1297,10 @@ def _prepare_riscv_handler(
     def _resolve_frt_trap_frame(_ctx) -> int | str:
         if ctx.trap_top_override is not None:
             return ctx.trap_top_override
-        raw_top = read_bytes(current_tcb, word)
-        if raw_top is None or len(raw_top) != word:
-            return "exception-frame-unreadable"
-        return int.from_bytes(raw_top, "little" if endian == "little" else "big")
+        top = read_uint_at(
+            current_tcb, word, endian="little" if endian == "little" else "big"
+        )
+        return top if top is not None else "exception-frame-unreadable"
 
     setup = prepare_riscv_handler_unwind(
         snap,

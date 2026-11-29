@@ -21,7 +21,7 @@ from ..elf import (
     Endian,
     Reader,
     _read_sleb,
-    _read_uleb,
+    read_uleb128,
 )
 
 ExpressionPurpose = Literal["cfa", "address", "value"]
@@ -85,7 +85,7 @@ def _instruction_end(data: bytes, index: int, *, address_size: int) -> int | str
     if opcode in (0x10, 0x23, 0x93):
         if opcode == 0x93:
             return "cfi-expression-unsupported"
-        decoded = _read_uleb(data, cursor, len(data))
+        decoded = read_uleb128(data, cursor, len(data))
         return "cfi-expression-truncated" if decoded is None else decoded[1]
     if opcode == 0x11:
         decoded = _read_sleb(data, cursor, len(data))
@@ -93,7 +93,7 @@ def _instruction_end(data: bytes, index: int, *, address_size: int) -> int | str
     if opcode == 0x91:
         return "cfi-expression-unsupported"
     if opcode == 0x92:
-        decoded = _read_uleb(data, cursor, len(data))
+        decoded = read_uleb128(data, cursor, len(data))
         if decoded is None:
             return "cfi-expression-truncated"
         decoded = _read_sleb(data, decoded[1], len(data))
@@ -294,7 +294,7 @@ def evaluate_cfi_expression(
 
     def take_uleb() -> int | None:
         nonlocal index
-        decoded = _read_uleb(expression, index, len(expression))
+        decoded = read_uleb128(expression, index, len(expression))
         if decoded is None:
             return None
         value, index = decoded

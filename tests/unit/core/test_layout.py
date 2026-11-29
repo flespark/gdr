@@ -8,14 +8,10 @@ import core.adapter as adapter_api
 import core.commands as functions
 import core.gdb_bridge as gdb_bridge
 import core.layout as layout
-import core.layout as printers
+import core.printers as printers
 from core.adapter import (
     ObjectTable,
     RtosAdapter,
-)
-from core.layout import (
-    KernelLayout,
-    StructLayout,
 )
 
 
@@ -58,7 +54,7 @@ def _configure_iter_list(monkeypatch) -> list[str]:
         "container_of",
         lambda node, _container_type, _member_path: node,
     )
-    monkeypatch.setattr(layout, "warn", warnings.append)
+    monkeypatch.setattr(printers, "warn", warnings.append)
     return warnings
 
 
@@ -310,9 +306,7 @@ def test_read_field_at_reads_a_dwarf_member_at_its_offset(monkeypatch):
     monkeypatch.setattr(
         layout, "read_bytes", lambda _addr, _size: bytes([0x78, 0x56])[:2]
     )
-    assert (
-        layout.read_field_at(0x1000, "struct item", sl, "magic", 2, "little") == 0x5678
-    )
+    assert layout.read_field_at(0x1000, sl, "magic", 2, "little") == 0x5678
 
 
 def test_read_field_at_degrades_for_missing_field_type_or_memory(monkeypatch):
@@ -322,23 +316,21 @@ def test_read_field_at_degrades_for_missing_field_type_or_memory(monkeypatch):
     sl = _sl_with_field("magic", ("magic",))
 
     monkeypatch.setattr(layout, "read_bytes", lambda _addr, _size: None)
-    assert layout.read_field_at(0x1000, "struct item", sl, "magic", 2, "little") is None
+    assert layout.read_field_at(0x1000, sl, "magic", 2, "little") is None
     # Unknown field: no StructField -> None before any memory read.
     monkeypatch.setattr(layout, "read_bytes", lambda _addr, _size: b"\x00\x00")
-    assert (
-        layout.read_field_at(0x1000, "struct item", sl, "absent", 2, "little") is None
-    )
+    assert layout.read_field_at(0x1000, sl, "absent", 2, "little") is None
     # Unknown type: member_offset returns None.
     assert (
-        layout.read_field_at(0x1000, "struct other", sl, "magic", 2, "little") is None
+        layout.read_field_at(
+            0x1000,
+            layout.StructLayout("struct other", fields=sl.fields),
+            "magic",
+            2,
+            "little",
+        )
+        is None
     )
-
-
-class _PrinterGdb:
-    """Minimal GDB stand-in with a global printer registry."""
-
-    def __init__(self):
-        self.pretty_printers: list[object] = []
 
 
 class _Adapter(RtosAdapter):
@@ -365,83 +357,6 @@ class _Adapter(RtosAdapter):
 
     def system_summary(self):
         raise AssertionError("not called")
-
-
-class _FakeType:
-    """``gdb.Type`` stand-in modelling the alias/qualifier layers.
-
-    A typedef'd or cv-qualified type reports ``tag is None`` in GDB; only the
-    stripped, unqualified type carries the struct tag.  Mirroring that here
-    keeps the stand-in as unfriendly as the real debugger.
-    """
-
-    def __init__(self, tag, stripped=None):
-        self.tag = tag
-        self.name = "Alias_t" if tag is None else None
-        self._stripped = stripped or self
-
-    def strip_typedefs(self):
-        return self._stripped
-
-    def unqualified(self):
-        return self
-
-
-class _FakeValue:
-    """``gdb.Value`` stand-in that only exposes a type."""
-
-    def __init__(self, type_):
-        self.type = type_
-
-
-def test_printer_lookup_folds_values_reached_through_a_typedef():
-    """A typedef'd struct value must still resolve to its layout.
-
-    Users type ``p *some_pointer`` where the pointee is a typedef alias, so
-    ``value.type.tag`` is ``None`` and only the stripped type carries the tag.
-    Reading the tag off the alias layer would silently disable every fold
-    outside an explicit ``struct`` cast.
-    """
-    layout = KernelLayout()
-    layout.structs["struct kernel_object"] = StructLayout(
-        "struct kernel_object", display_name="Object"
-    )
-    lookup = printers._make_lookup_function(layout)
-
-    aliased = _FakeValue(_FakeType(None, _FakeType("kernel_object")))
-    direct = _FakeValue(_FakeType("kernel_object"))
-    unrelated = _FakeValue(_FakeType(None, _FakeType("other_struct")))
-
-    assert lookup(aliased) is not None
-    assert lookup(direct) is not None
-    assert lookup(unrelated) is None
-
-
-def test_printer_lookup_ignores_values_without_a_resolvable_type():
-    """A value whose type cannot be inspected degrades to no printer."""
-    layout = KernelLayout()
-    layout.structs["struct kernel_object"] = StructLayout("struct kernel_object")
-    lookup = printers._make_lookup_function(layout)
-
-    assert lookup(object()) is None
-
-
-def test_register_printers_is_idempotent(monkeypatch):
-    fake_gdb = _PrinterGdb()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
-    printers.register_printers(KernelLayout())
-    printers.register_printers(KernelLayout())
-    assert len(fake_gdb.pretty_printers) == 1
-
-
-def test_unregister_printers_preserves_non_gdr_lookups(monkeypatch):
-    fake_gdb = _PrinterGdb()
-    external_lookup = object()
-    fake_gdb.pretty_printers.append(external_lookup)
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
-    printers.register_printers(KernelLayout())
-    printers.unregister_printers()
-    assert fake_gdb.pretty_printers == [external_lookup]
 
 
 def test_adapter_api_rejects_replacing_the_active_adapter(monkeypatch):

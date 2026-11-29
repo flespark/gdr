@@ -7,6 +7,7 @@ import pytest
 import rtthread.layout as layout_module
 import rtthread.layout as probe_module
 import rtthread.layout as version
+from core import gdb_macros
 from rtthread.layout import (
     RT_OBJECT_CLASS_THREAD,
     RtConfig,
@@ -250,7 +251,7 @@ def test_detect_config_uses_heap_end_for_40_small_mem(monkeypatch):
         bridge, "lookup_symbol", lambda name: object() if name in present else None
     )
     monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
-    monkeypatch.setattr(bridge, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
     monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
 
     cfg = layout_module.detect_config()
@@ -274,7 +275,7 @@ def test_detect_config_prefers_system_heap_type_over_init_symbols(monkeypatch):
         bridge, "lookup_symbol", lambda name: handle if name == "system_heap" else None
     )
     monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
-    monkeypatch.setattr(bridge, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
     monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
 
     cfg = layout_module.detect_config()
@@ -293,7 +294,7 @@ def test_detect_config_classifies_slab_typedef_despite_smem_init(monkeypatch):
         bridge, "lookup_symbol", lambda name: handle if name == "system_heap" else None
     )
     monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
-    monkeypatch.setattr(bridge, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
     monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
 
     cfg = layout_module.detect_config()
@@ -328,7 +329,7 @@ def test_detect_config_probes_memtrace_from_block_header(monkeypatch):
         return None
 
     monkeypatch.setattr(bridge, "lookup_type", fake_lookup_type)
-    monkeypatch.setattr(bridge, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
     monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
 
     cfg = layout_module.detect_config()
@@ -416,11 +417,8 @@ def test_detect_target_version_uses_macros_when_symbols_are_absent(monkeypatch):
     monkeypatch.setattr(version, "lookup_symbol", lambda _name: None)
     monkeypatch.setattr(
         version,
-        "read_macro_int",
-        lambda name: 0x40005 if name == "RT_VER_NUM" else None,
-    )
-    monkeypatch.setattr(
-        version, "read_macro_int_in_source", lambda _name, _source: None
+        "read_macro_int_in_source",
+        lambda name, _source: 0x40005 if name == "RT_VER_NUM" else None,
     )
     monkeypatch.setattr(version, "read_int", lambda value: value)
 

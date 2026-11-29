@@ -407,9 +407,10 @@ def test_complete_object_names_degrades_on_traversal_failure(monkeypatch):
 def test_command_entry_guard_contains_unexpected_renderer_errors(monkeypatch):
     """A broken renderer cannot leak a Python exception out of the command edge."""
     from core import gdb_bridge as bridge
+    from core import printers
 
     errors: list[str] = []
-    monkeypatch.setattr(bridge, "err", errors.append)
+    monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
     monkeypatch.setattr(
         commands,
@@ -507,9 +508,10 @@ def test_render_heap_degrades_an_adapter_without_heap_report(monkeypatch):
     method degrades through the command guard instead of a custom warning.
     """
     from core import gdb_bridge as bridge
+    from core import printers
 
     errors: list[str] = []
-    monkeypatch.setattr(bridge, "err", errors.append)
+    monkeypatch.setattr(printers, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
     monkeypatch.setattr(commands, "active", lambda: object())
 

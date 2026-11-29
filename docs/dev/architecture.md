@@ -27,25 +27,30 @@ known limits in [`boundary.md`](boundary.md).
   adapter.py / commands.py / api.py   layout.py / navigation.py
   version.py / gdb_bridge.py          adapter.py / diagnostics.py
   layout.py / heapmap.py / help.py    commands.py / views.py
+  gdb_macros.py / source_paths.py
+  printers.py
 ```
 
 ### `core/` — RTOS-agnostic core
 
 | Module | Responsibility |
 | -------- | --------------- |
-| `gdb_bridge.py` | GDB registration, identifier-only symbol lookup, memory/type access, ELF/DWARF macro-table walk, terminal probing, output and error guards. Inferior function evaluation is not used. |
+| `gdb_bridge.py` | Identifier-only symbol lookup, target memory and type access, image metadata, and GDB command/function exception guards. |
+| `gdb_macros.py` | GDB and ELF macro lookup and compilation-unit selection with GDB source-context restoration. |
+| `source_paths.py` | ELF/DWARF prefix-map detection, source lookup from the GDB process working directory and loaded image, and session caching. |
 | `constants.py` | Shared traversal limits, string/table defaults, and the API envelope `SCHEMA_VERSION`. |
 | `formatting.py` | Pure optional/address/symbol/table formatting plus RTOS-neutral derived values (wrap-safe timer expiry, fill-byte watermark, waiter cells). No GDB dependency. |
-| `layout.py` | Generic `StructLayout` / `StructField` / `ListHook` dataclasses and accessors (`read_field`, `iter_list`, `container_of`), plus layout-driven pretty-printer registration. Type matching uses `strip_typedefs().unqualified().tag` so typedef-spelled values resolve. |
+| `layout.py` | Generic `StructLayout` / `StructField` / `ListHook` dataclasses, field access, and list traversal. |
+| `printers.py` | GDB terminal width, output, and layout-driven pretty-printers. Type matching uses `strip_typedefs().unqualified().tag` so typedef-spelled values resolve. |
 | `version.py` | RTOS-neutral version parsing/decoding, `TargetVerdict`, and the `ProbeCandidate` registry behind `gdr probe`. |
 | `adapter.py` | `RtosAdapter` protocol, presentation dataclasses (`Cell`, `ColumnSpec`, `ObjectTable`, `ObjectDetail`, `SystemSummary`, `HeapReport`, `CheckFinding`), and the active session. |
 | `object_ref.py` | Shared three-tier kernel object reference resolver (name, static/dynamic symbol, explicit address) with duplicate-conflict reporting. |
-| `api.py` | Neutral verb layer (`tasks`/`objects`/`detail`/`backtrace`/`system`/`heap`/`snapshot`/`check`/`table`/`heap-dump`; `probe` and current-context `backtrace` also run pre-init) over the same collectors the text renderers use, plus the JSON envelope and chunked evaluate transport. |
-| `commands.py` | Shared collectors and guarded text renderers, the stop-time watch set, and convenience functions (`$gdr_task`, `$gdr_object`, `$gdr_json`). |
+| `api.py` | Neutral verb layer (`tasks`/`objects`/`detail`/`backtrace`/`system`/`heap`/`snapshot`/`check`/`table`/`heap-dump`; `probe` and current-context `backtrace` also run pre-init) over the same collectors the text renderers use, plus the JSON envelope and GDB convenience functions for evaluate and file transport. |
+| `commands.py` | Shared collectors and guarded text renderers, the stop-time watch set, and convenience functions (`$gdr_task`, `$gdr_tasks`, `$gdr_object`). |
 | `heapmap.py` | Heap-block layout to grid, owner palette, PNG and inline-terminal frames, including the dependency-free bitmap lettering for legends. Pure; no GDB import. |
 | `elf.py` | Bounded ELF sections, `PT_GNU_EH_FRAME` resolution, code symbols, common binary encodings, and Arm/RISC-V CPU ISA/ABI attributes (`RegisterConvention`). |
 | `insn_arm.py` | Bounded ARM/A32 instruction decoder with normalized mnemonic/operand evidence for instruction-leaf proofs and compiled port checks. |
-| `insn_riscv.py` | Bounded RISC-V instruction decoder and ELF code-range primitives for port evidence checks. |
+| `insn_riscv.py` | Bounded RISC-V instruction decoding, ELF code ranges, and control-flow analysis for compiled port checks. |
 | `insn_thumb.py` | Bounded Arm Thumb/Thumb-2 instruction and stream decoder for port evidence checks. |
 | `stack_frame_parser.py` | Immutable saved-frame profiles with buffer spans, explicit slot aliases, bounded slot readers, typed xPSR/CPSR decoding and synthetic/file-only/live validation tiers. |
 | `backtrace/unwind.py` | Pure bounded task unwind driver: seed validation, EHABI/CFI/instruction-leaf/frame-pointer selection, stack-segment/PC/progress validation, evidence-gated transitions, per-frame method and stop reason. |
@@ -72,8 +77,8 @@ known limits in [`boundary.md`](boundary.md).
 | `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V scheduler/trap transition profiles and stage classification (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt`; distinguishing `virt64` `stacked-epc` from `e310` `deferred-mepc`). |
 | `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified Arm M-profile and RISC-V scheduler/trap stages. |
 | `adapter.py` | Intermediate models, value conversion, task/object tables, detail dispatch, system summaries. |
-| `views.py` | Column contracts, typed detail-table navigation cells, heap views and verdicts. |
-| `diagnostics.py` | Bounded raw-memory walks (IPC, heap), consistency diagnostics, and `rtt check`. |
+| `views.py` | Column contracts, object detail pairs, typed navigation cells, and heap views. |
+| `diagnostics.py` | Bounded raw-memory walks, IPC and heap verdicts, and `rtt check`. |
 | `commands.py` | The `rtthread` / `rtt` router, completion, and structured help tree. |
 
 ### `freertos/` — FreeRTOS adapter
@@ -90,7 +95,7 @@ known limits in [`boundary.md`](boundary.md).
 | `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified Arm M-profile (basic/FPU) and RISC-V scheduler/trap stages. |
 | `objects.py` | Per-kind decode: software timers, event groups, stream/message buffers. |
 | `heap.py` | Heap-1..5 snapshot, canary decode, free-list/linear walks with cross-check verdicts. |
-| `adapter.py` | Task/object models, conversion, tables, summaries, `RtosAdapter` surface. |
+| `adapter.py` | Task/object models, conversion, tables, summaries, `RtosAdapter` implementation. |
 | `views.py` | Column contracts, vertical detail builders, merged detail tables. |
 | `diagnostics.py` | Bounded consistency checks and `frt check`. |
 | `commands.py` | The `freertos` / `frt` router, completion, and structured help tree. |
@@ -202,7 +207,7 @@ pages under `docs/dev/boundaries/<rtos>.md` ([RT-Thread](boundaries/rtthread.md)
 | Debugging dimension | RT-Thread (`rtt`) | FreeRTOS (`frt`) |
 | --- | --- | --- |
 | **Versions and architectures** | `3.1.0–3.1.5`, `4.0.0–4.1.1` (Arm M/A-profile 32-bit, RISC-V 32/64-bit; verified version/port combinations in [boundaries](boundaries/rtthread.md)) | `10.3.0–11.3.x` (Armv6-M, Armv7-M, Armv8-M Mainline SMP and MPU 32-bit; RISC-V 32/64-bit; verified version/port combinations in [boundaries](boundaries/freertos.md)) |
-| **Object discovery** | Kernel global object registry plus the active timer lists | Six-channel evidence merge (MPU pool, registry, active lists, symbols, waiter hosts, user addresses) with `Src` provenance and a `Queue_t` discriminator (`?` when inferred) |
+| **Object discovery** | Kernel global object registry plus the active timer lists | Six-channel evidence merge (MPU pool, registry, active lists, symbols, waiter hosts, user addresses) `Src` lists the channels and `Queue_t` identifies the queue kind (`?` when inferred) |
 | **Task basics** | TCB keeps `Entry`; `Stack`/`Used`/`HighWater` always derivable; `Error` and `RemainingTick`; SMP `CPU`/`Bind` | No retained `Entry`; `Stack`/`Used`/`HighWater` need `pxEndOfStack`; `Runtime`, `WakeTick`/`BlockedOn`, `Notify[n]`; SMP `CPU`/`Affinity` |
 | **Last PC (`stackpc.py`)** | Slot keyed by version and pointer width; entry/call/code proof | Slot keyed by port evidence (build attributes and port symbols); code symbol plus Arm M-profile Thumb-bit proof |
 | **Task backtrace (`backtrace`)** | Compiled port evidence selects integer saved contexts; EHABI/CFI and instruction-proven leaves recover bounded saved/current chains. Unstarted roots require the retained entry and initial fill; configuration and IRQ acceptance are listed in [boundaries](boundaries/rtthread.md#rt-thread-backtrace-matrix). | Armv6-M, Armv7-M/Armv7E-M (`CM4F` integer+FPU), Armv8-M Mainline (NTZ integer+FPU, SMP, MPU), RV32 and RV64; EHABI preferred, DWARF CFI and validated frame-pointer fallback; SMP task on another core reports `smp-no-context` ([boundaries](boundaries/freertos.md#freertos-backtrace-matrix)) |
