@@ -83,7 +83,7 @@ $3 = Thread(name="pm_task", sp=<pm_task_entry+0x12c>, entry=<pm_task_entry>, sta
 
 ## 机器可读 JSON API
 
-面向自动化脚本与 IDE 客户端，GDR 提供统一的版本化 JSON 信封接口，并与文本命令共用同一套采集器，确保命令行与插件视图数据一致。
+GDR 的 JSON 响应遵循带版本号的 JSON schema。JSON API 与文本命令共用采集器，保证命令行与插件视图的数据一致。
 
 ### `gdr api` 命令
 
@@ -94,15 +94,16 @@ $3 = Thread(name="pm_task", sp=<pm_task_entry+0x12c>, entry=<pm_task_entry>, sta
 ```
 
 - 默认输出缩进美化 JSON；`--json` 输出单行紧凑 JSON；`--out <path>` 将结果写入文件。
-- 常用 verb：`probe`、`system`、`tasks`、`objects`、`detail`、`table`、`heap`、`heap-dump`、`check`、`backtrace`（`bt`）、`capabilities`、`snapshot`。
-- 未执行 `gdr init` 时允许调用 `probe` 与 `backtrace`（裸机栈回溯）；其余 verb 返回 `error.code = "not_initialized"`。
+- 执行 `gdr init` 前可调用 `probe` 与裸机栈回溯子命令 `backtrace`（`bt`）。其余子命令返回 `error.code = "not_initialized"`。
+- 执行 `gdr init` 后还可调用 `system`、`tasks`、`objects`（`list`）、`detail <kind> <target>`、`table <kind>`、`heap`、`heap-dump`、`check`（`checks`）、`capabilities` 和 `snapshot [--no-heap] [--no-details]`。
+- 初始化后，未知的 API 操作返回 `error.code = "unknown_verb"`，错误消息列出可用操作。
 
 ### 传输便利函数（`$gdr_json` / `$gdr_json_chunk` / `$gdr_dump`）
 
 `source gdr.py` 加载后即注册以下函数（无需先初始化 RTOS 适配器），供插件通过 DAP `evaluate` 读取数据：
 
-- `p $gdr_json("tasks")`：载荷在阈值内时直接内联返回 JSON 信封；超出阈值时返回分块元帧。
+- `p $gdr_json("tasks")`：载荷在阈值内时直接内联返回 JSON 响应；超出阈值时返回分块元帧。
 - `p $gdr_json_chunk(0, "tasks")` / `p $gdr_json_chunk(1, "tasks")`：索引 `0` 返回元帧，`1..total` 返回冻结快照的 base64 分块（在同一 `generation` 内保持一致性）。
-- `p $gdr_dump("/tmp/gdr-probe.json", "probe")`：将 JSON 信封写入文件并返回写入字节数（失败返回 `-1`）。
+- `p $gdr_dump("/tmp/gdr-probe.json", "probe")`：将 JSON 响应写入文件并返回写入字节数（失败返回 `-1`）。
 
-每个 JSON 信封均携带 `schema_version`、`ok`、`data`、`rtos`、`rtos_version`、`gdr_version`、`generation`、`elapsed_ms`，并在存在告警或失败时附带 `warnings` 或 `error` 字段。完整的字段和分块协议见 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)。
+每个 JSON 响应均携带 `schema_version`、`ok`、`data`、`rtos`、`rtos_version`、`gdr_version`、`generation`、`elapsed_ms`，并在存在告警或失败时附带 `warnings` 或 `error` 字段。JSON schema 和分块传输方式见 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)。

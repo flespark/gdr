@@ -1307,7 +1307,7 @@ class FreeRtosAdapter(RtosAdapter):
         except TARGET_ACCESS_ERRORS as exc:
             # NOTE: the checks are best-effort exactly like the system
             # summary they mirror, so an unreadable target degrades to one
-            # skipped finding instead of failing the whole verb.
+            # skipped finding instead of failing the whole operation.
             return [CheckFinding("SystemChecks", "skipped", str(exc), "system")]
         return check_findings(results, scope="system")
 

@@ -132,7 +132,7 @@
         "gdr.recordSnapshotsDir": {
           "type": "string",
           "default": "",
-          "description": "Directory to write one JSON envelope per applied refresh (for bug reports and offline inspection). Empty disables recording."
+          "description": "Directory where each applied refresh writes its JSON snapshot for bug reports and offline inspection. Empty disables recording."
         },
         "gdr.snapshotTransport": {
           "type": "string",
@@ -141,8 +141,8 @@
             "file"
           ],
           "enumDescriptions": [
-            "Read the envelope from DAP evaluate results (inline, or base64 frames when large). Works everywhere, including remote debug servers.",
-            "Ask GDB to write the envelope to a file and read it back; cheaper for very large snapshots, but the extension must be able to read the filesystem GDB writes to."
+            "Read the snapshot response from DAP evaluate results (inline, or base64 frames when large). Supports remote debug servers.",
+            "Ask GDB to write the snapshot response to a file and read it back. This saves work for very large snapshots and requires access to the filesystem GDB writes to."
           ],
           "default": "evaluate",
           "markdownDescription": "How the panel's snapshot crosses from GDB to the extension. `file` runs `gdr api snapshot --json --out <tmp>` and reads the file instead of the evaluate transport; it needs the filesystem GDB writes to be readable by the extension — true for a locally started GDB (whether gdbserver is local or remote) and for Remote-SSH/Dev Containers, where the extension runs beside GDB, but not for a GDB in a separate filesystem namespace (for example WSL)."

@@ -70,9 +70,11 @@ unwinding mechanisms in strict priority order:
      resolves a different `(sp, pc)`.
 2. **DWARF CFI second**:
    - Evaluates `.debug_frame`/`.eh_frame` (CIE versions `1`, `3`, and `4`) with
-     on-demand `PT_GNU_EH_FRAME`/`.eh_frame_hdr` binary search (falling back to
-     linear `.eh_frame` parsing on index errors) and bounded integer `DW_CFA_*`
-     expressions (`DW_OP_stack_value` terminal only; `DW_OP_reg*` rejected).
+     on-demand binary search of the `.eh_frame_hdr` index (located via
+     `PT_GNU_EH_FRAME` when present) and linear `.eh_frame` parsing if the
+     index fails. Call frame instructions (`DW_CFA_*`) can carry bounded
+     integer DWARF expressions. `DW_OP_stack_value` is terminal only and
+     `DW_OP_reg*` is rejected.
    - Marks `has_metadata = True` whenever an FDE row or metadata parse error is
      present.
 3. **Instruction-proven `leaf` return third**:
@@ -86,7 +88,7 @@ unwinding mechanisms in strict priority order:
 4. **Frame-pointer (`FP`) fallback last — strictly gap-only**:
    - Runs **only** when `outcome is None`, `allow_frame_pointer` is enabled,
      and `not has_metadata` (disabled unconditionally on Armv7-A).
-   - **No fallback after metadata failure**: whenever EHABI or CFI metadata
+   - **No fallback after metadata failure**: whenever EHABI or DWARF CFI
      covered `lookup_pc` (`has_metadata == True`) and failed (corrupt table,
      unsupported CFA rule, expression error/budget exhaustion), `FP` fallback
      is prohibited and unwinding stops immediately with that metadata error.
@@ -157,13 +159,14 @@ unverified).
    flags (`-mcpu=... -mthumb -mfloat-abi=...` on Arm; `-march=... -mabi=...` on
    RISC-V) so ELF attributes match target calling conventions (`aapcs32`,
    `aapcs32-vfp`, `ilp32`, `lp64`).
-2. **DWARF debug & macro information (`-g3 -gdwarf-4`)**:
+2. **DWARF debugging and macro information (`-g3 -gdwarf-4`)**:
    - `-g` emits `.debug_frame` (used alongside `.ARM.exidx` and required for
      entry/no-EHABI sites) plus kernel struct debug types.
-   - `-g3 -gdwarf-4` emits DWARF-4 `.debug_macro` / `.debug_str` rather than
-     legacy DWARF-2 `.debug_macinfo` (which the ELF macro reader does not scan)
-     so `gdr init` / `gdr probe` can verify kernel version/config macros, and
-     keeps `.debug_frame` within supported CIE versions `1`/`3`/`4`.
+   - `-g3 -gdwarf-4` keeps `.debug_frame` within supported CIE versions
+     `1`/`3`/`4`. GCC can emit `.debug_macro` as an extension when targeting
+     DWARF 4. The ELF macro reader checks `.debug_macro`, `.debug_str`, and
+     `.debug_line_str` for kernel version and configuration macros used by
+     `gdr init` and `gdr probe`. It does not scan `.debug_macinfo`.
 3. **Unwind tables (`-funwind-tables`)**: Emits `.ARM.exidx`/`.ARM.extab` on Arm
    and `.eh_frame` on RISC-V so every C frame carries deterministic unwind
    metadata.
@@ -185,8 +188,8 @@ unverified).
 
 - **`-fno-lto`**: Avoids cross-TU inlining/splitting that can erase or alter
   `STT_FUNC` boundaries and compiled port/scheduler verification patterns.
-- **`-g3 -gdwarf-4` in `AFLAGS`**: Preserves symbol bounds and any `.cfi_*`
-  directives in assembly handlers in `.debug_frame`.
+- **`-g3 -gdwarf-4` in `AFLAGS`**: Preserves symbol bounds and emits the CFI
+  described by assembly handlers' `.cfi_*` directives in `.debug_frame`.
 - **`-O0` or `-Og`**: Keeps prologue/epilogue CFI and compiled port routines
   predictable (`-fno-omit-frame-pointer` is optional because metadata unwinds
   first and `FP` runs only on clean metadata gaps).

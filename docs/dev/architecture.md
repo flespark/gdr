@@ -41,18 +41,18 @@ known limits in [`boundary.md`](boundary.md).
 | `gdb_bridge.py` | Identifier-only symbol lookup, target memory and type access, image metadata, and GDB command/function exception guards. |
 | `gdb_macros.py` | GDB and ELF macro lookup and compilation-unit selection with GDB source-context restoration. |
 | `source_paths.py` | ELF/DWARF prefix-map detection, source lookup from the GDB process working directory and loaded image, and session caching. |
-| `constants.py` | Shared traversal limits, string/table defaults, and the JSON envelope `SCHEMA_VERSION`. |
+| `constants.py` | Shared traversal limits, string/table defaults, and the JSON schema version. |
 | `formatting.py` | Pure optional/address/symbol/table formatting plus RTOS-neutral derived values (wrap-safe timer expiry, fill-byte watermark, waiter cells). No GDB dependency. |
 | `layout.py` | Generic `StructLayout` / `StructField` / `ListHook` dataclasses, field access, and list traversal. |
 | `printers.py` | GDB terminal width, output, and layout-driven pretty-printers. Type matching uses `strip_typedefs().unqualified().tag` so typedef-spelled values resolve. |
 | `version.py` | Version parsing and decoding, evidence-gated initialization verdicts, and the probe registry behind `gdr probe`. |
 | `adapter.py` | `RtosAdapter` protocol, presentation dataclasses (`Cell`, `ColumnSpec`, `ObjectTable`, `ObjectDetail`, `SystemSummary`, `HeapReport`, `CheckFinding`), and the active session. |
 | `object_ref.py` | Shared three-tier kernel object reference resolver (name, static/dynamic symbol, explicit address) with duplicate-conflict reporting. |
-| `api.py` | Neutral verb layer (`tasks`/`objects`/`detail`/`backtrace`/`system`/`heap`/`snapshot`/`check`/`table`/`heap-dump`; `probe` and current-context `backtrace` also run pre-init) over the same collectors the text renderers use, plus the JSON envelope and GDB convenience functions for evaluate and file transport. |
+| `api.py` | API dispatch to the same collectors as the text renderers, the JSON schema, and GDB convenience functions for evaluate and file transport. `probe` and current-context `backtrace` also run before initialization. |
 | `cli.py` | GDB command registration, bootstrap and adapter argument parsing, structured help, completion, and CLI JSON transport. |
 | `commands.py` | Adapter command declarations, retryable registration, shared collectors and renderers, stop-time watches, and convenience functions (`$gdr_task`, `$gdr_tasks`, `$gdr_object`). |
 | `heapmap.py` | Heap-block layout to grid, owner palette, PNG and inline-terminal frames, including the dependency-free bitmap lettering for legends. Pure; no GDB import. |
-| `elf.py` | Bounded ELF sections, `PT_GNU_EH_FRAME` resolution, code symbols, common binary encodings, and Arm/RISC-V CPU ISA/ABI attributes (`RegisterConvention`). |
+| `elf.py` | Bounded ELF section reads, `PT_GNU_EH_FRAME` segment lookup, code symbols, common binary encodings, and Arm/RISC-V CPU ISA/ABI attributes (`RegisterConvention`). |
 | `insn_arm.py` | Bounded ARM/A32 instruction decoder with normalized mnemonic/operand evidence for instruction-leaf proofs and compiled port checks. |
 | `insn_riscv.py` | Bounded RISC-V instruction decoding, ELF code ranges, and control-flow analysis for compiled port checks. |
 | `insn_thumb.py` | Bounded Arm Thumb/Thumb-2 instruction and stream decoder for port evidence checks. |
@@ -65,7 +65,7 @@ known limits in [`boundary.md`](boundary.md).
 | `backtrace/unwind_riscv.py` | Shared RISC-V Machine-mode trap frame recovery, generic trap-block prologue/epilogue/store analysis, IRQ stack bounds resolution and handler-mode unwind setup. |
 | `backtrace/unwind_leaf.py` | Architecture-neutral, bounded scalar instruction proofs for straight-line functions that preserve SP/LR and return through LR. ELF function types and instruction state define the scan; unknown code, calls, branches and stack-bank changes refuse the proof. |
 | `backtrace/unwind_cfi.py` | Bounded DWARF CFI (`.debug_frame`/`.eh_frame`), `.eh_frame_hdr` binary search on demand with safe fallback to linear `.eh_frame` parsing, and encoded pointers; rejects unsupported rules and unavailable pointer bases. |
-| `backtrace/unwind_expr.py` | Pure integer CFI expression evaluation for CFA, register-save addresses and direct register values, with independent bytecode, step, stack and memory-read budgets. |
+| `backtrace/unwind_expr.py` | Pure integer evaluation of DWARF expressions for CFA, register-save addresses and direct register values, with independent bytecode, step, stack and memory-read budgets. |
 | `backtrace/unwind_ehabi.py` | Bounded ARM EHABI (`.ARM.exidx`/`.ARM.extab`) tables and virtual-register unwinding. |
 | `help.py` | Structured help schema (`HelpTree`, `CommandHelp`, `HelpField`) and terminal renderer; `ci/scripts/gen_docs.py` consumes the same structured definitions to render Markdown command references. |
 
@@ -119,9 +119,9 @@ gdr init -> RTOS version policy -> config probes/layout -> adapter
 Machine-readable clients use the same collectors as the text commands:
 
 ```text
-gdr api <verb> / $gdr_json -> collector -> active adapter
+gdr api <subcommand> / $gdr_json -> collector -> active adapter
   -> ObjectTable/ObjectDetail/SystemSummary/HeapReport
-  -> JSON envelope (inline, or chunked when it exceeds one evaluate result)
+  -> JSON response (inline, or chunked when it exceeds one evaluate result)
 ```
 
 Aggregate commands use the adapter-owned presentation path:
@@ -171,6 +171,12 @@ the previous adapter's layout.
 
 ### Typed presentation contract for machine clients
 
+[`core/api.py`](../../core/api.py) defines the JSON schema and chunk transport.
+Each response carries the schema version and any result in `data`.
+`$gdr_json` returns the JSON response inline or returns a chunk metadata
+frame when the response exceeds the inline limit. In that case,
+`$gdr_json_chunk` returns base64 slices of the same serialized response.
+
 A row is built from `Cell(text, value, source)` objects, and
 `ObjectTable.from_specs` derives `rows`, `value_rows` and `source_rows` from
 the same cells, so a column cannot be typed into the wrong position. Each
@@ -202,8 +208,8 @@ reads warn and continue; anything else prints a one-line diagnostic, or the
 full trace with `GDR_DEBUG`). Convenience functions use `gdb_function_guard`,
 which converts errors into `gdb.GdbError`. Probe helpers degrade to safe
 defaults on the shared `TARGET_ACCESS_ERRORS` set. The JSON API returns
-failures in the JSON envelope, with `target_unavailable` for reads a client
-retries after the next stop and `internal` for other exceptions.
+failures in the response's `error` field, with `target_unavailable` for reads
+a client retries after the next stop and `internal` for other exceptions.
 
 ## Adapter capability comparison
 

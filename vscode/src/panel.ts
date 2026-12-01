@@ -9,7 +9,7 @@
  * session.
  *
  * The webview is dumb: it receives host-rendered HTML (see `webview/render.ts`)
- * and posts clicks back. No envelope data is interpreted here beyond parsing
+ * and posts clicks back. The panel interprets response data only by parsing
  * the snapshot the fetcher already validated.
  */
 
@@ -18,7 +18,7 @@ import * as path from 'node:path';
 
 import * as vscode from 'vscode';
 
-import { describeFailure, type GdrEnvelope } from './transport.ts';
+import { describeFailure, type GdrResponse } from './transport.ts';
 import { isStale, parseBacktrace, parseHeapMap, parseSnapshot, type CostOptions, type HeapMapData, type PanelSnapshot } from './snapshot.ts';
 import {
 	MEMORY_VIEW_EXTENSION_ID,
@@ -50,13 +50,13 @@ const DEFAULT_LAYOUT: PanelLayout = { order: [], hiddenTables: [], tables: {} };
 export type CostOptionsGetter = () => CostOptions;
 
 /** The one thing the panel asks the session layer for. */
-export type SnapshotFetcher = (sessionId: string, frameId: number) => Promise<GdrEnvelope | null>;
+export type SnapshotFetcher = (sessionId: string, frameId: number) => Promise<GdrResponse | null>;
 
-/** The heap block layout for one session's current stop (the `heap-dump` verb). */
-export type HeapMapFetcher = (sessionId: string, frameId: number) => Promise<GdrEnvelope | null>;
+/** The heap block layout for one session's current stop (returned by `heap-dump`). */
+export type HeapMapFetcher = (sessionId: string, frameId: number) => Promise<GdrResponse | null>;
 
-/** One task's call stack at the current stop (the `backtrace` verb). */
-export type BacktraceFetcher = (sessionId: string, frameId: number, target: string) => Promise<GdrEnvelope | null>;
+/** One task's call stack at the current stop (returned by `backtrace`). */
+export type BacktraceFetcher = (sessionId: string, frameId: number, target: string) => Promise<GdrResponse | null>;
 
 export interface PanelOptions {
 	log: (message: string) => void;
@@ -97,7 +97,7 @@ interface SessionEntry {
 	heapRequested: boolean;
 	/** The last heap occupancy map fetched for the session, drawn on its canvas. */
 	heapMap: HeapMapData | null;
-	/** Drag-resized bitmap columns; null follows the envelope grid. */
+	/** Drag-resized bitmap columns; null follows the grid from the heap occupancy map. */
 	viewColumns: number | null;
 	/** Cached on-demand task backtraces for the current stop, keyed by changeKey. */
 	backtraces: Map<string, BacktraceEntry>;
@@ -298,16 +298,16 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 		const seq = entry.refreshSeq;
 		this.options.log(`panel: refresh ${entry.state.name} (generation ${entry.lastGeneration ?? '-'})`);
 		try {
-			const envelope = await this.options.fetchSnapshot(sessionId, frameId);
-			if (envelope === null) {
+			const response = await this.options.fetchSnapshot(sessionId, frameId);
+			if (response === null) {
 				this.sessionFailed(sessionId, 'the session did not answer the snapshot request');
 				return;
 			}
-			if (seq !== entry.refreshSeq || isStale(entry.lastGeneration, envelope)) {
+			if (seq !== entry.refreshSeq || isStale(entry.lastGeneration, response)) {
 				this.options.log(`panel: dropped a stale snapshot for ${entry.state.name}`);
 				return;
 			}
-			this.applyEnvelope(sessionId, entry, envelope);
+			this.applySnapshotResponse(sessionId, entry, response);
 		} catch (error) {
 			this.sessionFailed(sessionId, `snapshot request failed: ${String(error)}`);
 		} finally {
@@ -319,26 +319,26 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 		}
 	}
 
-	/** Validate, parse and publish one fresh envelope for a session. */
-	private applyEnvelope(sessionId: string, entry: SessionEntry, envelope: GdrEnvelope): void {
-		if (!envelope.ok) {
-			this.sessionFailed(sessionId, describeFailure(envelope));
+	/** Validate, parse and publish one fresh snapshot response for a session. */
+	private applySnapshotResponse(sessionId: string, entry: SessionEntry, response: GdrResponse): void {
+		if (!response.ok) {
+			this.sessionFailed(sessionId, describeFailure(response));
 			return;
 		}
-		const data = parseSnapshot(envelope.data);
+		const data = parseSnapshot(response.data);
 		if (data === null) {
 			this.sessionFailed(sessionId, 'the snapshot payload did not parse as a GDR snapshot');
 			return;
 		}
-		entry.lastGeneration = envelope.generation ?? null;
+		entry.lastGeneration = response.generation ?? null;
 		const snapshot: PanelSnapshot = {
-			rtos: envelope.rtos ?? null,
-			rtosVersion: envelope.rtos_version ?? null,
-			gdrVersion: envelope.gdr_version ?? null,
-			generation: envelope.generation ?? null,
-			elapsedMs: envelope.elapsed_ms ?? null,
+			rtos: response.rtos ?? null,
+			rtosVersion: response.rtos_version ?? null,
+			gdrVersion: response.gdr_version ?? null,
+			generation: response.generation ?? null,
+			elapsedMs: response.elapsed_ms ?? null,
 			collectedAt: Date.now(),
-			warnings: envelope.warnings ?? [],
+			warnings: response.warnings ?? [],
 			noHeap: this.options.costOptions().noHeap,
 			noDetails: this.options.costOptions().noDetails,
 			data
@@ -350,8 +350,8 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 		entry.state.snapshot = snapshot;
 		entry.state.status = 'ok';
 		entry.state.message = null;
-		for (const warning of snapshotWarnings(envelope)) { this.notify(sessionId, 'warning', warning); }
-		this.record(sessionId, envelope);
+		for (const warning of snapshotWarnings(response)) { this.notify(sessionId, 'warning', warning); }
+		this.record(sessionId, response);
 		this.revealOnce(sessionId);
 		this.broadcast();
 		if (entry.heapRequested) {
@@ -367,8 +367,8 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 		if (frameId === undefined) {
 			return;
 		}
-		const envelope = await this.options.fetchHeapMap(sessionId, frameId);
-		const map = envelope !== null && envelope.ok ? parseHeapMap(envelope.data) : null;
+		const response = await this.options.fetchHeapMap(sessionId, frameId);
+		const map = response !== null && response.ok ? parseHeapMap(response.data) : null;
 		if (map === null) {
 			entry.heapMap = null;
 			return;
@@ -401,7 +401,7 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 
 	// -- record / replay ---------------------------------------------------
 
-	private record(sessionId: string, envelope: GdrEnvelope): void {
+	private record(sessionId: string, response: GdrResponse): void {
 		const directory = this.options.recordDir();
 		if (directory === '') {
 			return;
@@ -413,7 +413,7 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 			// NOTE: write next to the target and rename, so a crash mid-write
 			// never leaves a half-written record that would parse as garbage.
 			const temp = `${file}.tmp`;
-			fs.writeFileSync(temp, JSON.stringify(envelope, null, 1), 'utf8');
+			fs.writeFileSync(temp, JSON.stringify(response, null, 1), 'utf8');
 			fs.renameSync(temp, file);
 			this.options.log(`panel: recorded snapshot to ${file}`);
 		} catch (error) {
@@ -551,17 +551,17 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 		const seq = entry.refreshSeq;
 		entry.backtraceInFlight.set(key, seq);
 		try {
-			const envelope = await fetcher(id, frameId, target);
+			const response = await fetcher(id, frameId, target);
 			if (this.sessions.get(id) !== entry || entry.refreshSeq !== seq || entry.lastGeneration !== generation) {
 				return;
 			}
 			let result: BacktraceEntry;
-			if (envelope === null) {
+			if (response === null) {
 				result = { error: 'the session did not answer the backtrace request' };
-			} else if (!envelope.ok) {
-				result = { error: describeFailure(envelope) };
+			} else if (!response.ok) {
+				result = { error: describeFailure(response) };
 			} else {
-				const report = parseBacktrace(envelope.data);
+				const report = parseBacktrace(response.data);
 				result = report !== null ? { report } : { error: 'malformed backtrace payload' };
 			}
 			if (result.error !== undefined) {
@@ -616,11 +616,11 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 			return;
 		}
 		entry.heapRequested = true;
-		const envelope = await this.options.fetchHeapMap(id, frameId);
-		const map = envelope !== null && envelope.ok ? parseHeapMap(envelope.data) : null;
+		const response = await this.options.fetchHeapMap(id, frameId);
+		const map = response !== null && response.ok ? parseHeapMap(response.data) : null;
 		if (map === null) {
-			this.options.log(`panel: no heap map for ${entry.state.name}: ${envelope?.error?.message ?? 'not drawable'}`);
-			this.notify(id, 'warning', `no heap map to draw for ${entry.state.name}: ${envelope?.error?.message ?? 'allocator data is unavailable'}`);
+			this.options.log(`panel: no heap map for ${entry.state.name}: ${response?.error?.message ?? 'not drawable'}`);
+			this.notify(id, 'warning', `no heap map to draw for ${entry.state.name}: ${response?.error?.message ?? 'allocator data is unavailable'}`);
 			entry.heapRequested = false;
 			this.broadcast();
 			return;
@@ -634,7 +634,7 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 	/**
 	 * Re-lay the bitmap at the dragged column count, replaying the producer
 	 * layout over the fetched blocks: folds track the width, so the folded
-	 * free bytes follow the drag. Panel view state only; the envelope grid
+	 * free bytes follow the drag. Panel view state only; the grid from the heap occupancy map
 	 * stays the source of truth for reset and the PNG.
 	 */
 	private resizeHeapMap(sessionId: string | undefined, columns: number): void {
@@ -653,7 +653,7 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 		this.sendSizedGrid(id, entry);
 	}
 
-	/** Forget the drag width; the next broadcast redraws the envelope grid. */
+	/** Forget the drag width; the next broadcast redraws the grid from the heap occupancy map. */
 	private resetHeapSize(sessionId: string | undefined): void {
 		const id = sessionId ?? this.activeId;
 		if (id === null) {

@@ -115,8 +115,8 @@ Before/After rewrites grounded in GDR code, docs, Chinese user docs, and `CHANGE
 - **After**:
 
   ```markdown
-  `RtosAdapter` validates target ELF sections and DWARF CFI metadata before
-  emitting typed `ObjectTable` rows and `JSON envelope fields` for CLI and
+  `RtosAdapter` validates target ELF sections and DWARF CFI before
+  emitting typed `ObjectTable` rows and `JSON response fields` for CLI and
   VSCode consumers.
   ```
 
@@ -214,7 +214,7 @@ Before/After rewrites grounded in GDR code, docs, Chinese user docs, and `CHANGE
 - **After**:
 
   ```markdown
-  GDB 必须加载包含 DWARF 符号的未 strip `.elf` 镜像；缺少符号或 `-g3` 宏信息时，受影响的配置探测会降级为默认值并输出警告。
+  GDB 必须加载包含 DWARF 调试信息的未 strip `.elf` 镜像；缺少符号或 `-g3` 宏信息时，受影响的配置探测会降级为默认值并输出警告。
   ```
 
 ## `CHANGELOG.md`
@@ -250,7 +250,7 @@ Before/After rewrites grounded in GDR code, docs, Chinese user docs, and `CHANGE
   ### Changed
 
   - Backtrace JSON uses canonical `architecture` and `abi` fields (replacing
-    `port` and duplicate `isa`); the envelope schema version is `3`.
+    `port` and duplicate `isa`); the JSON schema version is `3`.
   ```
 
 ## Overcorrection traps
@@ -270,7 +270,7 @@ Check every rewritten passage against these six failure modes before finishing:
    - *Wrong*: Stripping `# NOTE: strip_typedefs().unqualified().tag is required for typedef-spelled struct values` because it looks explanatory.
    - *Right*: Keep `# NOTE:` comments that document GDB Python API traps, kernel ABI quirks (such as `0xDEADBEEF` initial slots or E310 `mepc` overwrite on nested traps), or ordering invariants not visible in the code.
 5. **Over-pruning `CHANGELOG.md` by dropping user-visible breaking changes**:
-   - *Wrong*: Deleting an envelope `SCHEMA_VERSION` bump or CLI flag rename while cleaning `CHANGELOG.md`.
+   - *Wrong*: Deleting a `GDR_API_SCHEMA_VERSION` bump or CLI flag rename while cleaning `CHANGELOG.md`.
    - *Right*: Delete only internal refactors, CI/fixture mechanics, and same-cycle test fixes; keep every user- or client-visible contract change.
 6. **Meeting a `docs/budgets.json` ceiling by deleting constraints instead of relocating**:
    - *Wrong*: Trimming exclusion clauses or error codes from `docs/dev/boundary.md` to pass `docs_gate.py`.

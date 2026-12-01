@@ -17,12 +17,12 @@ def json_line(output: str) -> dict:
     raise AssertionError(f"no JSON payload in output:\n{output}")
 
 
-def envelope_data(output: str) -> dict:
-    """Parse a schema_version=3 ok=True envelope and return its ``data`` dict."""
-    envelope = json_line(output)
-    assert envelope["schema_version"] == 3, envelope
-    assert envelope["ok"] is True, envelope
-    return envelope["data"]
+def response_data(output: str) -> dict:
+    """Parse a schema_version=3 ok=True response and return its ``data`` dict."""
+    response = json_line(output)
+    assert response["schema_version"] == 3, response
+    assert response["ok"] is True, response
+    return response["data"]
 
 
 def read_u32_words(session, address: int, count: int) -> tuple[int, ...]:

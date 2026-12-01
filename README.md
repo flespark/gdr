@@ -10,7 +10,7 @@ GDR runs inside the GDB Python interpreter (no external runtime dependencies) an
 2. **Pretty-printers** — Fold known kernel structs into one-line summaries whenever GDB prints a value (`p spi1_mtx`, or `p /r spi1_mtx` for raw fields).
 3. **Convenience functions** — `$gdr_task()`, `$gdr_tasks()`, and `$gdr_object()` return target-native `gdb.Value` objects for standard GDB expressions.
 
-GDR never resumes the target, invokes inferior calls, writes target memory, or auto-detects the RTOS. You select the RTOS and version explicitly with `gdr init <rtos> <version>`, while kernel config toggles are probed from ELF/DWARF symbols.
+GDR never resumes the target, invokes inferior calls, writes target memory, or auto-detects the RTOS. You select the RTOS and version explicitly with `gdr init <rtos> <version>`, while kernel config toggles are probed from ELF symbols and DWARF debugging information.
 
 ## Supported RTOS
 
@@ -19,7 +19,7 @@ GDR never resumes the target, invokes inferior calls, writes target memory, or a
 | RT-Thread | 3.1.x, 4.0.x, 4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline (no SMP/MPU), Armv7-A, RV32/RV64 (no vendor extensions) | [Support matrix](docs/user/en/reference/support-matrix.md) / [verified limits](docs/dev/boundaries/rtthread.md) |
 | FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline (SMP/MPU), RV32/RV64 (no vendor extensions) | [Support matrix](docs/user/en/reference/support-matrix.md) / [verified limits](docs/dev/boundaries/freertos.md) |
 
-`task`, `timer`, `IPC`, and `heap` struct inspection use DWARF symbols on any GDB target; unsupported ISAs report `N/A` for saved `PC`.
+`task`, `timer`, `IPC`, and `heap` struct inspection use DWARF debugging information on any GDB target; unsupported ISAs report `N/A` for saved `PC`.
 
 ## Quick Start
 
@@ -57,7 +57,7 @@ Load GDR in GDB and initialize your RTOS adapter:
 ### Contributor Docs
 
 - [Contributor Guide](AGENTS.md) — Repository layout, setup, and workflow commands
-- [Architecture](docs/dev/architecture.md) — Layering, module contracts, and JSON envelope schema
+- [Architecture](docs/dev/architecture.md) — Layering, module contracts, and the JSON schema
 - [Boundaries & Limits](docs/dev/boundary.md) — Full per-RTOS/ISA verification matrices and exclusions
 
 ## Acknowledgements

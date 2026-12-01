@@ -15,7 +15,7 @@ Use `gdr backtrace` (alias `gdr bt`) when debugging bare-metal firmware with no 
 ```
 
 - `--max-depth N` accepts `1` through `64` (default `32`).
-- `--json` outputs one machine-readable JSON envelope.
+- `--json` outputs one JSON backtrace response.
 - Once an RTOS adapter is initialized, `gdr backtrace` refuses to run and directs you to `rtt bt` or `frt bt`.
 
 ### RTOS Sessions (After `gdr init`)
@@ -61,9 +61,9 @@ worker1: armv7-m, saved, ehabi+cfi, complete (task-exit)
 At each frame, GDR applies unwind mechanisms in strict order:
 
 1. **ARM `.ARM.exidx` / `.ARM.extab` (`ehabi`)** — ARM ELFs only, matched strictly to enclosing sized `STT_FUNC` symbols. Per-PC DWARF CFI overrides EHABI at prologue or shrink-wrapped sites when EHABI's single post-prologue rule disagrees.
-2. **DWARF CFI (`cfi`)** — Evaluates `.debug_frame` / `.eh_frame` (CIE versions `1`, `3`, and `4`).
+2. **DWARF call frame information (CFI, `cfi`)** — Evaluates `.debug_frame` / `.eh_frame` (CIE versions `1`, `3`, and `4`).
 3. **Instruction-proven leaf return (`leaf`)** — Runs only on clean metadata gaps when bounded instruction decoding inside the sized `STT_FUNC` proves SP preservation and return via `LR`/`ra`.
-4. **Frame-pointer fallback (`frame-pointer`)** — Strictly gap-only (disabled whenever EHABI or CFI metadata covered the PC and failed to parse or evaluate, and disabled unconditionally on Armv7-A).
+4. **Frame-pointer fallback (`frame-pointer`)** — Strictly gap-only (disabled whenever EHABI or DWARF CFI covered the PC and failed to parse or evaluate, and disabled unconditionally on Armv7-A).
 
 ### Summary Line and Stop Reasons
 
@@ -77,7 +77,7 @@ Common `stop_reason` values:
 | Stop reason | Meaning and action |
 | --- | --- |
 | `max-depth` | Reached `--max-depth N` (maximum `64`). Increase `--max-depth` if the call stack is deeper. |
-| `stack-bounds-unavailable` | Task stack bounds are missing. Enable `configRECORD_STACK_HIGH_ADDRESS=1` on FreeRTOS or verify DWARF symbols on RT-Thread. |
+| `stack-bounds-unavailable` | Task stack bounds are missing. Enable `configRECORD_STACK_HIGH_ADDRESS=1` on FreeRTOS or check that RT-Thread's DWARF types describe `stack_addr` and `stack_size`. |
 | `smp-no-context` | Target task is actively running on a different SMP core than the halted GDB core. |
 | `no-unwind-info` | No EHABI, DWARF CFI, leaf proof, or valid frame-pointer chain covered the frame PC. Check `-g3 -gdwarf-4` and `-funwind-tables`. |
 | `synchronous-fault` | Crossed a precise Arm M-profile synchronous fault (`CFSR`/`HFSR`) into the faulting task. |
@@ -94,7 +94,7 @@ Common `stop_reason` values:
 ### Mandatory Settings
 
 1. **Explicit target and ABI flags** — Pass `-mcpu=... -mthumb -mfloat-abi=...` on Arm or `-march=... -mabi=...` on RISC-V so ELF CPU attributes match the target ABI (`aapcs32`, `aapcs32-vfp`, `ilp32`, `lp64`).
-2. **DWARF-4 debug and macro info (`-g3 -gdwarf-4`)** — Emits `.debug_frame`, kernel struct types, and DWARF-4 `.debug_macro` tables used for version/config verification (DWARF-2 `.debug_macinfo` is not scanned).
+2. **DWARF 4 debugging and macro information (`-g3 -gdwarf-4`)** — Retain kernel struct types and CFI in `.debug_frame`. GCC can emit `.debug_macro` as a DWARF 4 extension. GDR's ELF macro reader checks `.debug_macro`, `.debug_str`, and `.debug_line_str` for version and configuration macros. It does not scan `.debug_macinfo`.
 3. **Unwind tables (`-funwind-tables`)** — Emits `.ARM.exidx`/`.ARM.extab` on Arm and `.eh_frame` on RISC-V so every C frame carries deterministic unwind metadata.
 4. **Unstripped `.elf` and linker section retention** — Load an unstripped `.elf` with sized `STT_FUNC` symbols in GDB (never pass `-s` to the GDB ELF). Under `-Wl,--gc-sections`, keep unwind sections in the linker script:
    - RISC-V / CFI targets: `KEEP(*(.eh_frame))` (and `KEEP(*(.eh_frame_hdr))` if present).
@@ -107,7 +107,7 @@ Common `stop_reason` values:
 ### Recommended Settings
 
 - **`-fno-lto`** — Prevents cross-TU inlining or function splitting from altering `STT_FUNC` boundaries and compiled scheduler/port verification patterns.
-- **`-g3 -gdwarf-4` in assembler flags (`AFLAGS`)** — Preserves symbol bounds and `.cfi_*` directives in assembly handlers.
+- **`-g3 -gdwarf-4` in assembler flags (`AFLAGS`)** — Preserves symbol bounds and emits the CFI described by the assembly handlers' `.cfi_*` directives.
 - **`-O0` or `-Og`** — Keeps prologue/epilogue CFI and compiled port routines predictable. (`-fno-omit-frame-pointer` is optional because EHABI and DWARF CFI run first.)
 
 ## Related Documentation

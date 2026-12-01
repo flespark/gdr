@@ -453,7 +453,7 @@ def with_inspection_help(tree: HelpTree, scopes: tuple[CheckScope, ...]) -> Help
 
 
 def _watch_help(program: str, action: str, topic: CommandHelp) -> CommandHelp:
-    verb = "Watch" if action == "watch" else "Stop watching"
+    action_label = "Watch" if action == "watch" else "Stop watching"
     usage = f"{program} {action} {topic.name}"
     if topic.action == "backtrace":
         usage += " [target] [--max-depth N]"
@@ -462,7 +462,7 @@ def _watch_help(program: str, action: str, topic: CommandHelp) -> CommandHelp:
     subject = "backtrace" if topic.action == "backtrace" else topic.name
     return replace(
         topic,
-        summary=f"{verb} {subject}",
+        summary=f"{action_label} {subject}",
         description=(
             f"Print a {subject} report at each stop."
             if action == "watch"

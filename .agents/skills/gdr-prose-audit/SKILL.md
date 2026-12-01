@@ -24,7 +24,7 @@ For new core documents or substantial rewrites, run this workflow in an isolated
    uv run vale <modified-files>
    ```
 
-   `vale` enforces `GDR.CoTLeakage` (English errors) and `GDR.CoTLeakageZH` (Chinese errors) on Markdown, Python comments and docstrings, and C/TypeScript comments, plus `GDR.ControlledProse` (vague-metaphor warnings) on Markdown. Because `.vale.ini` sets `GDR.ControlledProse = NO` on source files, use the ripgrep probes below to audit Python docstrings for vague metaphors and `.py` files for bare explanatory inline comments.
+   `vale` enforces `GDR.CoTLeakage` (English errors) and `GDR.CoTLeakageZH` (Chinese errors) on Markdown, Python comments and docstrings, and C/TypeScript comments, plus `GDR.ControlledProse` (imprecise-term warnings) on Markdown. Because `.vale.ini` sets `GDR.ControlledProse = NO` on source files, use the ripgrep probes below to audit Python docstrings for vague metaphors and `.py` files for bare explanatory inline comments.
 
 2. Run the `rg` probes in [references/recall-batteries.md](references/recall-batteries.md) against modified files to catch patterns outside static rule tokens (plan-phase labels, derivation transcripts, hedges, vague metaphors in Python docstrings, bare non-tag inline comments in `.py` files, over-bolding, and `CHANGELOG.md` noise).
 3. Run the structural documentation gate:
@@ -67,10 +67,10 @@ Never drop a factual clause to shorten a paragraph or satisfy a word budget.
 
 Rewrite each passage so every enumerated proposition survives in current-state technical prose:
 
-- **Name exact GDR subjects**: treat `GDR.ControlledProse` flags as terms to check before use, not blind bans. Replace vague architectural metaphors with concrete nouns (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON envelope fields`, `CLI arguments`, `StackSegment`, `StructLayout`); keep a term when it names the exact technical subject or path (such as `docs/dev/boundary.md`).
+- **Name exact GDR subjects**: treat `GDR.ControlledProse` flags as terms to check before use, not blind bans. Replace vague architectural metaphors with concrete nouns (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON schema fields`, `CLI arguments`, `StackSegment`, `StructLayout`); keep a term when it names the exact technical subject or path (such as `docs/dev/boundary.md`).
 - **Keep terminology fixed**: use one term per concept across the repository and give every sentence an explicit executing actor.
 - **Apply controlled emphasis**: bold only a clause that changes runtime behavior or a primary comparison key. Remove decorative bolding on routine lead-ins or full sentences.
-- **Audit Python docstrings explicitly**: `uv run vale` (with the `python` tree-sitter grammar installed via `uv run vale sync`) enforces `GDR.CoTLeakage` / `GDR.CoTLeakageZH` on Python docstrings; also check every modified Python docstring manually for vague metaphors (`surface`, `seam`, `shape`, `vocabulary`, `provenance`, because `GDR.ControlledProse = NO` on source files), replacing abstract nouns with exact GDR subjects. Docstrings state inputs, outputs, side effects, and failure modes.
+- **Audit Python docstrings explicitly**: `uv run vale` enforces `GDR.CoTLeakage` and `GDR.CoTLeakageZH` on Python docstrings with the `python` grammar installed. Check modified docstrings manually for [imprecise terms](../../../.vale/styles/GDR/ControlledProse.yml) because `GDR.ControlledProse` is disabled for source files. Docstrings state inputs, outputs, side effects, and failure modes.
 - **Audit bare inline comments in `.py` files**: remove bare explanatory comments that merely restate control flow or code (for example, `# Positional argument.`). Keep only `# NOTE:` for non-obvious contracts (GDB Python API traps, kernel ABI invariants, or ordering rules whose removal invites a wrong simplification), `# TODO:` for tracked follow-ups, `# FIXME:` for known defects, tool directives (`# noqa`, `# type:`, `# pyright:`), and `# ---` major section dividers.
 - **Check against examples and traps**: compare each edit with [references/examples.md](references/examples.md) and verify every rewrite clears [references/examples.md#overcorrection-traps](references/examples.md#overcorrection-traps).
 
@@ -78,7 +78,7 @@ Rewrite each passage so every enumerated proposition survives in current-state t
 
 If `CHANGELOG.md` changed, inspect every added or edited bullet:
 
-- Keep only user-visible behavior changes: commands, flags, convenience functions, pretty-printers, JSON envelope fields or schema versions, supported RTOS/ISA scope, and user-facing bug fixes (<=3 lines per bullet).
+- Keep only user-visible behavior changes: commands, flags, convenience functions, pretty-printers, JSON schema fields or schema versions, supported RTOS/ISA scope, and user-facing bug fixes (<=3 lines per bullet).
 - Remove same-cycle test fixes, QEMU fixture patches, CI workflow edits, linter/formatter churn, and internal helper refactors. Those belong in commit messages or `openspec/changes/<change>/`.
 
 ## Completion criteria

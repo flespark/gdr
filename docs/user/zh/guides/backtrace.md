@@ -27,7 +27,7 @@ GDR 能够在目标停机时非侵入地回溯裸机现场、运行中任务、�
 (gdb) gdr bt --max-depth 16 --json
 ```
 
-- `--json` 输出单行 JSON 信封（`live_backtrace_envelope`）。
+- `--json` 输出单行 JSON 栈回溯响应。
 - 一旦已执行 `gdr init`，`gdr bt` 会拒绝执行并提示改用 `rtt bt` 或 `frt bt`。
 
 ## 输出字段与结果解读
@@ -58,9 +58,9 @@ GDR 逐帧按严格优先级尝试恢复调用者：
 
 1. `seed`：第 0 帧的初始上下文（运行寄存器、已保存切换帧、调度器过渡现场或异常入口）。
 2. `ehabi`（仅 Arm ELF）：使用 `.ARM.exidx` / `.ARM.extab` 表项（要求与带尺寸的 `STT_FUNC` 精确对齐）；在函数入口或部分栈帧处优先由按 PC 精确描述的 DWARF CFI 接管。
-3. `cfi`：使用 `.debug_frame` 或 `.eh_frame`（支持 CIE v1/v3/v4 与有界整数 `DW_CFA_*` 表达式）。
+3. `cfi`：读取 `.debug_frame` 或 `.eh_frame` 中的调用帧信息（CFI），支持 CIE v1/v3/v4，并可求值调用帧指令（`DW_CFA_*`）携带的有界整数 DWARF 表达式。
 4. `leaf`：仅在无元数据覆盖且 `.ARM.exidx` 结构完整时，对带尺寸 `STT_FUNC` 函数执行有界指令解码，证明栈指针不变且直接经 `LR`/`ra` 返回。
-5. `frame-pointer`：仅作为干净元数据缺口的最后回退（Armv7-A 无条件禁用）。一旦当前 PC 存在 EHABI 或 CFI 元数据但解析/求值失败，GDR 禁止降级到 `frame-pointer`，立即以元数据错误终止。
+5. `frame-pointer`：仅作为干净元数据缺口的最后回退（Armv7-A 无条件禁用）。一旦当前 PC 存在 EHABI 或 DWARF CFI 但解析/求值失败，GDR 禁止降级到 `frame-pointer`，立即以元数据错误终止。
 6. `exception`：识别到 Arm M-profile `EXC_RETURN` 或 RISC-V M-mode Trap 跨栈帧时，经由架构校验钩子切回被中断的栈段。
 
 ### 末尾汇总行与常见 `stop_reason`
@@ -86,15 +86,15 @@ GDR 逐帧按严格优先级尝试恢复调用者：
 
 ## 固件编译与配置要求
 
-GDR 依赖未 strip 的 ELF 符号、DWARF-4 宏表与回溯表来验证内核版本、解析布局并执行确定性栈回溯。
+GDR 依赖未剥离的 ELF 文件中的符号、DWARF 调试信息和栈展开表来验证内核版本、解析布局并执行栈回溯。
 
 ### 必需编译与链接选项
 
 1. **显式目标架构与 ABI 参数**：在编译参数中明确指定 CPU/ISA 与浮点 ABI（Arm 使用 `-mcpu=... -mthumb -mfloat-abi=...`，RISC-V 使用 `-march=... -mabi=...`），使 ELF 属性与目标调用约定（`aapcs32`、`aapcs32-vfp`、`ilp32`、`lp64`）一致。
-2. **DWARF-4 调试与宏信息（`-g3 -gdwarf-4`）**：
-   - 生成 `.debug_frame`（CIE v1/v3/v4）与完整内核结构体类型信息。
-   - 生成 DWARF-4 `.debug_macro` / `.debug_str`（替代 DWARF-2 `.debug_macinfo`），供 `gdr probe` 与 `gdr init` 读取内核版本与特性宏。
-3. **回溯表（`-funwind-tables`）**：在 Arm 上生成 `.ARM.exidx` / `.ARM.extab`，在 RISC-V 上生成 `.eh_frame`，保证 C 函数帧具备确定性回溯元数据。
+2. **DWARF 4 调试与宏信息（`-g3 -gdwarf-4`）**：
+   - 保留内核结构体类型信息和 `.debug_frame` 中的 CFI（CIE v1/v3/v4）。
+   - GCC 可将 `.debug_macro` 作为 DWARF 4 扩展生成。GDR 的 ELF 宏读取器在 `.debug_macro`、`.debug_str` 和 `.debug_line_str` 中查找版本与配置宏，供 `gdr probe` 与 `gdr init` 使用。该读取器不扫描 `.debug_macinfo`。
+3. **栈展开表（`-funwind-tables`）**：在 Arm 上生成 `.ARM.exidx` / `.ARM.extab`，在 RISC-V 上生成 `.eh_frame`，供 GDR 展开 C 函数的栈帧。
 4. **保留未 strip 的 `.elf` 与回溯段**：
    - 传递给 GDB 的 `.elf` 必须保留完整调试信息与带尺寸的 `STT_FUNC` 符号（勿对 GDB 用 `.elf` 执行 `-s` strip）。
    - 启用 `-Wl,--gc-sections` 时，在链接脚本中保留回溯段：RISC-V/CFI 目标使用 `KEEP(*(.eh_frame))`（如有索引段一并 `KEEP(*(.eh_frame_hdr))`）；Arm 目标保留 `*(.ARM.exidx*)` 及 `__exidx_start` / `__exidx_end`。
@@ -110,4 +110,4 @@ GDR 依赖未 strip 的 ELF 符号、DWARF-4 宏表与回溯表来验证内核�
 
 - **`-O0` 或 `-Og`**：保持函数序言/尾声的 CFI 与已编译端口例程结构稳定（无需强制 `-fno-omit-frame-pointer`，GDR 优先使用元数据回溯）。
 - **`-fno-lto`**：避免跨编译单元内联或拆分破坏 `STT_FUNC` 边界与端口/调度器指令验证。
-- **汇编参数 `AFLAGS` 加入 `-g3 -gdwarf-4`**：保留汇编入口符号边界及手写 `.cfi_*` 指令信息。
+- **汇编参数 `AFLAGS` 加入 `-g3 -gdwarf-4`**：保留汇编入口符号边界，并生成汇编器 `.cfi_*` 伪指令描述的 CFI。

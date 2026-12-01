@@ -11,11 +11,11 @@ import pytest
 from tests.support.qemu_harness import GdbSession, QemuSession, check_tools
 
 
-def _envelope(output: str) -> dict:
+def _response(output: str) -> dict:
     for line in output.splitlines():
         if line.startswith("{"):
             return json.loads(line)
-    raise AssertionError(f"missing API envelope:\n{output}")
+    raise AssertionError(f"missing API response:\n{output}")
 
 
 def test_snapshot_before_and_after_kernel_startup(qemu_profile, tmp_path):
@@ -40,7 +40,7 @@ def test_snapshot_before_and_after_kernel_startup(qemu_profile, tmp_path):
     try:
         target.start(spec.boot_wait, paused=True)
         session.start()
-        before = _envelope(session.run("gdr api snapshot --json", timeout=25))
+        before = _response(session.run("gdr api snapshot --json", timeout=25))
         assert before["ok"] is True, before
         assert before["data"]["tasks"]["rows"] == []
         assert before["data"]["tables"]["timer"]["rows"] == []
@@ -56,7 +56,7 @@ def test_snapshot_before_and_after_kernel_startup(qemu_profile, tmp_path):
         session.run("tbreak main")
         stopped = session.run("continue", timeout=30)
         assert "Temporary breakpoint" in stopped, stopped
-        after = _envelope(session.run("gdr api snapshot --json", timeout=25))
+        after = _response(session.run("gdr api snapshot --json", timeout=25))
         assert after["ok"] is True, after
         assert after["data"]["tasks"]["rows"], "scheduler startup should populate tasks"
     finally:

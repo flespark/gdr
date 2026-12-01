@@ -17,11 +17,11 @@ GDR 运行在 GDB Python 解释器中，在目标停机时以只读、无 inferi
 | RT-Thread | 3.1.x、4.0.x、4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（无 SMP/MPU）、Armv7-A、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundaries/rtthread.md) |
 | FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（SMP/MPU）、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundaries/freertos.md) |
 
-`timer`、`IPC`、`heap` 与 `task` 结构体字段仅依赖 DWARF 符号，适用于任意 GDB 支持的架构；仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表 ISA（未支持 ISA 显示 `N/A`）。
+`timer`、`IPC`、`heap` 与 `task` 结构体字段仅依赖 DWARF 调试信息，适用于任意 GDB 支持的架构；仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表 ISA（未支持 ISA 显示 `N/A`）。
 
 ## 快速开始
 
-需要启用 Python 3.10+ 的 GDB 以及未 strip 的带 DWARF 符号 `.elf` 文件（推荐编译选项 `-g3 -gdwarf-4 -funwind-tables`）。
+需要启用 Python 3.10+ 的 GDB 以及未 strip 的带 DWARF 调试信息 `.elf` 文件（推荐编译选项 `-g3 -gdwarf-4 -funwind-tables`）。
 
 1. 从 [GitHub Releases](https://github.com/flespark/gdr/releases/latest)（或 [CNB Releases](https://cnb.cool/flespark-2026/gdr/-/releases)）下载并解压归档包：
 

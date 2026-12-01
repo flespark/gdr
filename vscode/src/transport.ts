@@ -4,9 +4,9 @@
  * DAP's `evaluate` with a `repl` context never returns command output to the
  * caller -- the adapter streams it to the debug console -- so GDR data arrives
  * through the one channel that does carry a result: a convenience function
- * whose value is a string. `$gdr_json` returns the envelope while it fits one
+ * whose value is a string. `$gdr_json` returns the JSON response while it fits one
  * result and a base64 chunk meta frame when it does not; this module owns both
- * command spellings, the reassembly, and the envelope shape.
+ * command spellings, the reassembly, and the JSON schema.
  *
  * Nothing here imports `vscode`: the transport is pure so it can be unit
  * tested and driven from a plain GDB session (see `test/integration`).
@@ -19,7 +19,7 @@
 
 import { createHash } from 'node:crypto';
 
-/** Envelope schema this client knows how to read. */
+/** JSON schema version this client can read. */
 export const GDR_SCHEMA_VERSION = 3;
 
 export interface GdrError {
@@ -27,7 +27,7 @@ export interface GdrError {
 	message: string;
 }
 
-export interface GdrEnvelope {
+export interface GdrResponse {
 	schema_version: number;
 	ok: boolean;
 	data: unknown;
@@ -37,7 +37,7 @@ export interface GdrEnvelope {
 	rtos_version?: string | null;
 	gdr_version?: string | null;
 	generation?: number;
-	/** Wall time of the verb on GDR's side; lets the UI self-throttle. */
+	/** Time GDR spent handling the request; lets the UI self-throttle. */
 	elapsed_ms?: number;
 }
 
@@ -72,26 +72,26 @@ export interface ChunkMeta {
 	sha256: string;
 }
 
-/** A `$gdr_json(verb, ...)` expression for the given verb and arguments. */
-export function evaluateExpression(verb: string, ...args: string[]): string {
-	return `$gdr_json(${[verb, ...args].map(gdbString).join(', ')})`;
+/** A `$gdr_json(operation, ...)` expression for the given operation name and arguments. */
+export function evaluateExpression(operation: string, ...args: string[]): string {
+	return `$gdr_json(${[operation, ...args].map(gdbString).join(', ')})`;
 }
 
-/** A `$gdr_json_chunk(index, verb, ...)` expression for one frame. */
-export function chunkExpression(index: number, verb: string, ...args: string[]): string {
-	return `$gdr_json_chunk(${index}, ${[verb, ...args].map(gdbString).join(', ')})`;
+/** A `$gdr_json_chunk(index, operation, ...)` expression for one frame. */
+export function chunkExpression(index: number, operation: string, ...args: string[]): string {
+	return `$gdr_json_chunk(${index}, ${[operation, ...args].map(gdbString).join(', ')})`;
 }
 
 /**
- * A `$gdr_dump(path, verb, ...)` expression: write one envelope to a file.
+ * A `$gdr_dump(path, operation, ...)` expression: write one JSON response to a file.
  *
  * The expression is evaluated in a watch context, where an adapter renders a
  * scalar result faithfully (see :func:`isArraySummary` for why a string may
  * not survive), so the answer is the byte count the caller compares against
  * the file it reads next.
  */
-export function dumpExpression(path: string, verb: string, ...args: string[]): string {
-	return `$gdr_dump(${[path, verb, ...args].map(gdbString).join(', ')})`;
+export function dumpExpression(path: string, operation: string, ...args: string[]): string {
+	return `$gdr_dump(${[path, operation, ...args].map(gdbString).join(', ')})`;
 }
 
 /**
@@ -121,8 +121,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Parse a GDR envelope, or `null` when the text is not one. */
-export function parseEnvelope(text: string): GdrEnvelope | null {
+/** Parse a GDR JSON response, or return `null` for invalid responses. */
+export function parseResponse(text: string): GdrResponse | null {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);
@@ -136,34 +136,34 @@ export function parseEnvelope(text: string): GdrEnvelope | null {
 	if (typeof schema !== 'number' || typeof parsed.ok !== 'boolean') {
 		return null;
 	}
-	const envelope: GdrEnvelope = {
+	const response: GdrResponse = {
 		schema_version: schema,
 		ok: parsed.ok,
 		data: parsed.data ?? null
 	};
 	const error = parsed.error;
 	if (isRecord(error) && typeof error.code === 'string' && typeof error.message === 'string') {
-		envelope.error = { code: error.code, message: error.message };
+		response.error = { code: error.code, message: error.message };
 	}
 	if (Array.isArray(parsed.warnings)) {
-		envelope.warnings = parsed.warnings.filter((item): item is string => typeof item === 'string');
+		response.warnings = parsed.warnings.filter((item): item is string => typeof item === 'string');
 	}
 	if (typeof parsed.rtos === 'string' || parsed.rtos === null) {
-		envelope.rtos = parsed.rtos;
+		response.rtos = parsed.rtos;
 	}
 	if (typeof parsed.rtos_version === 'string' || parsed.rtos_version === null) {
-		envelope.rtos_version = parsed.rtos_version;
+		response.rtos_version = parsed.rtos_version;
 	}
 	if (typeof parsed.gdr_version === 'string' || parsed.gdr_version === null) {
-		envelope.gdr_version = parsed.gdr_version;
+		response.gdr_version = parsed.gdr_version;
 	}
 	if (typeof parsed.generation === 'number') {
-		envelope.generation = parsed.generation;
+		response.generation = parsed.generation;
 	}
-	return envelope;
+	return response;
 }
 
-/** Parse a chunk meta frame, or `null` when the text is an inline envelope. */
+/** Parse a chunk meta frame, or `null` when the text is an inline JSON response. */
 export function parseChunkMeta(text: string): ChunkMeta | null {
 	let parsed: unknown;
 	try {
@@ -226,22 +226,22 @@ export function isArraySummary(payload: string): boolean {
 	return /^\[-?\d+\]$/.test(payload.trim());
 }
 
-/** Classify one `$gdr_json` result: an inline envelope or a chunked transfer. */
+/** Classify one `$gdr_json` result: an inline JSON response or a chunked transfer. */
 export function transportPlan(text: string): TransportPlan {
 	const meta = parseChunkMeta(text);
 	if (meta !== null) {
 		return { kind: 'chunked', meta };
 	}
-	if (parseEnvelope(text) !== null) {
+	if (parseResponse(text) !== null) {
 		return { kind: 'inline', payload: text };
 	}
 	return { kind: 'invalid', payload: text };
 }
 
 /** A one-line failure message for the UI, including GDR's code. */
-export function describeFailure(envelope: GdrEnvelope): string {
-	if (!envelope.error) {
+export function describeFailure(response: GdrResponse): string {
+	if (!response.error) {
 		return 'GDR reported a failure without a code';
 	}
-	return `${envelope.error.code}: ${envelope.error.message}`;
+	return `${response.error.code}: ${response.error.message}`;
 }

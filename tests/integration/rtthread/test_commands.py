@@ -111,7 +111,7 @@ def _json_line(output: str) -> dict:
     for line in output.splitlines():
         if line.lstrip().startswith("{"):
             return json.loads(line.strip())
-    raise AssertionError(f"no JSON envelope in output:\n{output}")
+    raise AssertionError(f"no JSON response in output:\n{output}")
 
 
 def _detail_row(gdb, kind: str, name: str) -> dict[str, str]:
@@ -119,9 +119,9 @@ def _detail_row(gdb, kind: str, name: str) -> dict[str, str]:
     command = {"task": "thread", "msgqueue": "messagequeue"}.get(kind, kind)
     output = gdb.run(f"rtt {command} {name}", timeout=20)
     _assert_clean_command_output(output)
-    envelope = _json_line(gdb.run(f"gdr api detail {kind} {name} --json", timeout=20))
-    assert envelope["ok"] and envelope["data"]["found"], envelope
-    expected = dict(envelope["data"]["pairs"])
+    response = _json_line(gdb.run(f"gdr api detail {kind} {name} --json", timeout=20))
+    assert response["ok"] and response["data"]["found"], response
+    expected = dict(response["data"]["pairs"])
     # Detail keys may contain a colon (``Waiter: worker6``) and values may span
     # lines, so the CLI text is rebuilt against the lossless API keys.
     row = parse_detail(output, list(expected))

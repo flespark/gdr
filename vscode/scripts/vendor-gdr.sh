@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Bundle the GDR runtime into this extension.
 #
-# The plugin parses GDR's envelope, so the two must travel together: the copy
-# under ``resources/gdr`` is generated from the repository's own runtime (never
-# edited in place) and stamped with the version and envelope schema the client
-# was built for.  ``src/runtime.ts`` refuses to run against a different schema.
+# The extension reads responses from the runtime bundled under resources/gdr.
+# VERSION records the runtime version and JSON schema version. The extension
+# rejects an incompatible JSON schema version.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,7 +27,7 @@ done
 version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$repo_root/core/__init__.py")"
 schema="$(sed -n 's/^GDR_API_SCHEMA_VERSION = \([0-9][0-9]*\)$/\1/p' "$repo_root/core/constants.py")"
 if [[ -z "$version" || -z "$schema" ]]; then
-    echo "vendor-gdr: could not read the runtime version or the envelope schema" >&2
+    echo "vendor-gdr: could not read the runtime version or the JSON schema version" >&2
     exit 1
 fi
 
@@ -42,4 +41,4 @@ done
 find "$destination" -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 printf '{"version": "%s", "schema_version": %s}\n' "$version" "$schema" >"$destination/VERSION"
-echo "vendor-gdr: bundled GDR $version (envelope schema $schema) into $destination"
+echo "vendor-gdr: bundled GDR $version (JSON schema $schema) into $destination"

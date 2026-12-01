@@ -145,7 +145,7 @@ test('dragging the right-edge grip resizes the bitmap with live folded bytes', (
 	const grip = document.querySelector<HTMLElement>('[data-heap-grip]')!;
 	const label = document.querySelector<HTMLElement>('[data-heap-resize]')!;
 	assert.equal(label.hidden, true);
-	// Reason: the tidied envelope is two columns wide, below any minimum;
+	// Reason: the original grid is two columns wide, below any minimum;
 	// start from a realistic relaid grid so clamps stay out of the way.
 	sendHeapGrid(dom, sizedGrid(40, 16));
 	assert.equal(canvas.width, 240);
@@ -167,7 +167,7 @@ test('dragging the right-edge grip resizes the bitmap with live folded bytes', (
 	dom.window.close();
 });
 
-test('double-clicking the grip resets to the envelope grid', () => {
+test('double-clicking the grip restores the original grid', () => {
 	const { dom, document, messages, canvas } = setup();
 	const grip = document.querySelector<HTMLElement>('[data-heap-grip]')!;
 	sendHeapGrid(dom, sizedGrid(40, 16));
@@ -176,7 +176,7 @@ test('double-clicking the grip resets to the envelope grid', () => {
 	const posted = messages.at(-1) as { type?: unknown; sessionId?: unknown };
 	assert.equal(posted?.type, 'resetHeapSize');
 	assert.equal(posted?.sessionId, 's1');
-	assert.equal(canvas.width, 12, 'the envelope grid draws again immediately');
+	assert.equal(canvas.width, 12, 'the original grid draws again immediately');
 	dom.window.close();
 });
 

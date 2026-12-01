@@ -31,7 +31,7 @@ When behavior changes, update the single owning file below:
 | `ci/README.md` | contributors | hosted CI pipelines (CNB/GitHub), integration CLI, shared cache, containers, checks/scripts/release tools, lane layering | RTOS build mechanics (`ci/fixture/*/README.md`) | command- and reference-oriented |
 | `ci/fixture/<rtos>/README.md` | lane maintainers | measured build facts, toolchains, linker traps, board quirks, unwind testcases | adapter design, test-tier taxonomy | 4-section per-target template (`ci/AGENTS.md`) |
 | `ci/fixture/bare/eh-frame/README.md` | lane maintainers | isolated RV64 `.eh_frame` build, expression rules, deterministic checkpoints | unwinder architecture (`docs/dev/architecture.md`) | measured assembly and linker facts |
-| `vscode/README.md` | extension users & maintainers | build/test/vendor commands, supported adapters, known limits | GDR internals, JSON envelope design (`docs/dev/architecture.md`) | short sections, no per-file prose |
+| `vscode/README.md` | extension users & maintainers | build/test/vendor commands, supported adapters, known limits | GDR internals, JSON schema (`docs/dev/architecture.md`) | short sections, no per-file prose |
 
 ## Tutorial vs reference classification
 
@@ -68,7 +68,8 @@ one section:
 - Use the canonical terms from the [terminology reference](dev/terminology.md).
   Vale rejects registered aliases in Markdown prose, source comments, and
   docstrings. The Simplified Chinese rule applies to the authored Chinese README
-  and user pages. [Vale scope and exclusions](../.vale.ini)
+  and user pages. Controlled prose warnings require choosing the exact concept
+  in context. [Vale scope and exclusions](../.vale.ini)
 - **User-visible behavior gate**: `python3 ci/scripts/gen_docs.py --check`
   verifies `HelpTree` text freshness only. Whenever a change alters
   user-visible CLI parsing, flags, error messages, workflows, or capabilities,

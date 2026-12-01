@@ -41,7 +41,7 @@ function asConfidence(value: unknown): ProbeConfidence {
 	return value === 'exact' || value === 'range' || value === 'undetected' ? value : 'undetected';
 }
 
-/** Read the probe payload out of an envelope's data, or `null`. */
+/** Read the probe payload out of the probe response's `data`, or `null`. */
 export function parseProbePayload(data: unknown): ProbePayload | null {
 	if (!isRecord(data) || !Array.isArray(data.candidates)) {
 		return null;

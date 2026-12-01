@@ -23,7 +23,7 @@ jobs:
     name: Extension (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     # Mirrors the CNB `extension` lane: regenerate the bundled runtime, verify
-    # the envelope-schema handshake, then type check and test with Node's native
+    # the JSON schema version, then type check and test with Node's native
     # TypeScript stripping (the sources are not compiled for the tests).
     strategy:
       fail-fast: false

@@ -1,4 +1,4 @@
-"""Unit tests for the semantic API verb layer and session lifecycle."""
+"""Unit tests for the semantic API operation layer and session lifecycle."""
 
 from __future__ import annotations
 
@@ -30,12 +30,12 @@ from core.adapter import (
 )
 from core.api import (
     backtrace_to_dict,
+    build_response,
     capabilities_to_dict,
     chunk_payload,
     heap_report_to_dict,
     object_detail_to_dict,
     object_table_to_dict,
-    pack_envelope,
     reassemble_chunks,
     system_summary_to_dict,
     transport_plan,
@@ -50,7 +50,7 @@ from core.version import ProbeCandidate
 
 @dataclass
 class _ApiAdapter:
-    """Protocol stand-in that records which verbs touched it."""
+    """Protocol stand-in that records which operations touched it."""
 
     table: ObjectTable = field(
         default_factory=lambda: ObjectTable(
@@ -139,14 +139,14 @@ def session():
     adapter_api.reset()
 
 
-def _data(envelope: dict[str, object]) -> dict[str, object]:
-    data = envelope["data"]
+def _data(response: dict[str, object]) -> dict[str, object]:
+    data = response["data"]
     assert isinstance(data, dict)
     return data
 
 
-def _error(envelope: dict[str, object]) -> dict[str, object]:
-    error = envelope["error"]
+def _error(response: dict[str, object]) -> dict[str, object]:
+    error = response["error"]
     assert isinstance(error, dict)
     return error
 
@@ -171,26 +171,26 @@ def _strings(value: object) -> list[str]:
     return result
 
 
-def test_tasks_envelope_carries_session_identity(session):  # noqa: ARG001
-    """A verb result names the initialized RTOS without parsing init logs."""
-    envelope = api.api_call("tasks")
+def test_tasks_response_carries_session_identity(session):  # noqa: ARG001
+    """A task response names the initialized RTOS without parsing init output."""
+    response = api.api_call("tasks")
 
-    assert envelope["ok"] is True
-    assert envelope["rtos"] == "rtthread"
-    assert envelope["rtos_version"] == "4.0.5"
-    assert _data(envelope)["rows"] == [["worker"]]
-    assert envelope["warnings"] == ["scan note"]
-    elapsed = envelope["elapsed_ms"]
+    assert response["ok"] is True
+    assert response["rtos"] == "rtthread"
+    assert response["rtos_version"] == "4.0.5"
+    assert _data(response)["rows"] == [["worker"]]
+    assert response["warnings"] == ["scan note"]
+    elapsed = response["elapsed_ms"]
     assert isinstance(elapsed, float)
     assert elapsed >= 0
 
 
 def test_objects_overview_falls_back_to_sorted_counts(session):  # noqa: ARG001
     """Without a provenance table the overview is the Kind/Count table."""
-    envelope = api.api_call("objects")
+    response = api.api_call("objects")
 
-    assert _data(envelope)["headers"] == ["Kind", "Count"]
-    assert _data(envelope)["rows"] == [["queue", "1"]]
+    assert _data(response)["headers"] == ["Kind", "Count"]
+    assert _data(response)["rows"] == [["queue", "1"]]
 
 
 def test_objects_kind_uses_the_table_or_reports_unknown(session):  # noqa: ARG001
@@ -205,7 +205,7 @@ def test_objects_kind_uses_the_table_or_reports_unknown(session):  # noqa: ARG00
 
 
 def test_detail_distinguishes_missing_kind_from_missing_object(session):
-    """Not found is data; an unknown kind is an error envelope."""
+    """Not found is data; an unknown kind is an error response."""
     session.details["queue"] = ObjectDetail(found=False, message="gone")
 
     found = api.api_call("detail", "queue", "work")
@@ -243,11 +243,11 @@ def test_system_heap_capabilities_and_snapshot_compose(session):
     assert queue["enumerable"] is True
     assert "tasks" in data
     # Reason: the snapshot carries no separate checks section; the verdicts ride
-    # inside the heap section and the per-kind tables, and ``checks`` stays a verb.
+    # inside the heap section and the per-kind tables. ``checks`` remains callable.
     assert "checks" not in data
     assert data["tables"] == {}
-    envelope = api.api_call("check")
-    assert _data(envelope)["counts"] == {"ok": 1}
+    response = api.api_call("check")
+    assert _data(response)["counts"] == {"ok": 1}
 
 
 def test_snapshot_separates_build_advice_from_general_messages(session):
@@ -294,19 +294,19 @@ def test_snapshot_no_details_drops_the_tables(session):
     assert tables["semaphore"]["kind"] == "semaphore"
 
 
-def test_table_verb_returns_the_merged_table_or_reports_the_kind(session):
+def test_table_operation_returns_the_merged_table_or_reports_the_kind(session):
     """``table <kind>`` answers with the adapter's merged table, else a coded error."""
     session.tables["mutex"] = ObjectTable(headers=["Name"], rows=[["m"]])
 
-    envelope = api.api_call("table", "mutex")
-    assert _data(envelope)["headers"] == ["Name"]
-    assert _data(envelope)["kind"] == "mutex"
+    response = api.api_call("table", "mutex")
+    assert _data(response)["headers"] == ["Name"]
+    assert _data(response)["kind"] == "mutex"
     missing = api.api_call("table", "queue")
     assert _error(missing)["code"] == "kind_not_enumerable"
     assert _error(api.api_call("table"))["code"] == "bad_args"
 
 
-def test_heap_dump_verb_reports_no_heap_or_the_layout(session):
+def test_heap_dump_operation_reports_no_heap_or_the_layout(session):
     """``heap-dump`` is coded when there is nothing to draw, else the block layout."""
     assert _error(api.api_call("heap-dump"))["code"] == "no_heap"
 
@@ -328,7 +328,7 @@ def test_heap_dump_verb_reports_no_heap_or_the_layout(session):
     assert set(owners) == {"main"}
 
 
-def test_the_verification_note_rides_every_envelope(session):
+def test_the_verification_note_rides_every_response(session):
     """The one caveat a session can carry must survive into every answer."""
     note = "target RT-Thread version not exported; the requested version is unverified"
     adapter_api.reset()
@@ -336,19 +336,19 @@ def test_the_verification_note_rides_every_envelope(session):
         session, rtos="rtthread", version="4.0.5", verification_note=note
     )
 
-    envelope = api.api_call("tasks")
+    response = api.api_call("tasks")
 
-    warnings = envelope["warnings"]
+    warnings = response["warnings"]
     assert isinstance(warnings, list)
     assert warnings[0] == note, "the session caveat leads the warnings"
-    assert "scan note" in warnings, "the verb's own warnings still follow"
+    assert "scan note" in warnings, "the operation's own warnings still follow"
 
 
 def test_a_verified_session_adds_no_warning(session):  # noqa: ARG001
     """The fixture registers without a note, so no caveat may appear."""
-    envelope = api.api_call("tasks")
+    response = api.api_call("tasks")
 
-    warnings = _strings(envelope.get("warnings", []))
+    warnings = _strings(response.get("warnings", []))
     assert "unverified" not in " ".join(warnings)
 
 
@@ -360,55 +360,51 @@ def test_snapshot_rejects_unknown_flags(session):  # noqa: ARG001
     assert "--no-heap" in snapshot["error"]["message"]  # type: ignore[index]
 
 
-def test_check_verb_reports_findings_and_counts(session):
-    """The check verb is the structured form of the system verdicts."""
+def test_check_operation_reports_findings_and_counts(session):
+    """The check operation is the structured form of the system verdicts."""
     session.findings = [
         CheckFinding("TaskCount", "ok", scope="system"),
         CheckFinding("HeapCrossCheck", "fail", "blocks disagree", scope="system"),
     ]
 
-    envelope = api.api_call("check")
+    response = api.api_call("check")
 
-    assert envelope["ok"] is True
-    data = _data(envelope)
+    assert response["ok"] is True
+    data = _data(response)
     assert data["counts"] == {"fail": 1, "ok": 1}
     assert _dict_list(data["findings"])[1]["detail"] == "blocks disagree"
 
 
-def test_legacy_checks_verb_spelling_still_answers(session):
-    """The pre-rename ``checks`` verb stays an alias of ``check``."""
+def test_legacy_checks_operation_spelling_still_answers(session):
+    """Both ``checks`` and ``check`` return the same kind of report."""
     session.findings = [CheckFinding("Tick", "ok", scope="system")]
 
-    envelope = api.api_call("checks")
+    response = api.api_call("checks")
 
-    assert envelope["ok"] is True
-    assert _data(envelope)["counts"] == {"ok": 1}
+    assert response["ok"] is True
+    assert _data(response)["counts"] == {"ok": 1}
 
 
-def test_check_verb_explains_an_adapter_without_system_checks(session):
+def test_check_operation_explains_an_adapter_without_system_checks(session):
     """An adapter without system checks still answers, with a capability note."""
     session.findings = None
 
-    envelope = api.api_call("check")
+    response = api.api_call("check")
 
-    assert envelope["ok"] is True
-    assert _data(envelope)["findings"] == []
-    notes = _strings(envelope["warnings"])
+    assert response["ok"] is True
+    assert _data(response)["findings"] == []
+    notes = _strings(response["warnings"])
     assert any("no system-level checks" in note for note in notes)
 
 
-def test_uninitialized_and_unknown_verb_are_structured(session):  # noqa: ARG001
-    """A plugin gets a code, never a GDB traceback.
-
-    An unknown verb is diagnosed only when a session exists: before init the
-    single actionable message is "initialize first", and checking the
-    vocabulary would only add noise.
-    """
+def test_uninitialized_and_unknown_operation_are_structured(session):  # noqa: ARG001
+    """An unknown operation gets a coded error after initialization."""
     unknown = api.api_call("bogus")
 
     assert _error(unknown)["code"] == "unknown_verb"
     message = _error(unknown)["message"]
     assert isinstance(message, str)
+    assert message.startswith("unknown operation 'bogus'; available: ")
     assert "tasks" in message
 
     adapter_api.reset()
@@ -419,7 +415,7 @@ def test_uninitialized_and_unknown_verb_are_structured(session):  # noqa: ARG001
 def test_probe_and_current_backtrace_answer_before_init(monkeypatch):
     """Pre-init sessions answer ``probe`` and un-targeted ``backtrace``.
 
-    Every RTOS-specific verb and targeted ``backtrace <task>`` still return
+    Every RTOS-specific operation and targeted ``backtrace <task>`` still return
     ``not_initialized``.
     """
     adapter_api.reset()
@@ -436,10 +432,10 @@ def test_probe_and_current_backtrace_answer_before_init(monkeypatch):
         ],
     )
 
-    envelope = api.api_call("probe")
+    response = api.api_call("probe")
 
-    assert envelope["ok"] is True
-    data = _data(envelope)
+    assert response["ok"] is True
+    data = _data(response)
     assert data["resolved"] == {"rtos": "rtthread", "version": "4.0.5"}
     assert _dict_list(data["candidates"])[0]["confidence"] == "exact"
 
@@ -474,12 +470,12 @@ def test_probe_reports_an_empty_target_as_a_capability_note(monkeypatch):
     adapter_api.reset()
     monkeypatch.setattr(api, "collect_candidates", list)
 
-    envelope = api.api_call("probe")
+    response = api.api_call("probe")
 
-    assert envelope["ok"] is True
-    assert _data(envelope)["candidates"] == []
-    assert _data(envelope)["resolved"] is None
-    notes = _strings(envelope["warnings"])
+    assert response["ok"] is True
+    assert _data(response)["candidates"] == []
+    assert _data(response)["resolved"] is None
+    notes = _strings(response["warnings"])
     assert any("no supported RTOS" in note for note in notes)
     # Reason: unit tests run outside GDB, where no symbol file can be
     # loaded -- exactly the session that deserves the `file` hint.
@@ -487,15 +483,15 @@ def test_probe_reports_an_empty_target_as_a_capability_note(monkeypatch):
 
 
 def test_adapter_exception_becomes_an_internal_error(session, monkeypatch):
-    """Unexpected adapter failures stay inside the envelope."""
+    """Unexpected adapter failures stay inside the response."""
     session.boom = True
     monkeypatch.setattr(api, "propagate_exception", lambda: False)
 
-    envelope = api.api_call("tasks")
+    response = api.api_call("tasks")
 
-    assert envelope["ok"] is False
-    assert _error(envelope)["code"] == "internal"
-    message = _error(envelope)["message"]
+    assert response["ok"] is False
+    assert _error(response)["code"] == "internal"
+    message = _error(response)["message"]
     assert isinstance(message, str)
     assert "adapter exploded" in message
 
@@ -510,11 +506,11 @@ def test_target_access_failure_is_recoverable_not_internal(session):
     session.boom = True
     session.boom_exc = ValueError("cannot access memory at 0x10")
 
-    envelope = api.api_call("tasks")
+    response = api.api_call("tasks")
 
-    assert envelope["ok"] is False
-    assert _error(envelope)["code"] == "target_unavailable"
-    message = _error(envelope)["message"]
+    assert response["ok"] is False
+    assert _error(response)["code"] == "target_unavailable"
+    message = _error(response)["message"]
     assert isinstance(message, str)
     assert "cannot access memory" in message
 
@@ -533,7 +529,7 @@ def test_debug_build_prints_a_diagnostic_and_can_reraise(session, monkeypatch):
     assert diagnostics == ["full"]
 
 
-def test_generation_bumps_and_rides_in_the_envelope(session):
+def test_generation_bumps_and_rides_in_the_response(session):
     """Stop/reset hooks bump a counter the client can use to drop stale data."""
     del session
     before = api.api_call("system")["generation"]
@@ -543,11 +539,11 @@ def test_generation_bumps_and_rides_in_the_envelope(session):
     assert api.api_call("system")["generation"] == before + 1
 
 
-def test_oversized_envelopes_use_the_chunked_transport(session):
-    """An envelope past the inline limit reassembles from chunk frames.
+def test_oversized_responses_use_the_chunked_transport(session):
+    """A response past the inline limit reassembles from chunk frames.
 
     The real threshold is exercised (no internal patching): a wide task table
-    pushes the envelope past ``GDR_API_INLINE_LIMIT``, so ``transport_response``
+    pushes the response past ``GDR_API_INLINE_LIMIT``, so ``transport_response``
     must answer with a meta frame instead of an inline payload.
     """
     session.table = ObjectTable(
@@ -566,7 +562,7 @@ def test_oversized_envelopes_use_the_chunked_transport(session):
 
 
 def test_chunk_frames_stay_frozen_until_the_generation_changes(session):
-    """Every frame of one transfer describes the same frozen envelope.
+    """Every frame of one transfer describes the same frozen response.
 
     Recomputation per frame would embed a new ``elapsed_ms`` each time (the
     checksum could never match) and a target that moved between two frame
@@ -599,20 +595,20 @@ def test_chunk_frames_stay_frozen_until_the_generation_changes(session):
     assert json.loads(fresh)["generation"] == generation + 1
 
 
-def test_small_envelopes_stay_inline(session):  # noqa: ARG001
-    """A normal verb result is the envelope itself, not a chunk meta frame."""
+def test_small_responses_stay_inline(session):  # noqa: ARG001
+    """A normal operation result is the response itself, not a chunk meta frame."""
     payload = api.transport_response("tasks")
 
     assert json.loads(payload)["ok"] is True
 
 
-def test_bad_verb_arguments_are_coded(session):  # noqa: ARG001
-    """Argument mistakes are envelope errors, not Python exceptions."""
+def test_bad_operation_arguments_are_coded(session):  # noqa: ARG001
+    """Argument mistakes are response errors, not Python exceptions."""
     assert _error(api.api_call("tasks", "extra"))["code"] == "bad_args"
     assert _error(api.api_call("detail", "queue"))["code"] == "bad_args"
 
 
-def test_dump_response_writes_the_envelope_and_reports_its_size(session, tmp_path):
+def test_dump_response_writes_the_response_and_reports_its_size(session, tmp_path):
     """The file transport's writer answers with the size the plugin checks.
 
     ``$gdr_dump`` is evaluated in a watch context, where only a scalar survives
@@ -639,30 +635,30 @@ def test_dump_response_reports_an_unwritable_path(session, tmp_path):
     assert api.dump_response(str(missing), "tasks") == -1
 
 
-def test_envelope_keeps_optional_sections_absent_until_needed():
-    """Warnings and errors stay out of a clean success envelope."""
-    envelope = pack_envelope({"rows": []}, rtos="rtthread", generation=2)
+def test_response_keeps_optional_sections_absent_until_needed():
+    """Warnings and errors stay out of a clean success response."""
+    response = build_response({"rows": []}, rtos="rtthread", generation=2)
 
-    assert envelope["schema_version"] == GDR_API_SCHEMA_VERSION
-    assert envelope["ok"] is True
-    assert envelope["rtos"] == "rtthread"
-    assert envelope["generation"] == 2
-    assert "warnings" not in envelope
-    assert "error" not in envelope
+    assert response["schema_version"] == GDR_API_SCHEMA_VERSION
+    assert response["ok"] is True
+    assert response["rtos"] == "rtthread"
+    assert response["generation"] == 2
+    assert "warnings" not in response
+    assert "error" not in response
 
 
-def test_envelope_carries_warnings_and_structured_errors():
-    """A failed verb still reports its code instead of a traceback string."""
-    envelope = pack_envelope(
+def test_response_carries_warnings_and_structured_errors():
+    """A failed operation still reports its code instead of a traceback string."""
+    response = build_response(
         None,
         ok=False,
         error={"code": "not_initialized", "message": "init first"},
         warnings=["scan truncated"],
     )
 
-    assert envelope["ok"] is False
-    assert envelope["error"] == {"code": "not_initialized", "message": "init first"}
-    assert envelope["warnings"] == ["scan truncated"]
+    assert response["ok"] is False
+    assert response["error"] == {"code": "not_initialized", "message": "init first"}
+    assert response["warnings"] == ["scan truncated"]
 
 
 def test_object_table_omits_typed_metadata_until_the_adapter_sets_it():
@@ -704,7 +700,7 @@ def test_object_table_serializes_column_specs_and_value_rows():
 
 
 def test_object_detail_keeps_the_not_found_reason():
-    """A missing object is data, not a missing envelope."""
+    """A missing object is data, not a missing response."""
     rendered = object_detail_to_dict(
         ObjectDetail(found=False, message="semaphore 'x': not found")
     )
@@ -764,7 +760,7 @@ def test_heap_report_serializes_a_missing_table_as_null():
 
 
 def test_capabilities_dict_sorts_kinds():
-    """Kind order is stable so envelope diffs do not churn."""
+    """Kind order is stable so response diffs do not churn."""
     rendered = capabilities_to_dict(
         Capabilities(
             kinds={
@@ -786,7 +782,7 @@ def test_capabilities_dict_sorts_kinds():
 
 def test_chunk_payload_roundtrip_verifies_the_checksum():
     """Frames reassemble to the original payload, and a bad frame fails."""
-    payload = "envelope-" * 40
+    payload = "response-" * 40
     frames = chunk_payload(payload, chunk_size=GDR_API_CHUNK_SIZE)
 
     meta = json.loads(frames[0])
@@ -816,7 +812,7 @@ def test_transport_plan_switches_at_the_inline_limit():
     assert json.loads(meta)["total"] > 1
 
 
-def test_backtrace_verb_serializes_the_bounded_contract(session):
+def test_backtrace_operation_serializes_the_bounded_contract(session):
     """Frame index/PC/method, completeness and the stop reason cross the API."""
     session.backtrace_value = BacktraceReport(
         task="worker",
@@ -854,7 +850,7 @@ def test_backtrace_verb_serializes_the_bounded_contract(session):
     assert backtrace_to_dict(session.backtrace_value)["max_depth"] == 2
 
 
-def test_backtrace_verb_accepts_omitted_target_for_current_pc(session):
+def test_backtrace_operation_accepts_omitted_target_for_current_pc(session):
     recorded: list[tuple[str | None, int]] = []
     report = BacktraceReport(
         task="<current>",
@@ -886,7 +882,7 @@ def test_backtrace_verb_accepts_omitted_target_for_current_pc(session):
     err_env = api.api_call("backtrace", "")
     assert err_env["ok"] is False and _error(err_env)["code"] == "empty_name"
 
-    bare_env = api.live_backtrace_envelope()
+    bare_env = api.live_backtrace_response()
     assert bare_env["ok"] is False
     assert _error(bare_env)["code"] == "bare_metal_only"
     assert "bare-metal" in str(_error(bare_env)["message"])
@@ -905,7 +901,7 @@ def test_backtrace_verb_accepts_omitted_target_for_current_pc(session):
         (("--unknown",), "bad_args", "unknown backtrace option: --unknown"),
     ],
 )
-def test_backtrace_argument_failures_preserve_envelope_diagnostics(
+def test_backtrace_argument_failures_preserve_response_diagnostics(
     session, args, code, message
 ):
     session.backtrace = lambda *_args: pytest.fail("invalid arguments reached adapter")

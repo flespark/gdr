@@ -9,11 +9,11 @@ from tests.support.loader import load_integration_spec
 
 def test_snapshot_tables_preserve_navigation_contract(gdb):
     output = gdb.run("gdr api snapshot --json", timeout=40)
-    envelope = next(
+    response = next(
         json.loads(line) for line in output.splitlines() if line.startswith("{")
     )
-    assert envelope["ok"], envelope
-    tasks = envelope["data"]["tasks"]
+    assert response["ok"], response
+    tasks = response["data"]["tasks"]
     if "Used" in tasks["headers"] and "HighWater" in tasks["headers"]:
         used_index = tasks["headers"].index("Used")
         high_index = tasks["headers"].index("HighWater")
@@ -22,7 +22,7 @@ def test_snapshot_tables_preserve_navigation_contract(gdb):
             used, high, size = row[used_index], row[high_index], row[size_index]
             if used is not None and high is not None and size is not None:
                 assert used <= high <= size, row
-    tables = envelope["data"]["tables"]
+    tables = response["data"]["tables"]
     rtos = load_integration_spec().rtos
     assert tables
     for table in tables.values():
@@ -79,5 +79,5 @@ def test_snapshot_tables_preserve_navigation_contract(gdb):
                 assert isinstance(item["address"], int)
                 assert item["text"].endswith(hex(item["address"]))
         assert "Checks" not in [
-            key for key, _value in envelope["data"]["system"]["pairs"]
+            key for key, _value in response["data"]["system"]["pairs"]
         ]

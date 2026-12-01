@@ -96,11 +96,11 @@ def _vertical_detail(gdb_session, kind: str, name: str) -> str:
     cli = gdb_session.run(f"freertos {kind} {name}", timeout=25)
     _assert_clean_command_output(cli)
     output = gdb_session.run(f"gdr api detail {kind} {name} --json", timeout=25)
-    envelope = next(
+    response = next(
         json.loads(line) for line in output.splitlines() if line.startswith("{")
     )
-    assert envelope["ok"] and envelope["data"]["found"], envelope
-    assert_detail_matches(cli, dict(envelope["data"]["pairs"]))
+    assert response["ok"] and response["data"]["found"], response
+    assert_detail_matches(cli, dict(response["data"]["pairs"]))
     return cli
 
 

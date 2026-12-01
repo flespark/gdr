@@ -53,7 +53,7 @@ export function unitRows(grid: HeapGrid): HeapUnit[] {
 			for (const fold of bands) {
 				for (let span = 0; span < fold.height; span += 1) { units.push({ type: 'fold', fold }); }
 			}
-			// NOTE: older envelopes carry no row count; one folded row each.
+			// NOTE: older fold records carry no row count; one folded row each.
 			const covered = Math.max(...bands.map((fold) => fold.rows ?? 1));
 			row += covered;
 		} else {
@@ -337,7 +337,7 @@ export interface HeapPlanInput {
  * Re-lay the heap grid at a requested column count, replaying the producer
  * algorithm: fold spans wider than one row, snap dividers to row starts,
  * and stretch fold bands up to the legend height. Panel resize only; the
- * envelope grid stays the source of truth for initial paint and the PNG.
+ * grid from the heap occupancy map stays the source of truth for initial paint and the PNG.
  */
 export function planHeapGrid(input: HeapPlanInput): HeapGrid {
 	const { blocks, base, end, truncated, palette, scale } = input;
@@ -348,8 +348,8 @@ export function planHeapGrid(input: HeapPlanInput): HeapGrid {
 	if (spans.length === 0) { return { width: 0, height: 0, scale, runs: [] }; }
 	const arena = spans.reduce((sum, span) => sum + span.size, 0);
 	const sizes = spans.map((span) => span.size);
-	// NOTE: the derived layout is the contract: redoing the envelope width
-	// must reproduce the envelope grid exactly, or releasing the drag would jump.
+	// NOTE: the derived layout is the contract: redoing the original width
+	// must reproduce the grid from the heap occupancy map exactly, or releasing the drag would jump.
 	const derived = distribute(sizes, arena, scale);
 	let rows: number;
 	let counts: number[];

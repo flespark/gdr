@@ -161,7 +161,7 @@ def test_sections_from_pairs_groups_only_verdict_rows():
 
 
 def test_check_findings_parses_verdicts_into_structured_rows():
-    """The checks verb payload needs no string splitting on the client."""
+    """The checks operation payload needs no string splitting on the client."""
     findings = check_findings(
         [("TaskCount", "ok"), ("Heap", "fail: blocks disagree")], scope="system"
     )
@@ -173,7 +173,7 @@ def test_check_findings_parses_verdicts_into_structured_rows():
 
 
 def test_serialized_table_carries_columns_values_kind_and_ids():
-    """The envelope's table shape is what a UI builds a grid from."""
+    """The response carries the columns, cells, and row IDs the UI needs."""
     table = ObjectTable.from_specs(
         (ColumnSpec("Name"), ColumnSpec("Addr", kind="addr")),
         [[text_cell("worker"), address_cell(0x2000)]],
@@ -209,7 +209,7 @@ def test_symbol_cell_source_makes_a_located_table_only_when_present():
 
 
 def test_serialized_table_carries_source_rows_as_file_and_line():
-    """The envelope names each located cell's file and line, or null."""
+    """The response names each located cell's file and line, or null."""
     table = ObjectTable.from_specs(
         (ColumnSpec("Name"), ColumnSpec("Entry", kind="symbol")),
         [

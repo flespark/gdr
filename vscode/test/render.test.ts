@@ -1,10 +1,10 @@
 /**
  * Unit tests for the pure panel renderer.
  *
- * The renderer is the single place where envelope data becomes markup, so the
+ * The renderer is the single place where response data becomes markup, so the
  * escaping boundary, the column alignment, the percent bars, the waiter fold,
  * the source links, the verdict columns, the layout and the change highlight
- * are all asserted here with synthetic envelopes.
+ * are all asserted here with synthetic responses.
  */
 
 import assert from 'node:assert/strict';

@@ -18,8 +18,8 @@ class TargetVerdict:
 
     An accepted request carries ``version`` (the parsed profile a layout
     factory needs) and, when the target could not confirm the request, a
-    ``note``. The note is recorded on the session and repeated in every later
-    envelope, because a plugin cannot read this command's console output.
+    ``note``. The note is recorded on the session and included in ``warnings`` on later
+    successful API responses because a plugin cannot read this command's console output.
 
     A refusal carries ``code``/``message`` and no version: registration must
     not happen. Both paths describe the *same* evidence ladder ``gdr probe``

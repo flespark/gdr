@@ -8,7 +8,7 @@
 # fix (packaging or UI, same runtime) bumps the patch and is built with
 # `--patch` instead, then attached to the existing release by hand or by the
 # release workflow's manual dispatch. `vscode/scripts/check-vendored-schema.py` separately
-# enforces that the vendored runtime and its envelope schema match this
+# checks that the bundled runtime and JSON schema versions match this
 # checkout.
 set -euo pipefail
 

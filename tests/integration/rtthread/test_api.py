@@ -1,9 +1,8 @@
 """Real QEMU checks for the machine-readable API layer.
 
-Closed-loop value: unit tests can prove the envelope shape but not that
-``$gdr_json`` survives a real GDB evaluate round trip, that ``gdr api`` text
-is parseable JSON at the prompt, or that a rejected re-init leaves the live
-session usable. Those are the plugin contract, so they are asserted here.
+The GDB session verifies that ``$gdr_json`` survives an evaluate round trip,
+that the prompt's ``gdr api`` output parses as JSON, and that a rejected
+re-init leaves the live session usable.
 
 COUPLED: the fixture object names come from the matching patch under
 ``ci/fixture/rtthread/patches/<target>/<version>/``; keep both sides synchronized.
@@ -26,47 +25,53 @@ pytestmark = pytest.mark.skipif(
 )
 
 # The probe line is the only thing printed for the transport test: a long
-# envelope printed through GDB would itself be truncated by print settings.
+# response printed through GDB would itself be truncated by print settings.
 _PROBE = "GDR_API_PROBE"
 
 
-def _envelope_line(output: str) -> dict:
-    """Return the JSON envelope line of a command's output."""
+def _response_line(output: str) -> dict:
+    """Return the JSON response line of a command's output."""
     for line in output.splitlines():
         candidate = line.strip()
         if candidate.startswith("{") and candidate.endswith("}"):
             parsed = json.loads(candidate)
             assert isinstance(parsed, dict)
             return parsed
-    raise AssertionError(f"no JSON envelope in output:\n{output}")
+    raise AssertionError(f"no JSON response in output:\n{output}")
 
 
-def test_gdr_api_command_prints_a_versioned_envelope(gdb):
+def test_gdr_api_command_prints_a_versioned_response(gdb):
     """``gdr api tasks --json`` is one parseable line naming the session."""
-    envelope = _envelope_line(gdb.run("gdr api tasks --json", timeout=20))
+    response = _response_line(gdb.run("gdr api tasks --json", timeout=20))
 
-    assert envelope["schema_version"] == GDR_API_SCHEMA_VERSION
-    assert envelope["ok"] is True
-    assert envelope["rtos"] == "rtthread"
-    assert envelope["rtos_version"] == SPEC.version
-    assert isinstance(envelope["generation"], int)
-    data = envelope["data"]
+    assert response["schema_version"] == GDR_API_SCHEMA_VERSION
+    assert response["ok"] is True
+    assert response["rtos"] == "rtthread"
+    assert response["rtos_version"] == SPEC.version
+    assert isinstance(response["generation"], int)
+    data = response["data"]
     assert data["headers"][0] == "Name"
     assert len(data["rows"]) >= 1
+
+    unknown = _response_line(gdb.run("gdr api bogus --json"))
+    assert unknown["schema_version"] == GDR_API_SCHEMA_VERSION
+    assert unknown["ok"] is False
+    assert unknown["error"]["code"] == "unknown_verb"
+    assert unknown["error"]["message"].startswith("unknown operation 'bogus'")
 
 
 def test_probe_answers_before_initialization(gdb):
     """The plugin's first question is answerable with no adapter selected.
 
-    ``probe`` is the one pre-init verb, so this deliberately resets the session
+    ``probe`` is the one pre-init operation, so this deliberately resets the session
     and re-initializes afterwards to leave the shared session as it found it.
     """
     gdb.run("gdr reset", timeout=20)
     try:
-        envelope = _envelope_line(gdb.run("gdr api probe --json", timeout=20))
+        response = _response_line(gdb.run("gdr api probe --json", timeout=20))
 
-        assert envelope["ok"] is True
-        assert [item["rtos"] for item in envelope["data"]["candidates"]] == ["rtthread"]
+        assert response["ok"] is True
+        assert [item["rtos"] for item in response["data"]["candidates"]] == ["rtthread"]
 
         # The plugin reads the probe through `$gdr_json`, so the data channel has
         # to exist before any adapter is initialized -- not only after `gdr init`.
@@ -91,7 +96,7 @@ def test_probe_reports_this_fixture_with_its_evidence(gdb):
     when this build actually exports one; a wrong adapter, missing evidence or
     a fabricated version still fails.
     """
-    data = _envelope_line(gdb.run("gdr api probe --json", timeout=20))["data"]
+    data = _response_line(gdb.run("gdr api probe --json", timeout=20))["data"]
 
     candidates = data["candidates"]
     assert [item["rtos"] for item in candidates] == ["rtthread"]
@@ -108,13 +113,13 @@ def test_probe_reports_this_fixture_with_its_evidence(gdb):
     )
 
 
-def test_tasks_envelope_carries_the_column_contract(gdb):
-    """The envelope carries typed cells, aligned values and stable row ids.
+def test_tasks_response_carries_the_column_contract(gdb):
+    """The response carries typed cells, aligned values and stable row ids.
 
     The text rows stay what the terminal shows, so the typed view is asserted
     to mirror them exactly rather than to replace them.
     """
-    data = _envelope_line(gdb.run("gdr api tasks --json", timeout=20))["data"]
+    data = _response_line(gdb.run("gdr api tasks --json", timeout=20))["data"]
 
     assert data["kind"] == "task"
     columns = {column["key"]: column for column in data["columns"]}
@@ -140,9 +145,9 @@ def test_tasks_envelope_carries_the_column_contract(gdb):
 
 
 def test_capabilities_and_checks_answer_on_a_live_target(gdb):
-    """The capability claim and the system verdicts are reachable verbs."""
-    capabilities = _envelope_line(gdb.run("gdr api capabilities --json", timeout=20))
-    checks = _envelope_line(gdb.run("gdr api check --json", timeout=20))
+    """The capability claim and the system verdicts are reachable operations."""
+    capabilities = _response_line(gdb.run("gdr api capabilities --json", timeout=20))
+    checks = _response_line(gdb.run("gdr api check --json", timeout=20))
 
     task = capabilities["data"]["kinds"]["task"]
     assert task["enumerable"] is True
@@ -164,20 +169,20 @@ def test_capabilities_and_checks_answer_on_a_live_target(gdb):
 
 
 def test_gdr_api_detail_reports_the_fixture_thread(gdb):
-    """A detail verb answers with the object's vertical pairs.
+    """A detail operation answers with the object's vertical pairs.
 
     The API vocabulary is the semantic kind (``task``), not the CLI command
     name (``thread``): adapters route on the kind, and the command tree's
     singular/plural vocabulary is a presentation detail.
     """
-    envelope = _envelope_line(gdb.run("gdr api detail task worker1 --json", timeout=20))
+    response = _response_line(gdb.run("gdr api detail task worker1 --json", timeout=20))
 
-    assert envelope["ok"] is True, envelope
-    assert envelope["data"]["found"] is True, envelope
-    assert dict(envelope["data"]["pairs"])["Name"] == "worker1"
+    assert response["ok"] is True, response
+    assert response["data"]["found"] is True, response
+    assert dict(response["data"]["pairs"])["Name"] == "worker1"
 
 
-def test_gdr_json_transport_delivers_the_envelope_through_evaluate(gdb):
+def test_gdr_json_transport_delivers_the_response_through_evaluate(gdb):
     """``$gdr_json`` crosses evaluate inline or as reassemblable chunk frames.
 
     ``Value.string()`` is used instead of printing so GDB's print-element
@@ -201,13 +206,13 @@ if body.startswith('{{"kind": "chunks"'):
 else:
     payload = body
 
-envelope = json.loads(payload)
+response = json.loads(payload)
 print(
     "{_PROBE}",
-    envelope["ok"],
-    envelope["rtos"],
-    envelope["schema_version"],
-    len(envelope["data"]["rows"]),
+    response["ok"],
+    response["rtos"],
+    response["schema_version"],
+    len(response["data"]["rows"]),
 )
 """,
         timeout=25,
@@ -222,7 +227,7 @@ def test_rejected_reinit_is_structured_and_non_destructive(gdb):
     This is the plugin's upgrade path: it may call init on every session
     without risking the adapter a previous debug session already selected.
     """
-    refusal = _envelope_line(
+    refusal = _response_line(
         gdb.run(f"gdr init rtthread {SPEC.version} --json", timeout=20)
     )
 
@@ -231,12 +236,12 @@ def test_rejected_reinit_is_structured_and_non_destructive(gdb):
     assert refusal["error"]["code"] == "already_initialized"
     assert "already initialized" in refusal["error"]["message"]
 
-    still_working = _envelope_line(gdb.run("gdr api tasks --json", timeout=20))
+    still_working = _response_line(gdb.run("gdr api tasks --json", timeout=20))
     assert still_working["ok"] is True
 
 
 def test_malformed_lifecycle_commands_keep_the_active_adapter(gdb):
-    before = _envelope_line(gdb.run("gdr api tasks --json"))
+    before = _response_line(gdb.run("gdr api tasks --json"))
     assert before["ok"]
     assert "watching threads" in gdb.run("rtt watch threads")
     watch = gdb.run("rtt watch")
@@ -247,12 +252,13 @@ def test_malformed_lifecycle_commands_keep_the_active_adapter(gdb):
             ('gdr reset"', "unclosed double quote"),
             (f'gdr init --force rtthread "{SPEC.version}', "unclosed double quote"),
             ("gdr api backtrace --out --json", "--out requires a path"),
+            ("gdr api --json", "an API subcommand is required"),
         ):
             rejected = gdb.run(command)
             assert rejected.count("[gdr] warning: usage: gdr") == 1, rejected
             assert reason in rejected
         assert "Clear the active GDR session" in gdb.run("gdr reset --help")
-        after = _envelope_line(gdb.run("gdr api tasks --json"))
+        after = _response_line(gdb.run("gdr api tasks --json"))
         assert after["ok"] and after["generation"] == before["generation"]
         assert after["data"] == before["data"]
         assert gdb.run("rtt watch") == watch
@@ -269,9 +275,9 @@ def test_force_reinit_keeps_the_live_session_usable(gdb):
     output = gdb.run(f"gdr init rtthread {SPEC.version} --force", timeout=25)
     assert "RT-Thread support ready" in output
 
-    envelope = _envelope_line(gdb.run("gdr api tasks --json", timeout=20))
-    assert envelope["ok"] is True
-    assert envelope["data"]["rows"]
+    response = _response_line(gdb.run("gdr api tasks --json", timeout=20))
+    assert response["ok"] is True
+    assert response["data"]["rows"]
 
     folded = gdb.run('p $gdr_task("worker1")', timeout=20)
     assert "Thread(" in folded, folded

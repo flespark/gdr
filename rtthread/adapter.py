@@ -1370,10 +1370,9 @@ class RtThreadAdapter(RtosAdapter):
     def diagnostics_report(self) -> list[CheckFinding]:
         """System-wide verdicts: scheduler identity plus heap accounting.
 
-        Per-object verdicts stay in the detail verbs and ``rtt check``; what
-        is system-wide here is the current-thread/tick/registry-type state
-        plus whether the heap block chain walked cleanly and the
-        snapshot counters agree with the exact chain accounting.
+        Detail reports and ``rtt check`` provide per-object verdicts. The
+        system checks cover the current thread, tick, registry types, heap
+        block traversal, and agreement between snapshot counters and the walk.
         """
         try:
             findings = check_findings(
@@ -1382,7 +1381,7 @@ class RtThreadAdapter(RtosAdapter):
         except TARGET_ACCESS_ERRORS as exc:
             # NOTE: the checks are best-effort exactly like the system
             # summary they mirror, so an unreadable target degrades to one
-            # skipped finding instead of failing the whole verb.
+            # skipped finding instead of failing the whole operation.
             findings = [CheckFinding("SystemChecks", "skipped", str(exc), "system")]
         return findings + self._heap_findings(
             self.heap_info() if self.heap_type != "none" else None

@@ -30,7 +30,7 @@ Execute these six steps in order for every documentation change:
 | `openspec/changes/<change>/` *(OpenSpec CLI spillway, archived via `/opsx:archive`)* | Contributors, agents | Proposals, exploratory research, rejected alternatives, experiment logs, migration deltas | Durable user-facing references or HEAD-only runtime contracts |
 | `ci/README.md` | Contributors | Hosted CI pipelines (`.cnb.yml`, `.github/workflows/`), `python3 ci/test.py` CLI, cache layout, containers, checks/scripts/releases | RTOS build mechanics, adapter design |
 | `ci/fixture/<rtos>/README.md`, `ci/fixture/bare/eh-frame/README.md`, or `ci/<tier>/README.md` | Lane / tier maintainers | Measured firmware build facts, toolchains, linker traps, unreachable variants, 4-section per-target entries, tier-specific corpus/harness/repro mechanics | Adapter architecture, top-level test-tier policy |
-| `vscode/README.md` | Extension users, maintainers | Extension build, vendor, schema check, test, supported debug adapters, extension limits | GDR core internals, envelope design |
+| `vscode/README.md` | Extension users, maintainers | Extension build, vendor, schema check, test, supported debug adapters, extension limits | GDR core internals, JSON schema |
 | `CHANGELOG.md` | Users | User-visible behavior changes (<=3 lines per bullet) | Fixture patches, CI tweaks, same-cycle test fixes, internal refactors |
 
 Keep user-facing guides strictly separated from contributor/architecture references by audience; see [docs/AGENTS.md](../../../docs/AGENTS.md) for the full documentation map and [ci/AGENTS.md](../../../ci/AGENTS.md) for `ci/` and `ci/fixture/` rules.

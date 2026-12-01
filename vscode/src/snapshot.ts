@@ -1,5 +1,5 @@
 /**
- * The snapshot envelope, parsed into the shapes the panel renders.
+ * Parse snapshot responses into the tables and diagnostics the panel renders.
  *
  * Everything in here is pure: the snapshot is GDR's single source of truth,
  * and the panel never decodes kernel state of its own -- it only narrows the
@@ -13,7 +13,7 @@
  * and the freshness guard drops responses that raced a newer stop.
  */
 
-import type { GdrEnvelope } from './transport.ts';
+import type { GdrResponse } from './transport.ts';
 
 /** How a column is grouped in the panel's child checkboxes. */
 export type ColumnGroup = 'basic' | 'diag';
@@ -43,7 +43,7 @@ export interface SourceRef {
 	line: number;
 }
 
-/** One frame in a GDR `backtrace` envelope. */
+/** One frame in a GDR `backtrace` response. */
 export interface BacktraceFrameData {
 	index: number;
 	pc: number;
@@ -120,7 +120,7 @@ export interface SystemData {
 	pairs: string[][];
 }
 
-/** One heap block as the heap-dump envelope lists it: `[address, size, used, owner]`. */
+/** One heap block as the heap-dump response lists it: `[address, size, used, owner]`. */
 export type HeapMapEntry = [number, number, boolean, string | null];
 
 /** The colours the bitmap uses, so the panel's drawing matches the PNG. */
@@ -162,7 +162,7 @@ export interface HeapMapData {
 	palette: HeapPalette;
 }
 
-/** One snapshot, with the envelope metadata that governs its display. */
+/** One snapshot, with the response metadata that governs its display. */
 export interface PanelSnapshot {
 	rtos: string | null;
 	rtosVersion: string | null;
@@ -188,7 +188,7 @@ export interface SnapshotData {
 }
 
 export interface CostOptions {
-	/** Skip the heap section (the only full-memory walk among the verbs). */
+	/** Skip the heap section (the snapshot's only full-memory walk). */
 	noHeap: boolean;
 	/** Skip the per-kind detail tables (each walks its objects' entries). */
 	noDetails: boolean;
@@ -209,9 +209,9 @@ export function costArgs(options: CostOptions): string[] {
 /**
  * How a snapshot crosses from GDB to the panel.
  *
- * ``evaluate`` is the default: the envelope rides DAP ``evaluate`` results
+ * ``evaluate`` is the default: the response travels in DAP ``evaluate`` results
  * (inline, or base64 frames when large). ``file`` asks GDB to write the
- * envelope to a file and reads it back, which is cheaper for very large
+ * response to a file and reads it back, which is cheaper for very large
  * snapshots but needs the extension to read the filesystem GDB writes to.
  */
 export type SnapshotTransport = 'evaluate' | 'file';
@@ -411,17 +411,17 @@ function parseHeapBlock(value: unknown): HeapMapEntry | null {
 }
 
 /**
- * Read the heap-dump envelope (`<rtos> heap dump` as JSON), or `null`.
+ * Read the heap-dump response (`<rtos> heap dump` as JSON), or `null`.
  *
  * The blocks are the only data the hover readout needs; the palette is what
- * the canvas paints with, so both come from the same envelope.
+ * the canvas paints with, so both come from the same response.
  */
 /** Narrow one divider record; a malformed record rejects the grid, never guessed. */
 function parseHeapFold(value: unknown, height: number): HeapFold | null {
 	if (!isRecord(value)) { return null; }
 	const { row, rows, height: foldHeight, bytes, kind, start, end } = value;
 	if (!Number.isInteger(row) || (row as number) < 0 || (row as number) > height) { return null; }
-	// NOTE: older envelopes carry no row count; one folded row each.
+	// NOTE: older fold records carry no row count; one folded row each.
 	const covered = rows === undefined ? 1 : rows;
 	if (!Number.isInteger(covered) || (covered as number) < 1 ||
 		(row as number) + (covered as number) > height) { return null; }
@@ -461,7 +461,7 @@ function parseHeapGrid(value: unknown): HeapGrid | null {
 	const grid: HeapGrid = { width, height, scale, runs: runs as [number, number, number][] };
 	// NOTE: divider bands arrive sorted with strictly rising rows; an
 	// out-of-order band would paint over the wrong cells, so it rejects the
-	// grid. Retired gutter ticks stay ignored so an older envelope still draws.
+	// grid. Retired gutter ticks stay ignored so an older response still draws.
 	if (value.folds !== undefined) {
 		const folds = parseHeapFolds(value.folds, height);
 		if (folds === null) { return null; }
@@ -506,9 +506,9 @@ export function parseHeapMap(data: unknown): HeapMapData | null {
 }
 
 /**
- * Read a snapshot out of an envelope's `data`, or `null`.
+ * Read a snapshot out of a JSON response's `data`, or `null`.
  *
- * A message that is a valid envelope but not a snapshot (a `gdr api` error the
+ * A message that is a valid response but not a snapshot (a `gdr api` error the
  * transport still delivered) returns `null` so the caller can report the
  * failure instead of rendering an empty panel.
  */
@@ -524,8 +524,8 @@ export function parseSnapshot(data: unknown): SnapshotData | null {
 		capabilities: parseCapabilities(data.capabilities),
 		buildHints: asStringList(data.build_hints)
 	};
-	// NOTE: the snapshot verb always serializes every section (some maybe
-	// empty), so an envelope whose data carries none of them is not a
+	// NOTE: `snapshot` always serializes every section (some maybe
+	// empty), so a response whose `data` carries none of them is not a
 	// snapshot at all -- a probe result or an error payload, which the caller
 	// must not render as an empty panel.
 	if (
@@ -543,7 +543,7 @@ export function parseSnapshot(data: unknown): SnapshotData | null {
 /**
  * The panel-side freshness guard.
  *
- * GDR bumps the generation on stop, objfile load and reset; an envelope whose
+ * GDR bumps the generation on stop, objfile load and reset; a response whose
  * generation trails the one already shown answered an older stop and must be
  * dropped even if it arrived later. A `null` generation (a runtime older than
  * the guard) is never considered stale on its own.
@@ -582,7 +582,7 @@ export function parseBacktrace(data: unknown): BacktraceData | null {
 	};
 }
 
-export function isStale(lastGeneration: number | null, next: GdrEnvelope): boolean {
+export function isStale(lastGeneration: number | null, next: GdrResponse): boolean {
 	if (lastGeneration === null || typeof next.generation !== 'number') {
 		return false;
 	}

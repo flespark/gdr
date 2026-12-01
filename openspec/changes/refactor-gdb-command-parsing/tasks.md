@@ -8,7 +8,7 @@
 ## 2. Bootstrap commands
 
 - [x] 2.1 Migrate `init`, `probe`, `reset`, and bare-metal `backtrace`. Through the GDB entry point, verify that help and rejected arguments leave the session untouched, valid aliases dispatch, and invalid `init --force` leaves the active adapter registered.
-- [x] 2.2 Migrate the `gdr api` transport wrapper. Compare ordered verb arguments, compact and pretty output, quoted file paths, and coded errors with the Phase 2 contracts. Verify that VSCode initialization and convenience-function transport still decode the same envelopes.
+- [x] 2.2 Migrate the `gdr api` transport wrapper. Compare ordered operation arguments, compact and pretty output, quoted file paths, and coded errors with the Phase 2 contracts. Verify that VS Code initialization and convenience-function transport decode the same JSON responses.
 
 ## 3. RTOS command trees
 

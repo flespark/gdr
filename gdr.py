@@ -81,7 +81,7 @@ unambiguous result.",
             tips=(
                 "Use `rtt help` or `frt help` after initialization.",
                 "`gdr init <rtos> <version> --force` replaces the active adapter without restarting GDB.",
-                "`--allow-unverified` registers even when no RTOS symbol matched the target (a modified or stripped kernel). The session records the override in every JSON envelope.",
+                "`--allow-unverified` registers even when no RTOS symbol matched the target (a modified or stripped kernel). Successful API responses include the override in `warnings`.",
             ),
             configuration=(
                 "Kernel features are probed from symbols and DWARF; the RTOS itself is never auto-detected.",
@@ -114,7 +114,7 @@ unambiguous result.",
             usage=("gdr backtrace [--max-depth N] [--json]",),
             tips=(
                 "Refused once an RTOS adapter is initialized; use `rtt bt` or `frt bt` in RTOS sessions.",
-                "`--json` writes one JSON envelope (`live_backtrace_envelope`).",
+                "`--json` writes one JSON backtrace response.",
             ),
             configuration=(
                 "Reads ELF metadata and live target registers; requires explicit stack bounds.",
@@ -133,9 +133,9 @@ unambiguous result.",
         ),
         CommandHelp(
             "api",
-            "Run a GDR API verb",
-            "Prints the JSON envelope or writes it to a host file.",
-            usage=("gdr api <verb> [args...] [--json] [--out <path>]",),
+            "Run a GDR API subcommand",
+            "Prints the JSON response or writes it to a host file.",
+            usage=("gdr api <subcommand> [args...] [--json] [--out <path>]",),
             action="api",
             category="Available command",
         ),
@@ -285,7 +285,7 @@ def _init_refusal(
 ) -> None:
     """Report one refusal: a coded line in ``--json`` mode, else a warning.
 
-    Both ``gdr init --json`` and the JSON envelope from ``$gdr_json`` use the
+    Both ``gdr init --json`` and the JSON response from ``$gdr_json`` use the
     same error fields.
     """
     if not json_mode:
@@ -315,17 +315,17 @@ def _write_json(document: dict[str, object]) -> None:
 
 
 def _probe_command(args: Namespace) -> None:
-    """Report adapter evidence as a human table or a JSON envelope."""
+    """Report adapter evidence as a text table or a JSON probe response."""
     from core.api import api_call
 
-    envelope = api_call("probe")
+    response = api_call("probe")
     if args.json:
-        _write_json(envelope)
+        _write_json(response)
         return
 
-    data = envelope.get("data")
+    data = response.get("data")
     candidates = data.get("candidates", []) if isinstance(data, dict) else []
-    warnings = envelope.get("warnings")
+    warnings = response.get("warnings")
     if isinstance(warnings, list):
         for note in warnings:
             info(str(note))
@@ -363,7 +363,7 @@ _RTOS_CLI_PREFIX = {"rtthread": "rtt", "freertos": "frt"}
 def _backtrace_command(args: Namespace) -> None:
     """Inspect a bare-metal stack using the bounded live unwinder."""
     from core.adapter import is_initialized, session_meta
-    from core.api import live_backtrace_envelope
+    from core.api import live_backtrace_response
     from core.backtrace.unwind_gdb import live_backtrace
     from core.commands import render_backtrace_report
 
@@ -372,12 +372,12 @@ def _backtrace_command(args: Namespace) -> None:
         rtos, _version = session_meta()
         cmd = f"{_RTOS_CLI_PREFIX.get(rtos or '', rtos or '<rtos>')} bt"
         if args.json:
-            _write_json(live_backtrace_envelope(rtos_command=cmd))
+            _write_json(live_backtrace_response(rtos_command=cmd))
             return
         warn(f"`gdr bt` is for bare-metal targets only; use `{cmd}` in RTOS sessions")
         return
     if args.json:
-        _write_json(live_backtrace_envelope(max_depth))
+        _write_json(live_backtrace_response(max_depth))
         return
     render_backtrace_report(live_backtrace(max_depth))
 

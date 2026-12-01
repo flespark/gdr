@@ -147,13 +147,13 @@ def test_overflow_timer_detail_names_its_list(snapshot_session):
     cli = snapshot_session.run("freertos timer gdr_tmr_ovf", timeout=20)
     assert "Name: gdr_tmr_ovf" in cli, cli
     output = snapshot_session.run("gdr api detail timer gdr_tmr_ovf --json", timeout=20)
-    envelope = next(
+    response = next(
         json.loads(line) for line in output.splitlines() if line.startswith("{")
     )
-    assert envelope["ok"], envelope
+    assert response["ok"], response
     detail = "\n".join(line.strip() for line in cli.splitlines())
     assert detail == "\n".join(
-        f"{key}: {value}" for key, value in envelope["data"]["pairs"]
+        f"{key}: {value}" for key, value in response["data"]["pairs"]
     )
     assert "List: overflow(xActiveTimerList2)" in detail, detail
     assert "OwnerCheck: ok" in detail, detail

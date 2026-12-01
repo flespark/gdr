@@ -57,11 +57,11 @@ GDR_HEAP_MIN_PIXEL_WIDTH = 200
 
 
 # ---------------------------------------------------------------------------
-# Machine-readable API: the envelope and its evaluate transport
+# Machine-readable API: JSON schema and evaluate transport
 # ---------------------------------------------------------------------------
 
-# Envelope schema version.  Bump only on a breaking change to the envelope or
-# the chunk protocol; it is deliberately independent of the GDR release version
+# JSON schema version. Bump only on a breaking change to the response fields
+# or the chunk protocol. It is independent of the GDR release version
 # so a client compares it against its own compiled expectation instead of
 # parsing release strings.
 GDR_API_SCHEMA_VERSION = 3

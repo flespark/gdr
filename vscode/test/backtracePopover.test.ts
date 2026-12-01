@@ -11,7 +11,7 @@ import { JSDOM } from 'jsdom';
 import ts from 'typescript';
 
 import type { RtosViewsPanel as Panel } from '../src/panel.ts';
-import type { GdrEnvelope } from '../src/transport.ts';
+import type { GdrResponse } from '../src/transport.ts';
 import { parseBacktrace, parseSnapshot, type BacktraceData, type PanelSnapshot } from '../src/snapshot.ts';
 import { decodeWebviewMessage } from '../src/webview/messages.ts';
 import {
@@ -376,8 +376,8 @@ test('RtosViewsPanel caches backtraces per stop, clears on new generation, and d
 		capabilities: null
 	};
 	const btCalls: string[] = [];
-	let pendingResolve: ((env: GdrEnvelope | null) => void) | null = null;
-	const btEnvelope = (sym: string): GdrEnvelope => ({
+	let pendingResolve: ((env: GdrResponse | null) => void) | null = null;
+	const backtraceResponse = (sym: string): GdrResponse => ({
 		schema_version: 3,
 		ok: true,
 		data: {
@@ -418,11 +418,11 @@ test('RtosViewsPanel caches backtraces per stop, clears on new generation, and d
 			btCalls.push(target);
 			if (deferNext) {
 				deferNext = false;
-				return await new Promise<GdrEnvelope | null>((resolve) => {
+				return await new Promise<GdrResponse | null>((resolve) => {
 					pendingResolve = resolve;
 				});
 			}
-			return btEnvelope(`fn_gen${generation}`);
+			return backtraceResponse(`fn_gen${generation}`);
 		},
 		layoutStore: { read: () => null, write: () => undefined }
 	});
@@ -470,7 +470,7 @@ test('RtosViewsPanel caches backtraces per stop, clears on new generation, and d
 	panel.refreshNow('s1');
 	await new Promise((r) => setTimeout(r, 10));
 	const beforeStale = posted.filter((m) => m.type === 'backtrace').length;
-	pendingResolve!(btEnvelope('stale_gen2'));
+	pendingResolve!(backtraceResponse('stale_gen2'));
 	await new Promise((r) => setTimeout(r, 10));
 	assert.equal(posted.filter((m) => m.type === 'backtrace').length, beforeStale, 'stale backtrace reply is dropped');
 

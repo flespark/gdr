@@ -12,15 +12,15 @@ Discovers task/timer/IPC/heap status, callstack, resource usage, corruption and 
 | RT-Thread | 3.1.x, 4.0.x, 4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline (no SMP/MPU), Armv7-A, RV32/RV64 (no vendor extension) |
 | FreeRTOS  | V10.3.0–V11.3.x     | Armv6-M/v7-M/v7E-M/v8-M Mainline (SMP/MPU), RV32/RV64 (no vendor extension)             |
 
-`timer`, `IPC`, `heap`, and `task` struct inspection use DWARF symbols on any
+`timer`, `IPC`, `heap`, and `task` struct inspection use DWARF debugging information on any
 GDB target; only `backtrace` and saved-task `PC` decoding depend on the ISAs
 above.
 
 ELF / firmware build requirements:
 
 - Attach GDB to an **unstripped `.elf`** built with explicit target/ABI flags
-  (`-mcpu`/`-mfloat-abi` or `-march`/`-mabi`), `-g3 -gdwarf-4` (DWARF-4 macros
-  and `.debug_frame`), and `-funwind-tables` (retaining `.eh_frame` /
+  (`-mcpu`/`-mfloat-abi` or `-march`/`-mabi`), `-g3 -gdwarf-4` (DWARF 4 debugging information and macros,
+  plus CFI in `.debug_frame`), and `-funwind-tables` (retaining `.eh_frame` /
   `.ARM.exidx*` under `--gc-sections`).
 - For FreeRTOS backtraces, enable `configRECORD_STACK_HIGH_ADDRESS=1` and export
   MSP/ISR stack bounds for cross-stack IRQ/trap unwinding.
@@ -33,8 +33,8 @@ verified ports.
 
 Four layers sit between the panel and the target; only GDR knows anything
 about the RTOS. The data flow is: VS Code panel → debug adapter → GDB/GDR →
-halted target. GDR returns a versioned JSON envelope through GDB (see
-`docs/dev/architecture.md` for the envelope contract), and the panel renders it.
+halted target. GDR returns a JSON snapshot response through GDB, and the panel renders it.
+See `docs/dev/architecture.md` for the JSON schema.
 
 <!-- Layers diagram: source is vscode/media/architecture.mmd; re-render with
      mermaid.ink `/img` (type=png, bgColor=FFFFFF) before editing this file. -->
@@ -49,14 +49,14 @@ halted target. GDR returns a versioned JSON envelope through GDB (see
   `evaluate`, the same path a watch expression takes. Stop/run events arrive
   through the [tracker extension](#why-the-tracker-extension-depends).
 - **GDR** (usable standalone via `source gdr.py`) walks task lists, objects
-  and heap, checks consistency, and returns one JSON envelope per stop.
-  Text commands and the envelope share collectors, so a view never disagrees
+  and heap, checks consistency, and returns one JSON snapshot response per stop.
+  Text commands and the JSON API share collectors, so a view never disagrees
   with `rtt threads` at the GDB prompt. Nothing is read while the target
   runs, and neither layer writes target memory or calls firmware functions.
 - **This extension** runs the session lifecycle (check Python, load GDR,
-  probe, initialize), carries the envelope back (inline `evaluate` or a
+  probe, initialize), retrieves the snapshot response (inline `evaluate` or a
   temporary file when the adapter cannot return the payload), refuses a
-  bundled runtime whose envelope schema it was not built for, and renders
+  bundled runtime with an incompatible JSON schema version, and renders
   the panel. It decodes no kernel structure of its own.
 
 The probe answers with evidence and confidence (`exact`, `range`,
@@ -129,7 +129,7 @@ npm run package       # vendor + build + gdb-rtos-views.vsix (installable)
 ```
 
 `resources/gdr` is generated and ignored by git; `src/runtime.ts` refuses to
-run when the bundled manifest's envelope schema differs from the schema this
+run when the bundled manifest's JSON schema version differs from the version this
 client was built for. `npm run package` produces the installable VSIX; CI
 builds the same VSIX on every push for verification only and never publishes
 (Marketplace releases are published by hand). `vscode/scripts/check-vendored-schema.py`

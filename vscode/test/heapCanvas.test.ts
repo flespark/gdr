@@ -57,7 +57,7 @@ test('a wrapping block closes its inner corner where bars meet', () => {
 	assert.deepEqual(cornerPoints(solid), []);
 });
 
-test('the planner reproduces the producer grid at the envelope width', () => {
+test('the planner reproduces the producer grid at its original width', () => {
 	const palette = { owners: {}, free: '#c8c8c8', unknown: '#4f8fd6' };
 	const tiny = planHeapGrid({ blocks: [[0, 1, true, null]], base: 0, end: 65536000, truncated: false, palette, columns: 80, scale: 10 });
 	assert.deepEqual(

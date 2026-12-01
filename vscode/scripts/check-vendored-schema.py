@@ -2,8 +2,8 @@
 """Verify the extension's vendored GDR copy matches this runtime.
 
 ``vscode/scripts/vendor-gdr.sh`` copies the runtime into
-``vscode/resources/gdr`` and stamps it with the GDR version and the envelope
-schema.  The extension parses that envelope, so both numbers must match the
+``vscode/resources/gdr`` and stamps it with the GDR version and the JSON schema
+version. The extension parses GDR responses, so both versions must match the
 sources they came from: a bundle built from another revision would make the
 client mis-render data instead of failing loudly.  The extension's own version
 tracks the runtime's year.serial release for the same reason: a bug report that

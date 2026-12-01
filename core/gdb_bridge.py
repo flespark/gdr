@@ -46,8 +46,8 @@ def _ensure_gdb() -> None:
         raise RuntimeError("not running inside GDB")
 
 
-# The GDB CLI verbs GDR issues through the single execution helper below.
-# NOTE: every command is internally constructed from one of these verbs
+# The GDB CLI commands GDR issues through the single execution helper below.
+# NOTE: every command is internally constructed from one of these command names
 # plus identifiers, addresses or source paths GDB itself reported, so an
 # allowlist keeps a malformed name from becoming an arbitrary command.
 _ALLOWED_GDB_COMMANDS = frozenset({"info", "list", "set", "show"})
@@ -64,15 +64,15 @@ def _gdb_execute(command: str) -> str:
     """
     if gdb is None:
         return ""
-    verb = command.strip().split(" ", 1)[0]
-    if verb not in _ALLOWED_GDB_COMMANDS:
+    command_name = command.strip().split(" ", 1)[0]
+    if command_name not in _ALLOWED_GDB_COMMANDS:
         from .printers import err
 
-        err(f"refusing a GDB command outside the allowlist: {verb!r}")
+        err(f"refusing a GDB command outside the allowlist: {command_name!r}")
         return ""
     try:
         # NOTE: GDR's single GDB CLI choke point.  Every command is built from
-        # an allowlist of verbs plus identifiers, addresses and source paths GDB
+        # an allowlist of command names plus identifiers, addresses and source paths GDB
         # itself reported, so no query language is involved; the bare marker also
         # covers analysers that report this call under a different rule id.
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query

@@ -442,7 +442,7 @@ class DetailSection:
 
 @dataclass(frozen=True)
 class CheckFinding:
-    """One consistency-check result for the ``check`` verb.
+    """One consistency-check result for the ``check`` API operation.
 
     ``verdict`` is the parsed severity and ``detail`` the reason after the
     verdict's colon, so a client renders a badge and a reason without
@@ -553,7 +553,7 @@ def merged_detail_table(
     ``cell_overrides`` and ``column_specs`` preserve machine values and source
     navigation without decoding RTOS detail strings in the core.
     """
-    del kind  # the kind is carried by the table envelope, not the columns
+    del kind  # NOTE: the API supplies the table's top-level kind separately.
     declared = {spec.key: spec for spec in column_specs}
     order: list[str] = []
     severities: dict[str, DetailSeverity] = {}
@@ -745,15 +745,11 @@ def register(
 
     Args:
         adapter: The initialized semantic adapter.
-        rtos / version: Session identity the adapter was initialized for; it
-            appears in every JSON envelope so a plugin can show what the
-            current session decodes without parsing init logs.  ``gdr reset``
-            clears both.
-        verification_note: Why the target could not confirm this adapter, when
-            that happened. A plugin cannot read ``gdr init``'s console output,
-            so the note is kept on the session and repeated in every later
-            envelope's ``warnings`` (see ``core.api``); ``None`` means the
-            target confirmed the request.
+        rtos / version: Session identity reported on successful JSON responses
+            for clients that cannot read the init output. ``gdr reset`` clears both.
+        verification_note: Why the target could not confirm this adapter.
+            Successful API responses include the session note in ``warnings``.
+            ``None`` means the target confirmed the request.
     """
     global _active, _active_rtos, _active_version, _active_verification_note
     if _active is None:
@@ -777,10 +773,9 @@ def session_meta() -> tuple[str | None, str | None]:
 def verification_note() -> str | None:
     """Why the target could not confirm the registered adapter, if it could not.
 
-    ``None`` means the target's own evidence agreed with the request. The API
-    layer prepends this to every envelope's warnings, so a client shows the
-    same caveat the prompt warned about instead of silently trusting reads
-    that may not mean anything.
+    ``None`` means the target's evidence agreed with the request. The API puts
+    the note first in ``warnings`` on successful responses so a client can
+    display the warning from initialization.
     """
     return _active_verification_note
 
@@ -887,11 +882,11 @@ class RtosAdapter(Protocol):
         return
 
     def diagnostics_report(self) -> list[CheckFinding] | None:
-        """System-wide consistency findings for the ``check`` verb.
+        """System-wide consistency findings for the ``check`` API operation.
 
         ``None`` means the adapter has no system-level checks; otherwise it
         returns the same conclusions its system view renders, structured so a
-        plugin can badge them (``core.api`` maps this onto the verb).
+        plugin can badge them through the JSON API.
         """
         return None
 
@@ -917,7 +912,7 @@ def next_generation() -> int:
     """Bump and return the session generation counter.
 
     Bumped on target stop, objfile load and session reset (see the
-    ``gdr.py`` event hooks); the envelope carries the value so a plugin can
+    ``gdr.py`` event hooks); JSON responses carry the value so a plugin can
     drop responses that raced a newer stop.
     """
     global _generation

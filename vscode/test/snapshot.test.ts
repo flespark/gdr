@@ -1,5 +1,5 @@
 /**
- * Unit tests for the snapshot envelope parsing, the cost arguments and the
+ * Unit tests for the snapshot response parsing, the cost arguments and the
  * freshness guard. All pure: no debug session, no webview.
  */
 
@@ -13,9 +13,9 @@ import {
 	parseSnapshot,
 	parseSnapshotTransport
 } from '../src/snapshot.ts';
-import type { GdrEnvelope } from '../src/transport.ts';
+import type { GdrResponse } from '../src/transport.ts';
 
-function envelope(data: unknown, generation?: number): GdrEnvelope {
+function response(data: unknown, generation?: number): GdrResponse {
 	return { schema_version: 3, ok: true, data, ...(generation !== undefined ? { generation } : {}) };
 }
 
@@ -141,7 +141,7 @@ test('a source location keeps the recorded name, falling back to the file', () =
 	]);
 });
 
-test('a non-snapshot envelope payload parses as null', () => {
+test('a non-snapshot response payload parses as null', () => {
 	assert.equal(parseSnapshot({ candidates: [] }), null);
 	assert.equal(parseSnapshot('tasks'), null);
 	assert.equal(parseSnapshot(null), null);
@@ -161,7 +161,7 @@ test('the transport setting decodes to a domain value, defaulting to evaluate', 
 	assert.equal(parseSnapshotTransport(true), 'evaluate', 'a stale boolean value must not select the file path');
 });
 
-test('a heap-dump envelope parses its blocks and palette for the canvas and the hover', () => {
+test('a heap-dump response parses its blocks and palette for the canvas and the hover', () => {
 	const map = parseHeapMap({
 		algorithm: 'small_mem',
 		base: 0x1000,
@@ -186,16 +186,16 @@ test('a heap-dump envelope parses its blocks and palette for the canvas and the 
 	assert.equal(map.owners, true);
 });
 
-test('a heap-dump envelope without a palette is not a heap map', () => {
+test('a heap-dump response without a palette is not a heap map', () => {
 	assert.equal(parseHeapMap({ algorithm: 'small_mem', base: 0, end: 1, blocks: [] }), null);
 	assert.equal(parseHeapMap('blocks'), null);
 });
 
 test('a response for an older stop is stale, a newer one is fresh', () => {
-	assert.equal(isStale(null, envelope(snapshotPayload(), 5)), false, 'no baseline yet');
-	assert.equal(isStale(5, envelope(snapshotPayload(), 5)), true, 'same stop must not reapply');
-	assert.equal(isStale(5, envelope(snapshotPayload(), 6)), false, 'a newer stop is fresh');
-	assert.equal(isStale(5, envelope(snapshotPayload())), false, 'a runtime without generation never goes stale');
+	assert.equal(isStale(null, response(snapshotPayload(), 5)), false, 'no baseline yet');
+	assert.equal(isStale(5, response(snapshotPayload(), 5)), true, 'same stop must not reapply');
+	assert.equal(isStale(5, response(snapshotPayload(), 6)), false, 'a newer stop is fresh');
+	assert.equal(isStale(5, response(snapshotPayload())), false, 'a runtime without generation never goes stale');
 });
 
 function must<T>(value: T | null, message: string): T {

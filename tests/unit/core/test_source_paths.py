@@ -86,7 +86,7 @@ def _build_synthetic_elf(sections: dict[str, bytes], *, endian: str = "<") -> by
 
 
 def _build_debug_line_v4(dirs: list[str], files: list[tuple[str, int]]) -> bytes:
-    """Build one minimal DWARF-4 ``.debug_line`` compilation unit header."""
+    """Build one minimal DWARF 4 ``.debug_line`` compilation unit header."""
     header_body = bytearray()
     header_body.append(2)  # minimum_instruction_length
     header_body.append(1)  # maximum_operations_per_instruction (v4)

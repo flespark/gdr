@@ -7,7 +7,7 @@ owner's colour from a palette assigned by allocated bytes, and a used block
 without owner names (no MEMTRACE) takes one neutral colour.
 
 The PNG is encoded here with ``zlib`` because GDR has no external runtime
-dependency. The same colours go into the JSON envelope so the panel draws the
+dependency. The same colours go into the heap occupancy map response so the panel draws the
 identical picture and can name the owner under the pointer.
 """
 
@@ -91,7 +91,7 @@ class HeapPalette:
         return self.owners.get(owner, self.unknown)
 
     def as_json(self) -> dict[str, object]:
-        """The palette as envelope fields: owner colours plus the two fixed ones."""
+        """Return owner colours and the fixed colours for free and unattributed blocks."""
         return {
             "owners": {owner: _hex(rgb) for owner, rgb in self.owners.items()},
             "free": _hex(self.free),
@@ -471,7 +471,7 @@ def rasterize(
     for pos, fold in enumerate(folds):
         first = int(fold["row"])
         by_first.setdefault(first, []).append(pos)
-        # NOTE: older envelopes carry no row count; assume one folded row each.
+        # NOTE: older fold records carry no row count; assume one folded row each.
         covered.update(range(first, first + int(fold.get("rows", 1))))
     out: list[bytes] = []
     for row in range(rows):

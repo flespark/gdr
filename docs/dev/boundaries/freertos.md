@@ -52,7 +52,7 @@ shown.
 ## Diagnostics and `NextUnblockTime`
 
 Automatic tables/summaries emit only `fail:`/`skipped:` verdicts, while
-`frt check [scope] [name]` surfaces passes and structural skips.
+`frt check [scope] [name]` reports passes and structural skips.
 `NextUnblockTime` checks are skipped before scheduler startup or while
 suspended; an earlier cached tick after event unblocking is valid, whereas a
 later cached tick reports the delayed task.

@@ -145,11 +145,11 @@ def _json_line(output: str) -> dict:
     raise AssertionError(f"no JSON payload in output:\n{output}")
 
 
-def _envelope(output: str) -> dict:
-    envelope = _json_line(output)
-    assert envelope.get("schema_version", 3) == 3, json.dumps(envelope)
-    assert envelope["ok"] is True, json.dumps(envelope)
-    return envelope["data"]
+def _response(output: str) -> dict:
+    response = _json_line(output)
+    assert response.get("schema_version", 3) == 3, json.dumps(response)
+    assert response["ok"] is True, json.dumps(response)
+    return response["data"]
 
 
 def _backtrace(session, thread_name: str | None = None) -> dict:
@@ -158,7 +158,7 @@ def _backtrace(session, thread_name: str | None = None) -> dict:
         if thread_name is not None
         else "gdr api backtrace --json"
     )
-    return _envelope(session.run(command, timeout=30))
+    return _response(session.run(command, timeout=30))
 
 
 def _clear_breakpoints(session) -> None:
@@ -503,7 +503,7 @@ def test_text_backtrace_is_bounded_and_clean(gdb_session):
     assert "Traceback" not in text
     assert "worker1:" in text
     assert "max-depth" in text
-    data = _envelope(
+    data = _response(
         gdb_session.run("gdr api backtrace worker1 --max-depth 1 --json", timeout=30)
     )
     assert len(data["frames"]) == 1
@@ -584,7 +584,7 @@ print(raw.split(b"\\x00", 1)[0].decode("ascii", errors="replace"))
     assert "[gdr] warning: usage:" not in cli_out, cli_out
     assert f"{cur_name}:" in cli_out, cli_out
 
-    current_data = _envelope(gdb_session.run("gdr api backtrace --json"))
+    current_data = _response(gdb_session.run("gdr api backtrace --json"))
     explicit_data = _backtrace(gdb_session, cur_name)
     assert current_data["task"] == cur_name
     assert current_data["source"] == "current"
@@ -618,7 +618,7 @@ def test_fpu_saved_slot_names_the_extended_frame(gdb_session):
         assert flag == 1, f"flag={flag:#x}"
     data = _backtrace(gdb_session, "worker_fpu")
     assert data["source"] == "saved", data
-    tasks_data = _envelope(gdb_session.run("gdr api tasks --json", timeout=30))
+    tasks_data = _response(gdb_session.run("gdr api tasks --json", timeout=30))
     headers = tasks_data["headers"]
     pc_idx = headers.index("PC")
     name_idx = headers.index("Name")
@@ -669,7 +669,7 @@ def test_basic_flag_thread_backtrace_is_complete(gdb_session):
 @_fpu_skip("mps2-an505")
 def test_fpu_switch_request_window_refuses_unverified_profile_live(gdb_session):
     _stop_symbol(gdb_session, "PendSV_Handler")
-    data = _envelope(
+    data = _response(
         gdb_session.run_python("""
 import rtthread.backtrace.unwind_context as ctx
 original = ctx.build_scheduler_profile
@@ -722,7 +722,7 @@ def test_fp_isr_grows_the_msp_frame_with_lazy_stacking(gdb_session):
 def test_switch_request_window_refuses_unverified_profile_live(gdb_session):
     gdb_session.run("tbreak PendSV_Handler")
     gdb_session.run("continue", timeout=60)
-    data = _envelope(
+    data = _response(
         gdb_session.run_python("""
 import rtthread.backtrace.unwind_context as ctx
 original = ctx.build_scheduler_profile

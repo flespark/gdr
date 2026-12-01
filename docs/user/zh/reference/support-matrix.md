@@ -9,7 +9,7 @@
 | RT-Thread | `3.1.x`（`3.1.0–3.1.5`）、`4.0.x`、`4.1.x`（`4.0.0–4.1.1`） | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（无 SMP/MPU）、Armv7-A、RV32 / RV64（无厂商扩展） | [命令参考](generated/rtthread.md) / [工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/rtthread.md) |
 | FreeRTOS | `V10.3.0–V11.3.x` | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（含 SMP/MPU）、RV32 / RV64（无厂商扩展） | [命令参考](generated/freertos.md) / [工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/freertos.md) |
 
-- **架构无关能力**：`timer`、`IPC`、`heap` 与 `task` 结构体字段检查仅依赖 DWARF 符号，可在任意 GDB 支持的目标架构上运行。
+- **架构无关能力**：`timer`、`IPC`、`heap` 与 `task` 结构体字段检查仅依赖 DWARF 调试信息，可在任意 GDB 支持的目标架构上运行。
 - **架构相关能力**：仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表所列 ISA；在未支持 ISA 上，已保存任务的 `PC` 列显示为 `N/A`。
 
 ## RTOS 专项范围摘要
@@ -33,7 +33,7 @@
 
 - GDR 仅检查停机状态下的目标内存与寄存器，不恢复目标运行，不执行 inferior call，不修改目标内存。
 - 在内核修改链表或堆头的临界区中途停机时，检查命令可能报告瞬态不一致。
-- 版本验证与特性探测依赖未 strip ELF 中的 DWARF 调试信息与 `-g3` 宏表。若缺少宏信息，`gdr init` 会发出版本未经验证的告警后继续，显式版本不匹配则拒绝初始化（`version_mismatch`）。
+- 版本验证与特性探测依赖未剥离的 ELF 文件中的符号和宏信息。结构体布局解析使用 DWARF 类型信息。若缺少宏信息，`gdr init` 会发出版本未经验证的告警后继续，显式版本不匹配则拒绝初始化（`version_mismatch`）。
 
 ### SMP 多核上下文
 

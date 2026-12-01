@@ -37,7 +37,7 @@ when choosing search roots.
 
 ### Requirement: Stable inspection views
 
-GDR SHALL retain command output and JSON envelope fields across supported
+GDR SHALL retain command output and JSON response fields across supported
 kernel configurations. Display paths SHALL follow the GDB-owned source
 path inputs. Missing or unreadable data SHALL yield the existing unavailable
 values or diagnostic verdicts.

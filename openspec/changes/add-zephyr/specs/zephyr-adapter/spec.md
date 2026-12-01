@@ -23,7 +23,7 @@ Defines the read-only Zephyr RTOS adapter (`zephyr/`) for GDR covering explicit 
 #### Scenario: Presence markers without exported version macros accept with warning
 
 - **WHEN** a user runs `gdr init zephyr 3.7.0` against a halted Zephyr ELF containing `_kernel` and `struct k_thread` without `-g3` version macros
-- **THEN** `gdr probe` reports `confidence="undetected"` and `gdr init zephyr 3.7.0` registers `ZephyrAdapter` while repeating a verification warning in every API envelope's `warnings`
+- **THEN** `gdr probe` reports `confidence="undetected"` and `gdr init zephyr 3.7.0` registers `ZephyrAdapter` while repeating a verification warning in every API response's `warnings`
 
 #### Scenario: Unverified target without `--allow-unverified` is refused
 

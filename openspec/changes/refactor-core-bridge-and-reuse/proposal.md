@@ -18,7 +18,7 @@ also use different target readers, so a fix to one path can miss its sibling.
   in the adapter call sites identified in the repair plan.
 - Align RT-Thread detail builders and heap findings with their FreeRTOS
   counterparts. Remove superseded private imports and update module inventories.
-- Preserve existing public commands, JSON envelopes, pretty-printer output,
+- Preserve existing public commands, JSON responses, pretty-printer output,
   and verified unwind profiles. Scheduler orchestration and adapter startup
   remain outside this change.
 
@@ -34,7 +34,7 @@ also use different target readers, so a fix to one path can miss its sibling.
 ## Impact
 
 Both adapters, `core/`, `gdr.py`, and the Python tests use the shared
-contracts. The extension receives the same JSON envelope fields.
+contracts. The extension receives JSON responses with the same fields.
 
 ### Backtrace qualification
 

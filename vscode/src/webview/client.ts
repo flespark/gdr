@@ -114,7 +114,7 @@ window.addEventListener('message', (event: MessageEvent) => {
 		const sized = narrowSizedGrid((payload as { grid?: unknown }).grid);
 		if (sized === null) { return; }
 		// NOTE: the host replays the producer layout for the drag width;
-		// the envelope grid stays untouched for reset and the PNG.
+		// the grid from the heap occupancy map stays untouched for reset and the PNG.
 		heapViewGrid = sized;
 		const rowBytes = (payload as { rowBytes?: unknown }).rowBytes;
 		heapViewRowBytes = typeof rowBytes === 'number' && Number.isFinite(rowBytes) && rowBytes >= 0 ? Math.round(rowBytes) : 0;
@@ -1070,7 +1070,7 @@ const HEAP_NOTE_SWATCH = '#808080';
 // wrapping only pays off past that, where two columns stay narrower.
 const HEAP_LEGEND_WRAP_MIN = 8;
 
-/** One block as the heap-dump envelope lists it: address, size, used, owner. */
+/** One block as the heap-dump response lists it: address, size, used, owner. */
 type ClientBlock = [number, number, boolean, string | null];
 
 /** One collapsed unused range: hatched bands drawn before grid `row`. */
@@ -1087,7 +1087,7 @@ interface ClientFold {
 /**
  * The host-computed relayout: shape-checked, not parsed. The host is the
  * trusted sender (origin-checked channel) replaying our own planner output
- * over structured clone, unlike target-influenced envelope bytes.
+ * over structured clone, unlike target-influenced JSON response bytes.
  */
 function narrowSizedGrid(value: unknown): ClientGrid | null {
 	if (typeof value !== 'object' || value === null) { return null; }
@@ -1098,12 +1098,12 @@ function narrowSizedGrid(value: unknown): ClientGrid | null {
 		return null;
 	}
 	// SAFETY: runs/folds element shapes are host-built by our own planner from
-	// validated envelope data over an origin-checked channel; malsized cells
+	// validated heap occupancy data over an origin-checked channel; malsized cells
 	// only mispaint, never escape the canvas.
 	return grid as unknown as ClientGrid;
 }
 
-/** The heap block layout: the envelope grid or a host-computed relayout. */
+/** The heap block layout: the grid from the heap occupancy map or a host-computed relayout. */
 interface ClientGrid {
 	width: number;
 	height: number;
@@ -1123,7 +1123,7 @@ let heapResize: {
 	minCols: number;
 } | null = null;
 
-/** Relayout override from the host; null follows the envelope grid. */
+/** Relayout override from the host; null follows the grid from the heap occupancy map. */
 let heapViewGrid: ClientGrid | null = null;
 /** Average kept bytes per row of the override, shown live while dragging. */
 let heapViewRowBytes = 0;
@@ -1253,7 +1253,7 @@ function heapUnits(rows: number, folds: ClientFold[]): HeapUnit[] {
 			for (const fold of bands) {
 				for (let span = 0; span < fold.height; span += 1) { units.push({ type: 'fold', fold }); }
 			}
-			// NOTE: older envelopes carry no row count; one folded row each.
+			// NOTE: older fold records carry no row count; one folded row each.
 			const covered = Math.max(...bands.map((fold) => fold.rows ?? 1));
 			row += covered;
 		} else {
@@ -1401,7 +1401,7 @@ function drawHeapCanvas(container: HTMLElement): void {
 	const rows = grid.height;
 	const folds = [...(grid.folds ?? [])].sort((a, b) => a.row - b.row);
 	const scale = Math.max(6, grid.scale);
-	// NOTE: the hatch period tracks the cell size, so a coarser envelope
+	// NOTE: the hatch period tracks the cell size, so a coarser grid
 	// scale keeps the same 2-on-2-off diagonal rhythm as the PNG.
 	const period = Math.max(2, Math.round(scale * 2 / 3));
 	const half = period / 2;
@@ -1626,7 +1626,7 @@ function wireHeapCorner(container: HTMLElement, canvas: HTMLCanvasElement, colum
 /**
  * The right-edge grip: drag it to re-lay the bitmap at another column
  * count; the host replays the producer layout, so folds track the width.
- * Double-click resets to the envelope grid.
+ * Double-click resets to the grid from the heap occupancy map.
  */
 function wireHeapGrip(container: HTMLElement, grip: HTMLElement | null, grid: ClientGrid): void {
 	if (grip === null) { return; }

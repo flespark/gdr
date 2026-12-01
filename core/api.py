@@ -1,7 +1,6 @@
-"""GDR JSON envelopes and transport through GDB convenience functions.
+"""GDR JSON schema and transport through GDB convenience functions.
 
-The envelope is the stable machine-readable contract between GDR and
-plugin-style clients. It carries a schema version independent of the GDR
+GDR API responses carry a JSON schema version independent of the GDR
 release version, so a client can reject an incompatible GDR without
 parsing release strings.
 
@@ -74,7 +73,7 @@ from core.version import ProbeCandidate, collect_candidates, resolve_candidate
 # Transport thresholds live in core.constants; this module only consumes them.
 
 
-def pack_envelope(
+def build_response(
     data: object,
     *,
     ok: bool = True,
@@ -86,23 +85,23 @@ def pack_envelope(
     warnings: Sequence[str] = (),
     elapsed_ms: float | None = None,
 ) -> dict[str, object]:
-    """Build one JSON envelope.
+    """Build a response that follows GDR's JSON schema.
 
     Args:
-        data: Verb-specific payload (usually a ``*_to_dict`` render).
+        data: Result of the requested operation (usually a ``*_to_dict`` render).
         error: Structured failure ``{"code", "message"}``; ``ok`` is then
             ``False``. Plugins never scrape GDB stderr, so every failure
             mode the text renderers warn about has a code here.
         rtos: Session RTOS identity registered at init time.
         rtos_version: Session version identity registered at init time.
-        gdr_version: GDR release version that produced the envelope.
+        gdr_version: GDR release version that produced the response.
         generation: Session-generation counter; a client drops responses
             that raced a newer stop or objfile event (see ``core.api``).
         warnings: Capability notes corresponding to text-renderer ``info``
             lines; plugins display them as non-fatal hints.
-        elapsed_ms: Wall time of the verb, so a client can self-throttle.
+        elapsed_ms: Wall time of the API operation, so a client can self-throttle.
     """
-    envelope: dict[str, object] = {
+    response: dict[str, object] = {
         "schema_version": GDR_API_SCHEMA_VERSION,
         "ok": ok,
         "data": data,
@@ -113,10 +112,10 @@ def pack_envelope(
         "elapsed_ms": elapsed_ms,
     }
     if warnings:
-        envelope["warnings"] = list(warnings)
+        response["warnings"] = list(warnings)
     if error is not None:
-        envelope["error"] = error
-    return envelope
+        response["error"] = error
+    return response
 
 
 def object_table_to_dict(
@@ -346,7 +345,7 @@ def checks_to_dict(findings: Sequence[CheckFinding]) -> dict[str, object]:
 
 # ---------------------------------------------------------------------------
 # Chunked transport: DAP evaluate results are strings bounded by GDB's
-# print/varobj limits, so oversized envelopes travel as base64 frames.
+# print/varobj limits, so oversized JSON responses travel as base64 frames.
 # Base64 keeps every frame printable ASCII with no quotes or control bytes,
 # which no evaluate-result escaping can mangle.
 # ---------------------------------------------------------------------------
@@ -405,32 +404,32 @@ def transport_plan(
 
 
 # ---------------------------------------------------------------------------
-# Semantic API verb layer (``gdr api <verb>`` and the ``$gdr_json`` /
+# API request dispatch (``gdr api <subcommand>`` and the ``$gdr_json`` /
 # ``$gdr_json_chunk`` transports).
 # ---------------------------------------------------------------------------
 
 
-_VerbResult = tuple[object, list[str]]
-_VerbHandler = Callable[[RtosAdapter, Sequence[str]], _VerbResult]
-_PreInitVerbHandler = Callable[[Sequence[str]], _VerbResult]
+_OperationResult = tuple[object, list[str]]
+_OperationHandler = Callable[[RtosAdapter, Sequence[str]], _OperationResult]
+_PreInitOperationHandler = Callable[[Sequence[str]], _OperationResult]
 
 
 class ApiError(Exception):
-    """A structured API failure the envelope reports instead of raising."""
+    """A structured failure reported in the API response."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
 
 
-def _tasks_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _tasks_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     if args:
         raise ApiError("bad_args", "tasks takes no arguments")
     table = collect_task_table(adapter)
     return object_table_to_dict(table, kind="task"), list(table.messages)
 
 
-def _objects_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _objects_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     if len(args) > 1:
         raise ApiError("bad_args", "objects takes at most one kind argument")
     if not args:
@@ -438,7 +437,7 @@ def _objects_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
         return object_table_to_dict(table), list(table.messages)
     requested = args[0].strip().lower()
     if requested == "task":
-        return _tasks_verb(adapter, ())
+        return _tasks_operation(adapter, ())
     table = collect_object_listing(adapter, requested)
     if table is None:
         raise ApiError(
@@ -448,7 +447,7 @@ def _objects_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     return object_table_to_dict(table, kind=requested), list(table.messages)
 
 
-def _detail_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _detail_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     if len(args) != 2:
         raise ApiError("bad_args", "detail requires <kind> <name-or-address>")
     if not args[1].strip():
@@ -462,7 +461,7 @@ def _detail_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     return object_detail_to_dict(detail), []
 
 
-def _table_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _table_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     """Every object of one kind as a merged detail table (one row each)."""
     if len(args) != 1:
         raise ApiError("bad_args", "table requires <kind>")
@@ -477,7 +476,7 @@ def _table_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     )
 
 
-def _pre_init_backtrace_verb(args: Sequence[str]) -> _VerbResult:
+def _pre_init_backtrace_operation(args: Sequence[str]) -> _OperationResult:
     """Adaptive non-RTOS current-PC backtrace before any RTOS adapter is active."""
     from .backtrace.unwind_gdb import live_backtrace
 
@@ -492,19 +491,19 @@ def _pre_init_backtrace_verb(args: Sequence[str]) -> _VerbResult:
     return backtrace_to_dict(report), list(report.messages)
 
 
-def live_backtrace_envelope(
+def live_backtrace_response(
     max_depth: int = 32,
     *,
     rtos_command: str | None = None,
 ) -> dict[str, object]:
-    """Run bare-metal live backtrace and wrap the result in a GDR envelope."""
+    """Run a live bare-metal backtrace and return its API response."""
     from .backtrace.unwind_gdb import live_backtrace
 
     start = time.monotonic()
     rtos, rtos_version = session_meta()
     if active() is not None:
         target_cmd = rtos_command or (f"{rtos} bt" if rtos else "<rtos> bt")
-        return _error_envelope(
+        return _error_response(
             "bare_metal_only",
             f"`gdr bt` is for bare-metal targets only; use `{target_cmd}` in RTOS sessions",
             _elapsed_ms(start),
@@ -513,7 +512,7 @@ def live_backtrace_envelope(
     try:
         report = live_backtrace(max_depth)
     except TARGET_ACCESS_ERRORS as exc:
-        return _error_envelope(
+        return _error_response(
             "target_unavailable", format_exception(exc), _elapsed_ms(start)
         )
     except Exception as exc:
@@ -521,13 +520,13 @@ def live_backtrace_envelope(
             show_last_exception()
             if propagate_exception():
                 raise
-        return _error_envelope(
+        return _error_response(
             "internal", f"{type(exc).__name__}: {exc}", _elapsed_ms(start)
         )
     warnings = list(report.messages)
     if note is not None:
         warnings.insert(0, note)
-    return pack_envelope(
+    return build_response(
         backtrace_to_dict(report),
         rtos=rtos,
         rtos_version=rtos_version,
@@ -538,7 +537,7 @@ def live_backtrace_envelope(
     )
 
 
-def _backtrace_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _backtrace_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     """One task's or current PC's bounded backtrace; ``backtrace [<task>] [--max-depth N]``."""
     target, max_depth = parse_backtrace_args(args)
     report = adapter.backtrace(target, max_depth)
@@ -549,7 +548,7 @@ def _backtrace_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     return backtrace_to_dict(report), list(report.messages)
 
 
-def _heap_dump_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _heap_dump_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     """The heap block layout and palette ``<rtos> heap dump`` draws."""
     if args:
         raise ApiError("bad_args", "heap-dump takes no arguments")
@@ -562,13 +561,13 @@ def _heap_dump_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     return heap_map_to_dict(heap), list(heap.messages)
 
 
-def _system_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _system_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     if args:
         raise ApiError("bad_args", "system takes no arguments")
     return system_summary_to_dict(adapter.system_summary()), []
 
 
-def _heap_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _heap_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     if args:
         raise ApiError("bad_args", "heap takes no arguments")
     report = collect_heap_report(adapter)
@@ -577,7 +576,9 @@ def _heap_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     return heap_report_to_dict(report), list(report.messages)
 
 
-def _capabilities_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _capabilities_operation(
+    adapter: RtosAdapter, args: Sequence[str]
+) -> _OperationResult:
     if args:
         raise ApiError("bad_args", "capabilities takes no arguments")
     claims = adapter.capabilities()
@@ -586,15 +587,15 @@ def _capabilities_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult
     return capabilities_to_dict(claims), []
 
 
-def _check_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _check_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     """The adapter's system-wide consistency conclusions, structured."""
     if args:
         raise ApiError("bad_args", "check takes no arguments")
     findings = adapter.diagnostics_report()
     if findings is None:
         return checks_to_dict([]), [
-            "this adapter reports no system-level checks; per-object "
-            "verdicts stay in the detail verbs"
+            "this adapter reports no system-level checks. "
+            "Use detail reports for per-object verdicts."
         ]
     return checks_to_dict(findings), []
 
@@ -614,12 +615,12 @@ def _detail_tables(adapter: RtosAdapter) -> dict[str, object]:
     return tables
 
 
-def _snapshot_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
-    """Every panel-facing verb in one envelope, one round trip.
+def _snapshot_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
+    """Collect the panel's data in one snapshot response.
 
-    ``--no-heap`` drops the heap section: the heap walk is the one full-memory
-    traversal among the panel showcases, so a stop-time refresh that only needs
-    tasks/objects/system can skip it. ``--no-details`` drops the per-kind
+    ``--no-heap`` drops the snapshot's only full-memory traversal, the heap
+    walk, when a refresh only needs tasks, objects or system data.
+    ``--no-details`` drops the per-kind
     detail tables, the other per-object cost (mailbox, message queue and pool
     walk their entries). The panel's cost switches map onto these flags.
     Diagnostics ride inside the table they belong to, so the snapshot carries
@@ -637,14 +638,14 @@ def _snapshot_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
                 "bad_args",
                 f"snapshot takes only {', '.join(_SNAPSHOT_FLAGS)} (got {arg!r})",
             )
-    tasks, task_warnings = _tasks_verb(adapter, ())
-    objects, object_warnings = _objects_verb(adapter, ())
-    system, _system_warnings = _system_verb(adapter, ())
+    tasks, task_warnings = _tasks_operation(adapter, ())
+    objects, object_warnings = _objects_operation(adapter, ())
+    system, _system_warnings = _system_operation(adapter, ())
     heap: object | None = None
     heap_warnings: list[str] = []
     if not no_heap:
-        heap, heap_warnings = _heap_verb(adapter, ())
-    capabilities, _capability_warnings = _capabilities_verb(adapter, ())
+        heap, heap_warnings = _heap_operation(adapter, ())
+    capabilities, _capability_warnings = _capabilities_operation(adapter, ())
     tables: dict[str, object] | None = None
     if not no_details:
         tables = _detail_tables(adapter)
@@ -666,12 +667,11 @@ def _snapshot_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     return data, warnings
 
 
-def _probe_payload(args: Sequence[str]) -> _VerbResult:
+def _probe_payload(args: Sequence[str]) -> _OperationResult:
     """The probe report, with no session needed.
 
-    Probing reads target symbols only, which is exactly why it is the one verb
-    an uninitialized session must still answer: a client's first question is
-    which adapter to initialize.
+    Probing reads target evidence without an active adapter so a client can
+    decide which adapter to initialize.
     """
     if args:
         raise ApiError("bad_args", "probe takes no arguments")
@@ -687,42 +687,42 @@ def _probe_payload(args: Sequence[str]) -> _VerbResult:
     return probe_to_dict(candidates), warnings
 
 
-def _probe_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
+def _probe_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
     """Serve the same probe report once a session exists."""
     del adapter
     return _probe_payload(args)
 
 
-_VERBS: dict[str, _VerbHandler] = {
-    "tasks": _tasks_verb,
-    "objects": _objects_verb,
-    "list": _objects_verb,
-    "detail": _detail_verb,
-    "system": _system_verb,
-    "heap": _heap_verb,
-    "capabilities": _capabilities_verb,
-    "check": _check_verb,
+_OPERATIONS: dict[str, _OperationHandler] = {
+    "tasks": _tasks_operation,
+    "objects": _objects_operation,
+    "list": _objects_operation,
+    "detail": _detail_operation,
+    "system": _system_operation,
+    "heap": _heap_operation,
+    "capabilities": _capabilities_operation,
+    "check": _check_operation,
     # NOTE: ``checks`` stays an alias for earlier clients; the shape is
     # unchanged, so no schema bump is owed.
-    "checks": _check_verb,
-    "backtrace": _backtrace_verb,
-    "bt": _backtrace_verb,
-    "table": _table_verb,
-    "heap-dump": _heap_dump_verb,
-    "probe": _probe_verb,
-    "snapshot": _snapshot_verb,
+    "checks": _check_operation,
+    "backtrace": _backtrace_operation,
+    "bt": _backtrace_operation,
+    "table": _table_operation,
+    "heap-dump": _heap_dump_operation,
+    "probe": _probe_operation,
+    "snapshot": _snapshot_operation,
 }
 
-# Verbs an uninitialized session can still answer (see _dispatch).
-_PRE_INIT_VERBS: dict[str, _PreInitVerbHandler] = {
+# Operations an uninitialized session can still answer (see _dispatch).
+_PRE_INIT_OPERATIONS: dict[str, _PreInitOperationHandler] = {
     "probe": _probe_payload,
-    "backtrace": _pre_init_backtrace_verb,
-    "bt": _pre_init_backtrace_verb,
+    "backtrace": _pre_init_backtrace_operation,
+    "bt": _pre_init_backtrace_operation,
 }
 
 
-def _error_envelope(code: str, message: str, elapsed_ms: float) -> dict[str, object]:
-    return pack_envelope(
+def _error_response(code: str, message: str, elapsed_ms: float) -> dict[str, object]:
+    return build_response(
         None,
         ok=False,
         error={"code": code, "message": message},
@@ -733,64 +733,61 @@ def _error_envelope(code: str, message: str, elapsed_ms: float) -> dict[str, obj
 
 
 def _dispatch(
-    verb: str, adapter: RtosAdapter | None, args: Sequence[str]
-) -> _VerbResult:
-    """Resolve and run one verb, or raise the coded error for its failure.
+    operation: str, adapter: RtosAdapter | None, args: Sequence[str]
+) -> _OperationResult:
+    """Resolve and run one API operation, or raise the coded error for its failure.
 
-    An uninitialized session rejects every verb except the pre-init ones, so
-    ``not_initialized`` keeps its precedence over ``unknown_verb``: the first
-    actionable message a client needs is "initialize", not the vocabulary.
+    Before initialization, operations outside the pre-init set return
+    ``not_initialized`` so the client can initialize before retrying. An
+    unknown operation returns ``unknown_verb`` after initialization.
     """
     if adapter is None:
-        pre_init = _PRE_INIT_VERBS.get(verb)
+        pre_init = _PRE_INIT_OPERATIONS.get(operation)
         if pre_init is None:
             raise ApiError("not_initialized", "run `gdr init <rtos> <version>` first")
         return pre_init(args)
-    handler = _VERBS.get(verb)
+    handler = _OPERATIONS.get(operation)
     if handler is None:
-        available = ", ".join(sorted(_VERBS))
-        raise ApiError("unknown_verb", f"unknown verb {verb!r}; available: {available}")
+        available = ", ".join(sorted(_OPERATIONS))
+        raise ApiError(
+            "unknown_verb", f"unknown operation {operation!r}; available: {available}"
+        )
     return handler(adapter, args)
 
 
-def api_call(verb: str, *args: str) -> dict[str, object]:
-    """Run one API verb and return its envelope (no GDB printing)."""
+def api_call(operation: str, *args: str) -> dict[str, object]:
+    """Run one API operation and return its response without printing."""
     start = time.monotonic()
     adapter = active()
     try:
-        data, warnings = _dispatch(verb, adapter, args)
+        data, warnings = _dispatch(operation, adapter, args)
     except (ApiError, BacktraceArgumentError) as exc:
-        return _error_envelope(exc.code, str(exc), _elapsed_ms(start))
+        return _error_response(exc.code, str(exc), _elapsed_ms(start))
     except TARGET_ACCESS_ERRORS as exc:
-        # NOTE: a target read fails for reasons the plugin simply retries
-        # after the next stop (halted core, unmapped address, dropped remote
-        # link). That is recoverable degradation, not a GDR defect, so it gets
-        # its own code and no diagnostic noise -- the envelope is the report.
-        return _error_envelope(
+        # NOTE: clients can retry a target read after the next stop without
+        # parsing console output. The response is the only diagnostic.
+        return _error_response(
             "target_unavailable", format_exception(exc), _elapsed_ms(start)
         )
     except Exception as exc:
         # NOTE: an unexpected failure is a defect, so the API boundary
         # mirrors the command guard: a debug build prints the full diagnostic
         # and honours GDR_PROPAGATE_EXCEPTION. Unlike the guard it does not
-        # also print an err() one-liner, because the envelope carries the same
+        # also print an err() one-liner, because the response carries the same
         # message and every caller already renders it.
         if is_debug():
             show_last_exception()
             if propagate_exception():
                 raise
-        return _error_envelope(
+        return _error_response(
             "internal", f"{type(exc).__name__}: {exc}", _elapsed_ms(start)
         )
     rtos, rtos_version = session_meta()
-    # NOTE: a plugin cannot read `gdr init`'s console output, so the one
-    # caveat a session can carry -- the target could not confirm the adapter
-    # it was registered for -- rides every envelope instead of being lost
-    # with that command's output. A client renders it as a hint, so an
-    # unverified session is never silently trusted.
+    # NOTE: a plugin cannot read the `gdr init` warning when the target could
+    # not confirm the adapter. Carry the session note in `warnings`.
     note = verification_note()
     session_warnings = [note, *warnings] if note is not None else list(warnings)
-    return pack_envelope(
+    return build_response(
         data,
         rtos=rtos,
         rtos_version=rtos_version,
@@ -801,20 +798,20 @@ def api_call(verb: str, *args: str) -> dict[str, object]:
     )
 
 
-def envelope_json(verb: str, *args: str) -> str:
-    """The envelope as a compact JSON document (what ``$gdr_json`` returns)."""
-    return json.dumps(api_call(verb, *args), default=str, separators=(",", ":"))
+def response_json(operation: str, *args: str) -> str:
+    """Serialize one API response as compact JSON."""
+    return json.dumps(api_call(operation, *args), default=str, separators=(",", ":"))
 
 
-def dump_response(path: str, verb: str, *args: str) -> int:
-    """Write one envelope to *path* and return its byte count, or -1.
+def dump_response(path: str, operation: str, *args: str) -> int:
+    """Write one JSON response to *path* and return its byte count, or -1.
 
     The plugin's file transport calls this through ``$gdr_dump`` instead of
     typing a console command: a convenience function's scalar result survives
     every adapter's ``evaluate`` rendering, while a command typed at the GDB
     console does not reach GDB through all of them.
     """
-    payload = envelope_json(verb, *args)
+    payload = response_json(operation, *args)
     try:
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(payload)
@@ -823,29 +820,29 @@ def dump_response(path: str, verb: str, *args: str) -> int:
     return len(payload.encode("utf-8"))
 
 
-def transport_response(verb: str, *args: str) -> str:
+def transport_response(operation: str, *args: str) -> str:
     """One ``$gdr_json`` result: inline payload or the chunked meta frame.
 
-    A chunked answer also seeds the frame snapshot (see
-    :func:`_chunk_snapshot`) so every later frame describes the same
-    envelope the meta frame's checksum was computed over.
+    A chunked answer caches the serialized response (see
+    :func:`_chunk_snapshot`) so every later frame matches the checksum
+    in the metadata frame.
     """
-    payload = envelope_json(verb, *args)
+    payload = response_json(operation, *args)
     kind, body = transport_plan(payload)
     if kind == "chunked":
-        _remember_chunk_snapshot(verb, args, payload)
+        _remember_chunk_snapshot(operation, args, payload)
     return body
 
 
-def chunk_response(index: int, verb: str, *args: str) -> str:
+def chunk_response(index: int, operation: str, *args: str) -> str:
     """One ``$gdr_json_chunk`` result: frame 0 is meta, 1..total are slices.
 
-    Frames must come from one frozen envelope: recomputing per frame would
+    Frames must come from one serialized response: recomputing per frame would
     embed a new ``elapsed_ms`` each time, so the checksum could never match
     and, worse, a target that moved between two frame requests would
     reassemble into a mix of two different snapshots.
     """
-    frames = chunk_payload(_chunk_snapshot(verb, args))
+    frames = chunk_payload(_chunk_snapshot(operation, args))
     if index < 0 or index >= len(frames):
         return json.dumps(
             {"error": "chunk_out_of_range", "index": index, "total": len(frames) - 1}
@@ -853,29 +850,27 @@ def chunk_response(index: int, verb: str, *args: str) -> str:
     return frames[index]
 
 
-# Chunk frames are pulled one per DAP evaluate round trip, so the envelope
-# they describe has to survive between those calls.  A tiny bounded cache
-# keyed by (verb, args) does that; the generation is stored beside the
-# payload because a target stop or objfile load invalidates every snapshot
-# it was built from.
+# NOTE: the cache keeps the serialized response across DAP round trips for
+# the same operation and arguments. A target stop or objfile load invalidates
+# the response's generation.
 _CHUNK_SNAPSHOTS: dict[tuple[str, tuple[str, ...]], tuple[int, str]] = {}
 _CHUNK_SNAPSHOT_LIMIT = 8
 
 
-def _remember_chunk_snapshot(verb: str, args: Sequence[str], payload: str) -> None:
+def _remember_chunk_snapshot(operation: str, args: Sequence[str], payload: str) -> None:
     """Freeze *payload* as the frame source for a subsequent frame pull."""
     if len(_CHUNK_SNAPSHOTS) >= _CHUNK_SNAPSHOT_LIMIT:
         _CHUNK_SNAPSHOTS.clear()
-    _CHUNK_SNAPSHOTS[(verb, tuple(args))] = (current_generation(), payload)
+    _CHUNK_SNAPSHOTS[(operation, tuple(args))] = (current_generation(), payload)
 
 
-def _chunk_snapshot(verb: str, args: Sequence[str]) -> str:
-    """The frozen frame source for (verb, args), or a fresh one for a new pull."""
-    cached = _CHUNK_SNAPSHOTS.get((verb, tuple(args)))
+def _chunk_snapshot(operation: str, args: Sequence[str]) -> str:
+    """Return the cached response or serialize a fresh one for a new pull."""
+    cached = _CHUNK_SNAPSHOTS.get((operation, tuple(args)))
     if cached is not None and cached[0] == current_generation():
         return cached[1]
-    payload = envelope_json(verb, *args)
-    _remember_chunk_snapshot(verb, args, payload)
+    payload = response_json(operation, *args)
+    _remember_chunk_snapshot(operation, args, payload)
     return payload
 
 
@@ -888,23 +883,23 @@ _registered_api_functions: set[str] = set()
 if gdb is not None:
 
     class GdrJsonFunction(gdb.Function):
-        """Return one JSON envelope for a verb as a string.
+        """Return a JSON response or chunk metadata as a string.
 
-        Usage: ``p $gdr_json("tasks")``. Small envelopes ride inline;
-        larger ones return the chunked-transport meta frame, which the
-        caller feeds to ``$gdr_json_chunk``.
+        Usage: ``p $gdr_json("tasks")``. Responses within the inline limit
+        arrive intact. For larger responses, the metadata frame tells callers
+        how many chunks to fetch with ``$gdr_json_chunk``.
         """
 
         def __init__(self) -> None:
             super().__init__("gdr_json")
 
         @gdb_function_guard
-        def invoke(self, verb, *rest):
+        def invoke(self, operation, *rest):
             args = [read_cstring(arg) or "" for arg in rest]
-            return gdb.Value(transport_response(read_cstring(verb) or "", *args))
+            return gdb.Value(transport_response(read_cstring(operation) or "", *args))
 
     class GdrJsonChunkFunction(gdb.Function):
-        """Return one base64 frame of a JSON envelope.
+        """Return chunk metadata at index 0 or a base64 slice of the JSON response.
 
         Usage: ``p $gdr_json_chunk(0, "tasks")`` for the meta frame, then
         ``p $gdr_json_chunk(1, ...)`` up to the meta's ``total``.
@@ -914,18 +909,18 @@ if gdb is not None:
             super().__init__("gdr_json_chunk")
 
         @gdb_function_guard
-        def invoke(self, index, verb, *rest):
+        def invoke(self, index, operation, *rest):
             args = [read_cstring(arg) or "" for arg in rest]
             try:
                 chunk_index = int(index)
             except (TypeError, ValueError):
                 chunk_index = -1
             return gdb.Value(
-                chunk_response(chunk_index, read_cstring(verb) or "", *args)
+                chunk_response(chunk_index, read_cstring(operation) or "", *args)
             )
 
     class GdrDumpFunction(gdb.Function):
-        """Write one JSON envelope to a file.
+        """Write one JSON response to a file.
 
         Usage: ``p $gdr_dump("/tmp/gdr-probe.json", "probe")``. Returns the
         number of bytes written, or -1 when the file could not be written: a
@@ -937,10 +932,12 @@ if gdb is not None:
             super().__init__("gdr_dump")
 
         @gdb_function_guard
-        def invoke(self, path, verb, *rest):
+        def invoke(self, path, operation, *rest):
             args = [read_cstring(arg) or "" for arg in rest]
             return gdb.Value(
-                dump_response(read_cstring(path) or "", read_cstring(verb) or "", *args)
+                dump_response(
+                    read_cstring(path) or "", read_cstring(operation) or "", *args
+                )
             )
 
 

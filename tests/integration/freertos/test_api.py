@@ -1,8 +1,7 @@
 """Real QEMU checks for the machine-readable API on the FreeRTOS lanes.
 
-Closed-loop value: the envelope shape is unit-tested, but only a live target
-shows that the typed cells match the rendered text, that ``ids`` are the real
-object addresses, and that the capability claim describes *this* build's
+The GDB session verifies that typed cells match rendered text, that ``ids``
+are the object addresses, and that the capability claim describes the build's
 configuration (queue sets, trace facility, registry, timers).
 
 COUPLED: fixture names and the variant matrix come from
@@ -32,27 +31,27 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _envelope_line(output: str) -> dict:
-    """Return the JSON envelope line of a command's output."""
+def _response_line(output: str) -> dict:
+    """Return the JSON response line of a command's output."""
     for line in output.splitlines():
         candidate = line.strip()
         if candidate.startswith("{") and candidate.endswith("}"):
             parsed = json.loads(candidate)
             assert isinstance(parsed, dict)
             return parsed
-    raise AssertionError(f"no JSON envelope in output:\n{output}")
+    raise AssertionError(f"no JSON response in output:\n{output}")
 
 
-def test_tasks_envelope_names_the_session_and_carries_the_contract(gdb):
+def test_tasks_response_names_the_session_and_carries_the_contract(gdb):
     """Typed cells mirror the rendered task rows and key them by address."""
-    envelope = _envelope_line(gdb.run("gdr api tasks --json", timeout=25))
+    response = _response_line(gdb.run("gdr api tasks --json", timeout=25))
 
-    assert envelope["schema_version"] == GDR_API_SCHEMA_VERSION
-    assert envelope["ok"] is True
-    assert envelope["rtos"] == "freertos"
-    assert envelope["rtos_version"] == SPEC.version
+    assert response["schema_version"] == GDR_API_SCHEMA_VERSION
+    assert response["ok"] is True
+    assert response["rtos"] == "freertos"
+    assert response["rtos_version"] == SPEC.version
 
-    data = envelope["data"]
+    data = response["data"]
     assert data["kind"] == "task"
     columns = {column["key"]: column for column in data["columns"]}
     assert list(columns) == data["headers"]
@@ -76,7 +75,7 @@ def test_tasks_envelope_names_the_session_and_carries_the_contract(gdb):
 
 def test_capabilities_describe_this_build_configuration(gdb):
     """The claim matches the variant: registry, trace, queue sets, timers."""
-    data = _envelope_line(gdb.run("gdr api capabilities --json", timeout=25))["data"]
+    data = _response_line(gdb.run("gdr api capabilities --json", timeout=25))["data"]
 
     queue = data["kinds"]["queue"]
     assert queue["enumerable"] is True
@@ -127,8 +126,8 @@ def test_probe_names_the_adapter_and_its_evidence(gdb):
     A ``-g2`` fixture yields a layout-era range instead of a version, so an
     exact version is only asserted when the build exports one.
     """
-    envelope = _envelope_line(gdb.run("gdr api probe --json", timeout=25))
-    data = envelope["data"]
+    response = _response_line(gdb.run("gdr api probe --json", timeout=25))
+    data = response["data"]
 
     candidates = data["candidates"]
     assert [item["rtos"] for item in candidates] == ["freertos"]
@@ -148,10 +147,10 @@ def test_probe_names_the_adapter_and_its_evidence(gdb):
 
 def test_checks_report_the_system_verdicts(gdb):
     """``gdr api check`` carries the same conclusions ``frt system`` prints."""
-    envelope = _envelope_line(gdb.run("gdr api check --json", timeout=25))
+    response = _response_line(gdb.run("gdr api check --json", timeout=25))
 
-    assert envelope["ok"] is True
-    findings = envelope["data"]["findings"]
+    assert response["ok"] is True
+    findings = response["data"]["findings"]
     assert [finding["name"] for finding in findings][:1] == ["TaskCount"]
     assert all(
         finding["verdict"] in {"ok", "fail", "skipped", "info"} for finding in findings
@@ -160,20 +159,20 @@ def test_checks_report_the_system_verdicts(gdb):
         verdict: sum(1 for f in findings if f["verdict"] == verdict)
         for verdict in {f["verdict"] for f in findings}
     }
-    assert envelope["data"]["counts"] == expected
+    assert response["data"]["counts"] == expected
 
 
 def test_queue_table_declares_the_registry_dependent_columns(gdb):
     """A kind-scoped table answers with its own kind and column contract."""
-    envelope = _envelope_line(gdb.run("gdr api objects queue --json", timeout=25))
+    response = _response_line(gdb.run("gdr api objects queue --json", timeout=25))
 
-    if envelope["ok"] is False:
+    if response["ok"] is False:
         # Without a registry, no queue may be discoverable at all; that is a
-        # coded answer, not a broken verb.
-        assert envelope["error"]["code"] == "kind_not_enumerable"
+        # coded answer, not a broken operation.
+        assert response["error"]["code"] == "kind_not_enumerable"
         return
 
-    data = envelope["data"]
+    data = response["data"]
     assert data["kind"] == "queue"
     assert ("Set" in data["headers"]) is bool(_PROFILE.queue_sets)
     assert "Addr" in data["headers"]

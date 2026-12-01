@@ -154,7 +154,7 @@ def _objects_summary() -> CommandHelp:
         fields=_fields(
             ("Kind", "Semantic object kind."),
             ("Count", "Objects found in the registry."),
-            ("Sources", "Registry provenance for the count."),
+            ("Sources", "Registry and count, shown as `registry=<count>`."),
         ),
         tips=("Open the matching plural command to inspect individual rows.",),
         configuration=(
@@ -292,7 +292,7 @@ def _heap_command() -> CommandHelp:
             "Use hole sizes to distinguish fragmentation from total exhaustion.",
         ),
         configuration=(
-            "Shape depends on the detected small_mem, memheap or slab implementation.",
+            "The detected allocator (`small_mem`, `memheap`, or `slab`) determines the heap block layout.",
             "Heap-dump owner colours require RT_USING_MEMTRACE owner fields.",
         ),
         limitations=(

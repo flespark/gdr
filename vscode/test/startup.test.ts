@@ -170,7 +170,7 @@ test('late startup failures after termination do not notify',()=>{
  } finally {h.dispose();}
 });
 
-test('failed probe envelope retains coded error rather than generic initialization failure',async()=>{
+test('failed probe response retains coded error rather than generic initialization failure',async()=>{
  const h=host();
  try {
   h.reply({schema_version:3,ok:false,error:{code:'access',message:'ELF symbols unreadable'},data:null});

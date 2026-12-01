@@ -563,12 +563,12 @@ def _unknown_bootstrap(
 
 
 def _api_command(args: argparse.Namespace, warn: Callable[[str], None]) -> None:
-    from .api import envelope_json
+    from .api import response_json
 
     if not args.argv:
-        raise CommandError("an API verb is required")
-    verb, *operands = args.argv
-    document = envelope_json(verb, *operands)
+        raise CommandError("an API subcommand is required")
+    subcommand, *operands = args.argv
+    document = response_json(subcommand, *operands)
     if args.out is not None:
         try:
             with open(args.out, "w", encoding="utf-8") as handle:
@@ -576,7 +576,7 @@ def _api_command(args: argparse.Namespace, warn: Callable[[str], None]) -> None:
         except OSError as exc:
             warn(f"gdr api --out {args.out}: {exc}")
             return
-        info(f"gdr api {verb}: wrote {len(document)} bytes to {args.out}")
+        info(f"gdr api {subcommand}: wrote {len(document)} bytes to {args.out}")
         return
     if not args.json:
         try:

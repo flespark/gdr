@@ -493,7 +493,7 @@ Counts enabled object kinds by traversing RT-Thread's object registry.
 | --- | --- |
 | `Kind` | Semantic object kind. |
 | `Count` | Objects found in the registry. |
-| `Sources` | Registry provenance for the count. |
+| `Sources` | Registry and count, shown as `registry=<count>`. |
 
 ### Usage
 
@@ -998,7 +998,7 @@ Reports allocator counters and a bounded block walk. Owner-level occupancy is dr
 
 ### Configuration
 
-- Shape depends on the detected small_mem, memheap or slab implementation.
+- The detected allocator (`small_mem`, `memheap`, or `slab`) determines the heap block layout.
 - Heap-dump owner colours require RT_USING_MEMTRACE owner fields.
 
 ### Limitations

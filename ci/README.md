@@ -88,7 +88,7 @@ tests; explicit `run` or forwarded pytest arguments execute them. `list all`
 also lists supported Cortex-A9 releases outside the default matrix (`4.0.1–4.0.4`,
 `4.1.0`).
 
-## Cache and provenance
+## Cache and build inputs
 
 All integration-owned writable state uses the git-ignored `ci/.cache` root (or
 its symlink destination):
@@ -201,7 +201,7 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 | --- | --- | --- |
 | `validate` | `main` push, PR | `ruff`, `pyright`, `pre-commit` hooks, and unit branch coverage on Python 3.14 and 3.10 in isolated virtual environments. |
 | `extension` | `main` push, PR | Node 24 vendor/schema check, `check-types`, `npm test`, and VSIX packaging; attaches `vscode/gdb-rtos-views.vsix` via `cnbcool/attachments` on `main` push. |
-| `compat-gdb` | `main` push; PR with `ifModify` (`gdr.py`, `core/**`, `rtthread/**`, `freertos/**`, `ci/checks/gdb_api.py`, `ci/containers/Dockerfile.gdb12`) | GDB Python API surface checks across GDB 12 (Ubuntu 22.04 / Py 3.10), 13 (Debian bookworm / Py 3.11), 15 (Ubuntu 24.04 / Py 3.12), 16 (Debian trixie / Py 3.13), and latest (Debian sid) via `ci/scripts/gdb-api-apt.sh`, plus `matrix gdb12` Cortex-A9 closed-loop. |
+| `compat-gdb` | `main` push; PR with `ifModify` (`gdr.py`, `core/**`, `rtthread/**`, `freertos/**`, `ci/checks/gdb_api.py`, `ci/containers/Dockerfile.gdb12`) | GDB Python API compatibility checks across GDB 12 (Ubuntu 22.04 / Py 3.10), 13 (Debian bookworm / Py 3.11), 15 (Ubuntu 24.04 / Py 3.12), 16 (Debian trixie / Py 3.13), and latest (Debian sid) via `ci/scripts/gdb-api-apt.sh`, plus `matrix gdb12` Cortex-A9 closed-loop. |
 | `compat-gdb-latest` | Monthly cron (`0 3 1 * *`, 1st 03:00 Asia/Shanghai) | Builds latest stable upstream GNU GDB via `ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest`, checks `gdb_api.py --min-major 16`, and runs `matrix gdb-latest --gdb /opt/gdb-latest/bin/gdb-multiarch`. |
 | `bare-eh-frame` | `main` push, PR | `matrix bare` (RTOS-independent RV64 `.eh_frame`/`.eh_frame_hdr` CFI suite). |
 | `rtthread` | `main` push, PR | `matrix rtthread-arm-ports` → `matrix rtthread-a9` → `matrix rtthread-riscv`. |
@@ -223,7 +223,7 @@ the cached registry image directly without rebuilding.
 | `testing/matrix.py` | Explicit lane coordinates, artifact lists, and architecture-partitioned matrix groups. |
 | `testing/runner.py` | Tool registration, locks, source fetch retries, manifest fingerprints, builds, and pytest transport. |
 | `testing/containers.py` | Podman configuration, profile/platform image builds, macOS VM lifecycle, and mounts. |
-| `checks/` | GDB Python API surface verifier (`gdb_api.py`) and embedded-Python/ISA preflight (`gdb-python.sh`). |
+| `checks/` | GDB Python API compatibility check (`gdb_api.py`) and embedded-Python/ISA preflight (`gdb-python.sh`). |
 | `scripts/` | Container helper scripts (`gdb-api-apt.sh`, `build_latest_gdb.py`). |
 | `containers/` | Image definitions (`Dockerfile`, `Dockerfile.gdb12`, `Dockerfile.gdb-latest`). |
 | `release/` | Source archive creation, changelog extraction, and CNB Release publishing. |

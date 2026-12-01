@@ -60,7 +60,7 @@ reuse and `--no-build`.
 
 Kernel source checkouts are separate cached data, not links to image
 contents. Their reuse and validation follow the shared
-[cache rules](../../README.md#cache-and-provenance).
+[cache rules](../../README.md#cache-and-build-inputs).
 
 ## `microbit` (Armv6-M)
 

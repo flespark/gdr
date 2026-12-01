@@ -21,13 +21,13 @@ from freertos.backtrace.riscv_scheduler_switch import (
 from tests.support.freertos_backtrace_oracles import (
     compiled_sched_oracle,
     current_task_name,
-    envelope_data,
     frame_at,
     json_line,
     m0_fixed_vector_probe,
     raw_fault_frame,
     raw_irq_state,
     read_u32_words,
+    response_data,
     riscv_isr_yield_owner_probe,
     riscv_trap_state,
     riscv_vectored_mtvec_probe,
@@ -157,7 +157,7 @@ def _backtrace(session, task: str | None = None) -> dict:
         if task is not None
         else "gdr api backtrace --json"
     )
-    return envelope_data(session.run(command, timeout=30))
+    return response_data(session.run(command, timeout=30))
 
 
 def _clear_breakpoints(session) -> None:
@@ -427,7 +427,7 @@ def test_backtrace_command_matches_the_api_and_stays_bounded(gdb_session):
     """The text route returns a frame table and an explicit stop reason."""
     text = gdb_session.run("freertos backtrace gdr_ready --max-depth 1", timeout=30)
     assert "Traceback" not in text
-    data = envelope_data(
+    data = response_data(
         gdb_session.run("gdr api backtrace gdr_ready --max-depth 1 --json", timeout=30)
     )
     if _recorded_bounds():
@@ -478,7 +478,7 @@ def test_omitted_target_backtrace_unwinds_current_halted_pc(gdb_session):
     assert "[gdr] warning: usage:" not in cli_out, cli_out
     assert f"{cur_name}:" in cli_out, cli_out
 
-    current_data = envelope_data(
+    current_data = response_data(
         gdb_session.run("gdr api backtrace --json", timeout=30)
     )
     explicit_data = _backtrace(gdb_session, cur_name)
@@ -527,7 +527,7 @@ def test_fpu_saved_slot_names_the_extended_frame(gdb_session):
         assert words[32] & _T_BIT != 0, f"xPSR={words[32]:#x}"
     data = _backtrace(gdb_session, "gdr_fpu")
     assert data["source"] == "saved", data
-    tasks_data = envelope_data(gdb_session.run("gdr api tasks --json", timeout=30))
+    tasks_data = response_data(gdb_session.run("gdr api tasks --json", timeout=30))
     headers = tasks_data["headers"]
     pc_idx = headers.index("PC")
     name_idx = headers.index("Name")
@@ -563,7 +563,7 @@ def test_single_irq_returns_to_the_exact_interrupted_task_frame(gdb_session):
         assert transitions[0]["pc"] == raw["frame_pc"], data
         assert "gdr_irq_wait" in (transitions[0]["symbol"] or ""), data
         assert any("EXC_RETURN=0xfffffffd" in message for message in data["messages"])
-        current_data = envelope_data(
+        current_data = response_data(
             gdb_session.run("gdr api backtrace --json", timeout=30)
         )
         assert current_data["frames"] == data["frames"], current_data

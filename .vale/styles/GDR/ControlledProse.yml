@@ -1,10 +1,14 @@
 extends: existence
-message: "Vague architectural metaphor ('%s'). Prefer a concrete technical term (e.g. JSON fields, RtosAdapter protocol, CLI arguments, ELF section check)."
+message: "Imprecise term ('%s'). Name the schema, response, subcommand, field, or other exact concept."
 level: warning
 ignorecase: true
+nonword: true
 tokens:
   - '\bseams?\b'
   - '\bsurfaces?\b'
   - '\bshapes?\b'
   - '\bvocabulary\b'
   - '\bprovenance\b'
+  - '\benvelop(?:es?|ed|ing)\b'
+  - '\bverbs?\b'
+  - '(?:JSON|API)[ \t]*信封|(?:(?:JSON|API)[ \t]*)?响应信封'

@@ -28,10 +28,10 @@ import { parseSnapshot, type PanelSnapshot } from '../../src/snapshot.ts';
 import { renderApp, snapshotHints } from '../../src/webview/render.ts';
 import {
 	describeFailure,
-	parseEnvelope,
+	parseResponse,
 	reassembleChunks,
 	transportPlan,
-	type GdrEnvelope
+	type GdrResponse
 } from '../../src/transport.ts';
 
 const GDB = cachedTool(['gdb-multiarch', 'arm-none-eabi-gdb-py3', 'gdb']);
@@ -97,8 +97,8 @@ async function waitForPort(port: number, timeoutMs = 15000): Promise<void> {
  * value printer, so the print-element limit cannot truncate it and hide a
  * transport defect.
  */
-function expression(verb: string, args: string[] = []): string {
-	return `$gdr_json(${[verb, ...args].map((value) => JSON.stringify(value)).join(', ')})`;
+function expression(operation: string, args: string[] = []): string {
+	return `$gdr_json(${[operation, ...args].map((value) => JSON.stringify(value)).join(', ')})`;
 }
 
 function evaluateWithPort(port: number, expr: string): string {
@@ -162,26 +162,26 @@ async function withSession<T>(body: (port: number) => T): Promise<T> {
 }
 
 /**
- * Fetch one verb's payload text through the client's own transport rules.
+ * Fetch one operation's payload text through the client's own transport rules.
  *
  * Returns which branch carried it, so a test asserts the branch it exercised
  * instead of assuming one.
  */
-function fetchPayload(port: number, verb: string, args: string[] = []): { kind: 'inline' | 'chunked'; text: string } {
-	const first = evaluateWithPort(port, expression(verb, args));
+function fetchPayload(port: number, operation: string, args: string[] = []): { kind: 'inline' | 'chunked'; text: string } {
+	const first = evaluateWithPort(port, expression(operation, args));
 	const plan = transportPlan(first);
 	if (plan.kind === 'inline') {
 		return { kind: 'inline', text: plan.payload };
 	}
 	if (plan.kind === 'invalid') {
-		throw new Error(`unrecognized payload for ${verb}: ${first.slice(0, 200)}`);
+		throw new Error(`unrecognized payload for ${operation}: ${first.slice(0, 200)}`);
 	}
 	const slices: string[] = [];
 	for (let index = 1; index <= plan.meta.total; index += 1) {
 		slices.push(
 			evaluateWithPort(
 				port,
-				`$gdr_json_chunk(${index}, ${[verb, ...args].map((value) => JSON.stringify(value)).join(', ')})`
+				`$gdr_json_chunk(${index}, ${[operation, ...args].map((value) => JSON.stringify(value)).join(', ')})`
 			)
 		);
 	}
@@ -196,24 +196,24 @@ function must<T>(value: T | null, message: string): T {
 	return value;
 }
 
-function mustEnvelope(text: string): GdrEnvelope {
-	const envelope = parseEnvelope(text);
-	assert.ok(envelope, `not a GDR envelope: ${text.slice(0, 200)}`);
-	return envelope;
+function mustResponse(text: string): GdrResponse {
+	const response = parseResponse(text);
+	assert.ok(response, `not a GDR response: ${text.slice(0, 200)}`);
+	return response;
 }
 
 const reason = skipReason();
 
-function renderableSnapshot(envelope: GdrEnvelope): PanelSnapshot {
-	const data = must(parseSnapshot(envelope.data), 'a real snapshot must parse');
+function renderableSnapshot(response: GdrResponse): PanelSnapshot {
+	const data = must(parseSnapshot(response.data), 'a real snapshot must parse');
 	return {
-		rtos: envelope.rtos ?? null,
-		rtosVersion: envelope.rtos_version ?? null,
-		gdrVersion: envelope.gdr_version ?? null,
-		generation: envelope.generation ?? null,
-		elapsedMs: envelope.elapsed_ms ?? null,
+		rtos: response.rtos ?? null,
+		rtosVersion: response.rtos_version ?? null,
+		gdrVersion: response.gdr_version ?? null,
+		generation: response.generation ?? null,
+		elapsedMs: response.elapsed_ms ?? null,
 		collectedAt: Date.now(),
-		warnings: envelope.warnings ?? [],
+		warnings: response.warnings ?? [],
 		noHeap: false,
 		noDetails: false,
 		data
@@ -225,7 +225,7 @@ function renderableSnapshot(envelope: GdrEnvelope): PanelSnapshot {
  *
  * One batch GDB session loads the fixture, initializes the adapter, and asks
  * the snapshot through GDR's file bypass (`--out`), which is
- * mechanism for the very large payloads; the written envelope then goes
+ * mechanism for the very large payloads; the written response then goes
  * through the real parsers and the real renderer. This is the closest a
  * panel assertion gets without an Electron host: real task rows, real column
  * alignment, real hint text.
@@ -257,10 +257,10 @@ test('a real snapshot renders task rows, alignment and hints', { skip: reason },
 			);
 			assert.equal(run.status, 0, `the snapshot batch failed: ${run.stderr}`);
 
-			const envelope = parseEnvelope(readFileSync(outFile, 'utf8'));
-			assert.ok(envelope, 'the file bypass must deliver one envelope');
-			assert.equal(envelope.ok, true, describeFailure(envelope));
-			const snapshot = renderableSnapshot(envelope);
+			const response = parseResponse(readFileSync(outFile, 'utf8'));
+			assert.ok(response, 'the file bypass must deliver one response');
+			assert.equal(response.ok, true, describeFailure(response));
+			const snapshot = renderableSnapshot(response);
 			assert.ok(snapshot.data.tasks, 'the snapshot carries a task table');
 			const tasks = snapshot.data.tasks;
 			assert.ok(tasks.rows.length > 0, 'the task table has rows');
@@ -296,13 +296,13 @@ test('a real snapshot renders task rows, alignment and hints', { skip: reason },
 test('probe answers with real evidence before any adapter exists', { skip: reason }, async () => {
 	await withSession((port) => {
 		const { text } = fetchPayload(port, 'probe');
-		const envelope = mustEnvelope(text);
+		const response = mustResponse(text);
 
-		assert.equal(envelope.ok, true, 'the probe must answer before initialization');
-		assert.equal(envelope.schema_version, 3);
-		assert.equal(envelope.rtos, null, 'no adapter is initialized at this point');
+		assert.equal(response.ok, true, 'the probe must answer before initialization');
+		assert.equal(response.schema_version, 3);
+		assert.equal(response.rtos, null, 'no adapter is initialized at this point');
 
-		const payload = must(parseProbePayload(envelope.data), 'the probe payload must be readable');
+		const payload = must(parseProbePayload(response.data), 'the probe payload must be readable');
 		assert.deepEqual(
 			payload.candidates.map((candidate) => candidate.rtos),
 			['rtthread'],
@@ -318,17 +318,17 @@ test('probe answers with real evidence before any adapter exists', { skip: reaso
 	});
 });
 
-test('an adapter-less session answers other verbs with a coded error', { skip: reason }, async () => {
+test('an adapter-less session answers other operations with a coded error', { skip: reason }, async () => {
 	// The plugin relies on this exact code to decide that initialization did not
 	// take effect, so it is asserted against a real session rather than a mock.
 	await withSession((port) => {
-		const envelope = mustEnvelope(fetchPayload(port, 'tasks').text);
+		const response = mustResponse(fetchPayload(port, 'tasks').text);
 
-		assert.equal(envelope.ok, false);
-		assert.equal(envelope.error?.code, 'not_initialized');
-		assert.match(envelope.error?.message ?? '', /gdr init/);
+		assert.equal(response.ok, false);
+		assert.equal(response.error?.code, 'not_initialized');
+		assert.match(response.error?.message ?? '', /gdr init/);
 
-		const unknown = mustEnvelope(fetchPayload(port, 'bogus').text);
+		const unknown = mustResponse(fetchPayload(port, 'bogus').text);
 		assert.equal(
 			unknown.error?.code,
 			'not_initialized',

@@ -393,15 +393,15 @@ def test_unknown_command_before_init_says_to_initialize_first(monkeypatch, capsy
 
 @pytest.mark.parametrize("quote", ['"', "'"])
 def test_api_command_writes_a_json_file(monkeypatch, tmp_path, quote):
-    """``gdr api --out`` writes the envelope a plugin reads back."""
+    """``gdr api --out`` writes the response a plugin reads back."""
     import json
 
     entrypoint = _load_entrypoint()
     notes: list[str] = []
     monkeypatch.setattr("core.cli.info", notes.append)
     monkeypatch.setattr(
-        "core.api.envelope_json",
-        lambda _verb, *_args: '{"ok":true,"verb":"tasks"}',
+        "core.api.response_json",
+        lambda _operation, *_args: '{"ok":true,"operation":"tasks"}',
     )
     out = tmp_path / "task list.json"
 
@@ -547,7 +547,7 @@ def test_probe_command_renders_the_evidence_table(monkeypatch):
     )
     monkeypatch.setattr(
         "core.api.api_call",
-        lambda _verb, *_args: {
+        lambda _operation, *_args: {
             "ok": True,
             "data": {
                 "candidates": [
@@ -575,18 +575,18 @@ def test_probe_command_renders_the_evidence_table(monkeypatch):
     assert any("resolved: rtthread 4.0.5" in note for note in notes)
 
 
-def test_probe_command_json_is_the_api_envelope(monkeypatch):
-    """``--json`` is the same payload a client gets from the verb."""
+def test_probe_command_json_is_the_api_response(monkeypatch):
+    """``--json`` is the same payload a client gets from the operation."""
     entrypoint = _load_entrypoint()
     written: list[dict] = []
-    envelope = {"schema_version": 1, "ok": True, "data": {"candidates": []}}
+    response = {"schema_version": 1, "ok": True, "data": {"candidates": []}}
     monkeypatch.setattr(entrypoint, "_write_json", written.append)
     monkeypatch.setattr(entrypoint, "info", lambda _message: None)
-    monkeypatch.setattr("core.api.api_call", lambda _verb, *_args: envelope)
+    monkeypatch.setattr("core.api.api_call", lambda _operation, *_args: response)
 
     _invoke(entrypoint, "probe --json")
 
-    assert written == [envelope]
+    assert written == [response]
 
     warnings: list[str] = []
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
@@ -799,18 +799,18 @@ def test_rejected_init_force_and_reset_do_not_dispatch(monkeypatch, capsys):
     assert "Clear the active GDR session" in capsys.readouterr().out
 
 
-def test_api_transport_keeps_verb_argument_order(monkeypatch, capsys):
+def test_api_transport_keeps_operation_argument_order(monkeypatch, capsys):
     entrypoint = _load_entrypoint()
     calls = []
 
-    def envelope(*argv):
+    def response(*argv):
         calls.append(argv)
         return '{"ok":false,"error":{"code":"bad_args"}}'
 
-    monkeypatch.setattr("core.api.envelope_json", envelope)
+    monkeypatch.setattr("core.api.response_json", response)
     _invoke(entrypoint, 'api --json backtrace "Tmr  Svc" --max-depth 6 --unknown')
     assert calls == [("backtrace", "Tmr  Svc", "--max-depth", "6", "--unknown")]
     assert capsys.readouterr().out == '{"ok":false,"error":{"code":"bad_args"}}\n'
-    _invoke(entrypoint, "api backtrace --json=verb --out=untouched --other")
-    assert calls[-1] == ("backtrace", "--json=verb", "--out=untouched", "--other")
+    _invoke(entrypoint, "api backtrace --json=operation --out=untouched --other")
+    assert calls[-1] == ("backtrace", "--json=operation", "--out=untouched", "--other")
     assert capsys.readouterr().out.startswith('{\n  "ok": false')

@@ -15,7 +15,7 @@
    - **其他目标平台**：从源码构建 GDB 时启用 `./configure --target="<target-triple>" --enable-targets=all --with-python`。
    - 更多工具链安装方式可参考 [Installing GDB for ARM | Interrupt](https://interrupt.memfault.com/blog/installing-gdb#summary-of-strategies)。
 
-2. **包含完整调试符号的 ELF** — 确保 GDB 加载的是未 strip 的 `.elf` 文件（含 DWARF 类型、符号与宏信息；烧录固件时可另行使用 `.bin`/`.hex`）。如需使用版本验证与栈回溯，请按 [栈回溯指南](guides/backtrace.md#固件编译与配置要求) 开启 `-g3 -gdwarf-4` 与 `-funwind-tables`。
+2. **保留调试信息的 ELF 文件** — 确保 GDB 加载的是未 strip 的 `.elf` 文件（保留 ELF 符号以及 DWARF 类型与宏信息；烧录固件时可另行使用 `.bin`/`.hex`）。如需使用版本验证与栈回溯，请按 [栈回溯指南](guides/backtrace.md#固件编译与配置要求) 开启 `-g3 -gdwarf-4` 与 `-funwind-tables`。
 
 ## 下载 GDR
 

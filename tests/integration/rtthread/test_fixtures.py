@@ -247,9 +247,9 @@ print(json.dumps({{'reason': reason, 'status': status, 'top': top, 'low': low, '
 
 @_basic_arm_skip
 def test_basic_arm_fixture_opens_its_instruction_proven_runtime_profile(gdb_session):
-    envelope = _json(gdb_session.run("gdr api backtrace worker1 --json"))
-    assert envelope["ok"]
-    data = envelope["data"]
+    response = _json(gdb_session.run("gdr api backtrace worker1 --json"))
+    assert response["ok"]
+    data = response["data"]
     assert data["architecture"] == _BASIC_ARM_ISA
     assert data["stop_reason"] == "task-exit"
     assert data["frames"] and data["complete"]

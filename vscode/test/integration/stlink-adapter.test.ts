@@ -49,7 +49,7 @@ import {
 	dumpExpression,
 	isArraySummary,
 	parseDumpSize,
-	parseEnvelope,
+	parseResponse,
 	transportPlan
 } from '../../src/transport.ts';
 
@@ -133,7 +133,7 @@ interface DapMessage {
  * A minimal DAP client over the adapter's stdio.
  *
  * Only what the contract needs: `initialize`/`launch`/`configurationDone`,
- * then `evaluate` per verb. Events are latched so a request can wait for one.
+ * then `evaluate` per operation. Events are latched so a request can wait for one.
  */
 class DapClient {
 	private readonly child: ChildProcess;
@@ -364,7 +364,7 @@ test('the ST adapter hosts GDR through initCommands and the file route', async (
 		assert.equal(transportPlan(probe).kind, 'invalid');
 		assert.equal(isArraySummary(probe), true, `expected an MI array summary, got ${probe.slice(0, 120)}`);
 
-		// 4. The file route writes the envelope where the extension can read it.
+		// 4. The file route writes the response where the extension can read it.
 		const size = parseDumpSize(
 			await evaluate(
 				client,
@@ -374,14 +374,14 @@ test('the ST adapter hosts GDR through initCommands and the file route', async (
 			)
 		);
 		assert.ok(size !== null && size > 0, 'the dump did not answer with a byte count');
-		const envelope = parseEnvelope(readFileSync(dump, 'utf8'));
-		assert.ok(envelope, 'the dumped file is not a GDR envelope');
-		assert.equal(envelope.ok, true, 'GDR reported a failed snapshot');
-		assert.equal(envelope.rtos, RTOS);
-		assert.equal(envelope.rtos_version, VERSION);
+		const response = parseResponse(readFileSync(dump, 'utf8'));
+		assert.ok(response, 'the dumped file is not a GDR response');
+		assert.equal(response.ok, true, 'GDR reported a failed snapshot');
+		assert.equal(response.rtos, RTOS);
+		assert.equal(response.rtos_version, VERSION);
 		// Reason: the point of the file route is that real data crosses it, so the
-		// parsed payload has to carry a task table, not just an ok envelope.
-		const snapshot = parseSnapshot(envelope.data);
+		// parsed payload has to carry a task table, not just an ok response.
+		const snapshot = parseSnapshot(response.data);
 		assert.ok(snapshot, 'the dumped payload is not a snapshot');
 		assert.ok(snapshot.tasks, 'the snapshot carries no task table');
 		assert.ok(snapshot.tasks.rows.length > 0, 'the task table has no rows');

@@ -1,5 +1,5 @@
 /** Notification routing: build advice is inline; actionable failures are popups. */
-import type { GdrEnvelope } from './transport.ts';
+import type { GdrResponse } from './transport.ts';
 
 export type NotificationLevel = 'warning' | 'error';
 
@@ -22,12 +22,12 @@ function strings(value: unknown): string[] {
 }
 
 /** Keep legacy CLI prose out of both surfaces; report genuine runtime warnings. */
-export function snapshotWarnings(envelope: GdrEnvelope): string[] {
-	const data = record(envelope.data);
+export function snapshotWarnings(response: GdrResponse): string[] {
+	const data = record(response.data);
 	const payloads = [data.tasks, data.objects, data.heap, ...Object.values(record(data.tables))];
 	const messages = payloads.flatMap((payload) => strings(record(payload).messages));
 	const prose = new Set(messages);
 	const failures = messages.filter((text) => /\b(corrupt|truncated|failed|cannot|not initiali[sz]ed)\b/i.test(text));
-	const warnings = (envelope.warnings ?? []).filter((text) => !prose.has(text));
+	const warnings = (response.warnings ?? []).filter((text) => !prose.has(text));
 	return [...new Set([...warnings, ...failures])];
 }

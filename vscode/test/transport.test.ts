@@ -1,5 +1,5 @@
 /**
- * Unit tests for the GDR transport: command spelling, envelope parsing and
+ * Unit tests for the GDR transport: command spelling, response parsing and
  * chunk reassembly. All pure, so no debug session is needed.
  */
 
@@ -15,7 +15,7 @@ import {
 	isArraySummary,
 	parseChunkMeta,
 	parseDumpSize,
-	parseEnvelope,
+	parseResponse,
 	reassembleChunks,
 	transportPlan
 } from '../src/transport.ts';
@@ -80,8 +80,8 @@ test('an expression quotes a name that carries a quote or backslash', () => {
 	assert.equal(chunkExpression(3, 'tasks'), '$gdr_json_chunk(3, "tasks")');
 });
 
-test('an envelope is parsed and its optional fields narrowed', () => {
-	const envelope = must(parseEnvelope(JSON.stringify({
+test('parses a response and narrows its optional fields', () => {
+	const response = must(parseResponse(JSON.stringify({
 		schema_version: 1,
 		ok: false,
 		data: null,
@@ -89,19 +89,19 @@ test('an envelope is parsed and its optional fields narrowed', () => {
 		warnings: ['a note', 42],
 		rtos: null,
 		generation: 7
-	})), 'the envelope must parse');
+	})), 'the response must parse');
 
-	assert.equal(envelope.ok, false);
-	assert.equal(envelope.error?.code, 'not_initialized');
-	assert.deepEqual(envelope.warnings, ['a note']);
-	assert.equal(envelope.generation, 7);
-	assert.equal(describeFailure(envelope), 'not_initialized: init first');
+	assert.equal(response.ok, false);
+	assert.equal(response.error?.code, 'not_initialized');
+	assert.deepEqual(response.warnings, ['a note']);
+	assert.equal(response.generation, 7);
+	assert.equal(describeFailure(response), 'not_initialized: init first');
 });
 
-test('a payload that is not an envelope is rejected rather than guessed at', () => {
-	assert.equal(parseEnvelope('not json'), null);
-	assert.equal(parseEnvelope('{"ok": true}'), null);
-	assert.equal(parseEnvelope(JSON.stringify({ schema_version: 1, ok: 'yes' })), null);
+test('rejects text that does not match the JSON schema', () => {
+	assert.equal(parseResponse('not json'), null);
+	assert.equal(parseResponse('{"ok": true}'), null);
+	assert.equal(parseResponse(JSON.stringify({ schema_version: 1, ok: 'yes' })), null);
 });
 
 test('a chunked transfer reassembles to the exact payload', () => {
@@ -126,7 +126,7 @@ test('a spliced transfer fails instead of rendering mixed data', () => {
 	);
 });
 
-test('an inline envelope and garbage are classified apart', () => {
+test('an inline response and garbage are classified apart', () => {
 	const inline = JSON.stringify({ schema_version: 1, ok: true, data: null });
 
 	assert.deepEqual(transportPlan(inline), { kind: 'inline', payload: inline });

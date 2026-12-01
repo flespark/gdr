@@ -41,12 +41,12 @@ Flags unverified bounds and temporary-work qualifiers that should become exact b
 rg -n -i '\b(probably fine|should be enough|good enough for now|for now|temporary hack|might work|hopefully|roughly)\b' $FILES
 ```
 
-## 4. Vague architectural metaphors
+## 4. Imprecise terms
 
-Flags abstract filler nouns in docs, comments, and Python docstrings (`GDR.ControlledProse = NO` on source files in `.vale.ini`); replace each non-exact hit with a concrete GDR noun (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON envelope fields`, `CLI arguments`, `StackSegment`, `StructLayout`):
+Flags abstract filler nouns in docs, comments, and Python docstrings (`GDR.ControlledProse = NO` on source files in `.vale.ini`); replace each non-exact hit with a concrete GDR noun (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON schema fields`, `CLI arguments`, `StackSegment`, `StructLayout`):
 
 ```bash
-rg -n -i '\b(seam|seams|shape|shapes|surface|surfaces|vocabulary|provenance)\b' $FILES
+rg -n -i '\b(seams?|shapes?|surfaces?|vocabulary|provenance|envelop(?:es?|ed|ing)|verbs?)\b|(?:JSON|API)[ \t]*信封|响应信封' $FILES
 ```
 
 ## 5. Chinese CoT leakage, change narration, and filler

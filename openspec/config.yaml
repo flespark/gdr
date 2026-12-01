@@ -15,7 +15,7 @@ context: |
   - Keep core/ free of RTOS-specific names or behavior; route RTOS behavior
     through RtosAdapter and explicit adapter modules.
   - Use exact GDR terminology: GDR, GDB, RtosAdapter, ELF section, DWARF CFI,
-    EHABI, QemuProfile, and JSON envelope fields.
+    EHABI, QemuProfile, and JSON schema fields.
   - Scope-aware coverage axes: ISA-sensitive changes (stackpc.py,
     stack_frame_profile.py, backtrace/) are scoped over ISA × execution-context
     × RTOS; kernel-object and inspection changes (tasks, timers, IPC,

@@ -2,7 +2,7 @@
  * Where the GDR runtime lives, and which version of it this bundle carries.
  *
  * The extension ships a copy of the Python runtime rather than downloading one:
- * the plugin's parsing depends on the envelope schema, so the two must travel
+ * the plugin's parsing depends on the JSON schema, so the two must travel
  * together. `gdr.runtimePath` overrides the bundled copy for development, and
  * the bundled manifest is checked against the schema the client was built for.
  */
@@ -77,7 +77,7 @@ export function locateRuntime(bundledDirectory: string, configuredPath: string):
 /**
  * Check a runtime location against the schema this client understands.
  *
- * Only a schema mismatch is fatal: GDR's envelope is the contract, and a client
+ * Only a schema version mismatch is fatal. A client
  * that guessed at a different one would mis-render data instead of failing.
  */
 export function checkRuntime(location: RuntimeLocation): RuntimeProblem | null {

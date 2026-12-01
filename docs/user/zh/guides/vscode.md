@@ -1,6 +1,6 @@
 # VS Code 扩展指南
 
-`GDB RTOS Views` 是 GDR 的官方 VS Code 扩展，通过版本化 JSON 信封将 RT-Thread 与 FreeRTOS 的任务、对象、堆占用图与一致性诊断实时呈现在编辑器面板中。
+`GDB RTOS Views` 是 GDR 的官方 VS Code 扩展，通过 JSON API 将 RT-Thread 与 FreeRTOS 的任务、对象、堆占用图与一致性诊断实时呈现在编辑器面板中。
 
 ## 工作方式
 
@@ -8,8 +8,8 @@
 
 - **GDB** 负责目标连接、符号解析、内存读取与运行控制，并托管运行 GDR 的 Python 解释器（所用 GDB 必须内置 Python 3.10+）。
 - **调试适配器** 负责启动 GDB 并驱动单步/断点。扩展仅在启动配置中注入 `source gdr.py`，并通过 DAP `evaluate` 发送查询请求。
-- **GDR** 与命令行共用同一套采集器，在目标停机时生成 JSON 信封，保证面板视图与 GDB 命令行（如 `rtt threads`）结果一致，且绝不写入目标内存或调用固件函数。
-- **VS Code 扩展** 负责会话生命周期（检查 Python、加载 GDR、探测 RTOS、初始化），通过内联 `evaluate` 或大载荷临时文件通道传输 JSON 信封，校验内置运行时 schema 版本并渲染面板。内核结构体由 GDR 解析。
+- **GDR** 与命令行共用同一套采集器，在目标停机时生成 JSON 快照响应，保证面板视图与 GDB 命令行（如 `rtt threads`）结果一致，且绝不写入目标内存或调用固件函数。
+- **VS Code 扩展** 负责会话生命周期（检查 Python、加载 GDR、探测 RTOS、初始化），通过内联 `evaluate` 或大载荷临时文件通道传输 JSON 快照响应，校验内置运行时的 JSON schema 版本并渲染面板。内核结构体由 GDR 解析。
 
 首次停机时，扩展运行 `probe` 获取候选证据与置信度（`exact`、`range`、`undetected`）。仅当结果唯一且为 `exact` 时自动初始化；否则附带探测证据弹窗由用户确认，并按 launch configuration 缓存选择。
 

@@ -1367,7 +1367,7 @@ def test_capabilities_add_the_smp_columns_on_a_multicore_build():
 
 
 def test_diagnostics_report_structures_the_system_checks(monkeypatch):
-    """The checks verb mirrors the verdicts ``frt system`` renders."""
+    """The checks operation mirrors the verdicts ``frt system`` renders."""
     monkeypatch.setattr(
         adapter_module,
         "system_checks",
@@ -1388,7 +1388,7 @@ def test_diagnostics_report_structures_the_system_checks(monkeypatch):
 
 
 def test_diagnostics_report_degrades_to_one_skipped_finding(monkeypatch):
-    """An unreadable target must not fail the verb that reports on it."""
+    """An unreadable target must not fail the operation that reports on it."""
 
     def explode(_layout):
         raise TARGET_ACCESS_ERRORS[0]("cannot access memory")

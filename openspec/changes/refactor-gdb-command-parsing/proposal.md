@@ -43,7 +43,7 @@ registration, and unwind behavior.
 `core/cli.py` owns bootstrap and adapter parsing, GDB registration, help and
 completion. `gdr.py` supplies bootstrap operations. Adapter command
 declarations describe which diagnostic scopes accept an object selector. The `gdr api` wrapper retains its transport
-options and delegates verb arguments to the existing API handlers. The
+options and delegates operation arguments to the existing API handlers. The
 convenience functions, JSON schema, VSCode bootstrap and transport, and
 RTOS-specific collectors remain outside the migration.
 

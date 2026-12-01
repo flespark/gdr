@@ -15,7 +15,7 @@ gdr.py                 entry point: parse args, select adapter, verify and regis
 core/                  RTOS-agnostic core (bounded modules; adapters mirror its layout)
   gdb_bridge.py        GDB target access and command/function exception guards
   gdb_macros.py        GDB and ELF macro queries with source context restoration
-  constants.py         shared traversal, string/table defaults, envelope schema
+  constants.py         shared traversal, string/table defaults, JSON schema version
   formatting.py        pure value/table formatting + derived diagnostics helpers
   source_paths.py      GDB/ELF source path resolution and session cache
   version.py           version parsing, evidence gates, and probe registry
@@ -24,7 +24,7 @@ core/                  RTOS-agnostic core (bounded modules; adapters mirror its 
   help.py              structured help schema + terminal renderer (consumed by ci/scripts/gen_docs.py for Markdown docs)
   adapter.py           adapter protocol, tables, details and active session
   object_ref.py        shared kernel object reference resolver (name, symbol, address, ambiguity)
-  api.py               neutral verbs, JSON envelopes, and GDB transport registration
+  api.py               API dispatch, JSON schema, and GDB transport registration
   cli.py               GDB registration, cached argparse parsers, help and completion
   commands.py          adapter command registration, watches, and renderers
   heapmap.py           heap grid, owner palette, PNG/inline frames, legend lettering
@@ -38,8 +38,8 @@ core/                  RTOS-agnostic core (bounded modules; adapters mirror its 
     unwind_gdb.py      GDB task and boot unwind orchestration, live seeds, and ELF metadata cache
     scheduler_seed.py  scheduler stage seed and bounded saved-register comparisons
     unwind_leaf.py     bounded instruction proofs for stack-neutral scalar leaf returns
-    unwind_cfi.py      bounded DWARF CFI tables and encoded-pointer decoding
-    unwind_expr.py     bounded integer CFI expressions and guarded memory reads
+    unwind_cfi.py      bounded DWARF CFI decoding and encoded-pointer decoding
+    unwind_expr.py     bounded integer DWARF expressions and guarded memory reads
     unwind_segments.py typed stack segments, transition evidence and exception budgets
     unwind_arm.py      Arm M-profile frame recovery, Armv6-M/Armv7-M rules, SCB/vector reads and handler setup
     unwind_riscv.py    RISC-V M-mode trap frame recovery, IRQ stack bounds and handler setup
@@ -78,13 +78,13 @@ freertos/              FreeRTOS adapter
     arm_scheduler_switch.py   compiled M-profile transition profiles and stage classification
     riscv_scheduler_switch.py compiled RISC-V scheduler/trap profiles and stage classification
     scheduler_seed.py         owner-consistent seeds from classified stages (basic/FPU geometry)
-vscode/                VS Code extension: a client of GDR's JSON envelope
-  src/transport.ts     evaluate transport: $gdr_json, chunk reassembly, envelope
+vscode/                VS Code extension: a client of GDR's JSON API
+  src/transport.ts     evaluate transport: $gdr_json, chunk reassembly, response parsing
   src/probe.ts         probe payload -> init decision (never guesses a version)
   src/inject.ts        per-debug-adapter loader injection plan
   src/session.ts       first-stop lifecycle: Python check, load, probe, init
-  src/runtime.ts       bundled runtime path + envelope-schema check
-  src/snapshot.ts      snapshot envelope types/parse (per-kind tables, heap occupancy map),
+  src/runtime.ts       bundled runtime path + JSON schema version check
+  src/snapshot.ts      snapshot types and parsing (per-kind tables, heap occupancy map),
                        cost args, freshness guard
   src/diff.ts          changed-cell baseline: values that moved since the last stop
   src/sourceFiles.ts   debug-info source path -> workspace file (pure resolver)
@@ -109,7 +109,7 @@ docs/                  documentation hub (see docs/AGENTS.md)
 Key design principles (see [`docs/dev/architecture.md`](docs/dev/architecture.md)):
 
 - **Navigation belongs to helpers; display belongs to GDB.** Convenience functions return `gdb.Value`; commands aggregate and tabulate.
-- **No RTOS auto-detection.** Users specify `gdr init rtthread 4.0.5`; kernel config features (SMP, heap type, IPC) are probed by ELF/DWARF symbol presence.
+- **No RTOS auto-detection.** Users specify `gdr init rtthread 4.0.5`; kernel config features (SMP, heap type, IPC) are probed from ELF symbols and DWARF debugging information.
 - **Never drive target.** Target RTOS stays halted during inspection. Inferior calls (`foo()`) are prohibited; identifier-only `gdb.parse_and_eval` is allowed only through `core.gdb_bridge.eval_identifier`.
 - **Layout is dataclass-driven, not YAML.** `build_layouts(config)` assembles the active field set from probed config toggles with minimal version conditionals.
 - **Coupling is explicit.** Struct layouts live in `<rtos>/layout.py`; symbols and traversal live in `<rtos>/navigation.py`. `core/` contains zero RTOS-specific names or behavior.

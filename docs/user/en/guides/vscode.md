@@ -8,13 +8,13 @@ Data flows through four layers: **VS Code panel -> debug adapter -> GDB / GDR ->
 
 - **GDB** owns the target connection, symbols, memory reads, and run/halt control, and runs GDR inside its embedded Python interpreter.
 - **The debug adapter** launches GDB and handles breakpoints and stepping. The extension injects GDR's loader into the adapter's launch commands and queries GDR through DAP `evaluate` (the same channel used by watch expressions) or via a temporary JSON file for very large payloads.
-- **GDR** executes all kernel walks and returns a versioned JSON envelope per stop. Because CLI commands and the JSON API share collectors, panel tables match `rtt` and `frt` terminal output. Nothing is read while the target runs, and no target memory is written.
+- **GDR** executes all kernel walks and returns one JSON snapshot response per stop. Because CLI commands and the JSON API share collectors, panel tables match `rtt` and `frt` terminal output. Nothing is read while the target runs, and no target memory is written.
 - **The extension** runs the first-stop lifecycle (Python check, load `gdr.py`, probe, initialize) and renders the panel. When `gdr probe` returns one unambiguous `exact` match and `gdr.autoInit` is enabled, the extension initializes automatically; otherwise it prompts with the probe evidence and caches your choice per launch configuration.
 
 ## Prerequisites
 
 1. **Python-enabled GDB**: Configure your debug adapter to launch a GDB built with Python 3.10+ (for xPack toolchains, select the `-py3` binary such as `arm-none-eabi-gdb-py3`).
-2. **Unstripped `.elf`**: Build firmware with DWARF debug info (`-g3 -gdwarf-4`, `-funwind-tables` for backtraces; see [Firmware Build Requirements](backtrace.md#firmware-build-requirements)).
+2. **Unstripped `.elf`**: Build firmware with DWARF debugging information (`-g3 -gdwarf-4`, `-funwind-tables` for backtraces; see [Firmware Build Requirements](backtrace.md#firmware-build-requirements)).
 3. **Tracker extension (`mcu-debug.debug-tracker-vscode`)**: Installed automatically as a declared dependency.
 
 ### Why `mcu-debug.debug-tracker-vscode` Is Required
@@ -60,8 +60,8 @@ Open the **GDR** panel container or run `GDR: Open RTOS Views` from the Command 
 | `gdr.refreshOnStop` | `true` | Refresh the panel on every target stop; disable to refresh only on init or manually via the refresh button. |
 | `gdr.refreshHeaps` | `true` | Include the heap walk on every refresh (disable to reduce stop latency on large heaps). |
 | `gdr.refreshDetails` | `true` | Include per-kind detail tables on every refresh (disable to reduce stop latency when many IPC objects exist). |
-| `gdr.recordSnapshotsDir` | `""` | Directory where each applied refresh writes its JSON envelope for offline analysis or bug reports. Empty disables recording. |
-| `gdr.snapshotTransport` | `"evaluate"` | `"evaluate"` transfers envelopes via DAP `evaluate` (inline or base64 chunks); `"file"` writes to a temporary file via GDB (`gdr api snapshot --json --out <tmp>`) and reads it back. GDR falls back to `"file"` automatically if an adapter cannot carry an `evaluate` payload. |
+| `gdr.recordSnapshotsDir` | `""` | Directory where each applied refresh writes its JSON snapshot for offline analysis or bug reports. Empty disables recording. |
+| `gdr.snapshotTransport` | `"evaluate"` | `"evaluate"` transfers snapshot responses via DAP `evaluate` (inline or base64 chunks); `"file"` writes to a temporary file via GDB (`gdr api snapshot --json --out <tmp>`) and reads it back. GDR falls back to `"file"` automatically if an adapter cannot carry an `evaluate` payload. |
 
 ## Known Limits
 

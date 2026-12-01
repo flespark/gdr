@@ -25,7 +25,7 @@ Two deliberate asymmetries keep real workflows working:
   `undetected` probe.
 - **`--allow-unverified`** registers anyway, for a kernel whose symbols were
   deliberately modified or stripped. The override is not silent: the verdict's
-  note is stored on the session and prepended to every later envelope's
+  note is stored on the session and prepended to every subsequent JSON response's
   `warnings`, so a client keeps it available without silently trusting the
   reads.
 
@@ -103,13 +103,12 @@ commands silently breaking when a field is renamed.
 
 ## One machine-readable contract from the same collectors
 
-Text tables cannot be consumed by an IDE, so the client contract is a
-versioned JSON envelope reached through `$gdr_json` (or base64 frames through
-`$gdr_json_chunk`, frozen from a single envelope so a moving target cannot
-reassemble two snapshots). `core/api.py` routes every verb through the same
-collectors the text renderers print, so a verb result and its command output
-cannot drift apart. `SCHEMA_VERSION` is bumped only on a breaking envelope
-change and is independent of the release version.
+IDE clients read responses that follow GDR's versioned JSON schema.
+`$gdr_json_chunk` serves all base64 slices from one serialized response so
+clients can reassemble it without mixing snapshots. `core/api.py` routes API
+requests to the same collectors as the text commands so their results agree.
+`GDR_API_SCHEMA_VERSION` changes only when a change breaks compatibility,
+independently of the GDR release version.
 
 ## A thread's last PC is proven, never guessed
 

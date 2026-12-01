@@ -5,8 +5,11 @@ ignorecase: true
 nonword: true
 swap:
   '(?<![A-Za-z0-9_./-])(?-i:VS-?[Cc]ode)(?![A-Za-z0-9_/-])': VS Code
-  '\b(?:(?:API(?: response)?|JSON API|JSON response) envelope|envelope JSON)\b': JSON envelope
-  '\b(?:API(?: response)?|JSON API|JSON response) envelopes\b': JSON envelopes
+  '\bDWARF-2\b': DWARF 2
+  '\bDWARF-4\b': DWARF 4
+  '\bDWARF-5\b': DWARF 5
+  '\bDWARF (?:debug )?symbols\b': DWARF debugging information
+  '\bCFI metadata\b': CFI
   '(?<![\w-])heap[- ]map\b': heap occupancy map
   '(?<![\w-])heap[- ]maps\b': heap occupancy maps
   '(?<![\w-])stack backtrace\b': backtrace

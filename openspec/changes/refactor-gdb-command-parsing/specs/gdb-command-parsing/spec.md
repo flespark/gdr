@@ -109,20 +109,20 @@ violates the route's grammar SHALL receive a usage diagnostic.
   task alias, preserve the FreeRTOS target's spacing, and reject extra
   arguments for a scope that accepts no target.
 
-### Requirement: API transport delegates verb arguments
+### Requirement: API transport forwards operation arguments
 
 For a valid `gdr api` invocation, GDR SHALL process the CLI transport
-options and pass the remaining verb arguments in order to the API dispatcher.
-Verb errors SHALL retain the existing JSON envelope and error codes.
+options and pass the remaining operation arguments in order to the API dispatcher.
+JSON responses for operation failures SHALL retain the existing schema and error codes.
 
-#### Scenario: Transport and backtrace verb options
+#### Scenario: Transport and backtrace options
 
-- **WHEN** `gdr api backtrace` receives a verb-level `--max-depth` option
+- **WHEN** `gdr api backtrace` receives the backtrace option `--max-depth`
   and a CLI transport option such as `--json` or `--out <path>`
 - **THEN** the CLI SHALL forward the depth argument to the API and SHALL
-  emit or write the resulting envelope using the requested transport
+  emit or write the resulting JSON response using the requested transport
 
-#### Scenario: Unknown verb option
+#### Scenario: Unknown operation option
 
 - **WHEN** `gdr api backtrace --unknown --json` reaches the API dispatcher
 - **THEN** the dispatcher SHALL return its existing coded JSON error to the

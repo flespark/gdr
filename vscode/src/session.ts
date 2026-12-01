@@ -42,10 +42,10 @@ import {
 	chunkExpression,
 	isArraySummary,
 	parseDumpSize,
-	parseEnvelope,
+	parseResponse,
 	reassembleChunks,
 	transportPlan,
-	type GdrEnvelope
+	type GdrResponse
 } from './transport.ts';
 
 /** The subset of a DAP evaluate response this client reads. */
@@ -111,7 +111,7 @@ export class GdrSession {
 	/**
 	 * Run the lifecycle up to the point where data can be read.
 	 *
-	 * Returns `true` when the session is initialized and verbs will answer.
+	 * Returns `true` when the session is initialized and can answer adapter requests.
 	 */
 	async onFirstStop(frameId: number): Promise<boolean> {
 		const reason = unsupportedReason(this.session.type);
@@ -285,11 +285,11 @@ export class GdrSession {
 			{ allowUnverified: target.source === 'settings' }
 		);
 		await this.evaluate(consoleCommand(this.session.type, command), frameId, 'repl');
-		const envelope = await this.fetch('capabilities', [], frameId);
-		if (envelope === null || !envelope.ok) {
-			const detail = envelope !== null
-				? ` (${describeFailure(envelope)})`
-				: ` (${this.state.errorMessage ?? 'no capabilities envelope came back'})`;
+		const response = await this.fetch('capabilities', [], frameId);
+		if (response === null || !response.ok) {
+			const detail = response !== null
+				? ` (${describeFailure(response)})`
+				: ` (${this.state.errorMessage ?? 'no capabilities response'})`;
 			this.state.errorMessage =
 				`initialization of ${target.rtos} ${target.version} did not take effect${detail}` +
 				"; GDR's reason is in the Debug Console" +
@@ -305,75 +305,75 @@ export class GdrSession {
 		return true;
 	}
 
-	/** Ask GDR what this target is, through the one pre-init verb. */
+	/** Read RTOS version evidence through `probe` before initialization. */
 	async probe(frameId: number): Promise<ReturnType<typeof parseProbePayload>> {
-		const envelope = await this.fetch('probe', [], frameId);
-		if (envelope === null || !envelope.ok) {
-			this.state.errorMessage = envelope === null
-				? `GDR did not answer the probe: ${this.state.errorMessage ?? 'no envelope came back'}; check GDR loading in the Debug Console`
-				: `GDR probe failed: ${describeFailure(envelope)}`;
+		const response = await this.fetch('probe', [], frameId);
+		if (response === null || !response.ok) {
+			this.state.errorMessage = response === null
+				? `GDR did not answer the probe: ${this.state.errorMessage ?? 'no response'}; check GDR loading in the Debug Console`
+				: `GDR probe failed: ${describeFailure(response)}`;
 			this.log(this.state.errorMessage);
 			return null;
 		}
-		const payload = parseProbePayload(envelope.data);
+		const payload = parseProbePayload(response.data);
 		this.state.errorMessage = payload === null ? 'GDR probe returned malformed adapter data' : null;
 		return payload;
 	}
 
 	/**
-	 * Fetch one verb's envelope.
+	 * Fetch the JSON response for one API operation.
 	 *
 	 * A large payload arrives as chunk frames from one frozen snapshot; they are
 	 * reassembled and checksum-verified before anything is parsed. An adapter
 	 * whose `evaluate` answers with the MI summary of the returned `char[N]`
 	 * (`[405]`) cannot carry a string at all, so such a payload switches the
-	 * session to GDR's file route for every later verb.
+	 * session to GDR's file route for every later request.
 	 */
 	async fetch(
-		verb: string,
+		operation: string,
 		args: string[],
 		frameId: number,
 		record?: { dir: string }
-	): Promise<GdrEnvelope | null> {
+	): Promise<GdrResponse | null> {
 		if (this.fileRoute) {
-			return this.fetchViaFile(verb, args, frameId, record?.dir ?? '', false);
+			return this.fetchViaFile(operation, args, frameId, record?.dir ?? '', false);
 		}
-		const first = await this.evaluate(evaluateExpression(verb, ...args), frameId, 'watch');
+		const first = await this.evaluate(evaluateExpression(operation, ...args), frameId, 'watch');
 		if (first === null) {
 			return null;
 		}
 		const plan = transportPlan(first);
 		if (plan.kind === 'inline') {
-			return parseEnvelope(plan.payload);
+			return parseResponse(plan.payload);
 		}
 		if (plan.kind === 'invalid') {
 			if (isArraySummary(plan.payload)) {
 				// NOTE: cortex-debug answers `evaluate` through an MI varobj, whose
 				// value for a `char[N]` is only the element count (`[405]`), so the
-				// string never reaches the extension. GDR can write the same envelope
+				// string never reaches the extension. GDR can write the same JSON response
 				// to a file instead -- that is a capability of the adapter, not a user
 				// preference, which is why this switches on its own.
 				this.log(
-					`${verb}: evaluate cannot carry a string, ` +
+					`${operation}: evaluate cannot carry a string, ` +
 						'reading GDR payloads from files instead'
 				);
 				this.fileRoute = true;
-				return this.fetchViaFile(verb, args, frameId, record?.dir ?? '', false);
+				return this.fetchViaFile(operation, args, frameId, record?.dir ?? '', false);
 			}
-			this.state.errorMessage = `GDR sent an unrecognized payload for ${verb}: ${plan.payload.slice(0, 120)}`;
+			this.state.errorMessage = `GDR sent an unrecognized payload for ${operation}: ${plan.payload.slice(0, 120)}`;
 			this.log(this.state.errorMessage);
 			return null;
 		}
 		const slices: string[] = [];
 		for (let index = 1; index <= plan.meta.total; index += 1) {
-			const frame = await this.evaluate(chunkExpression(index, verb, ...args), frameId, 'watch');
+			const frame = await this.evaluate(chunkExpression(index, operation, ...args), frameId, 'watch');
 			if (frame === null) {
 				return null;
 			}
 			slices.push(frame);
 		}
 		try {
-			return parseEnvelope(reassembleChunks(plan.meta, slices));
+			return parseResponse(reassembleChunks(plan.meta, slices));
 		} catch (error) {
 			this.log(String(error));
 			return null;
@@ -383,7 +383,7 @@ export class GdrSession {
 	/**
 	 * Fetch a snapshot through GDR's file bypass.
 	 *
-	 * ``$gdr_dump(path, "snapshot")`` writes one envelope to a file
+	 * ``$gdr_dump(path, "snapshot")`` writes one JSON response to a file
 	 * where GDB runs; the chunked evaluate transport is then unnecessary for
 	 * very large sessions. The condition is not where gdbserver runs but
 	 * whether the extension reads the same filesystem as GDB: true for a
@@ -398,47 +398,47 @@ export class GdrSession {
 		frameId: number,
 		args: string[],
 		recordDir: string
-	): Promise<GdrEnvelope | null> {
+	): Promise<GdrResponse | null> {
 		return this.fetchViaFile('snapshot', args, frameId, recordDir, recordDir !== '');
 	}
 
 	/**
-	 * Read one verb's envelope through a file GDB writes.
+	 * Read a JSON response from a file GDB writes.
 	 *
-	 * ``$gdr_dump(path, verb)`` writes the envelope where GDB runs and answers
+	 * `$gdr_dump(path, operation)` writes the JSON response where GDB runs and answers
 	 * with its byte count, so the payload never has to survive an adapter's
 	 * value rendering (see `fetch`) and the caller learns from a scalar -- not
 	 * from a missing file -- whether the write was accepted. When *keep* is
 	 * false the file is removed after reading.
 	 */
 	private async fetchViaFile(
-		verb: string,
+		operation: string,
 		args: string[],
 		frameId: number,
 		recordDir: string,
 		keep: boolean
-	): Promise<GdrEnvelope | null> {
+	): Promise<GdrResponse | null> {
 		const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 		const directory = recordDir !== '' ? recordDir : os.tmpdir();
-		const file = path.join(directory, `gdr-${verb}-${stamp}-${this.session.id.slice(0, 8)}.json`);
+		const file = path.join(directory, `gdr-${operation}-${stamp}-${this.session.id.slice(0, 8)}.json`);
 		try {
 			fs.mkdirSync(directory, { recursive: true });
-			const answer = await this.evaluate(dumpExpression(file, verb, ...args), frameId, 'watch');
+			const answer = await this.evaluate(dumpExpression(file, operation, ...args), frameId, 'watch');
 			const written = answer === null ? null : parseDumpSize(answer);
 			if (written === null || written < 0) {
 				this.state.errorMessage =
 					written === null
-						? `GDR did not answer $gdr_dump for ${verb}: ${answer ?? 'no result'}`
-						: `GDR could not write the ${verb} file (${written})`;
+						? `GDR did not answer $gdr_dump for ${operation}: ${answer ?? 'no result'}`
+						: `GDR could not write the ${operation} file (${written})`;
 				this.log(this.state.errorMessage);
 				return null;
 			}
-			const envelope = parseEnvelope(fs.readFileSync(file, 'utf8'));
-			if (envelope === null) {
-				this.state.errorMessage = `the ${verb} file ${file} did not contain an envelope`;
+			const response = parseResponse(fs.readFileSync(file, 'utf8'));
+			if (response === null) {
+				this.state.errorMessage = `${file} does not contain a valid GDR response for ${operation}`;
 				return null;
 			}
-			return envelope;
+			return response;
 		} catch (error) {
 			this.state.errorMessage = `the file bypass failed: ${String(error)}`;
 			return null;
@@ -485,7 +485,7 @@ export class GdrSession {
 			this.state.errorMessage = `${expression}: ${error instanceof Error ? error.message : String(error)}`;
 			if (context === 'repl') {
 				// A failing console command still means the session is usable;
-				// the caller verifies the effect through a data verb.
+				// the caller verifies the effect through a follow-up API request.
 				this.log(`${expression}: ${String(error)}`);
 				return null;
 			}

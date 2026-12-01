@@ -5,8 +5,8 @@
 [The proposal](proposal.md) starts from the Phase 2 command runtime.
 `core/commands.py` builds command and watch lookup tables from each adapter's
 `HelpTree`. `gdr.py` dispatches bootstrap commands separately and tokenizes
-them with `gdb.string_to_argv`. `core/api.py` owns the verb grammar and the
-error envelopes for both CLI and convenience-function callers.
+them with `gdb.string_to_argv`. `core/api.py` defines the operation arguments
+and JSON error responses for both CLI and convenience-function callers.
 
 ## Goals / Non-Goals
 
@@ -41,7 +41,7 @@ evidence readers, and JSON transports in their current layers.
    target with depth on either side. `--` terminates options. Splitting and rejoining raw targets
    would lose object identity and make flag boundaries ambiguous.
 
-4. **Keep the API verb boundary.** `gdr api` extracts `--json` and
+4. **Delegate operation arguments to the API.** `gdr api` extracts `--json` and
    `--out <path>` and forwards other arguments in order. A missing or
    option-like bare path is a transport error. API callers supply already
    tokenized arguments, and the API retains coded errors and their existing

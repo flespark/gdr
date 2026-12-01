@@ -118,7 +118,7 @@ All three functions accept object names, C symbols, or target addresses through 
 
 ## Machine-Readable JSON API
 
-GDR exposes the same collectors as versioned JSON envelopes for scripts, automation, and editor integrations:
+GDR uses the same collectors for text commands and JSON responses. Responses follow GDR's versioned JSON schema.
 
 ```gdb
 (gdb) gdr api probe
@@ -126,15 +126,14 @@ GDR exposes the same collectors as versioned JSON envelopes for scripts, automat
 (gdb) gdr api snapshot --no-heap --out /tmp/snapshot.json
 ```
 
-- **CLI command**: `gdr api <verb> [args...] [--json] [--out <path>]` prints pretty-formatted JSON by default, compact single-line JSON with `--json`, or writes directly to a file with `--out`.
+- **CLI command**: `gdr api <subcommand> [args...] [--json] [--out <path>]` prints pretty-formatted JSON by default, compact single-line JSON with `--json`, or writes directly to a file with `--out`.
 - **Convenience functions** (available immediately after `source gdr.py`):
-  - `$gdr_json(verb, ...)` — Returns the compact JSON envelope inline, or a chunked-transport metadata frame when the payload exceeds the inline limit.
-  - `$gdr_json_chunk(index, verb, ...)` — Fetches frame `0` (metadata with `total` and `sha256`) and base64 frames `1..total` from a frozen stop-generation snapshot.
-  - `$gdr_dump(path, verb, ...)` — Writes the compact JSON envelope to `path` and returns the byte count (or `-1` on error).
+  - `$gdr_json(operation, ...)` — Returns the compact JSON response inline, or a chunked-transport metadata frame when the payload exceeds the inline limit.
+  - `$gdr_json_chunk(index, operation, ...)` — Fetches frame `0` (metadata with `total` and `sha256`) and base64 frames `1..total` from a frozen stop-generation snapshot.
+  - `$gdr_dump(path, operation, ...)` — Writes the compact JSON response to `path` and returns the byte count (or `-1` on error).
 
-Common verbs:
+- **Before `gdr init`** use `probe` or `backtrace` (`bt`). Other subcommands return `error.code = "not_initialized"`.
+- **After `gdr init`** the subcommands also include `system`, `tasks`, `objects` (`list`), `detail <kind> <target>`, `table <kind>`, `heap`, `heap-dump`, `check` (`checks`), `capabilities`, and `snapshot [--no-heap] [--no-details]`.
+- Unknown API operations return `error.code = "unknown_verb"` after initialization. The error message lists the available operations.
 
-- **Pre-init verbs** (work before `gdr init`): `probe`, `backtrace` (`bt`).
-- **Session verbs** (require `gdr init`): `system`, `tasks`, `objects` (`list`), `detail <kind> <target>`, `table <kind>`, `heap`, `heap-dump`, `check` (`checks`), `backtrace` (`bt`), `capabilities`, `probe`, and `snapshot [--no-heap] [--no-details]`.
-
-For the full JSON envelope schema and chunk-reassembly contract, see [Architecture (`docs/dev/architecture.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md).
+For the JSON schema and chunk transport, see [Architecture (`docs/dev/architecture.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md).

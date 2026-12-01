@@ -1,7 +1,7 @@
 """RTOS-agnostic kernel object reference resolution (name, symbol, address).
 
 Implements the three-tier reference contract shared by commands, watches,
-convenience functions, and API verbs:
+convenience functions, and API operations:
 
 1. Exact object name (e.g. registry name, task name, timer name).
 2. C symbol name (statically defined struct or dynamic pointer/handle).

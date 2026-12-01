@@ -9,7 +9,7 @@ Quick lookup for supported RTOS versions, ISA coverage for backtraces and saved 
 | RT-Thread | `3.1.x`, `4.0.x`, `4.1.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (no SMP/MPU), Armv7-A, RV32, RV64 (no vendor extensions) | [RT-Thread verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/rtthread.md) |
 | FreeRTOS | `V10.3.0`–`V11.3.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (SMP/MPU), RV32, RV64 (no vendor extensions) | [FreeRTOS verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/freertos.md) |
 
-`task`, `timer`, `IPC`, and `heap` struct inspection rely on DWARF debug symbols and work on any GDB target architecture. Only `backtrace` and saved-task `PC` decoding depend on the ISAs listed above; unsupported ISAs report `N/A` for saved `PC` and refuse unwinding with `unverified-port`.
+`task`, `timer`, `IPC`, and `heap` struct inspection rely on DWARF debugging information and work on any GDB target architecture. Only `backtrace` and saved-task `PC` decoding depend on the ISAs listed above; unsupported ISAs report `N/A` for saved `PC` and refuse unwinding with `unverified-port`.
 
 ## Backtrace & Saved `PC` Coverage by ISA
 
@@ -25,7 +25,7 @@ Quick lookup for supported RTOS versions, ISA coverage for backtraces and saved 
 ## General Operational Limits
 
 - **Halted-target inspection**: GDR reads stopped target memory only and never resumes execution, calls firmware functions, or writes target memory. Halting mid-update inside kernel routines can display transient inconsistencies.
-- **Unstripped ELF & `-g3` macros**: Version verification, feature probing, and layout assembly rely on ELF symbols and DWARF-4 `.debug_macro` tables. Stripped ELFs or builds missing `-g3 -gdwarf-4` degrade affected probes with warnings instead of guessing.
+- **Unstripped ELF & `-g3` macros**: Version verification, feature probing, and layout assembly rely on ELF symbols, DWARF types, and macro information. Stripped ELFs or builds missing `-g3 -gdwarf-4` degrade affected probes with warnings instead of guessing.
 - **SMP core context**: Core assignments come from shared kernel memory rather than switching GDB inferiors or remote register banks. Backtracing a task actively executing on a core other than the halted GDB core stops with `smp-no-context`.
 - **Stack direction & bounds**: Both adapters support downward-growing stacks only (`portSTACK_GROWTH < 0`) and require recorded stack bounds (`configRECORD_STACK_HIGH_ADDRESS=1` on FreeRTOS; `stack_addr`/`stack_size` on RT-Thread) for stack usage metrics and unwinding (`stack-bounds-unavailable` when absent).
 - **FreeRTOS object discovery**: FreeRTOS maintains no single global object registry. GDR merges six discovery channels (`mpu-pool`, `registry`, `active`, `symbol`, `waiter`, and explicit `user` lookups); unregistered dynamic objects with no reachable global handle remain invisible to plural listings.
