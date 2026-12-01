@@ -21,11 +21,15 @@ context: |
     × RTOS; kernel-object and inspection changes (tasks, timers, IPC,
     heap/heapmap, objects, diagnostics, commands, api) are scoped over RTOS ×
     kernel-version / config-toggle.
-  - Documentation boundary: openspec/changes/ is the spillway for exploratory
-    proposals, design trade-offs, experiment logs, benchmarks, and rejected
-    alternatives. docs/ is the sole HEAD reference home; do not duplicate
-    docs/dev/architecture.md or docs/dev/boundary.md into openspec/specs/. Keep
-    openspec/specs/ limited to concise, testable requirement contracts.
+  - Documentation boundary: GDR already maintains a complete Markdown
+    documentation framework under docs/, README*.md, and ci/ (gated by
+    ci/checks/docs_gate.py and Vale); docs/ is the sole HEAD reference home.
+    openspec/changes/ is the spillway for exploratory proposals, design
+    trade-offs, experiment logs, benchmarks, and rejected alternatives.
+    Always keep openspec/specs/ empty (containing only .gitkeep): keep change
+    acceptance deltas under openspec/changes/<name>/specs/ during planning,
+    never create or sync main specs into openspec/specs/, and archive without
+    syncing specs.
 
 rules:
   proposal:
@@ -85,14 +89,20 @@ rules:
       and WHEN/THEN scenarios covering the RTOS × kernel-version /
       config-toggle matrix across every supported RTOS adapter rather than an
       ISA axis.
-    - Keep specs as concise behavioral deltas with testable WHEN/THEN
-      scenarios; link docs/ for architectural reference rather than duplicating
-      reference prose.
+    - Keep delta specs under openspec/changes/<name>/specs/ as concise
+      behavioral contracts with testable WHEN/THEN scenarios; link docs/ for
+      architectural reference rather than duplicating reference prose, and
+      never write or sync them into openspec/specs/ (keep openspec/specs/
+      empty).
 
 operations:
   archive:
     guidance:
-      - Keep openspec/specs/ strictly to concise testable requirement contracts
-        and keep docs/ as the sole HEAD reference home.
+      - Always keep openspec/specs/ empty (containing only .gitkeep); archive
+        without syncing delta specs into openspec/specs/, because GDR's
+        complete Markdown documentation framework under docs/, README*.md, and
+        ci/ is the sole HEAD reference home.
       - Record durable shipped architectural decisions in docs/dev/decisions.md
-        rather than copying proposal or design prose into reference docs.
+        and ship HEAD reference updates under docs/ rather than maintaining
+        standalone specs in openspec/specs/ or copying proposal prose into
+        reference docs.
