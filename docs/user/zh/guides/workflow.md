@@ -1,7 +1,7 @@
 # 日常调试工作流
 
 在 GDB 中，可在命令后加 `-h` 或 `--help` 查看对应帮助。
-例如，`rtt bt -h` 显示回溯帮助，`frt heap dump --help` 显示图像导出帮助。
+例如，`rtt bt -h` 显示栈回溯帮助，`frt heap dump --help` 显示图像导出帮助。
 `gdr init` 遇到未知选项、`gdr reset` 遇到多余参数时，都会报错并保留当前会话。
 
 本指南介绍 RTOS 初始化后的常用 GDB 交互方式。完整命令列表、别名、字段定义与配置依赖由代码中的 `HelpTree` 自动生成，请直接查阅 [GDR 根命令](../reference/generated/gdr.md)、[RT-Thread (`rtt`)](../reference/generated/rtthread.md) 与 [FreeRTOS (`frt`)](../reference/generated/freertos.md) 参考页（在 GDB 内亦可随时运行 `gdr help`、`rtt help [topic]` 或 `frt help [topic]`）。
@@ -25,9 +25,9 @@ RT-Thread 注册 `rtt` 命令树，FreeRTOS 注册 `frt` 命令树。两套命�
 
 当同一名称或符号匹配到多个不同地址的内核对象时，GDR 拒绝静默猜测，直接输出歧义告警并列出冲突地址，提示改用唯一符号或显式地址。
 
-## Pretty-Printer 折叠与原始视图
+## pretty-printer 折叠与原始视图
 
-`gdr init` 会按活动 layout 注册内核结构体 Pretty-Printer。直接执行 `p <obj>` 时，GDB 将已知结构体折叠为一行摘要：
+`gdr init` 会按当前结构体布局注册内核结构体的 pretty-printer。直接执行 `p <obj>` 时，GDB 将已知结构体折叠为一行摘要：
 
 ```gdb
 (gdb) p spi1_mtx
@@ -58,7 +58,7 @@ $3 = Thread(name="pm_task", sp=<pm_task_entry+0x12c>, entry=<pm_task_entry>, sta
 | `$gdr_tasks()` | 所有任务指针组成的目标原生数组 | `p *$gdr_tasks()[0]` |
 | `$gdr_object("<kind>", "<name-or-address>")` | 指定类型对象的原生 `gdb.Value` | `p $gdr_object("semaphore", "my_sem")` |
 
-便利函数遵循与命令相同的只读约束，不会调用目标代码；按地址或符号查询时仅匹配当前 adapter 可枚举的对象。
+便利函数遵循与命令相同的只读约束，不会调用目标代码；按地址或符号查询时仅匹配当前 RTOS 适配器可枚举的对象。
 
 ## 停机自动观察（`watch` / `unwatch`）
 
@@ -77,7 +77,7 @@ $3 = Thread(name="pm_task", sp=<pm_task_entry+0x12c>, entry=<pm_task_entry>, sta
 常用操作与约束：
 
 - `watch backtrace [<task>] [--max-depth N]`（支持别名 `bt`）省略 `<task>` 时观察当前停机核心的调用栈，`N` 范围为 `1–64`。
-- 添加单体对象或指定任务 backtrace 观察时，该目标在添加时刻必须存在；每次停机时 GDR 重新解析目标，若对象已销毁/脱离注册表，则显示 `gone (detached?)` 而非读取过期地址。
+- 添加单体对象或指定任务的栈回溯观察时，该目标在添加时刻必须存在；每次停机时 GDR 重新解析目标，若对象已销毁/脱离注册表，则显示 `gone (detached?)` 而非读取过期地址。
 - 移除单条观察使用 `<rtos> unwatch <kind> | <object> <target> | backtrace [<task>]`，全部清空使用 `<rtos> unwatch --all`。
 - `watch` 列表属于当前会话状态，执行 `gdr reset` 时会自动清空。若输出表较长且开启了 `set pagination on`，每次停机可能触发分页提示，建议保持观察范围精简。
 
@@ -95,14 +95,14 @@ $3 = Thread(name="pm_task", sp=<pm_task_entry+0x12c>, entry=<pm_task_entry>, sta
 
 - 默认输出缩进美化 JSON；`--json` 输出单行紧凑 JSON；`--out <path>` 将结果写入文件。
 - 常用 verb：`probe`、`system`、`tasks`、`objects`、`detail`、`table`、`heap`、`heap-dump`、`check`、`backtrace`（`bt`）、`capabilities`、`snapshot`。
-- 未执行 `gdr init` 时允许调用 `probe` 与 `backtrace`（裸机回溯）；其余 verb 返回 `error.code = "not_initialized"`。
+- 未执行 `gdr init` 时允许调用 `probe` 与 `backtrace`（裸机栈回溯）；其余 verb 返回 `error.code = "not_initialized"`。
 
 ### 传输便利函数（`$gdr_json` / `$gdr_json_chunk` / `$gdr_dump`）
 
-`source gdr.py` 加载后即注册以下函数（无需先初始化 adapter），供插件通过 DAP `evaluate` 读取数据：
+`source gdr.py` 加载后即注册以下函数（无需先初始化 RTOS 适配器），供插件通过 DAP `evaluate` 读取数据：
 
 - `p $gdr_json("tasks")`：载荷在阈值内时直接内联返回 JSON 信封；超出阈值时返回分块元帧。
 - `p $gdr_json_chunk(0, "tasks")` / `p $gdr_json_chunk(1, "tasks")`：索引 `0` 返回元帧，`1..total` 返回冻结快照的 base64 分块（在同一 `generation` 内保持一致性）。
 - `p $gdr_dump("/tmp/gdr-probe.json", "probe")`：将 JSON 信封写入文件并返回写入字节数（失败返回 `-1`）。
 
-每个响应信封均携带 `schema_version`、`ok`、`data`、`rtos`、`rtos_version`、`gdr_version`、`generation`、`elapsed_ms`，并在存在告警或失败时附带 `warnings` 或 `error` 字段。完整的信封契约定义见 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)。
+每个 JSON 信封均携带 `schema_version`、`ok`、`data`、`rtos`、`rtos_version`、`gdr_version`、`generation`、`elapsed_ms`，并在存在告警或失败时附带 `warnings` 或 `error` 字段。完整的字段和分块协议见 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)。

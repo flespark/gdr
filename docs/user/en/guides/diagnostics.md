@@ -66,7 +66,7 @@ TotalSize: 7630516 B
 
 ## Generating Heap Occupancy Maps
 
-Use `<rtos> heap dump` to render the heap arena as a colour-coded block bitmap:
+Use `<rtos> heap dump` to render a heap occupancy map as a colour-coded block bitmap:
 
 ```gdb
 (gdb) rtt heap dump

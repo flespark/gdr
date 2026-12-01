@@ -185,7 +185,7 @@ export function activate(context: vscode.ExtensionContext): void {
 		return gs.fetch('snapshot', args, frameId, { dir: recordDir() });
 	};
 
-	// NOTE: the heap map is one more verb over the same session transport as the
+	// NOTE: the heap occupancy map uses the same session transport as the
 	// snapshot, so a chunked or file-routed answer is handled identically.
 	const heapMapFetcher: HeapMapFetcher = async (sessionId, frameId) => {
 		const gs = sessions.get(sessionId);

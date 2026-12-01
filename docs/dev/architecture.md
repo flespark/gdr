@@ -41,7 +41,7 @@ known limits in [`boundary.md`](boundary.md).
 | `gdb_bridge.py` | Identifier-only symbol lookup, target memory and type access, image metadata, and GDB command/function exception guards. |
 | `gdb_macros.py` | GDB and ELF macro lookup and compilation-unit selection with GDB source-context restoration. |
 | `source_paths.py` | ELF/DWARF prefix-map detection, source lookup from the GDB process working directory and loaded image, and session caching. |
-| `constants.py` | Shared traversal limits, string/table defaults, and the API envelope `SCHEMA_VERSION`. |
+| `constants.py` | Shared traversal limits, string/table defaults, and the JSON envelope `SCHEMA_VERSION`. |
 | `formatting.py` | Pure optional/address/symbol/table formatting plus RTOS-neutral derived values (wrap-safe timer expiry, fill-byte watermark, waiter cells). No GDB dependency. |
 | `layout.py` | Generic `StructLayout` / `StructField` / `ListHook` dataclasses, field access, and list traversal. |
 | `printers.py` | GDB terminal width, output, and layout-driven pretty-printers. Type matching uses `strip_typedefs().unqualified().tag` so typedef-spelled values resolve. |
@@ -121,7 +121,7 @@ Machine-readable clients use the same collectors as the text commands:
 ```text
 gdr api <verb> / $gdr_json -> collector -> active adapter
   -> ObjectTable/ObjectDetail/SystemSummary/HeapReport
-  -> envelope JSON (inline, or chunked when it exceeds one evaluate result)
+  -> JSON envelope (inline, or chunked when it exceeds one evaluate result)
 ```
 
 Aggregate commands use the adapter-owned presentation path:
@@ -133,7 +133,7 @@ rtt/freertos command -> generic coordinator -> active adapter
   -> shared formatting -> GDB output
 ```
 
-Task stack backtraces resolve the task or halted context (before or after
+Task backtraces resolve the task or halted context (before or after
 `gdr init`), parse the loaded ELF's unwind sections, and step bounded frames
 (details in [`backtrace.md`](backtrace.md) and [`boundary.md`](boundary.md#task-backtraces)):
 
@@ -201,9 +201,9 @@ dispatch and shared renderer is wrapped in `gdb_command_guard` (recoverable
 reads warn and continue; anything else prints a one-line diagnostic, or the
 full trace with `GDR_DEBUG`). Convenience functions use `gdb_function_guard`,
 which converts errors into `gdb.GdbError`. Probe helpers degrade to safe
-defaults on the shared `TARGET_ACCESS_ERRORS` set; the API envelope boundary
-never raises, converting failures into coded errors (`target_unavailable`
-for reads a client retries after the next stop, `internal` otherwise).
+defaults on the shared `TARGET_ACCESS_ERRORS` set. The JSON API returns
+failures in the JSON envelope, with `target_unavailable` for reads a client
+retries after the next stop and `internal` for other exceptions.
 
 ## Adapter capability comparison
 

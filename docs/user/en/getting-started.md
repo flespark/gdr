@@ -22,7 +22,7 @@ Supported configurations run Python 3.10 or newer inside GDB. Older Python build
 
 Attach GDB to an unstripped `.elf` containing DWARF debug types and ELF symbols. Flashing a stripped `.bin` or `.hex` to the target is fine, provided GDB loads the matching unstripped `.elf`.
 
-For version verification and full stack backtraces, compile firmware with `-g3 -gdwarf-4` and `-funwind-tables` (see [Firmware Build Requirements](guides/backtrace.md#firmware-build-requirements)).
+For version verification and full backtraces, compile firmware with `-g3 -gdwarf-4` and `-funwind-tables` (see [Firmware Build Requirements](guides/backtrace.md#firmware-build-requirements)).
 
 ## Download GDR
 
@@ -74,7 +74,7 @@ Useful initialization options:
 
 - `gdr init <rtos> auto` — Uses the version reported by `gdr probe` only when exactly one unambiguous `exact` match exists.
 - `gdr init <rtos> <version> --force` — Replaces an already initialized adapter without restarting GDB.
-- `gdr init <rtos> <version> --allow-unverified` — Registers even when no expected RTOS symbol matches the target (for modified or partially stripped kernels); API envelopes repeat this override as a warning.
+- `gdr init <rtos> <version> --allow-unverified` — Registers even when no expected RTOS symbol matches the target (for modified or partially stripped kernels); JSON envelopes repeat this override as a warning.
 - `GDR_RTOS` and `GDR_VERSION` environment variables — Allow non-interactive launchers to load and initialize an adapter automatically when sourcing `gdr.py`.
 - `gdr reset` — Drops the active adapter, clears session caches, and removes active watches.
 
@@ -115,6 +115,6 @@ Run `rtt help` or `frt help` at any time to browse available commands, fields, c
 
 - Learn daily inspection, watches, pretty-printers, and convenience functions in [Debugging Workflow](guides/workflow.md).
 - Unwind halted and saved task stacks in [Backtraces](guides/backtrace.md).
-- Run consistency checks and heap maps in [Diagnostics & Heap Analysis](guides/diagnostics.md).
+- Run consistency checks and generate heap occupancy maps in [Diagnostics & Heap Analysis](guides/diagnostics.md).
 - Use the graphical panel inside VS Code with [VS Code Extension](guides/vscode.md).
 - Check verified kernel versions and ISAs in [Support Matrix](reference/support-matrix.md).

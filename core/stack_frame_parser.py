@@ -227,7 +227,7 @@ class StackContextSelection:
             adapter selects by evidence (for example FPU use); both profiles
             share the selection's validation tier.
         reason: ``ok`` or the machine-readable rejection reason retained for
-            the user and the API envelope.
+            the user and the JSON envelope.
         evidence: Human-readable evidence sources that supported the choice.
         abi: ABI name derived from ELF attributes/flags, when available.
     """

@@ -248,7 +248,7 @@ function applyTrustedHostMarkup(container: HTMLElement, html: string): void {
 	const memory = captureScroll(container);
 	const session = bodyOf(container)?.dataset.session ?? '';
 	// NOTE: the outgoing session's choices are saved first, so switching
-	// tabs keeps every disclosure (including the heap map) as the reader
+	// tabs keeps every disclosure (including the heap occupancy map) as the reader
 	// left it instead of springing back to the markup default.
 	container.querySelectorAll<HTMLDetailsElement>('details[data-disclosure]').forEach((node) => {
 		disclosureMemory.set(`${session}:${node.dataset.disclosure ?? ''}`, node.open);
@@ -1138,7 +1138,7 @@ let heapCornerDrag: {
 	baseH: number;
 } | null = null;
 
-/** The heap map the host sent, narrowed at the boundary by `isHeapMap`. */
+/** The heap occupancy map the host sent, validated by `isHeapMap`. */
 interface ClientHeapMap {
 	grid?: ClientGrid;
 	base: number;
@@ -1349,7 +1349,7 @@ function heapLegend(map: ClientHeapMap): HeapLegendRow[] {
 }
 
 /**
- * Paint the stored heap map onto the rendered canvas, at least six pixels per cell,
+ * Paint the stored heap occupancy map onto the canvas, at least six pixels per cell,
  * and wire the hover. The painted cell index is kept, so the hover names exactly
  * the block the pixel shows, including where blocks overlap.
  */

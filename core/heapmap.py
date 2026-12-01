@@ -573,7 +573,7 @@ def render_png(
     max_px: int = MAX_PIXEL_WIDTH,
     row_bytes: int | None = None,
 ) -> bytes:
-    """The heap-occupancy PNG for one heap map."""
+    """Render a heap occupancy map as a PNG."""
     colours = palette if palette is not None else build_palette(heap)
     layout = grid_layout(heap, colours, cell_px, max_px, row_bytes)
     pixels, width, height = rasterize(heap, colours, layout)

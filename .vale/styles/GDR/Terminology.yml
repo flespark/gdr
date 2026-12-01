@@ -1,0 +1,16 @@
+extends: substitution
+message: "Use '%s' in place of '%s'."
+level: error
+ignorecase: true
+nonword: true
+swap:
+  '(?<![A-Za-z0-9_./-])(?-i:VS-?[Cc]ode)(?![A-Za-z0-9_/-])': VS Code
+  '\b(?:(?:API(?: response)?|JSON API|JSON response) envelope|envelope JSON)\b': JSON envelope
+  '\b(?:API(?: response)?|JSON API|JSON response) envelopes\b': JSON envelopes
+  '(?<![\w-])heap[- ]map\b': heap occupancy map
+  '(?<![\w-])heap[- ]maps\b': heap occupancy maps
+  '(?<![\w-])stack backtrace\b': backtrace
+  '(?<![\w-])stack backtraces\b': backtraces
+  '\bobject resolution\b': object reference resolution
+  '\bpretty printer\b': pretty-printer
+  '\bpretty printers\b': pretty-printers

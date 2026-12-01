@@ -241,7 +241,7 @@ def _gdb_width() -> int | None:
 
     ``gdb.parameter("width")`` reports ``0`` for ``unlimited``; ``None`` or a
     non-positive value means "no explicit width", so callers fall through to
-    terminal probing.  On non-TTY pipes (such as VSCode MI sessions), GDB
+    terminal probing. On non-TTY pipes (such as VS Code MI sessions), GDB
     pins ``width`` to ``80`` even after ``set width 0``; ignore that pipe
     default so :func:`terminal_width` uses ``COLUMNS`` or the 120-column
     default instead.

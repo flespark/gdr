@@ -716,11 +716,9 @@ function renderHeapTable(heap: HeapData, options: RenderOptions): string {
 }
 
 /**
- * The on-demand heap bitmap keeps one section shape: the details shell is
- * always present with a bare summary, and expanding it requests the draw
- * when no bitmap is there yet. The labels and the legend are shells the
- * client fills after the heap map arrives; the markup carries no inline
- * handlers for the CSP.
+ * The heap occupancy map always has a disclosure summary. Opening it requests
+ * the map when the bitmap is absent. The webview fills the labels and legend
+ * when the map arrives and registers event handlers outside the markup for CSP.
  */
 function renderHeapDump(options: RenderOptions): string {
 	// NOTE: the map stays folded until the reader opens it; the client

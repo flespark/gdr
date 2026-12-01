@@ -1,6 +1,6 @@
 # 诊断与堆分析
 
-本指南说明如何在停机状态下执行 RTOS 一致性检查、解读堆状态报告以及生成堆占用位图。
+本指南说明如何在停机状态下执行 RTOS 一致性检查、解读堆状态报告以及生成堆占用图。
 
 ## 一致性检查（`check`）
 
@@ -63,7 +63,7 @@ TotalSize: 7630516 B
   - `heap_5` 未启用 `configENABLE_HEAP_PROTECTOR` 时无法可靠获取线性区域边界，线性遍历会被跳过并在 `Check[HeapCrossCheck]` 中说明。
   - 在 `prvHeapInit` 完成堆初始化前，省略 `Heap used` 仅显示 `Heap total`。
 
-## 堆占用位图（`heap dump`）
+## 堆占用图（`heap dump`）
 
 `<rtos> heap dump` 将有界块链表按顺序渲染为彩色网格位图，直观展示堆碎片与占用分布：
 
@@ -96,4 +96,4 @@ frt heap dump [path] [--cell-pixel N] [--width W] [--row-bytes N]
 - **颜色含义**：灰色代表空闲块；RT-Thread 开启 `RT_USING_MEMTRACE` 时，按各属主总分配字节数从大到小分配固定色板并在摘要中列出图例；无属主信息（未开启 MEMTRACE 或 FreeRTOS 分配器）的已分配块统一以中性蓝色绘制。每个块至少占据一个网格单元，确保小块分配同样可见。
 - **自动输出模式**：检测到 iTerm2（`TERM_PROGRAM=iTerm.app`）或 Kitty（`KITTY_WINDOW_ID`）且未显式传入 `path` 时，直接在终端内联显示位图；其他终端或 VS Code 调试控制台自动保存为 PNG 文件。
 - **强制指定模式**：可通过环境变量 `GDR_HEAP_IMAGE=iterm|kitty|file` 覆盖自动终端检测。
-- FreeRTOS 下仅线性块遍历支持绘制位图（`heap_3` 或仅含空闲链表的场景无已分配块可绘制）。VS Code 扩展中的堆卡片共用同一套网格与配色，并支持悬停查看块地址、大小与属主，详见 [VSCode 扩展指南](vscode.md)。
+- FreeRTOS 下仅线性块遍历支持绘制位图（`heap_3` 或仅含空闲链表的场景无已分配块可绘制）。VS Code 扩展中的堆卡片共用同一套网格与配色，并支持悬停查看块地址、大小与属主，详见 [VS Code 扩展指南](vscode.md)。

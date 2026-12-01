@@ -1,4 +1,4 @@
-"""FreeRTOS saved-context decoding for task stack backtraces (pure).
+"""FreeRTOS saved-context decoding for task backtraces (pure).
 
 ``struct tskTaskControlBlock::pxTopOfStack`` points at the frame the port saved
 when the task last left the CPU.  The frame shape is a property of the port

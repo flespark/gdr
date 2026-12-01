@@ -6,7 +6,7 @@ GDB helper framework for debugging RTOS-based embedded firmware.
 
 GDR runs inside the GDB Python interpreter (no external runtime dependencies) and inspects halted targets non-intrusively through three layers, inspired by [GEF](#acknowledgements) and the [Asterinas GDB helper](#acknowledgements):
 
-1. **RTOS commands** — Adapter-owned command trees (`rtt`, `frt`) for tasks, timers, IPC objects, heap reports/bitmaps, consistency checks, stop-time watches, and stack backtraces.
+1. **RTOS command trees** — Each RTOS adapter registers a command tree (`rtt` or `frt`) for tasks, timers, IPC objects, heap reports and occupancy maps, consistency checks, stop-time watches, and backtraces.
 2. **Pretty-printers** — Fold known kernel structs into one-line summaries whenever GDB prints a value (`p spi1_mtx`, or `p /r spi1_mtx` for raw fields).
 3. **Convenience functions** — `$gdr_task()`, `$gdr_tasks()`, and `$gdr_object()` return target-native `gdb.Value` objects for standard GDB expressions.
 

@@ -94,7 +94,7 @@ All notable changes to GDR are documented in this file.
   confirms, and states precisely why a session cannot host GDR.
 - `gdr api snapshot --no-heap` drops the heap walk from a snapshot, so a
   client's stop-time refresh can skip the only full-memory traversal among the
-  panel verbs.
+  panel showcases.
 - `gdr init` refuses to register an adapter when the target matches no RTOS
   symbol, instead of answering every later read with empty tables;
   `gdr init <rtos> <version> --allow-unverified` overrides that for a kernel

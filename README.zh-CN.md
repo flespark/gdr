@@ -6,8 +6,8 @@
 
 GDR 运行在 GDB Python 解释器中，在目标停机时以只读、无 inferior call 方式提供三层调试能力，思路参考 [GEF](#致谢) 与 [Asterinas GDB helper](#致谢)：
 
-1. **RTOS 命令树** — 每个 RTOS adapter 提供独立命令树（如 `rtt threads`、`frt tasks`、`rtt check`、`rtt heap dump`、`rtt bt`）汇总系统状态与诊断信息。
-2. **Pretty-Printer** — 在 GDB 打印已知内核结构体（如 `p ui_task`）时折叠为一行摘要，需要原始视图时使用 `p /r`。
+1. **RTOS 命令树** — 每个 RTOS 适配器提供独立命令树（如 `rtt threads`、`frt tasks`、`rtt check`、`rtt heap dump`、`rtt bt`）汇总系统状态与诊断信息。
+2. **pretty-printer** — 在 GDB 打印已知内核结构体（如 `p ui_task`）时折叠为一行摘要，需要原始视图时使用 `p /r`。
 3. **便利函数** — `$gdr_task("main")`、`$gdr_tasks()`、`$gdr_object(kind, target)` 返回目标原生 `gdb.Value`，继续使用原生 GDB 表达式检查字段。
 
 ## 支持的 RTOS
@@ -46,10 +46,10 @@ GDR 运行在 GDB Python 解释器中，在目标停机时以只读、无 inferi
 
 - **用户文档**：
   - [用户文档首页](docs/user/zh/index.md)与[快速上手](docs/user/zh/getting-started.md)
-  - [日常调试工作流](docs/user/zh/guides/workflow.md)（命令树、对象解析、Pretty-Printer、便利函数、`watch` 与 JSON API）
+  - [日常调试工作流](docs/user/zh/guides/workflow.md)（命令树、对象引用解析、pretty-printer、便利函数、`watch` 与 JSON API）
   - [栈回溯指南](docs/user/zh/guides/backtrace.md)与[诊断与堆分析](docs/user/zh/guides/diagnostics.md)
   - [支持矩阵](docs/user/zh/reference/support-matrix.md)
-- **VS Code 扩展**：[VSCode 扩展指南](docs/user/zh/guides/vscode.md)与扩展开发说明 [vscode/README.md](vscode/README.md)
+- **VS Code 扩展**：[VS Code 扩展指南](docs/user/zh/guides/vscode.md)与扩展开发说明 [vscode/README.md](vscode/README.md)
 - **贡献者与设计文档**：
   - [贡献指南](AGENTS.md)
   - [架构设计](docs/dev/architecture.md)

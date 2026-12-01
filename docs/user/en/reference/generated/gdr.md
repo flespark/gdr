@@ -24,7 +24,7 @@ Selects an RTOS/version, probes configuration, builds layouts and registers comm
 
 - Use `rtt help` or `frt help` after initialization.
 - `gdr init <rtos> <version> --force` replaces the active adapter without restarting GDB.
-- `--allow-unverified` registers even when no RTOS symbol matched the target (a modified or stripped kernel); the session then repeats the override in every API envelope.
+- `--allow-unverified` registers even when no RTOS symbol matched the target (a modified or stripped kernel). The session records the override in every JSON envelope.
 
 ### Configuration
 
@@ -62,7 +62,7 @@ Inspects loaded ELF CPU attributes, unwind tables and live target registers for 
 ### Tips
 
 - Refused once an RTOS adapter is initialized; use `rtt bt` or `frt bt` in RTOS sessions.
-- `--json` writes one GDR API envelope (`live_backtrace_envelope`).
+- `--json` writes one JSON envelope (`live_backtrace_envelope`).
 
 ### Configuration
 

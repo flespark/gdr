@@ -4,9 +4,9 @@ GDR 能够在目标停机时非侵入地回溯裸机现场、运行中任务、�
 
 ## 基本用法
 
-### RTOS 会话中的任务回溯
+### RTOS 会话中的任务栈回溯
 
-初始化 RTOS adapter 后，使用 `rtt backtrace` 或 `frt backtrace`（均支持别名 `bt` 与 `cb`）：
+初始化 RTOS 适配器后，使用 `rtt backtrace` 或 `frt backtrace`（均支持别名 `bt` 与 `cb`）：
 
 ```gdb
 (gdb) rtt bt
@@ -18,9 +18,9 @@ GDR 能够在目标停机时非侵入地回溯裸机现场、运行中任务、�
 - 传入 `<task>` 参数时，按 [三层对象引用解析](workflow.md#三层对象引用解析) 定位任务并从其已保存上下文（或运行现场）展开调用栈。
 - `--max-depth N` 限制最大展开帧数，默认 `32`，允许范围 `1–64`。可放在任务选择器前或后。任务名含空格时必须用双引号包围。
 
-### 裸机环境回溯
+### 裸机栈回溯
 
-未初始化 RTOS adapter 时，可使用根命令 `gdr backtrace`（别名 `gdr bt`）基于 ELF 元数据与当前寄存器回溯停机核心：
+未初始化 RTOS 适配器时，可使用根命令 `gdr backtrace`（别名 `gdr bt`）基于 ELF 元数据与当前寄存器回溯停机核心：
 
 ```gdb
 (gdb) gdr backtrace
@@ -32,7 +32,7 @@ GDR 能够在目标停机时非侵入地回溯裸机现场、运行中任务、�
 
 ## 输出字段与结果解读
 
-回溯输出包含一张帧表和一行汇总：
+栈回溯输出包含一张帧表和一行汇总：
 
 ```text
 #  PC          Function           Source                       Method
@@ -52,7 +52,7 @@ worker1: armv7e-m, saved, ehabi, complete (task-entry)
 | `Source` | DWARF 行号对应的源码文件与行号 |
 | `Method` | 恢复该帧所依据的证据来源 |
 
-### 回溯方法（`Method`）与回退顺序
+### 栈回溯方法（`Method`）与回退顺序
 
 GDR 逐帧按严格优先级尝试恢复调用者：
 
@@ -67,8 +67,8 @@ GDR 逐帧按严格优先级尝试恢复调用者：
 
 汇总行格式为 `<task>: <architecture>, <source>, <method>, <complete|partial> (<stop_reason>)`：
 
-- `complete`：回溯正常到达根帧，常见 `stop_reason` 为 `task-entry`（到达任务入口）或 `return-zero`（返回地址为 0）。
-- `partial`：回溯因边界、配置或保护门限提前结束，常见 `stop_reason` 包括：
+- `complete`：栈回溯正常到达根帧，常见 `stop_reason` 为 `task-entry`（到达任务入口）或 `return-zero`（返回地址为 0）。
+- `partial`：栈回溯因边界、配置或保护门限提前结束，常见 `stop_reason` 包括：
 
 | `stop_reason` | 含义与排查方向 |
 | --- | --- |
@@ -86,14 +86,14 @@ GDR 逐帧按严格优先级尝试恢复调用者：
 
 ## 固件编译与配置要求
 
-GDR 依赖未 strip 的 ELF 符号、DWARF-4 宏表与回溯表来校验内核版本、解析布局并执行确定性回溯。
+GDR 依赖未 strip 的 ELF 符号、DWARF-4 宏表与回溯表来验证内核版本、解析布局并执行确定性栈回溯。
 
 ### 必需编译与链接选项
 
 1. **显式目标架构与 ABI 参数**：在编译参数中明确指定 CPU/ISA 与浮点 ABI（Arm 使用 `-mcpu=... -mthumb -mfloat-abi=...`，RISC-V 使用 `-march=... -mabi=...`），使 ELF 属性与目标调用约定（`aapcs32`、`aapcs32-vfp`、`ilp32`、`lp64`）一致。
 2. **DWARF-4 调试与宏信息（`-g3 -gdwarf-4`）**：
    - 生成 `.debug_frame`（CIE v1/v3/v4）与完整内核结构体类型信息。
-   - 生成 DWARF-4 `.debug_macro` / `.debug_str`（替代 DWARF-2 `.debug_macinfo`），供 `gdr probe` 与 `gdr init` 校验内核版本与特性宏。
+   - 生成 DWARF-4 `.debug_macro` / `.debug_str`（替代 DWARF-2 `.debug_macinfo`），供 `gdr probe` 与 `gdr init` 读取内核版本与特性宏。
 3. **回溯表（`-funwind-tables`）**：在 Arm 上生成 `.ARM.exidx` / `.ARM.extab`，在 RISC-V 上生成 `.eh_frame`，保证 C 函数帧具备确定性回溯元数据。
 4. **保留未 strip 的 `.elf` 与回溯段**：
    - 传递给 GDB 的 `.elf` 必须保留完整调试信息与带尺寸的 `STT_FUNC` 符号（勿对 GDB 用 `.elf` 执行 `-s` strip）。
@@ -102,7 +102,7 @@ GDR 依赖未 strip 的 ELF 符号、DWARF-4 宏表与回溯表来校验内核�
 ### 必需 RTOS 与中断栈配置
 
 - **向下生长栈与任务栈边界**：仅支持向下生长栈（`portSTACK_GROWTH < 0`）。FreeRTOS 必须启用 `configRECORD_STACK_HIGH_ADDRESS=1` 以在 TCB 中记录 `pxEndOfStack`；RT-Thread 使用 TCB 中的 `stack_addr` 与 `stack_size`。
-- **导出中断栈（MSP / ISR）边界**：跨栈 IRQ、Fault 与 Trap 回溯需要已知中断栈范围：
+- **导出中断栈（MSP / ISR）边界**：跨栈回溯 IRQ、Fault 与 Trap 需要已知中断栈范围：
   - **Arm M-profile**：导出标准链接符号（`__StackLimit`..`__StackTop` 或 `_sstack`..`_estack`）、独立栈段（`.irq_stack`、`.isr_stack`、`.stack`）或向量表初始 MSP；需要手动覆盖时可导出 `__gdr_irq_stack_low` 与 `__gdr_irq_stack_top`（Armv6-M 向量容量覆盖符号为 `__gdr_vector_table_end` 与 `__gdr_armv6m_irq_count`）。
   - **RISC-V**：导出 `__freertos_irq_stack_top` / `xISRStackTop` 与 `configISR_STACK_SIZE_WORDS`（或对应 RT-Thread 中断栈符号）。
 

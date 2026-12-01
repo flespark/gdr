@@ -1312,7 +1312,7 @@ class FreeRtosAdapter(RtosAdapter):
         return check_findings(results, scope="system")
 
     def heap_map(self) -> HeapMap | None:
-        """The linear block walk as a heap map for ``frt heap dump``.
+        """The linear block walk as a heap occupancy map for ``frt heap dump``.
 
         The walk lists allocated and free blocks in address order, so the
         bitmap shows the whole arena. FreeRTOS keeps no owner names, so the

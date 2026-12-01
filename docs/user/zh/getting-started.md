@@ -15,11 +15,11 @@
    - **其他目标平台**：从源码构建 GDB 时启用 `./configure --target="<target-triple>" --enable-targets=all --with-python`。
    - 更多工具链安装方式可参考 [Installing GDB for ARM | Interrupt](https://interrupt.memfault.com/blog/installing-gdb#summary-of-strategies)。
 
-2. **包含完整调试符号的 ELF** — 确保 GDB 加载的是未 strip 的 `.elf` 文件（含 DWARF 类型、符号与宏信息；烧录固件时可另行使用 `.bin`/`.hex`）。如需使用版本校验与栈回溯，请按 [栈回溯指南](guides/backtrace.md#固件编译与配置要求) 开启 `-g3 -gdwarf-4` 与 `-funwind-tables`。
+2. **包含完整调试符号的 ELF** — 确保 GDB 加载的是未 strip 的 `.elf` 文件（含 DWARF 类型、符号与宏信息；烧录固件时可另行使用 `.bin`/`.hex`）。如需使用版本验证与栈回溯，请按 [栈回溯指南](guides/backtrace.md#固件编译与配置要求) 开启 `-g3 -gdwarf-4` 与 `-funwind-tables`。
 
 ## 下载 GDR
 
-从 [GitHub Releases](https://github.com/flespark/gdr/releases/latest)（国内镜像：[CNB Releases](https://cnb.cool/flespark-2026/gdr/-/releases)）下载统一归档包（内置 RT-Thread 与 FreeRTOS 两个 adapter）。
+从 [GitHub Releases](https://github.com/flespark/gdr/releases/latest)（国内镜像：[CNB Releases](https://cnb.cool/flespark-2026/gdr/-/releases)）下载统一归档包（内置 RT-Thread 与 FreeRTOS 两个 RTOS 适配器）。
 
 macOS / Linux（`.tar.gz`）：
 
@@ -39,7 +39,7 @@ Set-Location .\gdr
 
 ## 加载与初始化
 
-在 GDB 中连接并暂停目标后，先加载 `gdr.py`，再使用 `gdr init <rtos> <version>` 初始化对应 RTOS adapter：
+在 GDB 中连接并暂停目标后，先加载 `gdr.py`，再使用 `gdr init <rtos> <version>` 初始化对应的 RTOS 适配器：
 
 ```gdb
 (gdb) source /path/to/gdr/gdr.py
@@ -56,8 +56,8 @@ Set-Location .\gdr
 
 - `<rtos>`：支持 `rtthread`（缩写 `rtt`）或 `freertos`（缩写 `frt`）。
 - `<version>`：指定精确的内核版本号（例如 `4.0.5`、`11.1.0`），或传入 `auto` 以采用 `gdr probe` 的唯一精确探测结果。
-- 如需在不确认版本前先查看目标符号证据，可先运行 `gdr probe`；该命令只报告候选 RTOS 与置信度，不会注册 adapter。
-- 如需在不重启 GDB 的情况下切换 adapter 或版本，可添加 `--force`（或先运行 `gdr reset`）。
+- 可在确认版本前运行 `gdr probe` 查看目标符号证据。该命令报告候选 RTOS 与置信度，不注册 RTOS 适配器。
+- 如需在不重启 GDB 的情况下切换 RTOS 适配器或版本，可添加 `--force`（或先运行 `gdr reset`）。
 - 非交互脚本启动 GDB 时，可通过环境变量 `GDR_RTOS` 与 `GDR_VERSION` 在 `source gdr.py` 阶段自动完成初始化。
 
 ## 首次查看系统状态
@@ -98,8 +98,8 @@ FreeRTOS 会话的初始化与查看方式对称：
 
 ## 下一步
 
-- 阅读 [日常调试工作流](guides/workflow.md)，了解对象解析、Pretty-Printer、便利函数、停机观察与 JSON API。
+- 阅读 [日常调试工作流](guides/workflow.md)，了解对象引用解析、pretty-printer、便利函数、停机观察与 JSON API。
 - 阅读 [栈回溯指南](guides/backtrace.md)，配置固件编译参数并回溯任务与异常调用栈。
 - 阅读 [诊断与堆分析](guides/diagnostics.md)，执行一致性检查与堆占用可视化。
-- 若使用 VS Code 调试嵌入式目标，请参阅 [VSCode 扩展指南](guides/vscode.md)。
+- 若使用 VS Code 调试嵌入式目标，请参阅 [VS Code 扩展指南](guides/vscode.md)。
 - 查阅完整自动生成命令文档：[GDR 根命令](reference/generated/gdr.md)、[RT-Thread (`rtt`)](reference/generated/rtthread.md)、[FreeRTOS (`frt`)](reference/generated/freertos.md)。

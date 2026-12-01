@@ -78,18 +78,18 @@ freertos/              FreeRTOS adapter
     arm_scheduler_switch.py   compiled M-profile transition profiles and stage classification
     riscv_scheduler_switch.py compiled RISC-V scheduler/trap profiles and stage classification
     scheduler_seed.py         owner-consistent seeds from classified stages (basic/FPU geometry)
-vscode/                VSCode extension: a client of GDR's JSON envelope
+vscode/                VS Code extension: a client of GDR's JSON envelope
   src/transport.ts     evaluate transport: $gdr_json, chunk reassembly, envelope
   src/probe.ts         probe payload -> init decision (never guesses a version)
   src/inject.ts        per-debug-adapter loader injection plan
   src/session.ts       first-stop lifecycle: Python check, load, probe, init
   src/runtime.ts       bundled runtime path + envelope-schema check
-  src/snapshot.ts      snapshot envelope types/parse (per-kind tables, heap map),
+  src/snapshot.ts      snapshot envelope types/parse (per-kind tables, heap occupancy map),
                        cost args, freshness guard
   src/diff.ts          changed-cell baseline: values that moved since the last stop
   src/sourceFiles.ts   debug-info source path -> workspace file (pure resolver)
   src/memoryNav.ts     address -> mcu-debug memory-view URI (pure)
-  src/panel.ts         panel controller: session tabs, stop-refresh, layout, heap map, nav
+  src/panel.ts         panel controller: session tabs, stop-refresh, layout, heap occupancy map, nav
   src/webview/         host-rendered panel markup, webview client, style, state
     checkboxes.ts      two-level table/column checkbox tree (pure)
     layoutEdits.ts     drag-reorder and column-width rules (pure; client restates them)
@@ -174,7 +174,7 @@ BSP/toolchain before sharing a patch.
 | Verification axis | CNB pipeline | CLI matrix / command |
 | --- | --- | --- |
 | Python lint, pyright, hooks, unit coverage (3.14 & 3.10) | `validate` | `uv run pytest tests/unit --cov` |
-| VSCode build, schema check, tests, VSIX | `extension` | See `vscode/README.md`. |
+| VS Code build, schema check, tests, VSIX | `extension` | See `vscode/README.md`. |
 | GDB version scope Python API + GDB 12 baseline | `compat-gdb` | `ci/checks/gdb_api.py`, `matrix gdb12` |
 | Latest stable upstream GNU GDB upper-bound closed-loop | `compat-gdb-latest` | `ci/scripts/build_latest_gdb.py`, `matrix gdb-latest` |
 | Bare RISC-V `.eh_frame` CFI suite | `bare-eh-frame` | `matrix bare` |

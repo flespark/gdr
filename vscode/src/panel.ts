@@ -95,7 +95,7 @@ interface SessionEntry {
 	changed: Set<string>;
 	/** Whether the reader asked for the heap bitmap in this session. */
 	heapRequested: boolean;
-	/** The last heap map fetched for the session, drawn on its canvas. */
+	/** The last heap occupancy map fetched for the session, drawn on its canvas. */
 	heapMap: HeapMapData | null;
 	/** Drag-resized bitmap columns; null follows the envelope grid. */
 	viewColumns: number | null;
@@ -361,7 +361,7 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 		}
 	}
 
-	/** Re-fetch the heap map for a session whose bitmap the reader asked for. */
+	/** Re-fetch the heap occupancy map for a session whose bitmap the reader asked for. */
 	private async refreshHeapMap(sessionId: string, entry: SessionEntry): Promise<void> {
 		const frameId = entry.frameId;
 		if (frameId === undefined) {
@@ -442,8 +442,6 @@ export class RtosViewsPanel implements vscode.WebviewViewProvider {
 				this.refreshNow(decoded.sessionId);
 				return;
 			case 'heapDump':
-				// NOTE: the bitmap is requested on demand (plan D6); the request is
-				// answered by the heap-map fetch wired in the canvas step.
 				void this.heapDumpRequested(decoded.sessionId).catch((error) => this.notify(decoded.sessionId, 'error', `heap map request failed: ${String(error)}`));
 				return;
 			case 'backtrace':

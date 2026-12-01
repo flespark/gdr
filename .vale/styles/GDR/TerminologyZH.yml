@@ -1,0 +1,18 @@
+extends: substitution
+message: "Use '%s' in place of '%s'."
+level: error
+ignorecase: true
+nonword: true
+swap:
+  '(?<![A-Za-z0-9_])RTOS adapter(?![A-Za-z0-9_])': RTOS 适配器
+  JSON信封: JSON 信封
+  '(?:JSON[ \t]*)?响应信封': JSON 信封
+  '堆占用位图|堆映射图': 堆占用图
+  堆栈回溯: 栈回溯
+  任务回溯: 任务栈回溯
+  '裸机(?:环境)?回溯': 裸机栈回溯
+  对象解析: 对象引用解析
+  便捷函数: 便利函数
+  版本校验: 版本验证
+  校验内核版本: 验证内核版本
+  未校验版本: 版本未经验证

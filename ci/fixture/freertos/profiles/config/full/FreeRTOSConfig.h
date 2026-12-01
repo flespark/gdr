@@ -17,7 +17,7 @@
 #define configNUM_THREAD_LOCAL_STORAGE_POINTERS 2
 #define configCHECK_FOR_STACK_OVERFLOW 2
 
-/* The full mps2-an385 cell drives real CMSDK timer IRQs for the multi-stack
+/* The full mps2-an385 cell drives real CMSDK timer IRQs for the cross-stack
  * backtrace tests; the board header decides whether the hardware exists. */
 #define GDR_FIXTURE_IRQ_TESTS 1
 #define GDR_FIXTURE_SCHED_TESTS 1

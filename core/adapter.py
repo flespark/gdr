@@ -746,7 +746,7 @@ def register(
     Args:
         adapter: The initialized semantic adapter.
         rtos / version: Session identity the adapter was initialized for; it
-            rides in every API envelope so a plugin can show what the
+            appears in every JSON envelope so a plugin can show what the
             current session decodes without parsing init logs.  ``gdr reset``
             clears both.
         verification_note: Why the target could not confirm this adapter, when

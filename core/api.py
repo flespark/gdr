@@ -1,4 +1,4 @@
-"""GDR API envelopes and GDB convenience-function transport.
+"""GDR JSON envelopes and transport through GDB convenience functions.
 
 The envelope is the stable machine-readable contract between GDR and
 plugin-style clients. It carries a schema version independent of the GDR
@@ -86,7 +86,7 @@ def pack_envelope(
     warnings: Sequence[str] = (),
     elapsed_ms: float | None = None,
 ) -> dict[str, object]:
-    """Build one API response envelope.
+    """Build one JSON envelope.
 
     Args:
         data: Verb-specific payload (usually a ``*_to_dict`` render).
@@ -618,7 +618,7 @@ def _snapshot_verb(adapter: RtosAdapter, args: Sequence[str]) -> _VerbResult:
     """Every panel-facing verb in one envelope, one round trip.
 
     ``--no-heap`` drops the heap section: the heap walk is the one full-memory
-    traversal among the panel verbs, so a stop-time refresh that only needs
+    traversal among the panel showcases, so a stop-time refresh that only needs
     tasks/objects/system can skip it. ``--no-details`` drops the per-kind
     detail tables, the other per-object cost (mailbox, message queue and pool
     walk their entries). The panel's cost switches map onto these flags.
@@ -888,7 +888,7 @@ _registered_api_functions: set[str] = set()
 if gdb is not None:
 
     class GdrJsonFunction(gdb.Function):
-        """Return one GDR API envelope for a verb as a JSON string.
+        """Return one JSON envelope for a verb as a string.
 
         Usage: ``p $gdr_json("tasks")``. Small envelopes ride inline;
         larger ones return the chunked-transport meta frame, which the
@@ -904,7 +904,7 @@ if gdb is not None:
             return gdb.Value(transport_response(read_cstring(verb) or "", *args))
 
     class GdrJsonChunkFunction(gdb.Function):
-        """Return one base64 frame of a GDR API envelope.
+        """Return one base64 frame of a JSON envelope.
 
         Usage: ``p $gdr_json_chunk(0, "tasks")`` for the meta frame, then
         ``p $gdr_json_chunk(1, ...)`` up to the meta's ``total``.
@@ -925,7 +925,7 @@ if gdb is not None:
             )
 
     class GdrDumpFunction(gdb.Function):
-        """Write one GDR API envelope to a file.
+        """Write one JSON envelope to a file.
 
         Usage: ``p $gdr_dump("/tmp/gdr-probe.json", "probe")``. Returns the
         number of bytes written, or -1 when the file could not be written: a

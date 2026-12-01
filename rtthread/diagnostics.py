@@ -581,7 +581,7 @@ def walk_system_heap(heap_type: str, kl: KernelLayout) -> HeapWalk | None:
 #
 # Each check returns ``(name, status)`` with status ``ok``, ``fail: reason``
 # or ``skipped: reason`` -- the same convention as the FreeRTOS checks, so
-# the renderer and the API envelope share one severity mapping. A check that
+# the renderer and the JSON envelope share one severity mapping. A check that
 # cannot run names the missing symbol, field or config macro instead of
 # guessing, which keeps the output trustworthy on builds that did not enable
 # every debug aid (SMP, CPU usage, event IPC, full DWARF).

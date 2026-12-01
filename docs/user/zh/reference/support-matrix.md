@@ -16,7 +16,7 @@
 
 ### RT-Thread
 
-- `3.1.x` 覆盖 Armv7-A（`cortex-a9`），不含除 `stackpc` 之外的已验证保存上下文回溯及 RV64 支持；`4.0.x–4.1.1` 覆盖 Armv6-M/v7-M/v7E-M/v8-M Mainline、Armv7-A、RV32（`4.0.5`）与 RV64（`4.0.4–4.1.1`）。
+- `3.1.x` 覆盖 Armv7-A（`cortex-a9`），已保存上下文仅验证了 `stackpc` 解码，未验证其栈回溯和 RV64 支持。`4.0.x–4.1.1` 覆盖 Armv6-M/v7-M/v7E-M/v8-M Mainline、Armv7-A、RV32（`4.0.5`）与 RV64（`4.0.4–4.1.1`）。
 - 支持的堆管理器：`small_mem`、`slab` 与 `memheap`（按符号探测分派，缺失计数器显示 `N/A`）。
 - Armv8-M Baseline（Cortex-M23）、非安全 TrustZone 返回、RT-Thread SMP/MPU M-profile 上下文以及 RISC-V FPU/厂商中断扩展均处于拒绝或未验证范围。
 
@@ -33,21 +33,21 @@
 
 - GDR 仅检查停机状态下的目标内存与寄存器，不恢复目标运行，不执行 inferior call，不修改目标内存。
 - 在内核修改链表或堆头的临界区中途停机时，检查命令可能报告瞬态不一致。
-- 版本与特性探测依赖未 strip ELF 中的 DWARF 调试信息与 `-g3` 宏表；若缺少宏信息，`gdr init` 会以未校验版本告警继续，显式版本不匹配则拒绝初始化（`version_mismatch`）。
+- 版本验证与特性探测依赖未 strip ELF 中的 DWARF 调试信息与 `-g3` 宏表。若缺少宏信息，`gdr init` 会发出版本未经验证的告警后继续，显式版本不匹配则拒绝初始化（`version_mismatch`）。
 
 ### SMP 多核上下文
 
 - SMP 目标上的核心归属与每核当前任务指针取自内核共享内存（FreeRTOS `pxCurrentTCBs[]`、RT-Thread `rt_cpu_index`），GDR 不会切换 GDB inferior 或读取其他核心的寄存器组。
-- 正在非当前 GDB 停机核心上运行的任务没有已保存上下文，对其执行回溯统一返回 `smp-no-context`。
+- 正在非当前 GDB 停机核心上运行的任务没有已保存上下文，对其执行栈回溯统一返回 `smp-no-context`。
 
 ### 栈方向与栈边界
 
-- 两个 RTOS adapter 均仅支持向下生长栈（`portSTACK_GROWTH < 0`），并要求目标保留可验证的任务栈边界（FreeRTOS `configRECORD_STACK_HIGH_ADDRESS=1`，RT-Thread `stack_addr`/`stack_size`）；缺少边界时回溯返回 `stack-bounds-unavailable`。
+- 两个 RTOS 适配器均仅支持向下生长栈（`portSTACK_GROWTH < 0`），并要求目标保留可验证的任务栈边界（FreeRTOS `configRECORD_STACK_HIGH_ADDRESS=1`，RT-Thread `stack_addr`/`stack_size`）；缺少边界时栈回溯返回 `stack-bounds-unavailable`。
 
 ### 栈回溯通用门限
 
 - **元数据失败不降级**：一旦 EHABI 或 DWARF CFI 元数据覆盖目标 PC 但解析或求值失败，严格禁止回退至帧指针；Armv7-A 始终禁用帧指针回退。
-- **Arm M-profile**：跨栈 IRQ 回溯限制外部向量容量 `<= 47`，拒绝 `NMI` 与 `DebugMonitor`（`exception-number-unverified`）；非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
+- **Arm M-profile**：IRQ 跨栈回溯限制外部向量容量 `<= 47`，拒绝 `NMI` 与 `DebugMonitor`（`exception-number-unverified`）；非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
 - **RISC-V**：要求直接模式 `mtvec` 分发（`mstatus.MPP == M`）、已知 ISR 栈边界及已验证的调度器/陷阱指令序列；厂商中断扩展、RISC-V FPU 与非 `ecall` 同步故障不受支持。
 
 固件构建与链接配置步骤见 [栈回溯指南](../guides/backtrace.md#固件编译与配置要求)；完整逐靶机、逐变体边界与排除清单见 GitHub 仓库的 [docs/dev/boundary.md](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)。

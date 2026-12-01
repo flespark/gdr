@@ -1,4 +1,4 @@
-"""GDB-facing task, pre-scheduler, and live stack backtraces."""
+"""GDB-facing task, pre-scheduler, and live backtraces."""
 
 from __future__ import annotations
 

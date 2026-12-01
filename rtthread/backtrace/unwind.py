@@ -1,4 +1,4 @@
-"""RT-Thread saved-context decoding for task stack backtraces (pure).
+"""RT-Thread saved-context decoding for task backtraces (pure).
 
 ``struct rt_thread::sp`` points at the context frame left by
 ``rt_hw_context_switch``/the port's exception entry.  The frame shape is a

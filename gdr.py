@@ -81,7 +81,7 @@ unambiguous result.",
             tips=(
                 "Use `rtt help` or `frt help` after initialization.",
                 "`gdr init <rtos> <version> --force` replaces the active adapter without restarting GDB.",
-                "`--allow-unverified` registers even when no RTOS symbol matched the target (a modified or stripped kernel); the session then repeats the override in every API envelope.",
+                "`--allow-unverified` registers even when no RTOS symbol matched the target (a modified or stripped kernel). The session records the override in every JSON envelope.",
             ),
             configuration=(
                 "Kernel features are probed from symbols and DWARF; the RTOS itself is never auto-detected.",
@@ -114,7 +114,7 @@ unambiguous result.",
             usage=("gdr backtrace [--max-depth N] [--json]",),
             tips=(
                 "Refused once an RTOS adapter is initialized; use `rtt bt` or `frt bt` in RTOS sessions.",
-                "`--json` writes one GDR API envelope (`live_backtrace_envelope`).",
+                "`--json` writes one JSON envelope (`live_backtrace_envelope`).",
             ),
             configuration=(
                 "Reads ELF metadata and live target registers; requires explicit stack bounds.",
@@ -285,8 +285,8 @@ def _init_refusal(
 ) -> None:
     """Report one refusal: a coded line in ``--json`` mode, else a warning.
 
-    The error object matches the API envelope's shape, so a client decodes one
-    error form across ``gdr init --json`` and ``$gdr_json``.
+    Both ``gdr init --json`` and the JSON envelope from ``$gdr_json`` use the
+    same error fields.
     """
     if not json_mode:
         warn(message)

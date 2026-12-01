@@ -11,7 +11,7 @@ GDR verifies its runtime across two complementary Python tiers:
   tests against real firmware images that catch silent kernel-state decode
   drift when Python code raises no exception.
 
-The VSCode client maintains a separate Node 24 test suite under `vscode/test/`
+The VS Code extension has a separate Node 24 test suite under `vscode/test/`
 covering pure panel/transport logic plus an optional QEMU/GDB live-session
 check that consumes the same cached firmware; see
 [`vscode/README.md`](../../vscode/README.md) for its workflow.
