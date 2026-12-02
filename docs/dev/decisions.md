@@ -121,3 +121,35 @@ slot is keyed by port evidence (build attributes and port symbols, since
 Armv6-M, Armv7-M and Armv8-M Mainline ports share `PendSV_Handler`), and a
 frame must name code with the Thumb bit set (Arm M-profile) or a symbol
 (RISC-V). Anything unproven renders `N/A`.
+
+## Backtrace verification separates ABI assembly, runtime switch state, and metadata
+
+Backtrace verification separates three layers so compiler optimization levels
+(`-O0`, `-Og`) never break ABI recognition or mask valid unwind tables:
+
+- **Saved-context profile selection**: `<rtos>/stack_frame_profile.py` proves
+  saved-context layouts exclusively from ELF CPU/ABI attributes, kernel
+  configuration macros, and pure-assembly or naked port handlers
+  (`PendSV_Handler`, `rt_hw_context_switch`, `freertos_risc_v_trap_handler`,
+  `xPortStartFirstTask`), never disassembling C initialization functions such as
+  `rt_hw_stack_init` or requiring inlinable static C helpers such as
+  `prvSetupFPU`.
+- **Assembly transition profiles vs. runtime switch classification**:
+  `<rtos>/backtrace/*_scheduler_switch.py` verifies pure-assembly/naked handlers
+  independently of compiled-C `vTaskSwitchContext`. Static `vTaskSwitchContext`
+  store-offset partitioning is an optional hint; when static partitioning is
+  absent, `freertos/backtrace/switch_runtime.py` classifies `switch-before-update`
+  versus `switch-after-update` from verified runtime handler stack linkage,
+  Arm `MSP`/`PSP`/`pxCurrentTCB` alignment, or RISC-V M-mode trap CSRs and
+  interrupted frames, failing closed with `scheduler-stage-ambiguous:vTaskSwitchContext`
+  on contradiction.
+- **Metadata frame unwinding**: `core/backtrace/` steps solely from
+  `.ARM.exidx` (advancing `vsp` across VFP pops), DWARF CFI (skipping
+  architectural FP/VFP target-register saves while rejecting unknown registers,
+  and overriding EHABI unconditionally when both resolve and disagree),
+  leaf instruction proofs, and gap-only FP fallback, seeded with all 31
+  non-zero RISC-V integer GPRs for live frames.
+
+Coupling saved-context profile selection or assembly transition verification to
+C instruction templates across every GCC optimization pass was rejected as
+brittle and combinatorial, while raw stack scanning remains prohibited.

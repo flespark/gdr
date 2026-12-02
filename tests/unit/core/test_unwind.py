@@ -424,7 +424,7 @@ def test_ehabi_cantunwind_and_compact_instruction_are_bounded():
 
 
 def test_ehabi_unsupported_opcode_is_a_reason():
-    first = 0x80B30000  # compact pr0, first instruction 0xb3 (VFP pop)
+    first = 0x80B40000  # compact pr0, first instruction 0xb4 (unsupported)
     table = EhabiTable(
         entries=(_ExidxEntry(start=0x1100, unwind=0x1200, cant_unwind=False),),
         read_at=_Memory({0x1200: struct.pack("<I", first)}).__call__,
@@ -441,6 +441,25 @@ def test_ehabi_unsupported_opcode_is_a_reason():
         endian="little",
     )
     assert outcome == "ehabi-opcode-unsupported"
+
+    vfp_first = 0x80D0B0B0  # compact pr0, 0xd0 (vpop d8; vsp += 8), finish
+    vfp_table = EhabiTable(
+        entries=(_ExidxEntry(start=0x1100, unwind=0x1200, cant_unwind=False),),
+        read_at=_Memory({0x1200: struct.pack("<I", vfp_first)}).__call__,
+        text_end=0x1400,
+    )
+    vfp_outcome = unwind_ehabi(
+        vfp_table.entries[0],
+        table=vfp_table,
+        sp=0x2000,
+        regs={13: 0x2000, 14: 0x1301, 15: 0},
+        read=_Memory({}).__call__,
+        stack_low=0x1F00,
+        stack_high=0x2100,
+        endian="little",
+    )
+    assert isinstance(vfp_outcome, tuple)
+    assert vfp_outcome[1:] == (0x2008, 0x1301)
 
 
 def test_prel31_sign_extension_is_signed():

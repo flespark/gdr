@@ -334,6 +334,7 @@ def test_build_profile_and_classify_ports(
     assert profile.svc_symbol == expected_svc
     assert (profile.pendsv_psp_written is not None) is has_psp_written
 
+    assert profile.switch_update is not None and profile.switch_after_update is not None
     for addr, expected_name in (
         (profile.pendsv_entry, "pendsv-entry"),
         (profile.pendsv_writeback, "pendsv-writeback"),

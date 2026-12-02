@@ -979,6 +979,7 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
                     mid_data
                 )
 
+        assert prof.switch_update is not None
         state = _wait_stage(
             gdb_session,
             prof.switch_update,
@@ -1201,6 +1202,7 @@ def test_nested_irq_requesting_scheduling_keeps_the_interrupted_task_owner(
         symbols = " ".join(frame["symbol"] or "" for frame in data["frames"])
         assert "Timer0_Handler" not in symbols and "Timer1_Handler" not in symbols, data
 
+        assert prof.switch_update is not None
         _wait_stage(
             gdb_session,
             prof.switch_update,

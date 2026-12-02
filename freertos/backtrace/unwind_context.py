@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -103,6 +104,10 @@ from freertos.backtrace.scheduler_seed import (
     build_riscv_stage_seed,
     build_stage_seed,
 )
+from freertos.backtrace.switch_runtime import (
+    resolve_arm_switch_runtime_stage,
+    resolve_riscv_switch_runtime_stage,
+)
 from freertos.backtrace.unwind import (
     decode_cm4f_saved_context,
     decode_cm33_saved_context,
@@ -135,11 +140,23 @@ def exit_pc() -> int | None:
     value = eval_identifier("prvTaskExitError")
     if value is not None:
         return value_address(value) or None
-    return read_int(eval_identifier("xTaskReturnAddress"))
+    x_return = read_int(eval_identifier("xTaskReturnAddress"))
+    if x_return is not None:
+        return x_return
+    path = loaded_object_path()
+    loaded = ElfImage.from_path(path) if path is not None else None
+    return (
+        loaded.resolve_static_symbol("prvTaskExitError") if loaded is not None else None
+    )
 
 
 def target_exit_pc(elf: ElfImage | None) -> int | None:
-    return 0 if riscv_zero_lr_sentinel(elf) else exit_pc()
+    if riscv_zero_lr_sentinel(elf):
+        return 0
+    resolved = exit_pc()
+    if resolved is not None:
+        return resolved
+    return elf.resolve_static_symbol("prvTaskExitError") if elf is not None else None
 
 
 def arm_snapshot() -> tuple[_ArmSnapshot | None, str]:
@@ -290,6 +307,10 @@ def _riscv_scheduler_live_decision(
     high: int,
     *,
     isa: str | None = "riscv32",
+    interrupted_task_finder: Callable[
+        [_RiscvSnapshot, Any, int | None, int | None], tuple[int, int] | str
+    ]
+    | None = None,
 ) -> _SchedulerDecision | None:
     """Classify a live RISC-V stop across verified scheduler and trap stages."""
     xlen = 64 if isa == "riscv64" else 32
@@ -365,6 +386,36 @@ def _riscv_scheduler_live_decision(
         symbol = elf.function_containing(address)
         return symbol is not None and symbol.start == address
 
+    resolved_exit = target_exit_pc(elf)
+    if stage.name == "switch-runtime-pending":
+        resolved_stage = resolve_riscv_switch_runtime_stage(
+            profile,
+            stage,
+            snapshot=snapshot,
+            read=read_bytes,
+            context=context,
+            endian=endian,
+            task_tcb=task.address,
+            task_top=task.top_of_stack,
+            task_low=low,
+            task_high=high,
+            current_tcb=current,
+            exit_pc=resolved_exit,
+            is_entry=_is_entry,
+            irq_bounds=irq_span,
+            elf=elf,
+            find_interrupted_task=interrupted_task_finder,
+        )
+        if isinstance(resolved_stage, str):
+            return _SchedulerDecision(
+                reason=resolved_stage,
+                message=(
+                    "the runtime state inside vTaskSwitchContext does not prove "
+                    "a unique active RISC-V task owner"
+                ),
+            )
+        stage = resolved_stage
+
     outcome = build_riscv_stage_seed(
         profile,
         stage,
@@ -377,7 +428,7 @@ def _riscv_scheduler_live_decision(
         task_low=low,
         task_high=high,
         current_tcb=current,
-        exit_pc=target_exit_pc(elf),
+        exit_pc=resolved_exit,
         is_entry=_is_entry,
         irq_bounds=irq_span,
         elf=elf,
@@ -406,6 +457,7 @@ def _scheduler_live_decision(
     fpu_context=None,
     *,
     isa: str | None = "armv7-m",
+    metadata: UnwindMetadata | None = None,
 ) -> _SchedulerDecision | None:
     """Classify a live Arm stop without assuming every stop is an IRQ.
 
@@ -512,6 +564,41 @@ def _scheduler_live_decision(
         symbol = elf.function_containing(address)
         return symbol is not None and symbol.start == address
 
+    resolved_exit = exit_pc()
+    if stage.name == "switch-runtime-pending":
+        resolved_stage = resolve_arm_switch_runtime_stage(
+            profile,
+            pc,
+            elf=elf,
+            metadata=metadata,
+            read=read_bytes,
+            context=context,
+            fpu_context=fpu_context,
+            task_tcb=task.address,
+            task_top=task.top_of_stack,
+            task_low=low,
+            task_high=high,
+            psp=snapshot.psp,
+            msp=snapshot.msp,
+            registers=snapshot.registers,
+            xpsr=snapshot.xpsr,
+            stkalign=stkalign,
+            current_tcb=current,
+            irq_low=irq_low,
+            irq_high=irq_high,
+            exit_pc=resolved_exit,
+            is_entry=_is_entry,
+        )
+        if isinstance(resolved_stage, str):
+            return _SchedulerDecision(
+                reason=resolved_stage,
+                message=(
+                    "the runtime state inside vTaskSwitchContext does not prove "
+                    "a unique active Arm task owner"
+                ),
+            )
+        stage = resolved_stage
+
     outcome = build_stage_seed(
         profile,
         stage,
@@ -527,7 +614,7 @@ def _scheduler_live_decision(
         xpsr=snapshot.xpsr,
         stkalign=stkalign,
         current_tcb=current,
-        exit_pc=exit_pc(),
+        exit_pc=resolved_exit,
         is_entry=_is_entry,
         fpu_context=fpu_context,
         live_psplim=live_psplim,
@@ -562,6 +649,10 @@ class TargetContext(TaskUnwindContext[FreeRtosTask]):
     current_core: int | None
     live_owner: bool = False
     trap_top_override: int | None = None
+    interrupted_task_finder: (
+        Callable[[_RiscvSnapshot, Any, int | None, int | None], tuple[int, int] | str]
+        | None
+    ) = None
 
     @property
     def stop_source(self) -> str:
@@ -617,6 +708,7 @@ def _resolve_live_seed(
             ctx.high,
             fpu_context=ctx.selection.alt_context,
             isa=ctx.architecture,
+            metadata=ctx.metadata,
         )
     elif (
         ctx.selection.family == "riscv"
@@ -630,6 +722,7 @@ def _resolve_live_seed(
             ctx.low,
             ctx.high,
             isa=ctx.architecture,
+            interrupted_task_finder=ctx.interrupted_task_finder,
         )
     scheduler_handler: SchedulerHandlerContext | None = None
     if decision is not None:

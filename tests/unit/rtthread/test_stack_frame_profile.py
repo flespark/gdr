@@ -157,7 +157,6 @@ def test_synthetic_ports_prove_their_layout(isa):
         (0x08, struct.pack("<I", _A32_NOP), "no CPSR save"),
         (0x14, struct.pack("<I", _A32_NOP), "no from-SP store"),
         (0x18, struct.pack("<I", _A32_NOP), "no to-SP load"),
-        (0x80, struct.pack("<I", _A32_NOP), "no initializer store"),
     ],
 )
 def test_a32_mutations_are_refused(offset, raw, label):
@@ -176,7 +175,6 @@ def test_a32_mutations_are_refused(offset, raw, label):
         (0x28, struct.pack("<H", _THUMB_NOP), "no from-SP store"),
         (0x2A, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no PSP write"),
         (0x2E, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no core restore"),
-        (0x80, struct.pack("<H", _THUMB_NOP), "no initializer store"),
         (0x00, struct.pack("<H", _THUMB_NOP), "no switch request store"),
     ],
 )
@@ -194,10 +192,53 @@ def test_undecodable_port_instruction_is_refused():
     assert select_context(broken).reason == "unrecognizable-stack-frame-layout"
 
 
-def test_initializer_without_a_return_is_refused():
+def test_og_style_initializer_body_is_accepted_when_symbol_is_present():
     image, _data = _image("armv7-m")
-    broken = _mutate(image, 0x1082, struct.pack("<H", _THUMB_NOP))
-    assert select_context(broken).reason == "unrecognizable-stack-frame-layout"
+    mutated = _mutate(image, 0x1080, struct.pack("<HH", _THUMB_NOP, _THUMB_UDF))
+    assert select_context(mutated).reason == "ok"
+
+    a32_image, _ = _image("armv7-a")
+    a32_mutated = _mutate(a32_image, 0x1080, struct.pack("<I", _A32_NOP))
+    assert select_context(a32_mutated).reason == "ok"
+
+
+def test_non_adjacent_assembly_symbols_resolve_from_sized_elf_spans():
+    attributes = attributes_blob(b"aeabi", ((5, "7-M"), (6, 10), (7, "M"), (9, 2)))
+    text = bytearray(b"\x00" * 0x100)
+    req_raw = struct.pack("<H", 0x6010)
+    pend_raw = b"".join(struct.pack("<H", w) for w in _THUMB_PENDSV)
+    text[0x00 : len(req_raw)] = req_raw
+    text[0x40 : 0x40 + len(pend_raw)] = pend_raw
+    data = build_elf(
+        is_64=False,
+        endian="little",
+        machine=40,
+        sections=(
+            SectionSpec(".text", 0x1000, bytes(text), _SHT_PROGBITS, _SHF_CODE),
+            SectionSpec(".ARM.attributes", 0, attributes, _SHT_ATTRIBUTES, 0),
+        ),
+        symbols=(
+            # Place rt_hw_context_switch_to BEFORE PendSV_Handler to force non-adjacent fallback.
+            SymbolSpec("rt_hw_context_switch_to", 0x1020, 4, 2),
+            SymbolSpec("rt_hw_context_switch", 0x1000, len(req_raw), 2),
+            SymbolSpec("PendSV_Handler", 0x1040, len(pend_raw), 2),
+            SymbolSpec("rt_hw_stack_init", 0x1080, 4, 2),
+        ),
+    )
+    image = ElfImage.from_bytes(data)
+    assert image is not None
+    selected = select_context(image)
+    assert selected.reason == "ok" and selected.context is not None
+
+    # Zero-sized PendSV_Handler without an adjacent end symbol fails closed.
+    zero_sized = replace(
+        image,
+        symbols=tuple(
+            replace(sym, size=0) if sym.name == "PendSV_Handler" else sym
+            for sym in image.symbols
+        ),
+    )
+    assert select_context(zero_sized).reason == "unrecognizable-stack-frame-layout"
 
 
 def test_missing_port_symbols_are_refused():

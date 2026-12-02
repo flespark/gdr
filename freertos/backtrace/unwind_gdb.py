@@ -430,6 +430,16 @@ def _backtrace_task_value(
         max_depth=max_depth,
         live_owner=live_owner,
         trap_top_override=trap_top_override,
+        interrupted_task_finder=lambda snap, ctx_obj, mstatus_off, ext_pc: (
+            _resolve_riscv_interrupted_task(
+                adapter,
+                snap,
+                ctx_obj,
+                known_task=task,
+                mstatus_offset=mstatus_off,
+                exit_pc=ext_pc,
+            )
+        ),
     )
     resolved = unwind_context.resolve_target_seed(ctx)
     if isinstance(resolved, BacktraceReport):

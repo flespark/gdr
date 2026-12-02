@@ -114,11 +114,6 @@ def test_armv8m_integer_layout_effects_match_the_profile():
         "tz-store",
         "core-load",
         "psp-write",
-        "allocation",
-        "initial-exc-return",
-        "init-68",
-        "init-72",
-        "init-76",
     ],
 )
 def test_armv8m_missing_layout_fact_is_refused(name):
@@ -130,13 +125,18 @@ def test_armv8m_missing_layout_fact_is_refused(name):
     assert decision.reason == "unrecognizable-stack-frame-layout"
 
 
-def test_armv8m_non_secure_initializer_is_not_the_verified_secure_profile():
+def test_armv8m_og_initializer_body_passes_while_missing_symbol_fails():
     elf, addresses = _arm_image()
-    assert select_context(elf).reason == "ok"
-    broken = _mutate(
-        elf, addresses["initial-exc-return"], struct.pack("<HH", 0xF06F, 0x0243)
+    og_elf = _mutate(
+        elf, addresses["initial-exc-return"], struct.pack("<HH", 0xBF00, 0xBF00)
     )
-    assert select_context(broken).reason == "unrecognizable-stack-frame-layout"
+    assert select_context(og_elf).reason == "ok"
+    missing_init = replace(
+        elf,
+        anchors=tuple(a for a in elf.anchors if a[0] != "rt_hw_stack_init"),
+        symbols=tuple(s for s in elf.symbols if s.name != "rt_hw_stack_init"),
+    )
+    assert select_context(missing_init).reason == "unrecognizable-stack-frame-layout"
 
 
 def _riscv_image(word):

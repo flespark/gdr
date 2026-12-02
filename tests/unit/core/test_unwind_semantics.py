@@ -391,3 +391,101 @@ def test_executable_range_end_is_valid_only_as_an_ordinary_return(monkeypatch, s
     assert result.stop_reason == (
         "return-address-outside-code" if signal else "max-depth"
     )
+
+
+@pytest.mark.parametrize(
+    "sp_register,fp_reg,unknown_reg",
+    [
+        (13, 64, 99),
+        (13, 256, 128),
+        (2, 32, 64),
+        (2, 63, 99),
+    ],
+)
+def test_cfi_ignores_architectural_fp_targets_but_rejects_unknown_and_fp_sources(
+    sp_register, fp_reg, unknown_reg
+):
+    ra = 14 if sp_register == 13 else 1
+    row_ok = CfiRow(
+        CfaRule(sp_register, 8),
+        {
+            fp_reg: RegisterRule("offset", -4),
+            ra: RegisterRule("offset", -4),
+        },
+        return_register=ra,
+    )
+    ok = driver._unwind_cfi(
+        row_ok,
+        regs={sp_register: 0x2040},
+        sp=0x2040,
+        read=_Memory({0x2044: (0x1105).to_bytes(4, "little")}),
+        ptr_size=4,
+        endian="little",
+        return_register=ra,
+        sp_register=sp_register,
+        stack_low=0x2000,
+        stack_high=0x2200,
+    )
+    assert isinstance(ok, tuple)
+    regs, sp, pc = ok
+    assert (sp, pc) == (0x2048, 0x1105)
+    assert fp_reg not in regs
+
+    bad_unknown = CfiRow(
+        CfaRule(sp_register, 8),
+        {unknown_reg: RegisterRule("same"), ra: RegisterRule("same")},
+        return_register=ra,
+    )
+    assert (
+        driver._unwind_cfi(
+            bad_unknown,
+            regs={sp_register: 0x2040, ra: 0x1105},
+            sp=0x2040,
+            read=_Memory({}),
+            ptr_size=4,
+            endian="little",
+            return_register=ra,
+            sp_register=sp_register,
+            stack_low=0x2000,
+            stack_high=0x2200,
+        )
+        == "cfi-register-unsupported"
+    )
+
+    bad_source = CfiRow(
+        CfaRule(sp_register, 8),
+        {4: RegisterRule("register", register=fp_reg), ra: RegisterRule("same")},
+        return_register=ra,
+    )
+    assert (
+        driver._unwind_cfi(
+            bad_source,
+            regs={sp_register: 0x2040, ra: 0x1105},
+            sp=0x2040,
+            read=_Memory({}),
+            ptr_size=4,
+            endian="little",
+            return_register=ra,
+            sp_register=sp_register,
+            stack_low=0x2000,
+            stack_high=0x2200,
+        )
+        == "cfi-register-unsupported"
+    )
+
+    bad_cfa = CfiRow(CfaRule(fp_reg, 0), return_register=ra)
+    assert (
+        driver._unwind_cfi(
+            bad_cfa,
+            regs={sp_register: 0x2040, ra: 0x1105},
+            sp=0x2040,
+            read=_Memory({}),
+            ptr_size=4,
+            endian="little",
+            return_register=ra,
+            sp_register=sp_register,
+            stack_low=0x2000,
+            stack_high=0x2200,
+        )
+        == "cfi-cfa-register-unsupported"
+    )

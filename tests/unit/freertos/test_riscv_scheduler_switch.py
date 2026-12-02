@@ -411,30 +411,22 @@ def test_freertos_riscv_profile_fails_closed_on_mutations():
         "scheduler-profile-symbol-missing:vTaskSwitchContext"
     )
 
-    assert (
-        "entry"
-        in build_riscv_profile(_synthetic_freertos_elf(nop_switch_entry=True))[1]
-    )
-    assert (
-        "update-count"
-        in build_riscv_profile(_synthetic_freertos_elf(double_tcb_store=True))[1]
-    )
-    assert (
-        "update-count"
-        in build_riscv_profile(_synthetic_freertos_elf(zero_tcb_store=True))[1]
-    )
-    assert (
-        "update-source"
-        in build_riscv_profile(_synthetic_freertos_elf(bad_source_tcb_store=True))[1]
-    )
-    assert (
-        "cfg-partition"
-        in build_riscv_profile(_synthetic_freertos_elf(cycle_across_store=True))[1]
-    )
-    assert (
-        "decode"
-        in build_riscv_profile(_synthetic_freertos_elf(bad_insn_in_switch=True))[1]
-    )
+    for kwargs, fragment in (
+        ({"nop_switch_entry": True}, "entry"),
+        ({"double_tcb_store": True}, "update-count"),
+        ({"zero_tcb_store": True}, "update-count"),
+        ({"bad_source_tcb_store": True}, "update-source"),
+        ({"cycle_across_store": True}, "cfg-partition"),
+        ({"bad_insn_in_switch": True}, "decode"),
+    ):
+        prof, reason = build_riscv_profile(_synthetic_freertos_elf(**kwargs))
+        assert reason == "ok" and prof is not None
+        assert prof.switch_update_pc is None and prof.switch_after_update_pc is None
+        assert fragment in prof.switch_static_reason
+        assert classify_riscv_stage(prof, prof.trap_start) is not None
+        pending = classify_riscv_stage(prof, prof.switch_start)
+        assert isinstance(pending, RiscvSchedulerStage)
+        assert pending.name == "switch-runtime-pending"
     assert (
         "gpr-slots"
         in build_riscv_profile(_synthetic_freertos_elf(clobber_t0_early=True))[1]
@@ -470,6 +462,7 @@ def test_cached_freertos_riscv_elfs_build_scheduler_profile(path):
     assert elf is not None
     profile, reason = build_riscv_profile(elf)
     assert reason == "ok" and profile is not None, reason
+    assert profile.switch_update_pc is not None
     assert profile.switch_start < profile.switch_update_pc < profile.switch_end
     assert profile.trap_start < profile.async_epc_store_pc < profile.trap_end
     assert (

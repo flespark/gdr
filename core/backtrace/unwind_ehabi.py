@@ -160,6 +160,20 @@ def _eh_pop(
     return (regs[13] if 13 in registers else vsp), None
 
 
+def _eh_advance_vfp_vsp(
+    vsp: int,
+    delta: int,
+    *,
+    stack_low: int | None,
+    stack_high: int | None,
+) -> tuple[int, str | None]:
+    if stack_low is not None and vsp < stack_low:
+        return vsp, "eh-stack-underflow"
+    if stack_high is not None and vsp + delta > stack_high:
+        return vsp, "eh-stack-overflow"
+    return vsp + delta, None
+
+
 def unwind_ehabi(
     entry: _ExidxEntry,
     *,
@@ -294,6 +308,34 @@ def unwind_ehabi(
                 return "ehabi-truncated-uleb"
             value, index = decoded
             vsp += 0x204 + (value << 2)
+        elif opcode in (0xB3, 0xC8, 0xC9):
+            if index >= len(instructions):
+                return "ehabi-truncated"
+            operand = instructions[index]
+            index += 1
+            if (operand >> 4) + (operand & 0x0F) > 15:
+                return "ehabi-spare"
+            count = (operand & 0x0F) + 1
+            delta = count * 8 + (4 if opcode == 0xB3 else 0)
+            vsp, failure = _eh_advance_vfp_vsp(
+                vsp,
+                delta,
+                stack_low=stack_low,
+                stack_high=stack_high,
+            )
+            if failure is not None:
+                return failure
+        elif 0xB8 <= opcode <= 0xBF or 0xD0 <= opcode <= 0xD7:
+            count = (opcode & 0x07) + 1
+            delta = count * 8 + (4 if opcode <= 0xBF else 0)
+            vsp, failure = _eh_advance_vfp_vsp(
+                vsp,
+                delta,
+                stack_low=stack_low,
+                stack_high=stack_high,
+            )
+            if failure is not None:
+                return failure
         else:
             return "ehabi-opcode-unsupported"
     if not pc_set:

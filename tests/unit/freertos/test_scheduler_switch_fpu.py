@@ -42,6 +42,7 @@ def _profile() -> SchedulerProfile:
     return SchedulerProfile(
         profile_id="test-fpu",
         fingerprint="test",
+        port="arm-cm4f",
         pendsv_start=0x1000,
         pendsv_end=0x1100,
         svc_start=0x1200,

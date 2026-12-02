@@ -513,3 +513,74 @@ def test_parser_budget_failures_cannot_enable_frame_pointer(
     )
     assert result.stop_reason == reason and len(result.frames) == 1
     assert reads == [] and not result.complete
+
+
+def test_per_pc_cfi_overrides_ehabi_even_when_ehabi_sp_is_unchanged(monkeypatch):
+    metadata = _cfi_metadata(_cfi_bytes(start=0x1100, instructions=b"\x0e\x08\x8e\x01"))
+    elf = replace(metadata.elf, symbols=(CodeSymbol("callee", 0x1000, 0x100),))
+    table = EhabiTable(
+        (_ExidxEntry(0x1000, None, False, 0x8000B0B0),), lambda _a, _n: None, 0x1100
+    )
+    metadata = replace(metadata, elf=elf, ehabi=table)
+    rows = {
+        0x1004: CfiRow(
+            CfaRule(13, 0),
+            {14: RegisterRule("val_offset", 0x1105 - 0x2040)},
+        ),
+    }
+    monkeypatch.setattr(
+        type(metadata.cfi_tables[0]), "row_for", lambda _s, pc: rows.get(pc)
+    )
+    result = unwind_chain(
+        SeedFrame(0x1004, 0x2040, {13: 0x2040, 14: 0x1201}, root_pc=0x1105),
+        metadata,
+        read=_Memory({}),
+        stack_low=0x2000,
+        stack_high=0x2100,
+    )
+    assert result.complete is True
+    assert [(f.pc, f.method) for f in result.frames] == [
+        (0x1004, "seed"),
+        (0x1104, "cfi"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "ehabi_reason,expected",
+    [
+        ("ehabi-cantunwind", "ehabi-cantunwind"),
+        ("ehabi-opcode-unsupported", "ehabi-opcode-unsupported"),
+        ("ehabi-no-matching-function", "no-unwind-info"),
+        ("ehabi-prologue-unexecuted", "no-unwind-info"),
+    ],
+)
+def test_explicit_ehabi_stop_reasons_survive_cfi_no_fde(
+    monkeypatch, ehabi_reason, expected
+):
+    metadata = _cfi_metadata(_cfi_bytes(start=0x1800))
+    elf = replace(metadata.elf, symbols=(CodeSymbol("fn", 0x1000, 0x100),))
+    table = EhabiTable(
+        (_ExidxEntry(0x1000, None, False, 0x8000B0B0),), lambda _a, _n: None, 0x1100
+    )
+    metadata = replace(metadata, elf=elf, ehabi=table)
+    if ehabi_reason == "ehabi-no-matching-function":
+        metadata = replace(metadata, elf=replace(elf, symbols=()))
+    elif ehabi_reason == "ehabi-prologue-unexecuted":
+        table = EhabiTable(
+            (_ExidxEntry(0x1000, None, False, 0x800000B0),),
+            lambda _a, _n: None,
+            0x1100,
+        )
+        metadata = replace(metadata, ehabi=table)
+    else:
+        monkeypatch.setattr(driver, "unwind_ehabi", lambda *_a, **_kw: ehabi_reason)
+    seed_pc = 0x1000 if ehabi_reason == "ehabi-prologue-unexecuted" else 0x1004
+    result = unwind_chain(
+        SeedFrame(seed_pc, 0x2040, {13: 0x2040, 14: 0x1201}),
+        metadata,
+        read=_Memory({}),
+        stack_low=0x2000,
+        stack_high=0x2100,
+        allow_frame_pointer=False,
+    )
+    assert result.stop_reason == expected

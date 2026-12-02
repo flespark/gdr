@@ -970,3 +970,71 @@ def test_armv8m_scheduler_stages_admit_valid_nonzero_psplim_and_reject_invalid(
         psplim=new_low - 8,
     )
     assert bad_saved_hdr == "unsupported-extension-context"
+
+
+def test_build_profile_accepts_non_adjacent_sized_assembly_symbols():
+    import struct
+
+    fx = _FIXTURES[1]  # armv7-m
+    attrs = attributes_blob(b"aeabi", ((5, "7-M"), (6, 10), (7, "M"), (9, 2)))
+    switch_len = fx.pendsv_off
+    pendsv_len = fx.switch_to_off - fx.pendsv_off
+    # Keep rt_hw_context_switch + PendSV_Handler + trailing pool intact at fx.base,
+    # and place rt_hw_context_switch_to in a distant non-adjacent section at 0x7000.
+    pool_off = 0xBC
+    main_blob = (
+        fx.blob[: fx.switch_to_off]
+        + (b"\x00" * (pool_off - fx.switch_to_off))
+        + fx.blob[pool_off:]
+    )
+    switch_to_addr = 0x7000
+    switch_to_blob = struct.pack(
+        "<10H4I",
+        0x4804,
+        0x4905,
+        0x4A05,
+        0x4B06,
+        0xF380,
+        0x8808,
+        0x4770,
+        0xBF00,
+        0xBF00,
+        0xBF00,
+        fx.to_ptr,
+        fx.from_ptr,
+        fx.flag,
+        0xE000ED04,
+    )
+    switch_addr = fx.base
+    pendsv_addr = fx.base + fx.pendsv_off
+    elf = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=(
+            ElfSection(".text", fx.base, main_blob, SHF_EXECINSTR, 1),
+            ElfSection(
+                ".text.switch_to", switch_to_addr, switch_to_blob, SHF_EXECINSTR, 1
+            ),
+            ElfSection(".ARM.attributes", 0, attrs, 0x70000003, 0),
+        ),
+        symbols=(
+            CodeSymbol("rt_hw_context_switch", switch_addr, switch_len, True),
+            CodeSymbol("PendSV_Handler", pendsv_addr, pendsv_len, True),
+            CodeSymbol(
+                "rt_hw_context_switch_to", switch_to_addr, len(switch_to_blob), True
+            ),
+        ),
+        anchors=(
+            ("rt_hw_context_switch", switch_addr),
+            ("PendSV_Handler", pendsv_addr),
+            ("rt_hw_context_switch_to", switch_to_addr),
+            ("rt_thread_switch_interrupt_flag", fx.flag),
+            ("rt_interrupt_from_thread", fx.from_ptr),
+            ("rt_interrupt_to_thread", fx.to_ptr),
+        ),
+    )
+    profile = build_profile(elf)
+    assert profile is not None
+    assert profile.pendsv_start == pendsv_addr and profile.switch_start == switch_addr
+    assert profile.switch_to_start == switch_to_addr

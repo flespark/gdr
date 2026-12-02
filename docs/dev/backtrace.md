@@ -24,11 +24,28 @@ seed ([`core/backtrace/unwind.py`](../../core/backtrace/unwind.py)):
 1. **RTOS identity, version, and struct layout**: Verified from explicit
    `gdr init <rtos> <version>` against ELF symbols and `-g3` DWARF macros;
    kernel feature toggles and TCB offsets derive from ELF DWARF (`<rtos>/layout.py`).
-2. **ISA / ABI & port/scheduler verification**: Reads ELF CPU attributes
-   ([`core/elf.py`](../../core/elf.py)) and inspects compiled port, scheduler,
-   and trap routines (`<rtos>/stack_frame_profile.py`,
-   `<rtos>/backtrace/*_scheduler_switch.py`) rather than guessing from application caller
-   code. Saved contexts decode only verified layouts (`<rtos>/backtrace/unwind.py`).
+2. **ISA / ABI, saved-context, and scheduler verification**:
+   - **Saved-context profile selection (`<rtos>/stack_frame_profile.py`)**: Reads
+     ELF CPU attributes ([`core/elf.py`](../../core/elf.py)), kernel configuration
+     macros, and pure-assembly or naked port switch/trap boundaries (supporting
+     non-adjacent sized `STT_FUNC` spans and RISC-V `__global_pointer$`
+     (`gp`/`x3`) linker relaxation), without disassembling C initialization
+     routines (`rt_hw_stack_init`, Arm `pxPortInitialiseStack`) or requiring
+     inlinable static C helpers (`prvSetupFPU`). Saved contexts decode only
+     verified layouts (`<rtos>/backtrace/unwind.py`).
+   - **Scheduler-transition verification (`<rtos>/backtrace/*_scheduler_switch.py`, `freertos/backtrace/switch_runtime.py`)**:
+     Verifies pure-assembly and naked handler transition profiles
+     (`PendSV_Handler`, `SVC_Handler`, first-task start,
+     `freertos_risc_v_trap_handler`, `rt_hw_context_switch`, `trap_entry`)
+     independently of compiled-C `vTaskSwitchContext`. Optional static store
+     offsets (`freertos/backtrace/arm_switch_static.py`,
+     `riscv_scheduler_switch.py`) enrich the profile when provable; when absent
+     (such as `-O0` codegen), assembly transition profiles remain active and
+     `freertos/backtrace/switch_runtime.py` classifies `switch-before-update`
+     versus `switch-after-update` from verified runtime handler stack linkage,
+     M-profile `MSP`/`PSP`/`pxCurrentTCB` alignment, or RISC-V M-mode trap CSRs
+     and interrupted frames (`scheduler-stage-ambiguous:vTaskSwitchContext` on
+     ambiguity).
 3. **Seed & segment bounds**:
    - Enforces recorded downward-growing task stack bounds
      (`configRECORD_STACK_HIGH_ADDRESS` on FreeRTOS; `stack_addr`/`stack_size` on
@@ -62,12 +79,18 @@ unwinding mechanisms in strict priority order:
    - Matches only when an `.ARM.exidx` entry pairs with an enclosing sized
      `STT_FUNC` symbol (`(entry.start & ~1) == symbol.start`); entries never
      inherit across uncovered gaps.
+   - Executes integer pops and advances `vsp` across architectural VFP pop
+     opcodes (`0xB3`, `0xB8..0xBF`, `0xC8`, `0xC9`, `0xD0..0xD7`) with strict
+     register-range (`(operand >> 4) + (operand & 0x0F) <= 15` for `0xB3`,
+     `0xC8`, `0xC9`, failing closed with `ehabi-spare`) and `[stack_low, stack_high]`
+     bounds checks (`eh-stack-underflow` / `eh-stack-overflow`, `ehabi-truncated`).
    - Marks `has_metadata = True`. Because EHABI encodes a single post-prologue
      program per function, if `lookup_pc == symbol.start` and EHABI computes
      `new_sp != sp`, it logs `ehabi-prologue-unexecuted` and defers to per-PC
-     DWARF CFI; on shrink-wrapped or partial-frame PCs after `symbol.start`
-     where `new_sp != sp`, per-PC DWARF CFI overrides EHABI whenever it
-     resolves a different `(sp, pc)`.
+     DWARF CFI; whenever both EHABI and per-PC DWARF CFI resolve and disagree on
+     `(sp, pc)`, per-PC DWARF CFI overrides EHABI unconditionally. Explicit
+     `ehabi-*` stop reasons (`ehabi-cantunwind`, `ehabi-opcode-unsupported`, and
+     so on) survive when CFI only reports `cfi-no-fde`.
 2. **DWARF CFI second**:
    - Evaluates `.debug_frame`/`.eh_frame` (CIE versions `1`, `3`, and `4`) with
      on-demand binary search of the `.eh_frame_hdr` index (located via
@@ -75,6 +98,17 @@ unwinding mechanisms in strict priority order:
      index fails. Call frame instructions (`DW_CFA_*`) can carry bounded
      integer DWARF expressions. `DW_OP_stack_value` is terminal only and
      `DW_OP_reg*` is rejected.
+   - Skips architectural FP/VFP target-register callee-save rules (Arm `64..95`
+     and `256..287`; RISC-V `32..63`) during integer frame recovery while
+     failing closed (`cfi-register-unsupported`, `cfi-cfa-register-unsupported`,
+     `cfi-return-register-unsupported`) on unknown register numbers or non-core
+     CFA, return, or source registers.
+   - Captures all 31 non-zero RISC-V integer GPRs (`x1..x31` in
+     `RISCV_CONVENTION.live_registers`) for live seeds so `t0` (`x5`)
+     return-column CFI (`-msave-restore`) and caller-saved register rules unwind.
+   - Resolves unique compiler-suffixed static task-exit sentinels
+     (`ElfImage.resolve_static_symbol` matching `.lto_priv.*`, `.constprop.*`,
+     `.isra.*`, `.part.*`) when the bare symbol is absent.
    - Marks `has_metadata = True` whenever an FDE row or metadata parse error is
      present.
 3. **Instruction-proven `leaf` return third**:

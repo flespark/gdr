@@ -222,3 +222,55 @@ def test_fpu_selection_uses_exc_return_for_cm33_and_cm4f():
     assert saved_pc_layout_for_task(top, cm4f_sel, read=cm4f_basic_mem) == pc_layout(
         ARMV7M_CM4F_BASIC
     )
+
+
+def test_cm33_fpu_without_prv_setup_fpu_still_drives_saved_pc_layout():
+    from core.elf import ElfImage
+    from freertos.stack_frame_profile import select_context
+    from tests.unit.core.oracle_support import (
+        SectionSpec,
+        SymbolSpec,
+        attributes_blob,
+        build_elf,
+    )
+
+    pendsv = struct.pack("<HHHHHH", 0xED20, 0x8A10, 0xEC90, 0x8A10, 0xF3EF, 0x820B)
+    text = bytearray(b"\x00" * 0x60)
+    text[: len(pendsv)] = pendsv
+    text[0x40:0x42] = struct.pack("<H", 0x4770)
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, bytes(text), 1, 6),
+                SectionSpec(
+                    ".ARM.attributes",
+                    0,
+                    attributes_blob(b"aeabi", ((5, "8-M"), (6, 17), (7, "M"), (28, 1))),
+                    0x70000003,
+                    0,
+                ),
+            ),
+            symbols=(
+                SymbolSpec("PendSV_Handler", 0x1000, len(pendsv), 2),
+                SymbolSpec("pxPortInitialiseStack", 0x1040, 2, 2),
+            ),
+        )
+    )
+    assert elf is not None
+    sel = select_context(
+        elf,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "0",
+            "configENABLE_MVE": "0",
+        },
+    )
+    assert sel.reason == "ok" and sel.alt_context == ARMV8M_MAINLINE_FPU
+    top = 0x2800_1000
+    assert saved_pc_layout_for_task(
+        top, sel, read=_Memory({top + 4: struct.pack("<I", 0xFFFFFFED)})
+    ) == pc_layout(ARMV8M_MAINLINE_FPU)

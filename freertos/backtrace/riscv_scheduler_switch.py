@@ -19,6 +19,7 @@ from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
     riscv_frame_accesses,
+    riscv_initial_const_addrs,
     riscv_next_pc,
     riscv_slot_map,
     riscv_update_const_addr,
@@ -97,10 +98,11 @@ class RiscvSchedulerProfile:
     restore_mret_pc: int
     switch_start: int
     switch_end: int
-    switch_update_pc: int
-    switch_after_update_pc: int
+    switch_update_pc: int | None
+    switch_after_update_pc: int | None
     trap_saved_slots: tuple[tuple[int, int, int], ...]
     stages: dict[int, RiscvSchedulerStage]
+    switch_static_reason: str = "ok"
 
 
 def _symbol_span(elf: ElfImage, name: str) -> tuple[int, int] | str:
@@ -152,7 +154,7 @@ def _verify_start_first(
         return "scheduler-profile-mismatch:xPortStartFirstTask:csr-slots"
 
     mask = (1 << (word * 8)) - 1
-    const_addrs: dict[int, int] = {}
+    const_addrs: dict[int, int] = riscv_initial_const_addrs(elf)
     tcb_regs: set[int] = set()
     crit_regs: set[int] = set()
     sp_load_pc: int | None = None
@@ -234,7 +236,8 @@ def _verify_vtask_switch(
         elif op[0] == "jal" and (op[1] == 0 or start <= op[2] < end):
             branch_targets.add(op[2])
 
-    const_addrs: dict[int, int] = {}
+    initial_addrs = riscv_initial_const_addrs(elf)
+    const_addrs: dict[int, int] = dict(initial_addrs)
     tcb_addr_regs: set[int] = set()
     list_item_regs: set[int] = set()
     owner_regs: set[int] = set()
@@ -247,6 +250,7 @@ def _verify_vtask_switch(
 
     def _clear_all() -> None:
         const_addrs.clear()
+        const_addrs.update(initial_addrs)
         tcb_addr_regs.clear()
         list_item_regs.clear()
         owner_regs.clear()
@@ -661,12 +665,22 @@ def build_riscv_profile(
 
     switch_res = _verify_vtask_switch(elf, switch_start, switch_end, word, tcb_ptr)
     if isinstance(switch_res, str):
-        return None, switch_res
-    switch_insns, switch_update_pc, switch_pre_pcs, switch_post_pcs, switch_sig = (
-        switch_res
-    )
-    switch_after_pc = riscv_next_pc(switch_insns, switch_update_pc)
-    assert switch_after_pc is not None
+        switch_update_pc: int | None = None
+        switch_after_pc: int | None = None
+        switch_pre_pcs: set[int] = set()
+        switch_post_pcs: set[int] = set()
+        switch_sig = f"vTaskSwitchContext:runtime:{switch_end - switch_start}"
+        switch_static_reason = switch_res
+    else:
+        (
+            switch_insns,
+            switch_update_pc,
+            switch_pre_pcs,
+            switch_post_pcs,
+            switch_sig,
+        ) = switch_res
+        switch_after_pc = riscv_next_pc(switch_insns, switch_update_pc)
+        switch_static_reason = "ok"
 
     start_first_start = min(start_insns)
     start_first_end = start_ret_pc + (
@@ -750,6 +764,7 @@ def build_riscv_profile(
             switch_after_update_pc=switch_after_pc,
             trap_saved_slots=prologue.saved_slots,
             stages=stages,
+            switch_static_reason=switch_static_reason,
         ),
         "ok",
     )
@@ -762,6 +777,18 @@ def classify_riscv_stage(
     stage = profile.stages.get(pc)
     if stage is not None:
         return stage
+    if (
+        profile.switch_update_pc is None
+        and profile.switch_start <= pc < profile.switch_end
+    ):
+        return RiscvSchedulerStage(
+            name="switch-runtime-pending",
+            owner="runtime",
+            seed="saved-tcb",
+            pc=pc,
+            function="vTaskSwitchContext",
+            detail="vTaskSwitchContext pending runtime TCB classification",
+        )
     for start, end, name in (
         (profile.start_first_start, profile.start_first_end, "xPortStartFirstTask"),
         (profile.trap_start, profile.trap_end, "freertos_risc_v_trap_handler"),

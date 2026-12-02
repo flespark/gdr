@@ -635,3 +635,90 @@ def test_armv8m_saved_psplim_rejected_on_mpu_and_smp_and_live_registers():
         )
         is None
     )
+
+
+def test_fpu_profile_selection_without_static_fpu_helper_symbols(monkeypatch):
+    import struct
+
+    from core.elf import ElfImage
+    from freertos.backtrace import unwind_context
+    from freertos.stack_frame_profile import select_context
+    from tests.unit.core.oracle_support import (
+        SectionSpec,
+        SymbolSpec,
+        attributes_blob,
+        build_elf,
+    )
+
+    # Thumb-2: vstmdb r0!, {s16-s31} = 0xed20 0x8a10; vldmia r0!, {s16-s31} = 0xec90 0x8a10; bx lr = 0x4770
+    pendsv_vfp = struct.pack("<HHHHH", 0xED20, 0x8A10, 0xEC90, 0x8A10, 0x4770)
+    # Add mrs r2, psplim (0xf3ef 0x820b) for CM33 FPU PendSV.
+    pendsv_cm33 = struct.pack("<HH", 0xF3EF, 0x820B) + pendsv_vfp
+
+    def _make_arm_elf(*, isa_attr, pendsv_bytes, symbols):
+        text = bytearray(b"\x00" * 0x80)
+        text[0x00 : len(pendsv_bytes)] = pendsv_bytes
+        text[0x40:0x42] = struct.pack("<H", 0x4770)
+        attrs = attributes_blob(b"aeabi", isa_attr)
+        raw = build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, bytes(text), 1, 6),
+                SectionSpec(".ARM.attributes", 0, attrs, 0x70000003, 0),
+            ),
+            symbols=symbols,
+        )
+        elf = ElfImage.from_bytes(raw)
+        assert elf is not None
+        return elf
+
+    cm33_macros = {
+        "configENABLE_FPU": "1",
+        "configENABLE_TRUSTZONE": "0",
+        "configENABLE_MPU": "0",
+        "configENABLE_MVE": "0",
+    }
+    cm33_elf = _make_arm_elf(
+        isa_attr=((5, "8-M"), (6, 17), (7, "M"), (28, 1)),
+        pendsv_bytes=pendsv_cm33,
+        symbols=(
+            SymbolSpec("PendSV_Handler", 0x1000, len(pendsv_cm33), 2),
+            SymbolSpec("pxPortInitialiseStack", 0x1040, 2, 2),
+        ),
+    )
+    sel_cm33 = select_context(cm33_elf, macros=cm33_macros)
+    assert sel_cm33.reason == "ok" and sel_cm33.alt_context == ARMV8M_MAINLINE_FPU
+
+    cm4f_elf = _make_arm_elf(
+        isa_attr=((5, "7E-M"), (6, 13), (7, "M"), (28, 1)),
+        pendsv_bytes=pendsv_vfp,
+        symbols=(
+            SymbolSpec("PendSV_Handler", 0x1000, len(pendsv_vfp), 2),
+            SymbolSpec("pxPortInitialiseStack", 0x1040, 2, 2),
+            SymbolSpec("xPortSysTickHandler", 0x1040, 2, 2),
+        ),
+    )
+    sel_cm4f = select_context(cm4f_elf, macros={})
+    assert sel_cm4f.reason == "ok" and sel_cm4f.context == ARMV7M_CM4F_BASIC
+    assert sel_cm4f.alt_context == ARMV7M_CM4F_FPU
+
+    # Unique static suffix fallback in target_exit_pc.
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda _name: None)
+    monkeypatch.setattr(unwind_context, "loaded_object_path", lambda: None)
+    suffixed = _make_arm_elf(
+        isa_attr=((5, "7E-M"), (6, 13), (7, "M"), (28, 1)),
+        pendsv_bytes=pendsv_vfp,
+        symbols=(SymbolSpec("prvTaskExitError.lto_priv.0", 0x1040, 2, 2),),
+    )
+    assert unwind_context.target_exit_pc(suffixed) == 0x1040
+    ambiguous = _make_arm_elf(
+        isa_attr=((5, "7E-M"), (6, 13), (7, "M"), (28, 1)),
+        pendsv_bytes=pendsv_vfp,
+        symbols=(
+            SymbolSpec("prvTaskExitError.constprop.0", 0x1020, 2, 2),
+            SymbolSpec("prvTaskExitError.constprop.1", 0x1040, 2, 2),
+        ),
+    )
+    assert unwind_context.target_exit_pc(ambiguous) is None

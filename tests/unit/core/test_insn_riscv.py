@@ -72,3 +72,48 @@ def test_riscv_control_flow_and_epc_store():
     decoded = riscv_decode_until_return(elf, 0x1000)
     assert list(decoded) == [0x1000, 0x1002]
     assert decoded[0x1002][0] == "ret"
+
+
+def test_riscv_gp_relaxed_loads_and_static_symbol_resolution():
+    from core.elf import CodeSymbol
+    from core.insn_riscv import (
+        riscv_find_sp_loads_from_symbol,
+        riscv_target_loads,
+        riscv_update_const_addr,
+    )
+
+    elf = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=243,
+        sections=(ElfSection(".text", 0x1000, b"\x00" * 0x40, 0x4, 1),),
+        symbols=(
+            CodeSymbol("prvTaskExitError.lto_priv.0", 0x1010, 8),
+            CodeSymbol("dup_fn.constprop.0", 0x1020, 8),
+            CodeSymbol("dup_fn.constprop.1", 0x1030, 8),
+        ),
+        anchors=(("__global_pointer$", 0x20000), ("pxCurrentTCB", 0x1FC00)),
+    )
+    code = {
+        0x1000: ("lw", 2, 3, -0x400),
+        0x1004: ("addi", 5, 3, -0x400),
+        0x1008: ("lw", 6, 5, 0),
+    }
+    assert riscv_target_loads(elf, code) == {2: "pxCurrentTCB", 6: "pxCurrentTCB"}
+    assert riscv_find_sp_loads_from_symbol(
+        code,
+        symbol_addr=0x1FC00,
+        word=4,
+        mask=0xFFFFFFFF,
+        gp_addr=0x20000,
+    ) == {0x1000}
+    const_addrs: dict[int, int] = {}
+    riscv_update_const_addr(
+        ("addi", 5, 3, -0x400), 0x1004, 0xFFFFFFFF, const_addrs, gp_addr=0x20000
+    )
+    assert const_addrs[5] == 0x1FC00
+
+    assert elf.resolve_static_symbol("__global_pointer$") == 0x20000
+    assert elf.resolve_static_symbol("prvTaskExitError") == 0x1010
+    assert elf.resolve_static_symbol("dup_fn") is None
+    assert elf.resolve_static_symbol("missing_fn") is None

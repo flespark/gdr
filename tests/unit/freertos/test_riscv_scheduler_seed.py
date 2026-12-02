@@ -485,6 +485,10 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
     assert isinstance(written_out, SchedulerSeed)
     assert written_out.seed.pc == _TASK_LEAF_PC + 4
 
+    assert (
+        profile.switch_update_pc is not None
+        and profile.switch_after_update_pc is not None
+    )
     # 5. trap-prologue-epc-saved & switch-before-update
     for pc, expected_name in (
         (profile.async_epc_store_pc + 4, "trap-prologue-epc-saved"),
@@ -553,6 +557,7 @@ def test_build_riscv_stage_seed_fails_closed_on_conflicts():
     elf = _build_rv_elf(32)
     profile, _ = build_riscv_profile(elf)
     assert profile is not None
+    assert profile.switch_update_pc is not None
     mem = _Mem(4)
     mem.write_frame(_OLD_TOP, epc=_TASK_LEAF_PC, ra=_TASK_ENTRY_PC + 8, fill=0xA5A5A5A5)
 
@@ -686,6 +691,10 @@ def test_gdb_bridge_current_pc_tracks_old_and_new_tasks_across_riscv_switch(
     elf = _build_rv_elf(32)
     profile, _ = build_riscv_profile(elf)
     assert profile is not None
+    assert (
+        profile.switch_update_pc is not None
+        and profile.switch_after_update_pc is not None
+    )
 
     cfi = CfiTable.from_rows(
         [
@@ -888,6 +897,7 @@ def test_riscv_prologue_saving_live_reg_subset_and_popped_strict_top():
     elf = _build_rv_elf(32)
     profile, _ = build_riscv_profile(elf)
     assert profile is not None
+    assert profile.switch_update_pc is not None
     mem = _Mem(4)
     saving_sp = _OLD_TOP - profile.frame_bytes
     mem.write_frame(
@@ -905,7 +915,7 @@ def test_riscv_prologue_saving_live_reg_subset_and_popped_strict_top():
     saving_stage = classify_riscv_stage(profile, profile.trap_start + 8)
     assert not isinstance(saving_stage, str) and saving_stage is not None
     assert saving_stage.name == "trap-prologue-saving"
-    # Absent caller-saved GPRs (e.g. t0..t6) do not trigger false failure.
+    # All 31 integer GPRs are captured in live RISC-V snapshots.
     snap_subset = RiscvSnapshot(
         xlen=32,
         pc=saving_stage.pc,
@@ -1006,6 +1016,7 @@ def test_riscv_sync_fault_stages_recover_mepc_and_attach_fault():
     elf = _build_rv_elf(32)
     profile, _ = build_riscv_profile(elf)
     assert profile is not None
+    assert profile.switch_update_pc is not None
     mem = _Mem(4)
     fault_pc = _TASK_LEAF_PC + 8
     mem.write_frame(_OLD_TOP, epc=fault_pc + 4, ra=_TASK_ENTRY_PC + 12, fill=0xA5A5A5A5)
@@ -1250,3 +1261,113 @@ def test_riscv_11_3_swapped_header_seed_and_frame_match():
         mstatus_offset=profile.mstatus_offset,
         exit_pc=_EXIT_PC,
     )
+
+
+def test_riscv_runtime_switch_classification():
+    from dataclasses import replace
+
+    from freertos.backtrace.switch_runtime import resolve_riscv_switch_runtime_stage
+
+    elf = _build_rv_elf(32)
+    profile, _ = build_riscv_profile(elf)
+    assert profile is not None
+    runtime_profile = replace(
+        profile,
+        switch_update_pc=None,
+        switch_after_update_pc=None,
+        switch_static_reason="scheduler-profile-mismatch:vTaskSwitchContext:update-count",
+        stages={
+            pc: st
+            for pc, st in profile.stages.items()
+            if st.function != "vTaskSwitchContext"
+        },
+    )
+    ctx = RISCV32_INTEGER
+    pending = classify_riscv_stage(runtime_profile, runtime_profile.switch_start + 4)
+    assert not isinstance(pending, str) and pending is not None
+    assert pending.name == "switch-runtime-pending"
+
+    mem = _Mem(4)
+    mem.write_frame(
+        _OLD_TOP, epc=_TASK_LEAF_PC + 8, ra=_TASK_ENTRY_PC + 12, fill=0xA5A5A5A5
+    )
+    mem.write_frame(
+        _NEW_TOP, epc=_TASK_LEAF_PC + 16, ra=_TASK_ENTRY_PC + 20, fill=0xA5A5A5A5
+    )
+
+    # 1. Interrupt before pxCurrentTCB update: current_tcb == _OLD_TCB holds expected_epc.
+    snap_irq = _snap(
+        runtime_profile,
+        pending.pc,
+        sp=_ISR_SP,
+        mcause=(1 << 31) | 7,
+        mepc=_TASK_LEAF_PC + 8,
+    )
+    before_res = resolve_riscv_switch_runtime_stage(
+        runtime_profile,
+        pending,
+        snapshot=snap_irq,
+        read=mem.read,
+        context=ctx,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=_OLD_TOP,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda a: a == _TASK_ENTRY_PC,
+        irq_bounds=(_ISR_LOW, _ISR_HIGH),
+        elf=elf,
+        find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
+    )
+    assert not isinstance(before_res, str) and before_res.name == "switch-before-update"
+
+    # 2. ECALL after pxCurrentTCB update: current_tcb == _NEW_TCB, distinct outgoing _OLD_TCB holds mepc + 4.
+    snap_ecall = _snap(
+        runtime_profile,
+        pending.pc,
+        sp=_ISR_SP,
+        mcause=11,
+        mepc=_TASK_LEAF_PC + 4,
+    )
+    after_res = resolve_riscv_switch_runtime_stage(
+        runtime_profile,
+        pending,
+        snapshot=snap_ecall,
+        read=mem.read,
+        context=ctx,
+        endian="little",
+        task_tcb=_NEW_TCB,
+        task_top=_NEW_TOP,
+        task_low=_NEW_LOW,
+        task_high=_NEW_HIGH,
+        current_tcb=_NEW_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda a: a == _TASK_ENTRY_PC,
+        irq_bounds=(_ISR_LOW, _ISR_HIGH),
+        elf=elf,
+        find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
+    )
+    assert not isinstance(after_res, str) and after_res.name == "switch-after-update"
+
+    # 3. Conflicting/ambiguous outgoing owner fails closed.
+    bad_res = resolve_riscv_switch_runtime_stage(
+        runtime_profile,
+        pending,
+        snapshot=snap_ecall,
+        read=mem.read,
+        context=ctx,
+        endian="little",
+        task_tcb=_NEW_TCB,
+        task_top=_NEW_TOP,
+        task_low=_NEW_LOW,
+        task_high=_NEW_HIGH,
+        current_tcb=_NEW_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda a: a == _TASK_ENTRY_PC,
+        irq_bounds=(_ISR_LOW, _ISR_HIGH),
+        elf=elf,
+        find_interrupted_task=lambda *_a: "exception-task-context-conflict",
+    )
+    assert bad_res == "scheduler-stage-ambiguous:vTaskSwitchContext"

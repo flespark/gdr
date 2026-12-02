@@ -627,7 +627,7 @@ def build_stage_seed(
         if live_extended is None:
             return "scheduler-fpu-context-unproven"
         evidenced: bool | str = live_extended
-    elif port == "arm-cm0" or (is_cm33 and not context.fpu and fpu_context is None):
+    elif port != "arm-cm4f" and not context.fpu and fpu_context is None:
         evidenced = False
     else:
         slot = CM33_EXC_RETURN_SLOT if is_cm33 else CM4F_EXC_RETURN_SLOT

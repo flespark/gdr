@@ -183,6 +183,12 @@ _RT_SCHEDULE_ACTIVE_SYMBOLS = frozenset(
 )
 
 
+def _is_schedule_active_symbol(name: str) -> bool:
+    return name in _RT_SCHEDULE_ACTIVE_SYMBOLS or name.startswith(
+        "_rt_scheduler_stack_check."
+    )
+
+
 def _stack_growth(low: int, high: int) -> bool | None:
     """Infer growth direction from bounded fill sentinels at valid stack edges."""
     size = high - low
@@ -272,7 +278,7 @@ def _resolve_live_owner(
     if metadata is None or live_pc is None or live_sp <= 0:
         return current
     sym = metadata.elf.function_containing(live_pc)
-    if sym is None or sym.name not in _RT_SCHEDULE_ACTIVE_SYMBOLS:
+    if sym is None or not _is_schedule_active_symbol(sym.name):
         return current
     cur_info = value_to_thread(current, adapter.layout, collect_stack_metrics=False)
     cur_low, cur_high = cur_info.stack_addr, cur_info.stack_addr + cur_info.stack_size

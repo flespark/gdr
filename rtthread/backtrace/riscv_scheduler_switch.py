@@ -17,6 +17,7 @@ from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
     riscv_frame_accesses,
+    riscv_initial_const_addrs,
     riscv_instruction_size,
     riscv_slot_map,
     riscv_stack_frame_size,
@@ -367,7 +368,7 @@ def _verify_trap_and_spurious(
 
     # Verify post-call epilogue: flag check/clear, from_thread store, to_thread load.
     mask = (1 << (word * 8)) - 1
-    const_addrs: dict[int, int] = {}
+    const_addrs: dict[int, int] = riscv_initial_const_addrs(elf)
     ptr_source: dict[int, str] = {}
     flag_regs: set[int] = set()
     flag_branch_ok = False

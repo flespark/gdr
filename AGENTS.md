@@ -75,9 +75,11 @@ freertos/              FreeRTOS adapter
     unwind.py          saved-context layouts and seed decoding (pure)
     unwind_gdb.py      task lookup, live owner selection, and backtrace entry
     unwind_context.py  task seeds and exception context from halted target evidence
-    arm_scheduler_switch.py   compiled M-profile transition profiles and stage classification
-    riscv_scheduler_switch.py compiled RISC-V scheduler/trap profiles and stage classification
+    arm_scheduler_switch.py   compiled M-profile assembly transition profiles and stage classification
+    arm_switch_static.py      optional static Thumb vTaskSwitchContext store-offset analysis
+    riscv_scheduler_switch.py compiled RISC-V assembly transition profiles and stage classification
     scheduler_seed.py         owner-consistent seeds from classified stages (basic/FPU geometry)
+    switch_runtime.py         runtime stage classification inside compiled vTaskSwitchContext
 vscode/                VS Code extension: a client of GDR's JSON API
   src/transport.ts     evaluate transport: $gdr_json, chunk reassembly, response parsing
   src/probe.ts         probe payload -> init decision (never guesses a version)

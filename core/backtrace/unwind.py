@@ -266,6 +266,14 @@ def _rule_value(
     return value, None
 
 
+def _is_ignored_fp_register(register: int, *, sp_register: int) -> bool:
+    if sp_register == 13:
+        return 64 <= register <= 95 or 256 <= register <= 287
+    if sp_register == 2:
+        return 32 <= register <= 63
+    return False
+
+
 def _unwind_cfi(
     row: CfiRow,
     *,
@@ -305,6 +313,11 @@ def _unwind_cfi(
     elif row.cfa.register is not None or row.cfa.offset:
         return "cfi-cfa-rule-invalid"
     for register, rule in row.registers.items():
+        if (
+            _is_ignored_fp_register(register, sp_register=sp_register)
+            and register != return_register
+        ):
+            continue
         if (not 0 <= register < register_count and register != return_register) or (
             rule.register is not None and not 0 <= rule.register < register_count
         ):
@@ -343,6 +356,11 @@ def _unwind_cfi(
         return "cfi-stack-overflow"
     new_regs = _RecoveredRegisters(regs)
     for register, rule in row.registers.items():
+        if (
+            _is_ignored_fp_register(register, sp_register=sp_register)
+            and register != return_register
+        ):
+            continue
         value, failure = _rule_value(
             rule,
             cfa=cfa,
@@ -814,7 +832,7 @@ def unwind_chain(
                     # NOTE: Shrink-wrapped prologues/epilogues can place a
                     # stack-neutral or partial-frame PC after symbol.start;
                     # per-PC DWARF CFI is authoritative when it disagrees.
-                    if outcome[1] != sp and metadata.cfi_tables:
+                    if metadata.cfi_tables:
                         cfi_row, _, _ = _lookup_cfi_row(metadata.cfi_tables, lookup_pc)
                         if cfi_row is not None:
                             cfi_outcome = _unwind_cfi(
@@ -924,11 +942,23 @@ def unwind_chain(
             cfi_failures = [
                 reason for reason in attempts if reason.startswith(("cfi-", "eh-"))
             ]
-            if cfi_failures:
-                specific = [reason for reason in cfi_failures if reason != "cfi-no-fde"]
-                stop_reason = specific[0] if specific else "no-unwind-info"
+            specific_cfi = [reason for reason in cfi_failures if reason != "cfi-no-fde"]
+            if specific_cfi:
+                stop_reason = specific_cfi[0]
             else:
-                stop_reason = attempts[0] if attempts else "no-unwind-info"
+                fatal_ehabi = [
+                    reason
+                    for reason in attempts
+                    if reason.startswith("ehabi-")
+                    and reason
+                    not in ("ehabi-no-matching-function", "ehabi-prologue-unexecuted")
+                ]
+                if fatal_ehabi:
+                    stop_reason = fatal_ehabi[0]
+                elif cfi_failures:
+                    stop_reason = "no-unwind-info"
+                else:
+                    stop_reason = attempts[0] if attempts else "no-unwind-info"
             break
 
         raw_caller = new_pc

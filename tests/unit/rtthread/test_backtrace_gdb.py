@@ -216,7 +216,10 @@ def test_saved_pc_setup_reset_and_live_riscv_seed(monkeypatch):
     assert bridge.saved_pc_setup(adapter, True) is None
     assert bridge._unwind_metadata(adapter) is None
 
-    regs = {"sp": 0x2080, "ra": 0x1004, "s0": 0x2090}
+    from core.elf import RISCV_CONVENTION
+
+    regs = {name: reg for reg, name in RISCV_CONVENTION.live_registers}
+    regs.update({"sp": 0x2080, "ra": 0x1004, "s0": 0x2090})
     for index in range(1, 12):
         regs[f"s{index}"] = 0x2000 + index
     frame = SimpleNamespace(
@@ -1588,3 +1591,66 @@ def test_pre_first_task_boot_msp_and_rt_schedule_c_window(monkeypatch):
     overflow = bridge.backtrace(adapter)
     assert overflow.complete is False and overflow.task == "new"
     assert overflow.stop_reason == "seed-stack-overflow"
+
+
+def test_suffixed_scheduler_stack_check_resolves_live_owner(monkeypatch):
+    from core.backtrace.unwind_arm import ArmSnapshot
+    from core.elf import CodeSymbol, ElfImage, ElfSection
+    from core.stack_frame_parser import StackContextSelection
+    from rtthread.adapter import Thread
+    from rtthread.backtrace.unwind import ARMV7M_INTEGER
+
+    meta = UnwindMetadata(
+        elf=ElfImage(
+            4,
+            "little",
+            40,
+            (ElfSection(".text", 0x1000, b"\x00" * 0x100, 4, 1),),
+            (CodeSymbol("_rt_scheduler_stack_check.part.0", 0x1040, 0x20, True),),
+        ),
+        arch="arm",
+        cfi_tables=(),
+        ehabi=None,
+        return_register=14,
+        frame_pointer_register=7,
+    )
+    old_t = Thread(
+        name="old",
+        address=0x20001000,
+        sp=0x200028A0,
+        stack_addr=0x20002800,
+        stack_size=0x200,
+    )
+    new_t = Thread(
+        name="new",
+        address=0x20001100,
+        sp=0x200038A0,
+        stack_addr=0x20003800,
+        stack_size=0x200,
+    )
+    monkeypatch.setattr(bridge, "iter_threads", lambda _l: ["old_v", "new_v"])
+    monkeypatch.setattr(
+        bridge,
+        "value_to_thread",
+        lambda val, _l, **_kw: old_t if val == "old_v" else new_t,
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "arm_snapshot",
+        lambda: (
+            ArmSnapshot(
+                0x1044,
+                0x200028A0,
+                0x20001F00,
+                0x200028A0,
+                0x01000000,
+                {i: i for i in range(13)} | {13: 0x200028A0, 14: 0x1000, 15: 0x1044},
+            ),
+            "ok",
+        ),
+    )
+    sel = StackContextSelection("armv7-m", "arm", ARMV7M_INTEGER, "ok")
+    owner = bridge._resolve_live_owner(
+        SimpleNamespace(layout=object()), "new_v", meta, sel, flag=0
+    )
+    assert owner == "old_v"

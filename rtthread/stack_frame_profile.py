@@ -350,17 +350,16 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
 
 
 def _armv8m_mainline_fpu_verify_context(elf: ElfImage) -> bool:
-    """Prove the FPU Armv8-M Mainline frame, PSP switch and initial-context stores."""
+    """Prove the FPU Armv8-M Mainline frame, PSP switch and symbol presence."""
+    if elf.symbol_address("rt_hw_stack_init") is None:
+        return False
     request = _port_instructions(
         elf, "rt_hw_context_switch", "PendSV_Handler", decode_thumb
     )
     pend = _port_instructions(
         elf, "PendSV_Handler", "rt_hw_context_switch_to", decode_thumb
     )
-    init = _port_instructions(
-        elf, "rt_hw_stack_init", None, decode_thumb, stop_at_return=True
-    )
-    if request is None or pend is None or init is None:
+    if request is None or pend is None:
         return False
     save = (
         ("mrs", {"rd": 1, "sysm": 9}),
@@ -395,28 +394,7 @@ def _armv8m_mainline_fpu_verify_context(elf: ElfImage) -> bool:
         for instruction in (saved[5],)
     ):
         return False
-    offsets = {0, 4, 8, 12, 48, 52, 56, 60, 64, 68, 72, 76}
-    init_stores = {
-        _operand(instruction, "imm")
-        for instruction in init
-        if instruction.mnemonic == "str_imm" and _operand(instruction, "rn") == 3
-    }
-    return (
-        offsets.issubset(init_stores)
-        and _instruction_sequence(
-            init,
-            (
-                ("orn", {"rd": 2, "rn": 15, "immediate": 2}),
-                ("str_imm", {"rt": 2, "rn": 3, "imm": 4}),
-            ),
-        )
-        is not None
-        and any(
-            instruction.mnemonic == "subs" and instruction.operands.get("imm") == 80
-            for instruction in init
-        )
-        and any(instruction.mnemonic == "str_imm" for instruction in request)
-    )
+    return any(instruction.mnemonic == "str_imm" for instruction in request)
 
 
 def _code_span(
@@ -426,14 +404,14 @@ def _code_span(
     start = elf.symbol_address(name)
     if start is None:
         return None
-    if end_name is not None:
-        end = elf.symbol_address(end_name)
-    else:
-        symbols = [symbol for symbol in elf.symbols if symbol.name == name]
-        end = (
-            symbols[0].end if len(symbols) == 1 and symbols[0].start == start else None
-        )
+    end = elf.symbol_address(end_name) if end_name is not None else None
     if end is None or not 0 < end - start <= 1024:
+        symbols = [symbol for symbol in elf.symbols if symbol.name == name]
+        if len(symbols) == 1 and symbols[0].start == start:
+            end = symbols[0].end
+        else:
+            return None
+    if not 0 < end - start <= 1024:
         return None
     if not elf.is_code(start) or not elf.is_code(end - 1):
         return None
@@ -504,17 +482,16 @@ def _operand(instruction: _PortInstruction, name: str) -> int | None:
 
 
 def _m_profile_verify_context(elf: ElfImage, isa: str) -> bool:
-    """Prove the compiled PendSV save/restore, PSP switch and initial frame."""
+    """Prove the compiled PendSV save/restore, PSP switch and symbol presence."""
+    if elf.symbol_address("rt_hw_stack_init") is None:
+        return False
     request = _port_instructions(
         elf, "rt_hw_context_switch", "PendSV_Handler", decode_thumb
     )
     pend = _port_instructions(
         elf, "PendSV_Handler", "rt_hw_context_switch_to", decode_thumb
     )
-    init = _port_instructions(
-        elf, "rt_hw_stack_init", None, decode_thumb, stop_at_return=True
-    )
-    if request is None or pend is None or init is None:
+    if request is None or pend is None:
         return False
     psp_registers = {
         _operand(instruction, "rd")
@@ -553,9 +530,7 @@ def _m_profile_verify_context(elf: ElfImage, isa: str) -> bool:
         for instruction in pend
     ):
         return False
-    return any(instruction.mnemonic == "str_imm" for instruction in request) and any(
-        instruction.mnemonic == "str_imm" for instruction in init
-    )
+    return any(instruction.mnemonic == "str_imm" for instruction in request)
 
 
 def _armv7m_verify_context(elf: ElfImage) -> bool:
@@ -564,17 +539,16 @@ def _armv7m_verify_context(elf: ElfImage) -> bool:
 
 
 def _armv7em_fpu_verify_context(elf: ElfImage) -> bool:
-    """Prove the FPU Armv7E-M frame, PSP switch and initial-context stores."""
+    """Prove the FPU Armv7E-M frame, PSP switch and symbol presence."""
+    if elf.symbol_address("rt_hw_stack_init") is None:
+        return False
     request = _port_instructions(
         elf, "rt_hw_context_switch", "PendSV_Handler", decode_thumb
     )
     pend = _port_instructions(
         elf, "PendSV_Handler", "rt_hw_context_switch_to", decode_thumb
     )
-    init = _port_instructions(
-        elf, "rt_hw_stack_init", None, decode_thumb, stop_at_return=True
-    )
-    if request is None or pend is None or init is None:
+    if request is None or pend is None:
         return False
     save = (
         ("mrs", {"rd": 1, "sysm": 9}),
@@ -609,40 +583,20 @@ def _armv7em_fpu_verify_context(elf: ElfImage) -> bool:
         or _instruction_sequence(pend, fixup) is None
     ):
         return False
-    return (
-        any(
-            instruction.mnemonic == "subs" and instruction.operands.get("imm") == 68
-            for instruction in init
-        )
-        and any(
-            instruction.mnemonic == "mov_imm"
-            and instruction.operands.get("imm") == 0x01000000
-            for instruction in init
-        )
-        and any(
-            instruction.mnemonic == "str_imm" and instruction.operands.get("imm") == 64
-            for instruction in init
-        )
-        and any(
-            instruction.mnemonic == "str_imm" and instruction.operands.get("imm") == 0
-            for instruction in init
-        )
-        and any(instruction.mnemonic == "str_imm" for instruction in request)
-    )
+    return any(instruction.mnemonic == "str_imm" for instruction in request)
 
 
 def _armv8m_mainline_verify_context(elf: ElfImage) -> bool:
-    """Prove the integer Armv8-M Mainline frame, PSP switch and initial-context stores."""
+    """Prove the integer Armv8-M Mainline frame, PSP switch and symbol presence."""
+    if elf.symbol_address("rt_hw_stack_init") is None:
+        return False
     request = _port_instructions(
         elf, "rt_hw_context_switch", "PendSV_Handler", decode_thumb
     )
     pend = _port_instructions(
         elf, "PendSV_Handler", "rt_hw_context_switch_to", decode_thumb
     )
-    init = _port_instructions(
-        elf, "rt_hw_stack_init", None, decode_thumb, stop_at_return=True
-    )
-    if request is None or pend is None or init is None:
+    if request is None or pend is None:
         return False
     save = (
         ("mrs", {"rd": 1, "sysm": 9}),
@@ -679,28 +633,7 @@ def _armv8m_mainline_verify_context(elf: ElfImage) -> bool:
         for instruction in (saved[2], restored[4])
     ):
         return False
-    offsets = {0, 4, 8, 12, 48, 52, 56, 60, 64, 68, 72, 76}
-    init_stores = {
-        _operand(instruction, "imm")
-        for instruction in init
-        if instruction.mnemonic == "str_imm" and _operand(instruction, "rn") == 3
-    }
-    return (
-        offsets.issubset(init_stores)
-        and _instruction_sequence(
-            init,
-            (
-                ("orn", {"rd": 2, "rn": 15, "immediate": 2}),
-                ("str_imm", {"rt": 2, "rn": 3, "imm": 4}),
-            ),
-        )
-        is not None
-        and any(
-            instruction.mnemonic == "subs" and instruction.operands.get("imm") == 80
-            for instruction in init
-        )
-        and any(instruction.mnemonic == "str_imm" for instruction in request)
-    )
+    return any(instruction.mnemonic == "str_imm" for instruction in request)
 
 
 def _instruction_sequence(
@@ -736,11 +669,12 @@ _A32_CORE_BITMAP = 0x5FFF
 
 def _armv7a_verify_context(elf: ElfImage) -> bool:
     """Prove the integer LWP-header port from decoded save/restore effects."""
+    if elf.symbol_address("rt_hw_stack_init") is None:
+        return False
     switch = _port_instructions(
         elf, "rt_hw_context_switch", "rt_hw_context_switch_interrupt", decode_arm
     )
-    init = _port_instructions(elf, "rt_hw_stack_init", None, decode_arm)
-    if switch is None or init is None:
+    if switch is None:
         return False
     # An 8-byte LWP header (CPSR/SPSR) separates the saved integer frame from
     # the exception frame; without it the LWP slot table does not apply.
@@ -770,13 +704,9 @@ def _armv7a_verify_context(elf: ElfImage) -> bool:
     saves = _reglists(switch, ("stmdb", "stm"))
     if _A32_LR_BITMAP not in saves or _A32_CORE_BITMAP not in saves:
         return False
-    if not any(
+    return any(
         instruction.mnemonic == "mrs" and instruction.operands.get("psr") == "cpsr"
         for instruction in switch
-    ):
-        return False
-    return any(
-        instruction.mnemonic in ("str", "stmdb", "stmia") for instruction in init
     )
 
 

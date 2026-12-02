@@ -43,7 +43,10 @@ and exclusions apply across all adapters:
 - **Metadata and fallback limits**: Frame-pointer fallback is prohibited whenever
   CFI or `EXIDX` metadata fails to parse or evaluates with an error, and is
   disabled on Armv7-A. `DW_CFA_*` expressions support bounded integers with
-  terminal `DW_OP_stack_value` only (`DW_OP_reg*` rejected).
+  terminal `DW_OP_stack_value` only (`DW_OP_reg*` rejected). DWARF CFI tolerates
+  architectural FP/VFP callee-save target rules (Arm `64..95` and `256..287`;
+  RISC-V `32..63`) during integer frame recovery, while unknown register
+  numbers and non-core CFA, return, or source registers fail closed.
 - **Arm M-profile exclusions**: IRQ cross-stack unwinding enforces external
   vector capacity `<= 47` and rejects `NMI`/`DebugMonitor`
   (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M VTOR are

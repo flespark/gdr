@@ -353,20 +353,34 @@ def riscv_stack_frame_size(code: dict[int, tuple]) -> int | None:
     return next(iter(sizes)) if len(sizes) == 1 else None
 
 
+def riscv_initial_const_addrs(
+    elf: ElfImage | None = None, *, gp_addr: int | None = None
+) -> dict[int, int]:
+    """Return initial constant register addresses (seeding ``gp`` when present)."""
+    gp = gp_addr
+    if gp is None and elf is not None:
+        gp = elf.symbol_address("__global_pointer$")
+    if gp is None:
+        return {}
+    if elf is not None:
+        mask = (1 << (elf.pointer_size * 8)) - 1
+        return {3: gp & mask}
+    return {3: gp}
+
+
 def riscv_target_loads(elf: ElfImage, code: dict[int, tuple]) -> dict[int, str]:
-    """Resolve AUIPC/load pairs to symbols, independent of temporary registers."""
+    """Resolve AUIPC/load and ``gp``-relative loads to unique symbol names."""
     loads: dict[int, str] = {}
-    ordered = sorted(code)
-    for index, pc in enumerate(ordered[:-1]):
-        upper, lower = code[pc], code[ordered[index + 1]]
-        if upper[0] != "auipc" or lower[0] not in ("lw", "ld"):
-            continue
-        if upper[1] != lower[2]:
-            continue
-        address = (pc + upper[2] + lower[3]) % (1 << (elf.pointer_size * 8))
-        names = {name for name, candidate in elf.anchors if candidate == address}
-        if len(names) == 1:
-            loads[lower[1]] = next(iter(names))
+    mask = (1 << (elf.pointer_size * 8)) - 1
+    const_addrs = riscv_initial_const_addrs(elf)
+    for pc in sorted(code):
+        op = code[pc]
+        if op[0] in ("lw", "ld") and op[2] in const_addrs:
+            address = (const_addrs[op[2]] + op[3]) & mask
+            names = {name for name, candidate in elf.anchors if candidate == address}
+            if len(names) == 1:
+                loads[op[1]] = next(iter(names))
+        riscv_update_const_addr(op, pc, mask, const_addrs)
     return loads
 
 
@@ -402,7 +416,12 @@ def riscv_written_register(op: tuple) -> int | None:
 
 
 def riscv_update_const_addr(
-    op: tuple, pc: int, mask: int, const_addrs: dict[int, int]
+    op: tuple,
+    pc: int,
+    mask: int,
+    const_addrs: dict[int, int],
+    *,
+    gp_addr: int | None = None,
 ) -> None:
     """Update *const_addrs* for PC-relative or upper-immediate address synthesis."""
     mnemonic = op[0]
@@ -416,17 +435,29 @@ def riscv_update_const_addr(
             const_addrs[written] = op[2] & mask
         return
     if mnemonic == "addi" and written is not None:
-        base_val = 0 if op[2] == 0 else const_addrs.get(op[2])
+        base_val = (
+            0
+            if op[2] == 0
+            else const_addrs.get(
+                op[2], (gp_addr & mask) if op[2] == 3 and gp_addr is not None else None
+            )
+        )
         if base_val is not None:
             const_addrs[written] = (base_val + op[3]) & mask
         else:
             const_addrs.pop(written, None)
         return
     if mnemonic == "add" and written is not None:
-        if op[2] == 0 and op[3] in const_addrs:
-            const_addrs[written] = const_addrs[op[3]]
-        elif op[3] == 0 and op[2] in const_addrs:
-            const_addrs[written] = const_addrs[op[2]]
+        src3 = const_addrs.get(
+            op[3], (gp_addr & mask) if op[3] == 3 and gp_addr is not None else None
+        )
+        src2 = const_addrs.get(
+            op[2], (gp_addr & mask) if op[2] == 3 and gp_addr is not None else None
+        )
+        if op[2] == 0 and src3 is not None:
+            const_addrs[written] = src3
+        elif op[3] == 0 and src2 is not None:
+            const_addrs[written] = src2
         else:
             const_addrs.pop(written, None)
         return
@@ -531,11 +562,16 @@ def riscv_partition_by_sp_loads(
 
 
 def riscv_find_sp_loads_from_symbol(
-    code: dict[int, tuple], *, symbol_addr: int, word: int, mask: int
+    code: dict[int, tuple],
+    *,
+    symbol_addr: int,
+    word: int,
+    mask: int,
+    gp_addr: int | None = None,
 ) -> set[int]:
     """Return PCs in *code* that load ``sp`` from global slot *symbol_addr*."""
     load_op = "ld" if word == 8 else "lw"
-    const_addrs: dict[int, int] = {}
+    const_addrs: dict[int, int] = {3: gp_addr & mask} if gp_addr is not None else {}
     hits: set[int] = set()
     for pc in sorted(code):
         op = code[pc]

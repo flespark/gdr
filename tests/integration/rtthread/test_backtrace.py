@@ -1881,6 +1881,7 @@ print(json.dumps({
         assert any("Reset_Handler" in s for s in boot_syms), boot_bt
         assert boot_bt["complete"] is True or boot_bt["stop_reason"] in {
             "cfi-missing",
+            "ehabi-cantunwind",
             "no-unwind-info",
             "return-address-zero",
         }, (boot_bt["complete"], boot_bt["stop_reason"], boot_syms)

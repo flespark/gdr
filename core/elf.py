@@ -143,6 +143,20 @@ class ElfImage:
         addresses = {address for symbol, address in self.anchors if symbol == name}
         return next(iter(addresses)) if len(addresses) == 1 else None
 
+    def resolve_static_symbol(self, name: str) -> int | None:
+        """Return *name*'s unique address, falling back to unique GCC static clones."""
+        exact = self.symbol_address(name)
+        if exact is not None:
+            return exact
+        prefix = f"{name}."
+        addresses = {
+            symbol.start
+            for symbol in self.symbols
+            if symbol.name.startswith(prefix)
+            and symbol.name[len(name) :].startswith(_STATIC_SYMBOL_SUFFIXES)
+        }
+        return next(iter(addresses)) if len(addresses) == 1 else None
+
     def section(self, name: str) -> ElfSection | None:
         """Return one named section, or ``None`` when it is absent."""
         for section in self.sections:
@@ -295,7 +309,9 @@ class ElfImage:
         return cls.from_bytes(blob)
 
 
+_STATIC_SYMBOL_SUFFIXES = (".lto_priv.", ".constprop.", ".isra.", ".part.")
 SHT_SYMTAB = 2
+
 SHT_STRTAB = 3
 STT_FUNC = 2
 
@@ -697,8 +713,21 @@ RISCV_CONVENTION = RegisterConvention(
     live_registers=(
         (1, "ra"),
         (2, "sp"),
+        (3, "gp"),
+        (4, "tp"),
+        (5, "t0"),
+        (6, "t1"),
+        (7, "t2"),
         (8, "s0"),
         (9, "s1"),
+        (10, "a0"),
+        (11, "a1"),
+        (12, "a2"),
+        (13, "a3"),
+        (14, "a4"),
+        (15, "a5"),
+        (16, "a6"),
+        (17, "a7"),
         (18, "s2"),
         (19, "s3"),
         (20, "s4"),
@@ -709,6 +738,10 @@ RISCV_CONVENTION = RegisterConvention(
         (25, "s9"),
         (26, "s10"),
         (27, "s11"),
+        (28, "t3"),
+        (29, "t4"),
+        (30, "t5"),
+        (31, "t6"),
     ),
 )
 

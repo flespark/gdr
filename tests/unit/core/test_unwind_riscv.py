@@ -799,3 +799,52 @@ def test_riscv_mtvec_targets_entry_direct_and_vectored():
         read=mem,
     )
     assert not isinstance(ok_vec, tuple)
+
+
+def test_riscv_live_seed_unwinds_t0_return_column_and_caller_saved_cfi(monkeypatch):
+    from core.elf import EM_RISCV
+    from tests.unit.core.test_unwind import _elf, _Memory
+
+    regs = {**_base_rv32_regs(), "pc": 0x1010, "t0": 0x1040, "a0": 0x1040}
+    seed, reason = live_seed_detail(
+        "riscv", "riscv32", root_pc=0x1040, gdb_module=_fake_gdb(regs)
+    )
+    assert reason == "ok" and seed is not None
+    assert seed.regs[5] == 0x1040 and seed.regs[10] == 0x1040
+
+    elf = ElfImage.from_bytes(
+        _elf(
+            is_64=False,
+            endian="little",
+            machine=EM_RISCV,
+            sections=[(".text", 0x1000, b"\x00" * 0x100, 1, 0x4)],
+        )
+    )
+    assert elf is not None
+    table = CfiTable((), address_size=4, endian="little")
+    monkeypatch.setattr(
+        CfiTable,
+        "row_for",
+        lambda _self, _pc: CfiRow(
+            CfaRule(2, 16),
+            {5: RegisterRule("register", register=10)},
+            return_register=5,
+        ),
+    )
+    meta = UnwindMetadata(
+        elf=elf,
+        arch="riscv",
+        cfi_tables=(table,),
+        ehabi=None,
+        return_register=1,
+        frame_pointer_register=8,
+    )
+    result = unwind_chain(
+        seed,
+        meta,
+        read=_Memory({}),
+        stack_low=0x80010000,
+        stack_high=0x80030000,
+    )
+    assert result.complete is True and result.stop_reason == "task-entry"
+    assert [f.pc for f in result.frames] == [0x1010, 0x1040]

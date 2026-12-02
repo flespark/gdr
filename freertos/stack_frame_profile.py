@@ -17,6 +17,7 @@ from core.insn_riscv import (
     riscv_decode_until_return,
     riscv_find_sp_loads_from_symbol,
     riscv_frame_accesses,
+    riscv_initial_const_addrs,
     riscv_next_pc,
     riscv_partition_by_sp_loads,
     riscv_reachable_pcs,
@@ -27,6 +28,7 @@ from core.insn_riscv import (
     riscv_update_const_addr,
     riscv_written_register,
 )
+from core.insn_thumb import ThumbInstruction, decode_thumb, literal_pool_start
 from core.stack_frame_parser import (
     SavedStackContext,
     StackContextSelection,
@@ -197,6 +199,7 @@ def _derive_prologue_slots(
     tcb_ptr: int | None,
     crit_val_ptr: int | None,
     has_crit_globals: bool,
+    gp_addr: int | None = None,
 ) -> RiscvTrapPrologue | str:
     """Derive exact GPR, mstatus, and optional critical-nesting offsets from prologue."""
     trap_pcs = sorted(trap)
@@ -208,7 +211,7 @@ def _derive_prologue_slots(
 
     load_op = "ld" if word == 8 else "lw"
     store_op = "sd" if word == 8 else "sw"
-    const_addrs: dict[int, int] = {}
+    const_addrs: dict[int, int] = {3: gp_addr & mask} if gp_addr is not None else {}
     clobbered: set[int] = set()
     mstatus_regs: set[int] = set()
     crit_regs: set[int] = set()
@@ -371,6 +374,7 @@ def _analyze_trap_prologue(
     tcb_ptr: int | None,
     crit_val_ptr: int | None,
     has_crit_globals: bool,
+    gp_addr: int | None = None,
 ) -> tuple[RiscvTrapPrologue, int, int, int, int] | str:
     """Validate prologue branch and CSR/GPR save slots."""
     mcause_reg = next(
@@ -409,6 +413,7 @@ def _analyze_trap_prologue(
         tcb_ptr=tcb_ptr,
         crit_val_ptr=crit_val_ptr,
         has_crit_globals=has_crit_globals,
+        gp_addr=gp_addr,
     )
     if isinstance(prologue, str):
         return prologue
@@ -455,7 +460,11 @@ def _analyze_trap_dispatch(
         sync_code = {pc: op for pc, op in pre_proc.items() if sync_pc <= pc < proc_pc}
         async_code = async_slice
         sp_loads_async = riscv_find_sp_loads_from_symbol(
-            async_slice, symbol_addr=isr_top_ptr, word=word, mask=mask
+            async_slice,
+            symbol_addr=isr_top_ptr,
+            word=word,
+            mask=mask,
+            gp_addr=elf.symbol_address("__global_pointer$"),
         )
         if not sp_loads_async:
             return "scheduler-profile-mismatch:freertos_risc_v_trap_handler:isr-sp"
@@ -543,7 +552,11 @@ def _analyze_trap_dispatch(
         unhandled_set = riscv_reachable_pcs(exc_code, unhandled_sync_start)
         ecall_only = {pc: op for pc, op in exc_code.items() if pc not in unhandled_set}
         sp_loads_sync = riscv_find_sp_loads_from_symbol(
-            ecall_only, symbol_addr=isr_top_ptr, word=word, mask=mask
+            ecall_only,
+            symbol_addr=isr_top_ptr,
+            word=word,
+            mask=mask,
+            gp_addr=elf.symbol_address("__global_pointer$"),
         )
         if not sp_loads_sync or unhandled_set & sp_loads_sync:
             return "scheduler-profile-mismatch:freertos_risc_v_trap_handler:isr-sp"
@@ -608,6 +621,7 @@ def _analyze_trap_restore(
     mask: int,
     prologue: RiscvTrapPrologue,
     tcb_ptr: int | None,
+    gp_addr: int | None = None,
 ) -> RiscvTrapRestore | str:
     """Validate ``processed_source`` SP reload, CSR/GPR restore, SP pop, and ``mret``."""
     load_op = "ld" if word == 8 else "lw"
@@ -640,7 +654,7 @@ def _analyze_trap_restore(
     ):
         return "scheduler-profile-mismatch:processed_source:csr-slots"
 
-    const_addrs: dict[int, int] = {}
+    const_addrs: dict[int, int] = {3: gp_addr & mask} if gp_addr is not None else {}
     restore_tcb_regs: set[int] = set()
     restore_load_sp_pc: int | None = None
     for pc in restore_pcs:
@@ -697,6 +711,7 @@ def analyze_riscv_trap_blocks(
     tcb_ptr = elf.symbol_address("pxCurrentTCB")
     isr_top_ptr = elf.symbol_address("xISRStackTop")
     crit_val_ptr = elf.symbol_address("xCriticalNesting")
+    gp_addr = elf.symbol_address("__global_pointer$")
     if crit_ptr is None:
         crit_ptr = elf.symbol_address("pxCriticalNesting")
     has_crit_globals = crit_val_ptr is not None and crit_ptr is not None
@@ -712,6 +727,7 @@ def analyze_riscv_trap_blocks(
         tcb_ptr=tcb_ptr,
         crit_val_ptr=crit_val_ptr,
         has_crit_globals=has_crit_globals,
+        gp_addr=gp_addr,
     )
     if isinstance(pro_res, str):
         return pro_res
@@ -742,6 +758,7 @@ def analyze_riscv_trap_blocks(
         mask=mask,
         prologue=prologue,
         tcb_ptr=tcb_ptr,
+        gp_addr=gp_addr,
     )
     if isinstance(restore_res, str):
         return restore_res
@@ -895,6 +912,7 @@ def _riscv_initial_stack(
         11: ("arg", 1),
         12: ("arg", 2),
         13: ("arg", 3),
+        **riscv_initial_const_addrs(elf),
     }
     stores: dict[int, object] = {}
     pc = pcs[0]
@@ -1040,7 +1058,10 @@ def _select_arm_context(
                 return StackContextSelection.from_cpu(cpu, None, "unverified-port")
             if any(
                 elf.symbol_address(name) is None
-                for name in ("PendSV_Handler", "pxPortInitialiseStack", "prvSetupFPU")
+                for name in ("PendSV_Handler", "pxPortInitialiseStack")
+            ) or (
+                elf.symbol_address("prvSetupFPU") is None
+                and not _pendsv_has_vfp_stacking(elf)
             ):
                 return StackContextSelection.from_cpu(
                     cpu, None, "unrecognizable-stack-frame-layout"
@@ -1086,22 +1107,59 @@ def _select_arm_context(
     )
 
 
-def _is_cm4f_port(elf: ElfImage, cpu: Cpu) -> bool:
-    """Whether the image links the CM4F port, from compiled port symbols.
+def _pendsv_thumb_instructions(elf: ElfImage) -> tuple[ThumbInstruction, ...]:
+    """Decode ``PendSV_Handler`` Thumb instructions when bounded ELF bytes exist."""
+    symbols = getattr(elf, "symbols", ())
+    sections = getattr(elf, "sections", ())
+    if not symbols or not sections:
+        return ()
+    candidates = [
+        (symbol.start, symbol.end)
+        for symbol in symbols
+        if symbol.name == "PendSV_Handler" and symbol.size > 0
+    ]
+    if len(candidates) != 1:
+        return ()
+    start, end = candidates[0]
+    if not elf.is_code(start) or not elf.is_code(end - 1) or end - start > 1024:
+        return ()
+    code_end = literal_pool_start(elf, start, end)
+    insns: list[ThumbInstruction] = []
+    address = start
+    while address < code_end and len(insns) < 256:
+        decoded = decode_thumb(elf, address, code_end)
+        if isinstance(decoded, str):
+            break
+        insns.append(decoded)
+        address += decoded.size
+    return tuple(insns)
 
-    The VFP ABI alone does not prove the FPU port: a shared config header
-    can enable FPU on a CM3 build that ignores it, and ``softfp`` builds
-    report ``aapcs32``. ``vPortEnableVFP`` exists only in the M-profile FPU
-    port; on Armv8-M ``xPortSysTickHandler`` together with ``vPortEnableVFP``
-    distinguishes the CM4F port from a CM33 port with FPU enabled (which uses
-    ``SysTick_Handler`` and ``prvSetupFPU``) and from ``ARM_CM3`` (which has
-    ``xPortSysTickHandler`` without ``vPortEnableVFP``).
-    """
+
+def _pendsv_has_vfp_stacking(elf: ElfImage) -> bool:
+    return any(
+        insn.mnemonic in ("vstmdb", "vldmia")
+        for insn in _pendsv_thumb_instructions(elf)
+    )
+
+
+def _pendsv_uses_psplim(elf: ElfImage) -> bool:
+    return any(
+        insn.mnemonic in ("mrs", "msr") and insn.operands.get("sysm") == 0x0B
+        for insn in _pendsv_thumb_instructions(elf)
+    )
+
+
+def _is_cm4f_port(elf: ElfImage, cpu: Cpu) -> bool:
+    """Whether the image links the CM4F port, from symbols or PendSV VFP stacking."""
+    cm4f_vfp = elf.symbol_address("vPortEnableVFP") is not None or (
+        elf.symbol_address("xPortSysTickHandler") is not None
+        and _pendsv_has_vfp_stacking(elf)
+        and not _pendsv_uses_psplim(elf)
+    )
     if cpu.isa in ("armv7-m", "armv7e-m"):
-        return elf.symbol_address("vPortEnableVFP") is not None
+        return cm4f_vfp
     return cpu.isa == "armv8-m.mainline" and (
-        elf.symbol_address("vPortEnableVFP") is not None
-        and elf.symbol_address("xPortSysTickHandler") is not None
+        cm4f_vfp and elf.symbol_address("xPortSysTickHandler") is not None
     )
 
 

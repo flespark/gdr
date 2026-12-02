@@ -26,3 +26,7 @@ tokens:
   - '\breview\s+round\b'
   - '\bdecision\s+\d+\b'
   - '\baudit\s+[a-z]\d+\b'
+  - '\blayer[ _-]*0\b'
+  - '\blayer[ _-]*\d+[a-z]\b'
+  - '\blayer[ _-]*\d+\s*/\s*\d+(?:\s*/\s*\d+)?\b'
+  - '\blayer\d+\b'

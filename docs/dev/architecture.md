@@ -52,7 +52,7 @@ known limits in [`boundary.md`](boundary.md).
 | `cli.py` | GDB command registration, bootstrap and adapter argument parsing, structured help, completion, and CLI JSON transport. |
 | `commands.py` | Adapter command declarations, retryable registration, shared collectors and renderers, stop-time watches, and convenience functions (`$gdr_task`, `$gdr_tasks`, `$gdr_object`). |
 | `heapmap.py` | Heap-block layout to grid, owner palette, PNG and inline-terminal frames, including the dependency-free bitmap lettering for legends. Pure; no GDB import. |
-| `elf.py` | Bounded ELF section reads, `PT_GNU_EH_FRAME` segment lookup, code symbols, common binary encodings, and Arm/RISC-V CPU ISA/ABI attributes (`RegisterConvention`). |
+| `elf.py` | Bounded ELF section reads, `PT_GNU_EH_FRAME` segment lookup, code symbols (including unique compiler-suffixed static symbols via `resolve_static_symbol`), common binary encodings, and Arm/RISC-V CPU ISA/ABI attributes (`RegisterConvention`, capturing all 31 non-zero RISC-V integer GPRs). |
 | `insn_arm.py` | Bounded ARM/A32 instruction decoder with normalized mnemonic/operand evidence for instruction-leaf proofs and compiled port checks. |
 | `insn_riscv.py` | Bounded RISC-V instruction decoding, ELF code ranges, and control-flow analysis for compiled port checks. |
 | `insn_thumb.py` | Bounded Arm Thumb/Thumb-2 instruction and stream decoder for port evidence checks. |
@@ -76,7 +76,7 @@ known limits in [`boundary.md`](boundary.md).
 | `layout.py` | **The only place that knows RT-Thread struct layouts.** `RtConfig`, symbol-presence probing, `build_layouts(config)`, version policy and probe evidence. |
 | `navigation.py` | Registry/current-thread/tick symbols, type codes, timer traversal, halted system-heap snapshot. Returns raw `gdb.Value`. |
 | `stackpc.py` | Last PC from the version-specific frame, retaining the Cortex-A9 path. Verified RV64 uses the selected saved-context profile. |
-| `stack_frame_profile.py` | ISA selection and decoded Arm/RISC-V save/restore/initial-context evidence (register bitmaps, SP switch, LWP header) without fixed instruction-stream fingerprints; unverified profiles remain gated. |
+| `stack_frame_profile.py` | Saved-context ISA selection and pure-assembly Arm/RISC-V save/restore evidence (supporting sized non-adjacent assembly spans and `gp`-relaxed loads) without disassembling `rt_hw_stack_init`; unverified profiles remain gated. |
 | `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts for integer Arm M/A-profile and RV32/RV64, thread selection, and backtrace entry. See [RT-Thread boundaries](boundaries/rtthread.md#rt-thread-backtrace-matrix). |
 | `backtrace/unwind_context.py` | Bounded live and saved seeds, libcpu scheduler evidence, and Arm and RISC-V handler setup. |
 | `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`armv6-m`, `armv7-m`, `armv7e-m-fpu`, single-Secure-state `armv8m-integer`/`fpu`) scheduler transition profiles (`rt_hw_context_switch`, `PendSV_Handler`, `rt_hw_context_switch_to`) and stage classification. |
@@ -94,12 +94,14 @@ known limits in [`boundary.md`](boundary.md).
 | `layout.py` | Config/DWARF probes, struct paths, version policy and probe evidence. |
 | `navigation.py` | Scheduler-list traversal and six-channel object discovery (MPU pool, registry, active lists, symbols, waiter hosts, user addresses). |
 | `stackpc.py` | Last PC projection from the selected saved-context profile. |
-| `stack_frame_profile.py` | ISA/ABI, symbol, configuration and compiled save-layout/trap-frame evidence for verified M-profile (`aapcs32`/`aapcs32-vfp`) and RISC-V (`10.3.x–11.3.1`) profile selection. |
+| `stack_frame_profile.py` | Saved-context ISA/ABI, symbol, configuration, and assembly/naked save-layout and trap-frame evidence (proving VFP stacking from `PendSV_Handler` without requiring static `prvSetupFPU`, plus RISC-V `gp`-relaxed loads) for verified M-profile (`aapcs32`/`aapcs32-vfp`) and RISC-V (`10.3.x–11.3.1`) profile selection. |
 | `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts, task selection, and backtrace entry. See [FreeRTOS boundaries](boundaries/freertos.md#freertos-backtrace-matrix). |
-| `backtrace/unwind_context.py` | Bounded live and saved seeds, port scheduler evidence, and Arm and RISC-V handler setup. |
-| `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ`) transition profiles and instruction-relative stage classification. |
-| `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V scheduler/trap transition profiles and CFG-partitioned stage classification (`xPortStartFirstTask`, trap handlers, `vTaskSwitchContext`) across `10.3.x–11.3.1` port variants. |
+| `backtrace/unwind_context.py` | Bounded live and saved seeds, port scheduler evidence, Arm/RISC-V handler setup, and runtime switch-stage dispatch. |
+| `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ`) assembly transition profiles and stage classification, enriched with optional static `vTaskSwitchContext` offsets. |
+| `backtrace/arm_switch_static.py` | Optional bounded static Thumb analysis extracting unique `vTaskSwitchContext` `pxCurrentTCB` store offsets when statically provable. |
+| `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V assembly transition profiles (`xPortStartFirstTask`, `freertos_risc_v_trap_handler`) and optional static `vTaskSwitchContext` store partitioning across `10.3.x–11.3.1` port variants. |
 | `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified Arm M-profile (basic/FPU) and RISC-V scheduler/trap stages. |
+| `backtrace/switch_runtime.py` | Runtime stage classification inside compiled FreeRTOS `vTaskSwitchContext` from Arm MSP/PSP/TCB alignment or RISC-V M-mode trap CSRs and interrupted frames. |
 | `objects.py` | Per-kind decode: software timers, event groups, stream/message buffers. |
 | `heap.py` | Heap-1..5 snapshot, canary decode, free-list/linear walks with cross-check verdicts. |
 | `adapter.py` | Task/object models, conversion, tables, summaries, `RtosAdapter` implementation. |

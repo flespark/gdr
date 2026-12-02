@@ -272,7 +272,13 @@ def test_mismatched_truncated_or_unsupported_profiles_are_refused():
     broken = bytearray(SWITCH)
     broken[0xE0:0xE2] = (0x0000).to_bytes(2, "little")
     profile, reason = build_profile(_image(switch=bytes(broken)))
-    assert profile is None and "vTaskSwitchContext" in reason
+    assert reason == "ok" and profile is not None
+    assert profile.switch_update is None and profile.switch_after_update is None
+    assert "vTaskSwitchContext" in profile.switch_static_reason
+    pending = classify_stage(profile, profile.switch_start + 2)
+    assert (
+        isinstance(pending, SchedulerStage) and pending.name == "switch-runtime-pending"
+    )
 
 
 def test_ambiguous_instruction_inside_a_verified_range_is_refused():
@@ -285,6 +291,7 @@ def test_ambiguous_instruction_inside_a_verified_range_is_refused():
     assert isinstance(switch_mid, SchedulerStage)
     assert switch_mid.name == "switch-before-update" and switch_mid.owner == "old"
     # Cold block immediately after `pop {r4, pc}` in V10.3.1 branches back before store.
+    assert profile.switch_after_update is not None
     switch_cold = classify_stage(profile, profile.switch_after_update + 2)
     assert isinstance(switch_cold, SchedulerStage)
     assert switch_cold.name == "switch-before-update" and switch_cold.owner == "old"
@@ -751,20 +758,27 @@ def test_profile_rejects_big_endian_and_mid_instruction_end():
 
 
 def test_profile_rejects_store_source_nop_entry_and_missing_literal():
-    broken = bytearray(SWITCH)
-    broken[0xA0:0xA2] = (0x601B).to_bytes(2, "little")
-    profile, reason = build_profile(_image(switch=bytes(broken)))
-    assert profile is None and "vTaskSwitchContext" in reason
-
-    broken = bytearray(SWITCH)
-    broken[0:2] = (0xBF00).to_bytes(2, "little")
-    profile, reason = build_profile(_image(switch=bytes(broken)))
-    assert profile is None and "vTaskSwitchContext" in reason
-
-    broken = bytearray(SWITCH)
-    broken[0x9C:0x9E] = (0x2201).to_bytes(2, "little")
-    profile, reason = build_profile(_image(switch=bytes(broken)))
-    assert profile is None and "vTaskSwitchContext" in reason
+    for patch, frag in (
+        ((0xA0, (0x601B).to_bytes(2, "little")), "update-source"),
+        ((0x00, (0xBF00).to_bytes(2, "little")), "entry"),
+        ((0x9C, (0x2201).to_bytes(2, "little")), "update-source"),
+    ):
+        broken = bytearray(SWITCH)
+        off, raw = patch
+        broken[off : off + len(raw)] = raw
+        profile, reason = build_profile(_image(switch=bytes(broken)))
+        assert reason == "ok" and profile is not None
+        assert profile.switch_update is None and profile.switch_after_update is None
+        assert (
+            "vTaskSwitchContext" in profile.switch_static_reason
+            and frag in profile.switch_static_reason
+        )
+        assert isinstance(classify_stage(profile, profile.pendsv_entry), SchedulerStage)
+        pending = classify_stage(profile, profile.switch_start + 2)
+        assert (
+            isinstance(pending, SchedulerStage)
+            and pending.name == "switch-runtime-pending"
+        )
 
 
 def test_profile_rejects_zero_size_duplicate_and_overlapping_symbols():
@@ -830,6 +844,7 @@ def test_profile_is_independent_of_linked_code_addresses():
     base = _profile()
     relocated, reason = build_profile(_image(offset=0x1000))
     assert reason == "ok" and relocated is not None
+    assert base.switch_update is not None and relocated.switch_update is not None
     assert relocated.pendsv_entry == base.pendsv_entry + 0x1000
     assert relocated.switch_update == base.switch_update + 0x1000
     assert relocated.fingerprint == base.fingerprint
@@ -1233,6 +1248,7 @@ def test_synthetic_switch_fingerprint_ignores_link_and_data_addresses():
     moved, reason = build_profile(_switch_image(stream, offset=0x1000))
     assert reason == "ok" and moved is not None
     assert moved.fingerprint == base.fingerprint
+    assert base.switch_update is not None and moved.switch_update is not None
     assert moved.switch_update == base.switch_update + 0x1000
     relocated_data, reason = build_profile(_switch_image(stream, data_offset=0x1000))
     assert reason == "ok" and relocated_data is not None
@@ -1257,8 +1273,17 @@ def test_synthetic_switch_fingerprint_ignores_link_and_data_addresses():
 )
 def test_synthetic_switch_streams_refuse_unproven_stores(options, fragment):
     profile, reason = build_profile(_switch_image(_switch_stream(**options)))
-    assert profile is None
-    assert "vTaskSwitchContext" in reason and fragment in reason, reason
+    assert reason == "ok" and profile is not None
+    assert profile.switch_update is None and profile.switch_after_update is None
+    assert (
+        "vTaskSwitchContext" in profile.switch_static_reason
+        and fragment in profile.switch_static_reason
+    ), profile.switch_static_reason
+    assert isinstance(classify_stage(profile, profile.pendsv_entry), SchedulerStage)
+    pending = classify_stage(profile, profile.switch_start + 2)
+    assert (
+        isinstance(pending, SchedulerStage) and pending.name == "switch-runtime-pending"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1367,6 +1392,7 @@ def test_cached_arm_cm3_fixtures_prove_one_switch_store(path):
     assert image is not None
     profile, reason = build_profile(image)
     assert reason == "ok" and profile is not None, reason
+    assert profile.switch_update is not None and profile.switch_after_update is not None
     assert profile.switch_start <= profile.switch_update < profile.switch_end
     assert profile.switch_after_update <= profile.switch_end
     again_image = ElfImage.from_path(path)

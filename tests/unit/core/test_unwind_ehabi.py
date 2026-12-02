@@ -28,7 +28,21 @@ def _execute(instructions, *, memory=None, regs=None, low=0x2000, high=0x3000):
 
 @pytest.mark.parametrize(
     "instructions,delta",
-    [(b"\x00\xb0", 4), (b"\x02\x40\xb0", 8), (b"\xb2\x01\xb0", 0x208)],
+    [
+        (b"\x00\xb0", 4),
+        (b"\x02\x40\xb0", 8),
+        (b"\xb2\x01\xb0", 0x208),
+        (b"\xb3\x00\xb0", 12),
+        (b"\xb3\x87\xb0", 68),
+        (b"\xb8\xb0", 12),
+        (b"\xbf\xb0", 68),
+        (b"\xc8\x03\xb0", 32),
+        (b"\xc8\x87\xb0", 64),
+        (b"\xc9\x01\xb0", 16),
+        (b"\xc9\x87\xb0", 64),
+        (b"\xd0\xb0", 8),
+        (b"\xd7\xb0", 64),
+    ],
 )
 def test_adjustments_update_the_returned_virtual_sp(instructions, delta):
     registers, sp, pc = _execute(instructions)
@@ -79,7 +93,16 @@ def test_low_register_mask_and_set_vsp():
         (b"\x9d", "ehabi-set-vsp-unsupported"),
         (b"\x9f", "ehabi-set-vsp-unsupported"),
         (b"\x94", "ehabi-set-vsp-unsupported"),
-        (b"\xb3", "ehabi-opcode-unsupported"),
+        (b"\x00\x00\xb3", "ehabi-truncated"),
+        (b"\x00\x00\xc8", "ehabi-truncated"),
+        (b"\x00\x00\xc9", "ehabi-truncated"),
+        (b"\xb3\x88", "ehabi-spare"),
+        (b"\xc8\x97", "ehabi-spare"),
+        (b"\xc9\xf1", "ehabi-spare"),
+        (b"\xb4", "ehabi-opcode-unsupported"),
+        (b"\xc0", "ehabi-opcode-unsupported"),
+        (b"\xca", "ehabi-opcode-unsupported"),
+        (b"\xd8", "ehabi-opcode-unsupported"),
         (b"\x40\xb0", "eh-no-progress"),
         (b"\x00\x00\x00", "ehabi-no-return-address"),
     ],
@@ -96,7 +119,10 @@ def test_pop_memory_errors_are_not_successful_frames(opcode):
 def test_bounds_return_sentinel_and_opcode_budget(monkeypatch):
     assert _execute(b"\xb0", regs={14: 0}) == "ehabi-zero-return-address"
     assert _execute(b"\x00\xb0", high=0x2002) == "eh-stack-overflow"
+    assert _execute(b"\xd0\xb0", high=0x2004) == "eh-stack-overflow"
+    assert _execute(b"\xb3\x00\xb0", high=0x2008) == "eh-stack-overflow"
     assert _execute(b"\xb0", low=0x2004) == "eh-stack-underflow"
+    assert _execute(b"\xd0\xb0", low=0x2004) == "eh-stack-underflow"
     monkeypatch.setattr(eh, "MAX_EHABI_OPCODES", 1)
     assert _execute(b"\x00\xb0") == "ehabi-opcode-limit"
 

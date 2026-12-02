@@ -1829,3 +1829,188 @@ def test_scheduler_switch_handler_unwind_failure_and_depth_limit():
     assert not truncated.complete and truncated.truncated
     assert truncated.stop_reason == "max-depth"
     assert [f.pc for f in truncated.frames] == [0x3000]
+
+
+def test_arm_runtime_switch_classification(monkeypatch):
+    import struct
+
+    from core.backtrace.unwind import UnwindMetadata
+    from core.backtrace.unwind_cfi import parse_cfi_section
+    from core.elf import CodeSymbol, ElfImage
+    from freertos.backtrace.arm_scheduler_switch import SchedulerProfile, classify_stage
+    from tests.unit.core.test_unwind import _cfi_bytes, _elf
+
+    profile = SchedulerProfile(
+        profile_id="freertos/armv7-m/arm-cm3-pendsv-v1",
+        fingerprint="runtime-switch",
+        pendsv_start=0x3000,
+        pendsv_end=0x3040,
+        svc_start=0x4000,
+        svc_end=0x4040,
+        start_first_start=0x5000,
+        start_first_end=0x5040,
+        switch_start=0x6000,
+        switch_end=0x6080,
+        pendsv_entry=0x3000,
+        pendsv_save_pending=0x3004,
+        pendsv_save_written=0x3008,
+        pendsv_writeback=0x300C,
+        pendsv_switch_call=0x3010,
+        pendsv_after_switch=0x3014,
+        pendsv_select=0x3018,
+        pendsv_saved_sp=0x301C,
+        pendsv_restored_pending_psp=0x3020,
+        pendsv_psp_written=0x3024,
+        pendsv_exception_return=0x3028,
+        svc_entry=0x4000,
+        svc_saved_sp=0x4004,
+        svc_restored_pending_psp=0x4008,
+        svc_psp_written=0x400C,
+        svc_exception_return=0x4010,
+        start_first_svc=0x5000,
+        switch_entry=0x6000,
+        switch_update=None,
+        switch_after_update=None,
+        switch_return=0x3014,
+        px_current_tcb=0x7000,
+        switch_static_reason="scheduler-profile-mismatch:vTaskSwitchContext:update-count",
+    )
+    pending = classify_stage(profile, 0x6010)
+    assert pending is not None and not isinstance(pending, str)
+    assert pending.name == "switch-runtime-pending"
+
+    cfi_blob = _cfi_bytes(start=0x6000, length=0x80, instructions=b"\x0e\x08\x8e\x01")
+    elf = ElfImage.from_bytes(
+        _elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=[
+                (".text", 0x1000, b"\x00" * 0x6000, 1, 0x4),
+                (".debug_frame", 0, cfi_blob, 1, 0),
+            ],
+        )
+    )
+    assert elf is not None
+    elf = replace(elf, symbols=(CodeSymbol("task_entry", 0x1000, 0x100, True),))
+    cfi_table = parse_cfi_section(
+        cfi_blob, section_address=0, address_size=4, endian="little", is_eh_frame=False
+    )
+    metadata = UnwindMetadata(
+        elf=elf,
+        arch="arm",
+        cfi_tables=(cfi_table,),
+        ehabi=None,
+        return_register=14,
+        frame_pointer_register=7,
+    )
+
+    old_low, old_high = 0x2000, 0x2200
+    old_psp = 0x20A0
+    old_top = old_psp - 32  # 0x2080 (sw_size = 32 for ARMV7M_INTEGER)
+    new_low, new_high = 0x30000, 0x30200
+    new_top = 0x30100
+    msp = 0x203FF000
+    irq_bounds = (0x203FC000, 0x20400000)
+
+    mem = bytearray(0x40000)
+    # MSP frame at msp + 4 -> pendsv_after_switch | 1 (0x3015)
+    struct.pack_into("<I", mem, msp - 0x203FC000 + 4, 0x3015)
+    # Old saved frame at old_top: r4-r11 + hardware frame (r0-r3,r12,lr,pc,xpsr)
+    for idx in range(8):
+        struct.pack_into("<I", mem, old_top + idx * 4, 0x4400 + idx)
+    struct.pack_into("<8I", mem, old_psp, 0, 1, 2, 3, 12, 0x1021, 0x1040, 0x01000000)
+    # New saved frame at new_top
+    for idx in range(8):
+        struct.pack_into("<I", mem, new_top + idx * 4, 0x5500 + idx)
+    struct.pack_into(
+        "<8I", mem, new_top + 32, 0, 1, 2, 3, 12, 0x1021, 0x1060, 0x01000000
+    )
+
+    msp_block = bytes(mem[:0x4000])
+
+    def _read(addr: int, size: int) -> bytes | None:
+        if addr >= 0x203FC000 and addr + size <= 0x20400000:
+            off = addr - 0x203FC000
+            return msp_block[off : off + size]
+        if addr >= 0 and addr + size <= len(mem):
+            return bytes(mem[addr : addr + size])
+        return None
+
+    _patch_gdb_read(monkeypatch, "read_bytes", _read)
+    monkeypatch.setattr(
+        unwind_context, "build_scheduler_profile", lambda _e: (profile, "ok")
+    )
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "_irq_stack_bounds", lambda: irq_bounds)
+    monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: True)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x1200)
+    monkeypatch.setattr(
+        unwind_context,
+        "arm_snapshot",
+        lambda: (
+            _scheduler_snapshot(0x6010, psp=old_psp),
+            "ok",
+        ),
+    )
+
+    # 1. Before pxCurrentTCB update: current_tcb == old_tcb, old_top + 32 == old_psp
+    old_task = FreeRtosTask(
+        name="old",
+        address=0x4000,
+        top_of_stack=old_top,
+        stack_base=old_low,
+        stack_end=old_high,
+        stack_size=old_high - old_low,
+    )
+    monkeypatch.setattr(unwind_context, "current_tcb_address", lambda: old_task.address)
+    dec_before = unwind_context._scheduler_live_decision(
+        elf, ARMV7M_INTEGER, old_task, old_low, old_high, metadata=metadata
+    )
+    assert dec_before is not None and dec_before.seed is not None
+    assert (
+        dec_before.seed.pc == 0x1040
+        and "stage=switch-before-update" in dec_before.message
+    )
+
+    # 2. After pxCurrentTCB update: current_tcb == new_tcb, live PSP stays on old's stack
+    new_task = FreeRtosTask(
+        name="new",
+        address=0x5000,
+        top_of_stack=new_top,
+        stack_base=new_low,
+        stack_end=new_high,
+        stack_size=new_high - new_low,
+    )
+    monkeypatch.setattr(unwind_context, "current_tcb_address", lambda: new_task.address)
+    dec_after = unwind_context._scheduler_live_decision(
+        elf, ARMV7M_INTEGER, new_task, new_low, new_high, metadata=metadata
+    )
+    assert dec_after is not None and dec_after.seed is not None
+    assert (
+        dec_after.seed.pc == 0x1060 and "stage=switch-after-update" in dec_after.message
+    )
+
+    # 2b. Integer arm-cm3 with saved R0 == 0xFFFFFFED (old_psp + 0 == old_top + 32)
+    # must never misinterpret R0 as an extended EXC_RETURN slot.
+    struct.pack_into("<I", mem, old_psp, 0xFFFFFFED)
+    monkeypatch.setattr(unwind_context, "current_tcb_address", lambda: old_task.address)
+    dec_r0_magic = unwind_context._scheduler_live_decision(
+        elf, ARMV7M_INTEGER, old_task, old_low, old_high, metadata=metadata
+    )
+    assert dec_r0_magic is not None and dec_r0_magic.seed is not None
+    assert dec_r0_magic.seed.regs[0] == 0xFFFFFFED
+    assert (
+        dec_r0_magic.seed.pc == 0x1040
+        and "stage=switch-before-update" in dec_r0_magic.message
+    )
+
+    # 3. Wrong MSP return linkage fails closed with scheduler-stage-ambiguous:vTaskSwitchContext
+    monkeypatch.setattr(unwind_context, "current_tcb_address", lambda: new_task.address)
+    struct.pack_into("<I", mem, msp - 0x203FC000 + 4, 0x1235)
+    msp_block = bytes(mem[:0x4000])
+    dec_bad = unwind_context._scheduler_live_decision(
+        elf, ARMV7M_INTEGER, new_task, new_low, new_high, metadata=metadata
+    )
+    assert dec_bad is not None and dec_bad.seed is None
+    assert dec_bad.reason == "scheduler-stage-ambiguous:vTaskSwitchContext"
