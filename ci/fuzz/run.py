@@ -516,6 +516,9 @@ def _run_campaign_cell(
     out_dir = cell_work / "out"
     in_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    default_out = out_dir / "default"
+    if default_out.exists() and not (default_out / "queue").is_dir():
+        shutil.rmtree(default_out)
     for existing_in in in_dir.glob("*"):
         if existing_in.is_file():
             existing_in.unlink()
@@ -701,6 +704,8 @@ def _run_campaign_mode(args: argparse.Namespace) -> int:
     env["AFL_SKIP_CPUFREQ"] = "1"
     env["AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES"] = "1"
     env["AFL_NO_UI"] = "1"
+    env["AFL_NO_AFFINITY"] = "1"
+    env["AFL_AUTORESUME"] = "1"
 
     campaign_kwargs: dict[str, Any] = {
         "corpus_dir": corpus_dir,

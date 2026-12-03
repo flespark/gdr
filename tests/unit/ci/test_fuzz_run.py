@@ -785,10 +785,12 @@ def test_parallel_smoke_and_campaign_preserve_cell_order_and_merge_telemetry(
     assert tel["summary"]["defects"] == 0
 
     observed_budgets: list[int] = []
+    observed_envs: list[dict[str, str]] = []
 
-    def _fake_subprocess(cmd, **_kw):
+    def _fake_subprocess(cmd, **kw):
         idx = cmd.index("-V")
         observed_budgets.append(int(cmd[idx + 1]))
+        observed_envs.append(dict(kw["env"]))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(
@@ -817,6 +819,11 @@ def test_parallel_smoke_and_campaign_preserve_cell_order_and_merge_telemetry(
     )
     assert rc_camp == 0
     assert observed_budgets == [30, 30]
+    assert len(observed_envs) == 2
+    assert all(
+        env.get("AFL_NO_AFFINITY") == "1" and env.get("AFL_AUTORESUME") == "1"
+        for env in observed_envs
+    )
     report = json.loads((cache_dir / "campaign_report.json").read_text())
     assert report["jobs"] == 2
     assert [c["cell_id"] for c in report["cells"]] == [
