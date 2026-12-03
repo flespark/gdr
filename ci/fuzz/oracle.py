@@ -174,6 +174,45 @@ def _is_save_restore_shared_fde_pc(
     return True
 
 
+def _is_non_async_epilogue_pc(
+    metadata: UnwindMetadata | None,
+    cfg_table: StaticControlFlowTable | None,
+    pc: int,
+) -> bool:
+    """Return True when *pc* sits in an unannotated epilogue teardown before return."""
+    if cfg_table is None:
+        return False
+    site = cfg_table.sites.get(pc)
+    if site is not None and site.kind == "return":
+        return True
+    if metadata is None:
+        return False
+    sym = metadata.elf.function_containing(pc)
+    if sym is None:
+        return False
+    sym_end = sym.start + sym.size if sym.size > 0 else pc + 16
+    ret_pc: int | None = None
+    for cand_pc, cand_site in cfg_table.sites.items():
+        if (
+            cand_site.kind == "return"
+            and pc < cand_pc < sym_end
+            and cand_pc - pc <= 12
+            and (ret_pc is None or cand_pc < ret_pc)
+        ):
+            ret_pc = cand_pc
+    if ret_pc is None:
+        return False
+    for mid_pc, mid_site in cfg_table.sites.items():
+        if pc < mid_pc < ret_pc and mid_site.kind in ("call", "tail"):
+            return False
+    for table in metadata.cfi_tables:
+        row_pc = table.row_for(pc)
+        row_ret = table.row_for(ret_pc)
+        if row_pc is not None and row_ret is not None and row_ret.cfa != row_pc.cfa:
+            return False
+    return True
+
+
 def _is_no_debug_frame_prologue_or_epilogue(
     metadata: UnwindMetadata | None,
     cfg_table: StaticControlFlowTable | None,
@@ -327,6 +366,19 @@ def classify_evaluation(
                     classification="expected_fail_closed",
                     bucket="ehabi-only-debug-frame-gap",
                     detail=f"EHABI-only prologue/epilogue divergence at {prev_pc:#x}",
+                    stop_reason=result.stop_reason,
+                )
+            if (
+                idx == 1
+                and not policy.has_async_unwind_tables
+                and _is_non_async_epilogue_pc(metadata, cfg_table, prev_pc)
+            ):
+                return OracleVerdict(
+                    classification="expected_fail_closed",
+                    bucket="non-async-epilogue-gap",
+                    detail=(
+                        f"epilogue teardown without -fasynchronous-unwind-tables at {prev_pc:#x}"
+                    ),
                     stop_reason=result.stop_reason,
                 )
             return OracleVerdict(
@@ -567,15 +619,14 @@ def classify_evaluation(
             "return-address-zero",
             "ehabi-zero-return-address",
         )
+        and _is_non_async_epilogue_pc(metadata, cfg_table, snapshot.stop_pc)
     ):
-        site = cfg_table.sites.get(snapshot.stop_pc)
-        if site is not None and site.kind == "return":
-            return OracleVerdict(
-                classification="expected_fail_closed",
-                bucket="non-async-epilogue-gap",
-                detail=f"epilogue return site without -fasynchronous-unwind-tables ({reason})",
-                stop_reason=reason,
-            )
+        return OracleVerdict(
+            classification="expected_fail_closed",
+            bucket="non-async-epilogue-gap",
+            detail=f"epilogue site without -fasynchronous-unwind-tables ({reason})",
+            stop_reason=reason,
+        )
 
     return OracleVerdict(
         classification="defect",

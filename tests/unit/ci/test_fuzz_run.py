@@ -785,11 +785,14 @@ def test_parallel_smoke_and_campaign_preserve_cell_order_and_merge_telemetry(
     assert tel["summary"]["defects"] == 0
 
     observed_budgets: list[int] = []
+    observed_timeouts: list[str] = []
     observed_envs: list[dict[str, str]] = []
 
     def _fake_subprocess(cmd, **kw):
         idx = cmd.index("-V")
         observed_budgets.append(int(cmd[idx + 1]))
+        t_idx = cmd.index("-t")
+        observed_timeouts.append(str(cmd[t_idx + 1]))
         observed_envs.append(dict(kw["env"]))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -819,9 +822,12 @@ def test_parallel_smoke_and_campaign_preserve_cell_order_and_merge_telemetry(
     )
     assert rc_camp == 0
     assert observed_budgets == [30, 30]
+    assert observed_timeouts == ["2000", "2000"]
     assert len(observed_envs) == 2
     assert all(
-        env.get("AFL_NO_AFFINITY") == "1" and env.get("AFL_AUTORESUME") == "1"
+        env.get("AFL_NO_AFFINITY") == "1"
+        and env.get("AFL_AUTORESUME") == "1"
+        and env.get("AFL_FORKSRV_INIT_TMOUT") == "30000"
         for env in observed_envs
     )
     report = json.loads((cache_dir / "campaign_report.json").read_text())

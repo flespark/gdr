@@ -338,12 +338,22 @@ class UnicornHarness:
             arm_const = importlib.import_module("unicorn.arm_const")
             is_thumb = self.cpu.isa != "armv7-a"
             lr_val = self.root_sentinel_pc | (1 if is_thumb else 0)
+            for reg_num, reg_id in _arm_unicorn_reg_ids(arm_const).items():
+                if reg_num < 13:
+                    uc.reg_write(reg_id, 0)
+            if is_thumb:
+                uc.reg_write(arm_const.UC_ARM_REG_XPSR, 0x01000000)
+            else:
+                uc.reg_write(arm_const.UC_ARM_REG_CPSR, 0x13)
             uc.reg_write(arm_const.UC_ARM_REG_SP, self.stack_high)
             uc.reg_write(arm_const.UC_ARM_REG_LR, lr_val)
             uc.reg_write(arm_const.UC_ARM_REG_R0, INPUT_BUF_ADDR)
             uc.reg_write(arm_const.UC_ARM_REG_R1, len(bounded))
         else:
             rv_const = importlib.import_module("unicorn.riscv_const")
+            for reg_num, reg_id in _riscv_unicorn_reg_ids(rv_const).items():
+                if reg_num != 0:
+                    uc.reg_write(reg_id, 0)
             uc.reg_write(rv_const.UC_RISCV_REG_SP, self.stack_high)
             uc.reg_write(rv_const.UC_RISCV_REG_RA, self.root_sentinel_pc)
             uc.reg_write(rv_const.UC_RISCV_REG_A0, INPUT_BUF_ADDR)

@@ -535,6 +535,57 @@ def test_oracle_classifies_libgcc_asm_leaf_and_non_async_epilogue_buckets():
     assert v_epilogue.classification == "expected_fail_closed"
     assert v_epilogue.bucket == "non-async-epilogue-gap"
 
+    # Multi-instruction Thumb-1 epilogue teardown (4 bytes before return) without
+    # -fasynchronous-unwind-tables classifies both refusal and stale-CFA mismatch
+    # as non-async-epilogue-gap, while -fasynchronous-unwind-tables flags defects.
+    v_teardown_refusal = classify_evaluation(
+        SnapshotEvaluation(
+            _snapshot(stop_pc=base + 0x44),
+            _result((base + 0x44,), stop_reason="return-address-zero", complete=False),
+            None,
+            StackReaderStats(),
+        ),
+        arm_policy,
+        metadata=arm_meta,
+        cfg_table=cfg_table,
+    )
+    assert v_teardown_refusal.classification == "expected_fail_closed"
+    assert v_teardown_refusal.bucket == "non-async-epilogue-gap"
+
+    v_teardown_mismatch = classify_evaluation(
+        SnapshotEvaluation(
+            _snapshot(stop_pc=base + 0x44, expected_callers=(base + 0x10, base)),
+            _result((base + 0x44, base), stop_reason="task-entry", complete=True),
+            None,
+            StackReaderStats(),
+        ),
+        arm_policy,
+        metadata=arm_meta,
+        cfg_table=cfg_table,
+    )
+    assert v_teardown_mismatch.classification == "expected_fail_closed"
+    assert v_teardown_mismatch.bucket == "non-async-epilogue-gap"
+
+    async_policy = OracleCellPolicy(
+        "armv6m-async",
+        "armv6m-thumb1",
+        "arm",
+        has_async_unwind_tables=True,
+    )
+    v_async_defect = classify_evaluation(
+        SnapshotEvaluation(
+            _snapshot(stop_pc=base + 0x44, expected_callers=(base + 0x10, base)),
+            _result((base + 0x44, base), stop_reason="task-entry", complete=True),
+            None,
+            StackReaderStats(),
+        ),
+        async_policy,
+        metadata=arm_meta,
+        cfg_table=cfg_table,
+    )
+    assert v_async_defect.is_defect is True
+    assert v_async_defect.bucket == "wrong-caller-pc"
+
     v_body_defect = classify_evaluation(
         SnapshotEvaluation(
             _snapshot(stop_pc=base + 0x38),

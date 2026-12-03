@@ -558,7 +558,7 @@ def _run_campaign_cell(
         "-V",
         str(budget_sec),
         "-t",
-        "2000+",
+        "2000",
         "-m",
         "none",
         "--",
@@ -706,6 +706,7 @@ def _run_campaign_mode(args: argparse.Namespace) -> int:
     env["AFL_NO_UI"] = "1"
     env["AFL_NO_AFFINITY"] = "1"
     env["AFL_AUTORESUME"] = "1"
+    env["AFL_FORKSRV_INIT_TMOUT"] = "30000"
 
     campaign_kwargs: dict[str, Any] = {
         "corpus_dir": corpus_dir,
