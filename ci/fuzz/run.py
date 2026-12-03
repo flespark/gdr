@@ -354,6 +354,158 @@ def _run_smoke_cell(
     return cell_report, cell_tel, cell_findings
 
 
+def _parse_fuzzer_stats(stats_path: Path) -> dict[str, int | float]:
+    """Extract key numeric counters from an AFL++ ``fuzzer_stats`` file."""
+    if not stats_path.is_file():
+        return {}
+    int_keys = {"execs_done", "corpus_count", "saved_crashes", "cycles_done"}
+    float_keys = {"execs_per_sec"}
+    parsed: dict[str, int | float] = {}
+    try:
+        for line in stats_path.read_text(errors="replace").splitlines():
+            if ":" not in line:
+                continue
+            key, raw_val = line.split(":", 1)
+            key = key.strip()
+            val = raw_val.strip()
+            if key in int_keys:
+                parsed[key] = int(val)
+            elif key in float_keys:
+                parsed[key] = round(float(val), 2)
+    except (OSError, ValueError):
+        return {}
+    return parsed
+
+
+def _format_buckets(buckets: dict[str, int]) -> str:
+    if not buckets:
+        return "none"
+    ordered = sorted(buckets.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ", ".join(f"{name}={count}" for name, count in ordered)
+
+
+def _print_findings_summary(
+    prefix: str, saved_findings: Sequence[dict[str, str]]
+) -> None:
+    seen: set[tuple[str, str]] = set()
+    for item in saved_findings:
+        key = (item.get("cell_id", ""), item.get("finding_id", ""))
+        if key in seen:
+            continue
+        seen.add(key)
+        path_str = item.get("path", "")
+        print(
+            f"{prefix} DEFECT cell={key[0]} id={key[1]} "
+            f"bucket={item.get('bucket', '')} path={path_str}",
+            flush=True,
+        )
+        finding_path = Path(path_str) if path_str else None
+        if finding_path is not None and finding_path.is_file():
+            try:
+                rec = load_finding(finding_path)
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+            expected = [hex(pc) for pc in rec.expected_callers]
+            actual = [(hex(pc), method) for pc, method in rec.actual_frames]
+            print(
+                f"{prefix}   stop_pc={rec.stop_pc:#x} stop_reason={rec.stop_reason} "
+                f"input_hex={rec.input_bytes.hex()} expected={expected} actual={actual}",
+                flush=True,
+            )
+
+
+def _print_smoke_console_summary(
+    *,
+    cell_reports: Sequence[dict[str, Any]],
+    telemetry: OracleTelemetry,
+    saved_findings: Sequence[dict[str, str]],
+    jobs: int,
+    telemetry_path: Path,
+) -> None:
+    print(
+        f"[fuzz-smoke] cells={len(cell_reports)} jobs={jobs} total={telemetry.total} "
+        f"passes={telemetry.passes} fail_closed={telemetry.expected_fail_closed} "
+        f"defects={telemetry.defects} -> {telemetry_path}",
+        flush=True,
+    )
+    print(f"[fuzz-smoke] buckets: {_format_buckets(telemetry.buckets)}", flush=True)
+    angr_cells = sum(1 for cell in cell_reports if cell.get("angr_used"))
+    skipped_total = sum(int(cell.get("skipped_sites", 0)) for cell in cell_reports)
+    emu_err_cells = [
+        cell for cell in cell_reports if int(cell.get("emulation_errors", 0)) > 0
+    ]
+    print(
+        f"[fuzz-smoke] angr_cells={angr_cells}/{len(cell_reports)} "
+        f"skipped_sites={skipped_total} emu_error_cells={len(emu_err_cells)}",
+        flush=True,
+    )
+    for cell in emu_err_cells:
+        print(
+            f"[fuzz-smoke]   emu_errors cell={cell['cell_id']} "
+            f"count={cell['emulation_errors']}",
+            flush=True,
+        )
+    if saved_findings:
+        _print_findings_summary("[fuzz-smoke]", saved_findings)
+
+
+def _print_campaign_console_summary(
+    *,
+    cell_reports: Sequence[dict[str, Any]],
+    telemetry: OracleTelemetry,
+    saved_findings: Sequence[dict[str, str]],
+    failed_cells: int,
+    jobs: int,
+    report_path: Path,
+) -> None:
+    print(
+        f"[fuzz-campaign] cells={len(cell_reports)} jobs={jobs} "
+        f"failed_cells={failed_cells} crashes={len(saved_findings)} "
+        f"defects={telemetry.defects} -> {report_path}",
+        flush=True,
+    )
+    total_execs = sum(
+        int(cell.get("afl_stats", {}).get("execs_done", 0)) for cell in cell_reports
+    )
+    total_corpus = sum(
+        int(cell.get("afl_stats", {}).get("corpus_count", 0)) for cell in cell_reports
+    )
+    rates = [
+        float(cell["afl_stats"]["execs_per_sec"])
+        for cell in cell_reports
+        if "execs_per_sec" in cell.get("afl_stats", {})
+    ]
+    avg_rate = round(sum(rates) / len(rates), 1) if rates else 0.0
+    print(
+        f"[fuzz-campaign] afl: total_execs={total_execs} "
+        f"avg_execs_per_sec={avg_rate} corpus_total={total_corpus}",
+        flush=True,
+    )
+    if telemetry.buckets:
+        print(
+            f"[fuzz-campaign] buckets: {_format_buckets(telemetry.buckets)}",
+            flush=True,
+        )
+    for cell in cell_reports:
+        stats = cell.get("afl_stats", {})
+        cell_defects = int(cell.get("telemetry", {}).get("defects", 0))
+        print(
+            f"[fuzz-campaign]   {cell['cell_id']}: exit={cell['afl_exit']} "
+            f"elapsed={cell['elapsed_s']}s execs={stats.get('execs_done', 0)} "
+            f"rate={stats.get('execs_per_sec', 0)}/s "
+            f"corpus={stats.get('corpus_count', 0)} "
+            f"crashes={cell['crash_count']} defects={cell_defects}",
+            flush=True,
+        )
+        if cell["afl_exit"] != 0 and cell.get("afl_error_tail"):
+            print(
+                f"[fuzz-campaign]   ERROR {cell['cell_id']}:\n{cell['afl_error_tail']}",
+                flush=True,
+            )
+    if saved_findings:
+        _print_findings_summary("[fuzz-campaign]", saved_findings)
+
+
 def _run_smoke_mode(args: argparse.Namespace) -> int:
     jobs = _normalize_jobs(getattr(args, "jobs", 1))
     cache_dir: Path = args.cache_dir
@@ -408,11 +560,12 @@ def _run_smoke_mode(args: argparse.Namespace) -> int:
     telemetry_path = cache_dir / "telemetry.json"
     telemetry_path.parent.mkdir(parents=True, exist_ok=True)
     telemetry_path.write_text(json.dumps(telemetry_payload, indent=2) + "\n")
-    print(
-        f"[fuzz-smoke] cells={len(artifacts)} jobs={jobs} total={telemetry.total} "
-        f"passes={telemetry.passes} fail_closed={telemetry.expected_fail_closed} "
-        f"defects={telemetry.defects} -> {telemetry_path}",
-        flush=True,
+    _print_smoke_console_summary(
+        cell_reports=cell_reports,
+        telemetry=telemetry,
+        saved_findings=saved_findings,
+        jobs=jobs,
+        telemetry_path=telemetry_path,
     )
     return 0 if telemetry.defects == 0 else 1
 
@@ -636,12 +789,14 @@ def _run_campaign_cell(
             saved_findings=cell_findings,
         )
 
+    afl_stats = _parse_fuzzer_stats(out_dir / "default" / "fuzzer_stats")
     cell_report: dict[str, Any] = {
         "cell_id": artifact.cell_id,
         "duration_budget_s": budget_sec,
         "elapsed_s": elapsed,
         "afl_exit": proc.returncode,
         "crash_count": len(crash_files),
+        "afl_stats": afl_stats,
         "telemetry": asdict(cell_tel),
     }
     if proc.returncode != 0:
@@ -777,11 +932,13 @@ def _run_campaign_mode(args: argparse.Namespace) -> int:
     report_path = cache_dir / "campaign_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(report_payload, indent=2) + "\n")
-    print(
-        f"[fuzz-campaign] cells={len(artifacts)} jobs={jobs} "
-        f"failed_cells={failed_cells} crashes={len(saved_findings)} "
-        f"defects={telemetry.defects} -> {report_path}",
-        flush=True,
+    _print_campaign_console_summary(
+        cell_reports=cell_reports,
+        telemetry=telemetry,
+        saved_findings=saved_findings,
+        failed_cells=failed_cells,
+        jobs=jobs,
+        report_path=report_path,
     )
     return 0 if (telemetry.defects == 0 and failed_cells == 0) else 1
 

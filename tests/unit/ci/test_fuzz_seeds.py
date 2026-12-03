@@ -303,3 +303,15 @@ def test_synthesize_falls_back_to_angr_bundled_claripy(monkeypatch, tmp_path: Pa
     assert summary.skipped_sites == 0
     solved_digest = hashlib.sha256(b"\x10\x20\x30\x40").hexdigest()[:16]
     assert (tmp_path / "seeds" / f"seed_{solved_digest}.bin").is_file()
+
+
+def test_try_import_angr_silences_noisy_loggers(monkeypatch):
+    import logging
+
+    for name in synthesize._ANGR_NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    sentinel = object()
+    monkeypatch.setattr(synthesize.importlib, "import_module", lambda _name: sentinel)
+    assert synthesize._try_import_angr() is sentinel
+    for name in synthesize._ANGR_NOISY_LOGGERS:
+        assert logging.getLogger(name).level == logging.ERROR

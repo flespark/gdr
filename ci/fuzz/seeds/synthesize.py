@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import importlib
 import json
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -32,11 +33,27 @@ SiteKind = Literal[
 ]
 
 
+_ANGR_NOISY_LOGGERS: tuple[str, ...] = (
+    "angr",
+    "cle",
+    "pyvex",
+    "claripy",
+    "archinfo",
+)
+
+
+def _silence_angr_loggers() -> None:
+    for name in _ANGR_NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.ERROR)
+
+
 def _try_import_angr() -> Any | None:
     try:
-        return importlib.import_module("angr")
+        module = importlib.import_module("angr")
     except ImportError:
         return None
+    _silence_angr_loggers()
+    return module
 
 
 def _try_import_claripy() -> Any | None:

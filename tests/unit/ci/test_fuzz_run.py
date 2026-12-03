@@ -836,3 +836,95 @@ def test_parallel_smoke_and_campaign_preserve_cell_order_and_merge_telemetry(
         "armv7m-thumb2-O2-shrinkwrap",
         "armv7m-thumb2-Os-shrinkwrap",
     ]
+
+
+def test_parse_fuzzer_stats_and_campaign_console_summary(tmp_path, capsys):
+    stats_file = tmp_path / "fuzzer_stats"
+    stats_file.write_text(
+        "start_time        : 1700000000\n"
+        "execs_done        : 6904\n"
+        "execs_per_sec     : 681.42\n"
+        "corpus_count      : 42\n"
+        "saved_crashes     : 1\n"
+        "cycles_done       : 3\n"
+    )
+    parsed = fuzz_run._parse_fuzzer_stats(stats_file)
+    assert parsed == {
+        "execs_done": 6904,
+        "execs_per_sec": 681.42,
+        "corpus_count": 42,
+        "saved_crashes": 1,
+        "cycles_done": 3,
+    }
+    assert fuzz_run._parse_fuzzer_stats(tmp_path / "missing") == {}
+
+    elf_path, elf, base = _sample_thumb_elf(tmp_path)
+    del elf_path
+    snap = _sample_snapshot(base)
+    policy = OracleCellPolicy("armv7m-thumb2-Os-shrinkwrap", "armv7m-thumb2", "arm")
+    metadata = UnwindMetadata.from_elf(elf)
+    bad_snap = ExecutionSnapshot(
+        stop_pc=snap.stop_pc,
+        sp=snap.sp,
+        regs=snap.regs,
+        stack_low=snap.stack_low,
+        stack_high=snap.stack_high,
+        stack_bytes=snap.stack_bytes,
+        root_sentinel_pc=snap.root_sentinel_pc,
+        shadow_frames=(ShadowFrame(0, base + 0x100, base + 4, 14),),
+        expected_callers=(base + 0x100,),
+        instruction_count=5,
+    )
+    good_eval = fuzz_run.evaluate_snapshot(snap, metadata)
+    bad_eval = SnapshotEvaluation(
+        snapshot=bad_snap,
+        result=good_eval.result,
+        exception=None,
+        reader_stats=StackReaderStats(),
+    )
+    verdict = classify_evaluation(bad_eval, policy, metadata=metadata)
+    rec = build_finding_record(
+        elf=elf,
+        evaluation=bad_eval,
+        verdict=verdict,
+        policy=policy,
+        opt_flags=("-Os",),
+        input_bytes=b"\xab\xcd",
+    )
+    finding_path, _ = save_finding(tmp_path / "findings", rec)
+    tel = fuzz_run.OracleTelemetry(
+        total=1,
+        defects=1,
+        buckets={"wrong-caller-pc": 1},
+    )
+    fuzz_run._print_campaign_console_summary(
+        cell_reports=[
+            {
+                "cell_id": "armv7m-thumb2-Os-shrinkwrap",
+                "elapsed_s": 10.2,
+                "afl_exit": 1,
+                "crash_count": 1,
+                "afl_stats": parsed,
+                "afl_error_tail": "simulated afl abort",
+                "telemetry": {"defects": 1},
+            }
+        ],
+        telemetry=tel,
+        saved_findings=[
+            {
+                "finding_id": rec.finding_id,
+                "cell_id": rec.cell_id,
+                "bucket": verdict.bucket,
+                "path": str(finding_path),
+            }
+        ],
+        failed_cells=1,
+        jobs=8,
+        report_path=tmp_path / "campaign_report.json",
+    )
+    out = capsys.readouterr().out
+    assert "total_execs=6904" in out
+    assert "execs=6904" in out
+    assert "simulated afl abort" in out
+    assert "input_hex=abcd" in out
+    assert f"id={rec.finding_id}" in out

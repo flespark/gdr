@@ -297,7 +297,6 @@
     - name: Archive fuzz telemetry and crash bundles
       script: |
         set -eu
-        mkdir -p ci/.cache/fuzz/artifacts
         items=""
         for path in telemetry.json campaign_report.json corpus/summary.json findings; do
           if [ -e "ci/.cache/fuzz/$path" ]; then
@@ -305,14 +304,16 @@
           fi
         done
         if [ -n "$items" ]; then
-          tar -czf ci/.cache/fuzz/artifacts/fuzz-unwind-bundle.tar.gz -C ci/.cache/fuzz $items
+          tar -czf ci/.cache/fuzz-unwind-bundle.tar.gz -C ci/.cache/fuzz $items
+          ls -lh ci/.cache/fuzz-unwind-bundle.tar.gz
         fi
-        for report in ci/.cache/fuzz/telemetry.json ci/.cache/fuzz/campaign_report.json; do
-          if [ -f "$report" ]; then
-            echo "=== $report ==="
-            cat "$report"
-          fi
-        done
+    - name: Upload fuzz bundle attachment
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/fuzz-unwind-bundle.tar.gz"
 
 main: # branch: main
   push:
