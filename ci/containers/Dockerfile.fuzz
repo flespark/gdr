@@ -1,0 +1,103 @@
+# GDR differential fuzzing image — isolated angr + AFL++ + unicornafl environment.
+#
+# Built on Debian trixie with GDR's pinned xPack ARM/RISC-V GCC toolchains
+# (matching ci/containers/Dockerfile), AFL++ (afl-fuzz, afl-tmin), and an
+# isolated Python 3.12 virtualenv (/opt/fuzz-venv) containing unicornafl,
+# unicorn, angr, and capstone.
+
+FROM debian:trixie-slim AS unicornafl-builder
+
+ARG UNICORNAFL_COMMIT=b39423674a98f51ec17ebc6a03e7081b5b6b3b5f
+ENV DEBIAN_FRONTEND=noninteractive
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+ENV PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get -o Acquire::Retries=3 update && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        clang \
+        cmake \
+        curl \
+        git \
+        libclang-dev \
+        pkg-config \
+        python3 \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -LsSf https://astral.sh/uv/0.5.11/install.sh | sh \
+    && ln -sf /root/.local/bin/uv /usr/local/bin/uv \
+    && uv python install 3.12 \
+    && uv venv --python 3.12 /opt/build-venv \
+    && uv pip install --python /opt/build-venv/bin/python --no-cache "maturin>=1.8,<2.0" \
+    && curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
+        --output /tmp/rustup-init https://sh.rustup.rs \
+    && sh /tmp/rustup-init -y --default-toolchain 1.87.0 --profile minimal \
+    && rm -f /tmp/rustup-init
+
+RUN git clone https://github.com/AFLplusplus/unicornafl.git /tmp/unicornafl \
+    && git -C /tmp/unicornafl checkout "${UNICORNAFL_COMMIT}" \
+    && cd /tmp/unicornafl \
+    && /opt/build-venv/bin/maturin build --release --compatibility off --features python \
+        --interpreter /opt/build-venv/bin/python --out /tmp/wheels
+
+
+FROM debian:trixie-slim
+
+ARG TARGETARCH=amd64
+ARG DEBIAN_FRONTEND=noninteractive
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv-python
+
+RUN apt-get -o Acquire::Retries=3 update && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        afl++ \
+        ca-certificates \
+        curl \
+        git \
+        python3 \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -LsSf https://astral.sh/uv/0.5.11/install.sh | sh \
+    && ln -sf /root/.local/bin/uv /usr/local/bin/uv \
+    && uv python install 3.12 \
+    && uv venv --python 3.12 /opt/fuzz-venv
+
+COPY --from=unicornafl-builder /tmp/wheels/unicornafl-*.whl /tmp/wheels/
+RUN uv pip install --python /opt/fuzz-venv/bin/python --no-cache \
+        /tmp/wheels/unicornafl-*.whl \
+        "unicorn==2.1.4" \
+        "angr==10.0.7" \
+        "capstone>=5.0.5" \
+    && rm -rf /tmp/wheels
+
+#----------------------------------------------------------------------
+# xPack GNU GCC/newlib toolchains (same pinned versions and hashes as
+# ci/containers/Dockerfile).
+#----------------------------------------------------------------------
+ARG XPACK_ARM_VERSION=15.2.1-1.1
+ARG XPACK_ARM_SHA256=da6a49ad4003944b823c6c93702a8787c922ab34bd7e918ec0eaf6933a9b1ff6
+ARG XPACK_RISCV_VERSION=15.2.0-1
+ARG XPACK_RISCV_SHA256=aaaa8060c914851a3e5ee1ba82cc3d6f80972f90638a05c6e823a37557a33758
+ARG XPACK_ARCH=linux-x64
+
+RUN arm_archive="xpack-arm-none-eabi-gcc-${XPACK_ARM_VERSION}-${XPACK_ARCH}.tar.gz" \
+    && riscv_archive="xpack-riscv-none-elf-gcc-${XPACK_RISCV_VERSION}-${XPACK_ARCH}.tar.gz" \
+    && curl --fail --location --retry 3 --output "/tmp/$arm_archive" \
+        "https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack/releases/download/v${XPACK_ARM_VERSION}/$arm_archive" \
+    && curl --fail --location --retry 3 --output "/tmp/$riscv_archive" \
+        "https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v${XPACK_RISCV_VERSION}/$riscv_archive" \
+    && echo "${XPACK_ARM_SHA256}  /tmp/$arm_archive" | sha256sum --check - \
+    && echo "${XPACK_RISCV_SHA256}  /tmp/$riscv_archive" | sha256sum --check - \
+    && tar --extract --gzip --file "/tmp/$arm_archive" --directory /opt \
+    && tar --extract --gzip --file "/tmp/$riscv_archive" --directory /opt \
+    && rm "/tmp/$arm_archive" "/tmp/$riscv_archive"
+
+ENV PATH=/opt/xpack-arm-none-eabi-gcc-15.2.1-1.1/bin:/opt/xpack-riscv-none-elf-gcc-15.2.0-1/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Verify isolated fuzzing Python stack, AFL++ binaries, and cross-compilers.
+RUN /opt/fuzz-venv/bin/python -c 'import unicorn, unicornafl, angr, capstone' \
+    && command -v afl-fuzz >/dev/null \
+    && command -v afl-tmin >/dev/null \
+    && (afl-fuzz -h | head -n 1) \
+    && arm-none-eabi-gcc --version | head -n 1 \
+    && riscv-none-elf-gcc --version | head -n 1
+
+WORKDIR /workspace

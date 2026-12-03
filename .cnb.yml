@@ -6,12 +6,14 @@
 #  3. publish-qemu-matrix-image — re-tag cached QEMU matrix image under timestamped & latest tags (push only)
 #  4. publish-gdb12-compat-image — re-tag cached GDB 12 image under timestamped & latest tags (push only)
 #  5. publish-gdb-latest-compat-image — re-tag cached latest-GDB image under timestamped & latest tags (push only)
-#  6. compat-gdb — GDB 12/13/15/16/latest API surface + GDB 12 / Python 3.10 Cortex-A9 closed-loop (push, or PR touching runtime/gdb_api/Dockerfile.gdb12)
-#  7. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API surface + Cortex-A9 closed-loop (monthly cron, 1st 03:00 Asia/Shanghai)
-#  8. bare-eh-frame — RTOS-independent RISC-V .eh_frame/.eh_frame_hdr CFI decoder suite
-#  9. rtthread — RT-Thread closed-loop suite (ARM Cortex-M ports -> ARM Cortex-A9 -> RISC-V RV32/RV64)
-# 10. freertos — FreeRTOS closed-loop suite (static snapshot -> ARM M3/M0/M4/M33/SMP+MPU -> RISC-V RV32/RV64)
-# 11. release — source archives, release VSIX, and CNB Release on every pushed tag
+#  6. publish-fuzz-image — re-tag cached fuzz image under timestamped & latest tags (push only)
+#  7. compat-gdb — GDB 12/13/15/16/latest API surface + GDB 12 / Python 3.10 Cortex-A9 closed-loop (push, or PR touching runtime/gdb_api/Dockerfile.gdb12)
+#  8. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API surface + Cortex-A9 closed-loop (monthly cron, 1st 03:00 Asia/Shanghai)
+#  9. bare-eh-frame — RTOS-independent RISC-V .eh_frame/.eh_frame_hdr CFI decoder suite
+# 10. rtthread — RT-Thread closed-loop suite (ARM Cortex-M ports -> ARM Cortex-A9 -> RISC-V RV32/RV64)
+# 11. freertos — FreeRTOS closed-loop suite (static snapshot -> ARM M3/M0/M4/M33/SMP+MPU -> RISC-V RV32/RV64)
+# 12. fuzz-unwind — differential angr + AFL++ unicornafl unwind fuzzing (auto-scaled parallel workers on push/PR and manual web_trigger with configurable FUZZ_DURATION)
+# 13. release — source archives, release VSIX, and CNB Release on every pushed tag
 #
 # Closed-loop pipelines build their environments with `docker.build` keyed by
 # Dockerfile hash (`by` / `versionBy`), so unchanged Dockerfiles reuse the
@@ -21,6 +23,7 @@
 #   docker.cnb.cool/flespark-2026/gdr/qemu-matrix:<tag>
 #   docker.cnb.cool/flespark-2026/gdr/gdb12-compat:<tag>
 #   docker.cnb.cool/flespark-2026/gdr/gdb-latest-compat:<tag>
+#   docker.cnb.cool/flespark-2026/gdr/fuzz-unwind:<tag>
 #
 # Arch: `cnb:arch:amd64` runs ARM and RISC-V QEMU targets under TCG.
 # Ref: https://docs.cnb.cool/zh/build/build-node.html
@@ -181,6 +184,13 @@
   versionBy:
     - ci/containers/Dockerfile.gdb-latest
 
+.fuzz-build: &fuzz-build
+  dockerfile: ci/containers/Dockerfile.fuzz
+  by:
+    - ci/containers/Dockerfile.fuzz
+  versionBy:
+    - ci/containers/Dockerfile.fuzz
+
 # ---------------------------------------------------------------------------
 # Closed-loop pipelines, each defined once and referenced by push & PR.
 # ---------------------------------------------------------------------------
@@ -270,6 +280,39 @@
       script: python3 ci/test.py matrix freertos-rv32
     - name: FreeRTOS RISC-V RV64 (qemu-virt-rv64, 10.4.6–11.3.1)
       script: python3 ci/test.py matrix freertos-rv64
+
+.fuzz-unwind: &fuzz-unwind
+  name: fuzz-unwind
+  runner: *amd64-runner
+  docker:
+    build: *fuzz-build
+    volumes:
+      - ./ci/.cache/fuzz:copy-on-write
+  stages:
+    - name: Differential unwind corpus, angr seeds, and smoke check
+      script: /opt/fuzz-venv/bin/python ci/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"
+    - name: Bounded AFL++ unicornafl campaign
+      script: /opt/fuzz-venv/bin/python ci/fuzz/run.py --mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-120}"
+  endStages:
+    - name: Archive fuzz telemetry and crash bundles
+      script: |
+        set -eu
+        mkdir -p ci/.cache/fuzz/artifacts
+        items=""
+        for path in telemetry.json campaign_report.json corpus/summary.json findings; do
+          if [ -e "ci/.cache/fuzz/$path" ]; then
+            items="$items $path"
+          fi
+        done
+        if [ -n "$items" ]; then
+          tar -czf ci/.cache/fuzz/artifacts/fuzz-unwind-bundle.tar.gz -C ci/.cache/fuzz $items
+        fi
+        for report in ci/.cache/fuzz/telemetry.json ci/.cache/fuzz/campaign_report.json; do
+          if [ -f "$report" ]; then
+            echo "=== $report ==="
+            cat "$report"
+          fi
+        done
 
 main: # branch: main
   push:
@@ -365,10 +408,40 @@ main: # branch: main
             docker push "$VERSIONED_IMAGE"
             docker push "$LATEST_IMAGE"
 
+    - name: publish-fuzz-image
+      runner: *amd64-runner
+      services:
+        - docker
+      ifModify:
+        - ci/containers/Dockerfile.fuzz
+      env:
+        GDR_CI_IMAGE: docker.cnb.cool/flespark-2026/gdr/fuzz-unwind
+      stages:
+        - name: build or reuse cached fuzz image
+          type: docker:cache
+          options:
+            <<: *fuzz-build
+            sync: true
+          exports:
+            name: CACHE_IMAGE
+        - name: tag and publish fuzz image
+          script: |
+            set -eu
+            IMAGE_TAG=$(date +%Y%m%d-%H%M%S)
+            VERSIONED_IMAGE="${GDR_CI_IMAGE}:${IMAGE_TAG}"
+            LATEST_IMAGE="${GDR_CI_IMAGE}:latest"
+            echo "Publishing ${CACHE_IMAGE} as ${VERSIONED_IMAGE} and ${LATEST_IMAGE}"
+            docker pull "$CACHE_IMAGE"
+            docker tag "$CACHE_IMAGE" "$VERSIONED_IMAGE"
+            docker tag "$CACHE_IMAGE" "$LATEST_IMAGE"
+            docker push "$VERSIONED_IMAGE"
+            docker push "$LATEST_IMAGE"
+
     - <<: *compat-gdb
     - <<: *bare-eh-frame
     - <<: *rtthread
     - <<: *freertos
+    - <<: *fuzz-unwind
 
   # Monthly upper-bound GDB check (1st of each month, 03:00 Asia/Shanghai)
   # catches upstream GDB releases without adding push/PR churn.
@@ -389,6 +462,23 @@ main: # branch: main
     - <<: *bare-eh-frame
     - <<: *rtthread
     - <<: *freertos
+    - <<: *fuzz-unwind
+
+"**":
+  web_trigger:
+    - <<: *fuzz-unwind
+  web_trigger_fuzz_unwind:
+    - <<: *fuzz-unwind
+  api_trigger:
+    - <<: *validate
+    - <<: *extension
+    - <<: *compat-gdb
+    - <<: *bare-eh-frame
+    - <<: *rtthread
+    - <<: *freertos
+    - <<: *fuzz-unwind
+  api_trigger_fuzz_unwind:
+    - <<: *fuzz-unwind
 
 # `$` applies to every reference. CNB sets CNB_BRANCH to the pushed tag when
 # `tag_push` fires. The imported Secret repository file provides

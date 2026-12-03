@@ -104,6 +104,7 @@ ci/.cache/
   locks/                    firmware, source, tool, and environment locks
   downloads/                uv downloads
   containers/               dedicated Podman configuration, images, and VM state
+  fuzz/                     differential fuzzing corpus ELFs, angr seeds, campaign state, findings, and telemetry
   tmp/                      tool caches and temporary files
 ```
 
@@ -134,6 +135,7 @@ python3 ci/test.py container run -- run freertos mps2-an385 11.1.0 full -- -k ba
 python3 ci/test.py container run --no-build -- matrix smoke
 python3 ci/test.py container run --profile gdb12 -- matrix gdb12
 python3 ci/test.py container run --profile gdb-latest -- matrix gdb-latest
+python3 ci/test.py container run --profile fuzz -- --mode smoke
 ```
 
 | Profile | Dockerfile | Purpose | Platform |
@@ -141,6 +143,7 @@ python3 ci/test.py container run --profile gdb-latest -- matrix gdb-latest
 | `qemu` (default) | `ci/containers/Dockerfile` | Full ARM/RISC-V QEMU matrix (`debian:trixie-slim`, xPack ARM/RISC-V GCC, QEMU, `gdb-multiarch`, SCons 4, isolated Python 2 / SCons 3 for RT-Thread 3.1.x). | Host CPU (`linux/amd64` or `linux/arm64`) |
 | `gdb12` | `ci/containers/Dockerfile.gdb12` | Minimum GDB compatibility baseline (`ubuntu:22.04`, GDB 12 / Python 3.10, pinned ARM toolchain + `qemu-system-arm`). | `linux/amd64` only |
 | `gdb-latest` | `ci/containers/Dockerfile.gdb-latest` | Upper-bound GDB compatibility environment (`debian:trixie-slim`, pinned ARM toolchain + `qemu-system-arm` + native GDB build dependencies, omitting distro `gdb-multiarch` so upstream GNU GDB is built into `/opt/gdb-latest`). | `linux/amd64` only |
+| `fuzz` | `ci/containers/Dockerfile.fuzz` | Isolated differential unwind fuzzing (`debian:trixie-slim`, pinned xPack ARM/RISC-V GCC, `AFL++`, `unicornafl`, `angr`, and `capstone` in `/opt/fuzz-venv`), dispatching `ci/fuzz/run.py` directly. | Host CPU (`linux/amd64` or `linux/arm64`) |
 
 Image builds download pinned toolchains and can be large. `--no-build` requires
 an existing image. `--platform linux/amd64` or `linux/arm64` overrides the
@@ -206,7 +209,8 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 | `bare-eh-frame` | `main` push, PR | `matrix bare` (RTOS-independent RV64 `.eh_frame`/`.eh_frame_hdr` CFI suite). |
 | `rtthread` | `main` push, PR | `matrix rtthread-arm-ports` → `matrix rtthread-a9` → `matrix rtthread-riscv`. |
 | `freertos` | `main` push, PR | `matrix freertos-snapshot` → `freertos-config` → `freertos-arm-version` → `freertos-arm-m0` → `freertos-arm-m4` → `freertos-arm-m33` → `freertos-arm-smp-mpu` → `freertos-rv32` → `freertos-rv64`. |
-| `publish-qemu-matrix-image`, `publish-gdb12-compat-image`, `publish-gdb-latest-compat-image` | `main` push with `ifModify` on the corresponding Dockerfile | Reuses the shared `docker:cache` image (`sync: true`, keyed by `by` / `versionBy` on the Dockerfile) and pushes `YYYYMMDD-HHMMSS` and `latest` tags to `docker.cnb.cool/flespark-2026/gdr/{qemu-matrix,gdb12-compat,gdb-latest-compat}`. |
+| `fuzz-unwind` | `main` push, PR, `web_trigger` / `web_trigger_fuzz_unwind` (`.cnb/web_trigger.yml` `FUZZ_DURATION`), and `api_trigger` / `api_trigger_fuzz_unwind` | Runs `/opt/fuzz-venv/bin/python ci/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"` and `--mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-120}"` inside `Dockerfile.fuzz`, archiving telemetry and crash bundles under `ci/.cache/fuzz/artifacts/`. |
+| `publish-qemu-matrix-image`, `publish-gdb12-compat-image`, `publish-gdb-latest-compat-image`, `publish-fuzz-image` | `main` push with `ifModify` on the corresponding Dockerfile | Reuses the shared `docker:cache` image (`sync: true`, keyed by `by` / `versionBy` on the Dockerfile) and pushes `YYYYMMDD-HHMMSS` and `latest` tags to `docker.cnb.cool/flespark-2026/gdr/{qemu-matrix,gdb12-compat,gdb-latest-compat,fuzz-unwind}`. |
 | `release` | `tag_push` (`$`) | Runs `ci/release/create-archives.sh`, `vscode/scripts/build-vsix.sh`, and `ci/release/publish-cnb.sh` using the imported CNB Secret repository token. |
 
 Closed-loop pipelines build their environments with `docker.build` scoped via
@@ -225,7 +229,8 @@ the cached registry image directly without rebuilding.
 | `testing/containers.py` | Podman configuration, profile/platform image builds, macOS VM lifecycle, and mounts. |
 | `checks/` | GDB Python API compatibility check (`gdb_api.py`) and embedded-Python/ISA preflight (`gdb-python.sh`). |
 | `scripts/` | Container helper scripts (`gdb-api-apt.sh`, `build_latest_gdb.py`). |
-| `containers/` | Image definitions (`Dockerfile`, `Dockerfile.gdb12`, `Dockerfile.gdb-latest`). |
+| `containers/` | Image definitions (`Dockerfile`, `Dockerfile.gdb12`, `Dockerfile.gdb-latest`, `Dockerfile.fuzz`). |
+| `fuzz/` | Differential unwind fuzzing corpus, `angr` seed synthesis, `unicornafl` harness, oracle, and triage ([fuzz README](fuzz/README.md)). |
 | `release/` | Source archive creation, changelog extraction, and CNB Release publishing. |
 | `fixture/freertos/build.sh`, `fixture/freertos/lib.sh` | FreeRTOS compilation and artifact installation ([FreeRTOS fixture README](fixture/freertos/README.md)). |
 | `fixture/rtthread/build.sh` | RT-Thread BSP cloning, patches, and compilation ([RT-Thread fixture README](fixture/rtthread/README.md)). |

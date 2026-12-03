@@ -241,3 +241,14 @@ def test_truncated_ehabi_table_cannot_enable_an_instruction_leaf():
         stack_high=0x2100,
     )
     assert result.stop_reason == "ehabi-truncated-table" and len(result.frames) == 1
+
+
+def test_thumb1_mov_nop_allows_leaf_proof_while_lr_sp_pc_movs_reject():
+    # mov r8, r8 (0x46C0) ; bx lr (0x4770)
+    proof = prove_leaf_return(_image(b"\xc0\x46\x70\x47"), 0x1002)
+    assert proof is not None
+    assert proof.return_register == 14
+    assert proof.clobbered == (8,)
+    assert prove_leaf_return(_image(b"\x86\x46\x70\x47"), 0x1002) is None  # mov lr, r0
+    assert prove_leaf_return(_image(b"\x85\x46\x70\x47"), 0x1002) is None  # mov sp, r0
+    assert prove_leaf_return(_image(b"\x87\x46\x70\x47"), 0x1002) is None  # mov pc, r0

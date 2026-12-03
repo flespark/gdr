@@ -902,3 +902,60 @@ def test_container_gdb12_rejects_wrong_architecture_and_absent_images(monkeypatc
         containers.container_command(
             "run", "qemu", "linux/amd64", True, [], no_start=True
         )
+
+
+def test_container_fuzz_profile_supports_both_arches_and_dispatches_runner(monkeypatch):
+    parsed = cli.parser().parse_args(
+        ["container", "run", "--profile", "fuzz", "--platform", "linux/arm64"]
+    )
+    assert parsed.profile == "fuzz"
+    assert parsed.platform == "linux/arm64"
+
+    assert containers.build_arguments("fuzz", "linux/amd64") == []
+    arm64_args = containers.build_arguments("fuzz", "linux/arm64")
+    assert "TARGETARCH=arm64" in arm64_args
+    assert "XPACK_ARCH=linux-arm64" in arm64_args
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(containers, "_is_macos", lambda: False)
+    monkeypatch.setattr(
+        containers, "command", lambda args, **_kw: commands.append(args)
+    )
+    monkeypatch.setattr(
+        containers.subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess([], 0)),
+    )
+
+    containers.container_command("build", "fuzz", "linux/arm64", False, [])
+    build_cmd = commands[-1]
+    assert build_cmd[:2] == ["podman", "build"]
+    assert any(arg.endswith("Dockerfile.fuzz") for arg in build_cmd)
+    assert "gdr-ci:fuzz-arm64" in build_cmd
+
+    containers.container_command("run", "fuzz", "linux/amd64", True, [])
+    default_run_cmd = commands[-1]
+    assert default_run_cmd[-4:] == [
+        "/opt/fuzz-venv/bin/python",
+        "ci/fuzz/run.py",
+        "--mode",
+        "smoke",
+    ]
+    assert "gdr-ci:fuzz-amd64" in default_run_cmd
+
+    containers.container_command(
+        "run",
+        "fuzz",
+        "linux/arm64",
+        True,
+        ["--mode", "campaign", "--duration", "60"],
+    )
+    custom_run_cmd = commands[-1]
+    assert custom_run_cmd[-6:] == [
+        "/opt/fuzz-venv/bin/python",
+        "ci/fuzz/run.py",
+        "--mode",
+        "campaign",
+        "--duration",
+        "60",
+    ]

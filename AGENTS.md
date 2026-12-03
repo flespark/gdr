@@ -182,6 +182,7 @@ BSP/toolchain before sharing a patch.
 | Bare RISC-V `.eh_frame` CFI suite | `bare-eh-frame` | `matrix bare` |
 | RT-Thread (ARM Cortex-M, Cortex-A9, RISC-V RV32/RV64) | `rtthread` | `matrix rtthread` |
 | FreeRTOS (snapshot, ARM M3/M0/M4/M33/SMP+MPU, RISC-V RV32/RV64) | `freertos` | `matrix freertos` |
+| Pure unwind differential fuzzing (`-O0`–`-Ofast`, `-flto`, `-msave-restore`) | `fuzz-unwind` | `container run --profile fuzz -- --mode smoke` |
 
 Trigger rules, image publishers, and the CNB vs. GitHub Actions split are documented in [ci/README.md](ci/README.md#hosted-ci-pipelines).
 

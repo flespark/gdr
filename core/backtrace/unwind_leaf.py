@@ -90,7 +90,7 @@ def _thumb_step(
             if operands.get("sysm") in (16, 17, 18, 19)
             else None
         )
-    if mnemonic in {"mrs", "mov_imm", "orr_imm", "ldr_literal", "ldr_imm"}:
+    if mnemonic in {"mrs", "mov", "mov_imm", "orr_imm", "ldr_literal", "ldr_imm"}:
         register = int(operands["rt"] if "rt" in operands else operands["rd"])
         return (
             (instruction.size, register, False)

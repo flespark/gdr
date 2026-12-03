@@ -2,7 +2,7 @@
 
 ## Aspect
 
-GDR verifies its runtime across two complementary Python tiers:
+GDR verifies its runtime across three complementary Python tiers:
 
 - **Host-side suites (`tests/unit/`)**: fast unit tests, static architectural
   invariants, and `pyelftools`/`capstone` differential oracles with enforced
@@ -10,6 +10,11 @@ GDR verifies its runtime across two complementary Python tiers:
 - **Closed-loop suites (`tests/integration/`)**: live QEMU/GDB and static-ELF
   tests against real firmware images that catch silent kernel-state decode
   drift when Python code raises no exception.
+- **Differential unwind fuzzing (`ci/fuzz/`)**: offline `angr` seed synthesis
+  and `AFL++` / `unicornafl` concrete execution feeding `core.backtrace.unwind`
+  across `-O0`/`-Og`/`-O2`/`-Os`/`-Ofast`, `-fshrink-wrap`, `-msave-restore`,
+  and `-flto` Arm and RISC-V builds; complements rather than replaces live
+  QEMU/GDB acceptance suites (see [`ci/fuzz/README.md`](../../ci/fuzz/README.md)).
 
 The VS Code extension has a separate Node 24 test suite under `vscode/test/`
 covering pure panel/transport logic plus an optional QEMU/GDB live-session
@@ -34,7 +39,7 @@ tests/
     core/              core modules, decoders/unwinder, static invariants, differential oracles
     rtthread/          RT-Thread adapter, layouts, diagnostics, backtrace/scheduler profiles
     freertos/          FreeRTOS adapter, layouts, objects, heap, backtrace/scheduler profiles
-    ci/                shared integration runner framework (ci/testing/)
+    ci/                shared integration runner framework (ci/testing/) and host ci/fuzz/ tests
   support/             RTOS-neutral harnesses, session transport, independent profiles/oracles
   integration/         closed-loop suites against real firmware (driven via ci/test.py)
     conftest.py        session-scoped QEMU/GDB fixtures and lane collection filter
@@ -89,9 +94,11 @@ Locate existing unit tests and place new cases by following four conventions:
   ELFs under `ci/.cache/fixtures` are scanned when the local cache exists. Add
   encoding or decoder parity regressions here whenever extending binary
   parsers.
-- **Keep CI unit scope narrow**: `tests/unit/ci/test_ci_testing.py` tests only
-  the shared integration framework (`ci/testing/`); do not add unit tests for
-  standalone CI scripts under `ci/checks/`, `ci/scripts/`, or `ci/release/`.
+- **Keep CI unit scope narrow**: `tests/unit/ci/test_ci_testing.py` tests
+  the shared integration framework (`ci/testing/`), and
+  `tests/unit/ci/test_fuzz_*.py` tests pure host `ci/fuzz/` logic without
+  `angr` or `unicornafl`; do not add unit tests for standalone CI scripts under
+  `ci/checks/`, `ci/scripts/`, or `ci/release/`.
 
 ### `tests/support/` — Harnesses and independent test oracles
 
@@ -133,6 +140,26 @@ session-scoped `qemu` / `gdb` fixtures and per-test `gdb_session`, and isolates
   — see the suite tables under [Integration suites](#integration-suites)).
 - **RTOS-independent unwind encodings**: place standalone DWARF CFI encoding
   and `.eh_frame_hdr` checks in `tests/integration/bare/test_eh_frame.py`.
+
+### `ci/fuzz/` — Differential unwind fuzzing
+
+The differential fuzzing tier exercises `core.backtrace.unwind.unwind_chain`,
+DWARF CFI, Arm EHABI (including VFP `d8-d15` pops and merged `.ARM.exidx`
+entries), leaf-return proofs, and gap-only frame-pointer fallback directly over
+optimized Arm (`armv6m-thumb1`, `armv7m-thumb2`, `armv7em-fpu`,
+`armv8m-mainline`, `armv7a-a32`) and RISC-V (`rv32-ilp32`, `rv64-lp64`) ELF
+builds without launching GDB or QEMU. It complements rather than replaces
+`tests/integration/` live QEMU/GDB suites for RTOS kernel layouts, saved-context
+profiles, IRQ/fault cross-stack transitions, and scheduler windows.
+
+```bash
+uv run --group fuzz-smoke python ci/fuzz/run.py --mode smoke --no-angr
+python3 ci/test.py container run --profile fuzz -- --mode smoke
+```
+
+Corpus compilation flags, `angr` seed synthesis budgets, differential oracle
+buckets, and minimized regression promotion to `tests/unit/core/` live in
+[`ci/fuzz/README.md`](../../ci/fuzz/README.md).
 
 ## Closed-loop verification flow
 

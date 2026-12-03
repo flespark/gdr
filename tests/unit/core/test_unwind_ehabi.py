@@ -174,6 +174,47 @@ def test_extab_extended_personality_reads_instruction_words():
     assert eh._eh_insn_words(0x82010000, words[4:], "little").endswith(b"\xb0" * 4)
 
 
+def test_word_aligned_lr_pop_without_trailing_finish_unwinds_cleanly():
+    # Compact model 0 (3 bytes exact): 0xb1 0x08 (pop {r3}), 0xab (pop {r4-r7, lr})
+    stack_pr0 = b"".join(val.to_bytes(4, "little") for val in (3, 4, 5, 6, 7, 0x1401))
+    mem_pr0 = _Memory({0x2000: stack_pr0})
+    entry_pr0 = _ExidxEntry(0x1000, None, False, 0x80B108AB)
+    table_pr0 = EhabiTable((entry_pr0,), lambda _a, _n: None, 0x1100)
+    res_pr0 = eh.unwind_ehabi(
+        entry_pr0,
+        table=table_pr0,
+        sp=0x2000,
+        regs={13: 0x2000, 14: 0x9999},
+        read=mem_pr0,
+        stack_low=0x2000,
+        stack_high=0x2100,
+        endian="little",
+    )
+    assert not isinstance(res_pr0, str)
+    assert res_pr0[1:] == (0x2018, 0x1401)
+
+    # Compact model 1 (6 bytes exact): 0xc9 0x83 (pop {d8-d11}), 0xb1 0x08, 0x84 0x00
+    words_pr1 = (0x8101C983).to_bytes(4, "little") + (0xB1088400).to_bytes(4, "little")
+    stack_pr1 = (
+        b"\x00" * 32 + (0x33).to_bytes(4, "little") + (0x1555).to_bytes(4, "little")
+    )
+    mem_pr1 = _Memory({0x1800: words_pr1, 0x2000: stack_pr1})
+    entry_pr1 = _ExidxEntry(0x1000, 0x1800, False)
+    table_pr1 = EhabiTable((entry_pr1,), mem_pr1, 0x1100)
+    res_pr1 = eh.unwind_ehabi(
+        entry_pr1,
+        table=table_pr1,
+        sp=0x2000,
+        regs={13: 0x2000, 14: 0x9999},
+        read=mem_pr1,
+        stack_low=0x2000,
+        stack_high=0x2100,
+        endian="little",
+    )
+    assert not isinstance(res_pr1, str)
+    assert res_pr1[1:] == (0x2028, 0x1555)
+
+
 @pytest.mark.parametrize(
     "entry,reason",
     [

@@ -73,7 +73,7 @@ def parser() -> argparse.ArgumentParser:
     )
     container.add_argument("action", choices=("init", "build", "run", "stop"))
     container.add_argument(
-        "--profile", choices=("qemu", "gdb12", "gdb-latest"), default="qemu"
+        "--profile", choices=("qemu", "gdb12", "gdb-latest", "fuzz"), default="qemu"
     )
     container.add_argument("--platform", choices=("linux/amd64", "linux/arm64"))
     container.add_argument(

@@ -816,12 +816,17 @@ def unwind_chain(
                 )
                 # NOTE: .ARM.exidx encodes a single post-prologue unwind program
                 # per function. At the first instruction (lookup_pc == symbol.start)
-                # no prologue push has executed yet, so a non-zero VSP delta from
-                # EHABI cannot apply; defer to per-PC DWARF CFI when available.
-                if (
-                    isinstance(outcome, tuple)
-                    and lookup_pc == symbol.start
-                    and outcome[1] != sp
+                # no prologue push has executed yet, so a non-zero VSP delta or
+                # clean-program evaluation failure from reading an unpushed frame
+                # cannot apply; defer to per-PC DWARF CFI or leaf proof.
+                if lookup_pc == symbol.start and (
+                    (isinstance(outcome, tuple) and outcome[1] != sp)
+                    or outcome
+                    in (
+                        "eh-memory-error",
+                        "eh-stack-overflow",
+                        "ehabi-zero-return-address",
+                    )
                 ):
                     ehabi_unexecuted_prologue = True
                     attempts.append("ehabi-prologue-unexecuted")

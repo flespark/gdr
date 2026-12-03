@@ -227,6 +227,7 @@ def container_command(
         dockerfile_name = {
             "gdb12": "Dockerfile.gdb12",
             "gdb-latest": "Dockerfile.gdb-latest",
+            "fuzz": "Dockerfile.fuzz",
         }.get(profile, "Dockerfile")
         dockerfile = ROOT / "ci/containers" / dockerfile_name
         command(
@@ -250,8 +251,16 @@ def container_command(
         raise ValueError(f"image missing: {image}; run container build")
     if action == "build":
         return
-    default_group = profile if profile in ("gdb12", "gdb-latest") else "smoke"
-    inner = forwarded or ["matrix", default_group]
+    if profile == "fuzz":
+        container_cmd = [
+            "/opt/fuzz-venv/bin/python",
+            "ci/fuzz/run.py",
+            *(forwarded or ["--mode", "smoke"]),
+        ]
+    else:
+        default_group = profile if profile in ("gdb12", "gdb-latest") else "smoke"
+        inner = forwarded or ["matrix", default_group]
+        container_cmd = ["python3", "ci/test.py", *inner]
     mounts = ["--volume", f"{ROOT}:{ROOT}"]
     if not CACHE.resolve().is_relative_to(ROOT):
         mounts += ["--volume", f"{CACHE.resolve()}:{CACHE.resolve()}"]
@@ -266,9 +275,7 @@ def container_command(
             "--workdir",
             str(ROOT),
             image,
-            "python3",
-            "ci/test.py",
-            *inner,
+            *container_cmd,
         ],
         env=env,
     )

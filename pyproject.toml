@@ -47,6 +47,9 @@ dev = [
 docs = [
     "zensical>=0.1; python_version >= '3.11'",
 ]
+fuzz-smoke = [
+    "unicorn==2.1.4",
+]
 
 # ---------------------------------------------------------------------------
 # Pyright / basedpyright: point type checkers at the uv-managed virtualenv, and

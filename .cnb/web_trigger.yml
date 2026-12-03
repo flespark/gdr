@@ -1,0 +1,12 @@
+branch:
+  - buttons:
+      - name: Fuzz Unwind
+        description: Manually trigger differential unwind fuzzing with a custom AFL++ campaign duration
+        event: web_trigger_fuzz_unwind
+        inputs:
+          FUZZ_DURATION:
+            name: AFL++ campaign duration (seconds)
+            description: Total wall-clock duration budget in seconds across parallel workers (auto-scaled to runner CPU cores)
+            type: input
+            required: true
+            default: "120"

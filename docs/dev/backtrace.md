@@ -84,6 +84,8 @@ unwinding mechanisms in strict priority order:
      register-range (`(operand >> 4) + (operand & 0x0F) <= 15` for `0xB3`,
      `0xC8`, `0xC9`, failing closed with `ehabi-spare`) and `[stack_low, stack_high]`
      bounds checks (`eh-stack-underflow` / `eh-stack-overflow`, `ehabi-truncated`).
+     Compact model 0/1/2 programs that restore `LR` and end on a word boundary
+     without a trailing `0xB0` (`Finish`) opcode resolve `PC` from restored `LR`.
    - Marks `has_metadata = True`. Because EHABI encodes a single post-prologue
      program per function, if `lookup_pc == symbol.start` and EHABI computes
      `new_sp != sp`, it logs `ehabi-prologue-unexecuted` and defers to per-PC

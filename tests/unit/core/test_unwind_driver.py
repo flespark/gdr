@@ -584,3 +584,59 @@ def test_explicit_ehabi_stop_reasons_survive_cfi_no_fde(
         allow_frame_pointer=False,
     )
     assert result.stop_reason == expected
+
+
+@pytest.mark.parametrize(
+    "entry_error", ["eh-memory-error", "ehabi-zero-return-address"]
+)
+def test_ehabi_entry_error_defers_to_leaf_proof_at_symbol_start(
+    monkeypatch, entry_error
+):
+    from core.backtrace.unwind import UnwindMetadata
+    from core.elf import ElfImage
+    from tests.unit.core.test_cpus import _attributes
+    from tests.unit.core.test_unwind import _elf
+
+    elf = _elf(
+        is_64=False,
+        endian="little",
+        machine=40,
+        sections=[
+            (".text", 0x1000, b"\x70\x47" + bytes(0x200), 1, 6),
+            (
+                ".ARM.attributes",
+                0,
+                _attributes(b"aeabi", [(6, 10), (7, ord("M"))]),
+                0x70000003,
+                0,
+            ),
+        ],
+    )
+    parsed = ElfImage.from_bytes(elf)
+    assert parsed is not None
+    parsed = replace(
+        parsed,
+        symbols=(
+            CodeSymbol("leaf_fn", 0x1000, 2, True),
+            CodeSymbol("caller_fn", 0x1100, 0x20, True),
+        ),
+    )
+    table = EhabiTable(
+        (_ExidxEntry(0x1000, None, False, 0x8000A0B0),), lambda _a, _n: None, 0x1020
+    )
+    metadata = replace(UnwindMetadata.from_elf(parsed), ehabi=table)
+    monkeypatch.setattr(driver, "unwind_ehabi", lambda *_a, **_kw: entry_error)
+
+    result = unwind_chain(
+        SeedFrame(0x1000, 0x2040, {13: 0x2040, 14: 0x1105}, root_pc=0x1104),
+        metadata,
+        read=_Memory({}),
+        stack_low=0x2000,
+        stack_high=0x2100,
+        allow_frame_pointer=False,
+    )
+    assert result.complete is True
+    assert [(f.pc, f.method) for f in result.frames] == [
+        (0x1000, "seed"),
+        (0x1104, "leaf"),
+    ]

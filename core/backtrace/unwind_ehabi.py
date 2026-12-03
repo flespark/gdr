@@ -213,6 +213,7 @@ def unwind_ehabi(
     new_regs = dict(regs)
     vsp = sp
     pc_set = False
+    lr_restored = False
     index = 0
     steps = 0
     while index < len(instructions):
@@ -247,6 +248,8 @@ def unwind_ehabi(
                 return failure
             if 15 in regs_to_pop:
                 pc_set = True
+            if 14 in regs_to_pop:
+                lr_restored = True
         elif 0x90 <= opcode <= 0x9F:
             register = opcode & 0x0F
             if register in (13, 15) or register not in new_regs:
@@ -278,6 +281,7 @@ def unwind_ehabi(
             )
             if failure is not None:
                 return failure
+            lr_restored = True
         elif opcode == 0xB0:
             if not pc_set:
                 new_regs[15] = new_regs.get(14, 0)
@@ -338,6 +342,11 @@ def unwind_ehabi(
                 return failure
         else:
             return "ehabi-opcode-unsupported"
+    if not pc_set and lr_restored:
+        # NOTE: GCC omits a trailing 0xB0 (Finish) when compact model 0/1/2
+        # opcodes fill an exact word boundary after restoring LR.
+        new_regs[15] = new_regs.get(14, 0)
+        pc_set = True
     if not pc_set:
         return "ehabi-no-return-address"
     caller_pc = new_regs.get(15, 0)

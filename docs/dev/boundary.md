@@ -47,6 +47,16 @@ and exclusions apply across all adapters:
   architectural FP/VFP callee-save target rules (Arm `64..95` and `256..287`;
   RISC-V `32..63`) during integer frame recovery, while unknown register
   numbers and non-core CFA, return, or source registers fail closed.
+- **Compiler optimization fuzzing boundaries**: Differential fuzzing
+  ([`ci/fuzz/README.md`](../../ci/fuzz/README.md)) validates pure
+  `core/backtrace/` unwinding across `-O0`, `-Og`, `-O2`, `-Os`, `-Ofast`,
+  `-fshrink-wrap`, `-flto`, `-msave-restore`, Arm VFP `d8-d15` spills, and
+  merged `.ARM.exidx` tables. Tail-call/sibcall elision omits intermediate
+  frames, stripped `.debug_frame` cells fail closed on shrink-wrapped
+  pre-prologue PCs or merged `.ARM.exidx` gaps, and stripped `libgcc`
+  `__riscv_save_*`/`__riscv_restore_*` helpers without CFI stop fail-closed
+  (`no-unwind-info`). Optimization fuzzing never establishes RTOS port support
+  or IRQ/fault/scheduler acceptance, which remain gated on live QEMU/GDB suites.
 - **Arm M-profile exclusions**: IRQ cross-stack unwinding enforces external
   vector capacity `<= 47` and rejects `NMI`/`DebugMonitor`
   (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M VTOR are
