@@ -337,6 +337,156 @@ def test_detect_config_probes_memtrace_from_block_header(monkeypatch):
     assert cfg.using_memtrace is True
 
 
+def test_detect_config_survives_gc_sections_dynamic_only_builds(monkeypatch):
+    """Dynamic-only ``rt_*_create`` builds stay detected without ``rt_*_init``."""
+    import core.gdb_bridge as bridge
+
+    present = {
+        "rt_sem_create",
+        "rt_mutex_create",
+        "rt_event_create",
+        "rt_mb_create",
+        "rt_mq_create",
+        "rt_mp_create",
+        "rt_memheap_alloc",
+        "rt_device_find",
+        "rt_signal_install",
+    }
+    monkeypatch.setattr(bridge, "symbol_exists", lambda name: name in present)
+    monkeypatch.setattr(bridge, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.using_semaphore is True
+    assert cfg.using_mutex is True
+    assert cfg.using_event is True
+    assert cfg.using_mailbox is True
+    assert cfg.using_messagequeue is True
+    assert cfg.using_mempool is True
+    assert cfg.using_memheap is True
+    assert cfg.using_device is True
+    assert cfg.using_signals is True
+    assert cfg.smp is False
+
+
+def test_detect_config_uses_guarded_structs_without_any_symbols(monkeypatch):
+    """``#ifdef RT_USING_*``-guarded DWARF structs alone prove each subsystem."""
+    import core.gdb_bridge as bridge
+
+    guarded = {
+        "struct rt_semaphore",
+        "struct rt_mutex",
+        "struct rt_event",
+        "struct rt_mailbox",
+        "struct rt_messagequeue",
+        "struct rt_memheap",
+        "struct rt_mempool",
+        "struct rt_device",
+    }
+    monkeypatch.setattr(bridge, "symbol_exists", lambda _name: False)
+    monkeypatch.setattr(bridge, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(
+        bridge, "lookup_type", lambda name: object() if name in guarded else None
+    )
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.using_semaphore is True
+    assert cfg.using_mutex is True
+    assert cfg.using_event is True
+    assert cfg.using_mailbox is True
+    assert cfg.using_messagequeue is True
+    assert cfg.using_mempool is True
+    assert cfg.using_memheap is True
+    assert cfg.using_device is True
+
+
+def test_detect_config_keeps_disabled_subsystems_false(monkeypatch):
+    """A kernel compiled without a subsystem probes it False by every route."""
+    import core.gdb_bridge as bridge
+
+    monkeypatch.setattr(bridge, "symbol_exists", lambda _name: False)
+    monkeypatch.setattr(bridge, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.using_semaphore is False
+    assert cfg.using_mutex is False
+    assert cfg.using_event is False
+    assert cfg.using_mailbox is False
+    assert cfg.using_messagequeue is False
+    assert cfg.using_mempool is False
+    assert cfg.using_memheap is False
+    assert cfg.using_device is False
+    assert cfg.using_signals is False
+    assert cfg.smp is False
+    assert cfg.heap_type == "none"
+
+
+@pytest.mark.parametrize(
+    "witness",
+    ("rt_cpu_index", "_cpus", "_rt_cpus", "rt_cpus", "rt_cpu_table"),
+)
+def test_detect_config_detects_smp_from_any_cpu_witness(witness, monkeypatch):
+    """SMP detection survives ``rt_cpu_index`` inlining and renaming."""
+    import core.gdb_bridge as bridge
+
+    monkeypatch.setattr(bridge, "symbol_exists", lambda name: name == witness)
+    monkeypatch.setattr(bridge, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(layout_module, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.smp is True
+
+
+def test_detect_config_detects_smp_from_the_oncpu_thread_field(monkeypatch):
+    """An RT_SMP-guarded ``oncpu`` member proves SMP without cpu globals."""
+    import core.gdb_bridge as bridge
+
+    class _Field:
+        def __init__(self, name: str):
+            self.name = name
+
+    def fake_lookup_type(name: str):
+        if name == "struct rt_thread":
+            return type(
+                "_T",
+                (),
+                {
+                    "fields": lambda _self=None: [
+                        _Field("oncpu"),
+                        _Field("duration_tick"),
+                    ],
+                    "strip_typedefs": lambda _self=None: _self,
+                },
+            )()
+        return None
+
+    monkeypatch.setattr(bridge, "symbol_exists", lambda _name: False)
+    monkeypatch.setattr(bridge, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(bridge, "lookup_type", fake_lookup_type)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(layout_module, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.smp is True
+    assert cfg.using_cpu_usage is True
+
+
 def test_build_layouts_adds_heap_block_headers_for_the_probed_algorithm():
     """Only the active system-heap ABI is described; MEMTRACE fields stay optional."""
     small_40 = build_layouts(RtConfig(heap_type="small_mem", using_memtrace=True))

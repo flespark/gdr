@@ -372,9 +372,9 @@ from freertos.navigation import (
     iter_active_timer_hosts,
     iter_mpu_pool_objects,
     iter_registry_entries,
-    iter_static_symbol_objects,
     iter_waiter_hosts,
 )
+from freertos.symbol_channel import iter_static_symbol_objects
 layout = build_layout(detect_config())
 # Earlier (non-waiter) channels only: the waiter channel's own results must
 # not count as corroboration, or the anonymous group would "know itself".

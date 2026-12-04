@@ -329,10 +329,19 @@ def detect_config() -> FreeRtosConfig:
     # NOTE: tskSTATIC_AND_DYNAMIC_ALLOCATION_POSSIBLE (FreeRTOS.h) is what
     # actually emits ucStaticallyAllocated; that is only true when *both*
     # static and dynamic allocation are possible. static-only builds still
-    # export xTaskCreateStatic but have no TCB marker, so the two facts are
-    # probed separately.
-    cfg.static_allocation = symbol_exists("xTaskCreateStatic")
+    # export the x*CreateStatic APIs but have no TCB marker, so the two facts
+    # are probed separately.
     cfg.static_and_dynamic = "ucStaticallyAllocated" in fields
+    cfg.static_allocation = cfg.static_and_dynamic or any(
+        symbol_exists(name)
+        for name in (
+            "xTaskCreateStatic",
+            "xQueueGenericCreateStatic",
+            "xTimerCreateStatic",
+            "xEventGroupCreateStatic",
+            "xStreamBufferGenericCreateStatic",
+        )
+    )
 
     # --- heap & object kinds ----------------------------------------
     cfg.mpu_object_pool = symbol_exists("xKernelObjectPool")

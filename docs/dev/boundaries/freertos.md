@@ -65,7 +65,7 @@ five channels in strict priority order while singular lookup supplies `user`:
 | `mpu-pool` | `xKernelObjectPool` (`configENABLE_MPU` wrappers v2) | All kinds; skips empty slots, no name, queue slot is inferred until refined |
 | `registry` | Full `xQueueRegistry` scan (holes included) | Queue/semaphore/mutex with non-null name & handle; inferred until refined |
 | `active` | `pxCurrentTimerList` / `pxOverflowTimerList` | Active timers (`pcTimerName`); stopped and expired one-shots are unlinked |
-| `symbol` | Session-cached `info variables` scan | `Static*_t` address or `*Handle_t` value (MPU pool index translated); timers prefer `pcTimerName` |
+| `symbol` | Session-cached `info variables` scan | `Static*_t` address or `*Handle_t` value (MPU pool index translated); declared arrays iterate bounded elements; timers prefer `pcTimerName` |
 | `waiter` | Live blocked TCB `xEventListItem.pxContainer` | Queue/semaphore/mutex/event group; excludes scheduler lists and checks structural invariants |
 | `user` | Singular `0x`/identifier/decimal argument | All kinds; resolves static/handle symbols (with MPU index translation) before decimal fallback |
 

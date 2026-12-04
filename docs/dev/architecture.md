@@ -94,7 +94,8 @@ known limits in [`boundary.md`](boundary.md).
 | Module | Responsibility |
 | -------- | --------------- |
 | `layout.py` | Config/DWARF probes, struct paths, version policy and probe evidence. |
-| `navigation.py` | Scheduler-list traversal and six-channel object discovery (MPU pool, registry, active lists, symbols, waiter hosts, user addresses). |
+| `navigation.py` | Scheduler-list traversal and five-channel object discovery (MPU pool, registry, active lists, waiter hosts, user addresses). |
+| `symbol_channel.py` | DWARF `info variables` declaration scan and symbol-channel resolution, including bounded array-element iteration for handle and static-buffer pools. |
 | `stackpc.py` | Last PC projection from the selected saved-context profile. |
 | `stack_frame_profile.py` | Saved-context ISA/ABI, symbol, configuration, and assembly/naked save-layout and trap-frame evidence (proving VFP stacking from `PendSV_Handler` without requiring static `prvSetupFPU`, plus RISC-V linker relaxation) for verified M-profile (`aapcs32`/`aapcs32-vfp`) and RISC-V (`10.3.x–11.3.1`) profile selection. |
 | `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts, task selection, and backtrace entry. See [FreeRTOS boundaries](boundaries/freertos.md#freertos-backtrace-matrix). |

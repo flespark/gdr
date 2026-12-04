@@ -387,19 +387,52 @@ def detect_config() -> RtConfig:
 
     cfg = RtConfig()
 
-    cfg.smp = symbol_exists("rt_cpu_index")
+    rt_thread_type = lookup_type("struct rt_thread")
+    thread_fields = (
+        type_field_names(rt_thread_type) if rt_thread_type is not None else ()
+    )
+
+    def _enabled(symbols: tuple[str, ...], struct_name: str | None = None) -> bool:
+        """Whether a subsystem is compiled in from API symbols or its DWARF struct.
+
+        ``--gc-sections`` discards uncalled ``rt_*_init`` helpers in dynamic-only
+        ``rt_*_create`` builds, so each probe pairs the init symbol with its
+        create or lookup API and the ``#ifdef RT_USING_*``-guarded struct; a
+        disabled subsystem defines none of them.
+        """
+        if any(symbol_exists(name) for name in symbols):
+            return True
+        return struct_name is not None and lookup_type(struct_name) is not None
+
+    # NOTE: SMP builds keep at least one of the per-CPU table globals or the
+    # RT_SMP-guarded ``oncpu`` thread field even when rt_cpu_index is inlined.
+    cfg.smp = symbol_exists("rt_cpu_index") or any(
+        symbol_exists(name) for name in ("_cpus", "_rt_cpus", "rt_cpus", "rt_cpu_table")
+    )
+    if not cfg.smp and "oncpu" in thread_fields:
+        cfg.smp = True
     if cfg.smp:
         cfg.cpu_count = _probe_cpu_count(lookup_symbol)
     cfg.using_module = symbol_exists("rt_dlmodule_init")
-    cfg.using_semaphore = symbol_exists("rt_sem_init")
-    cfg.using_mutex = symbol_exists("rt_mutex_init")
-    cfg.using_event = symbol_exists("rt_event_init")
-    cfg.using_mailbox = symbol_exists("rt_mb_init")
-    cfg.using_messagequeue = symbol_exists("rt_mq_init")
-    cfg.using_memheap = symbol_exists("rt_memheap_init")
-    cfg.using_mempool = symbol_exists("rt_mp_init")
-    cfg.using_device = symbol_exists("rt_device_register")
-    cfg.using_signals = symbol_exists("rt_signal_init")
+    cfg.using_semaphore = _enabled(
+        ("rt_sem_init", "rt_sem_create"), "struct rt_semaphore"
+    )
+    cfg.using_mutex = _enabled(("rt_mutex_init", "rt_mutex_create"), "struct rt_mutex")
+    cfg.using_event = _enabled(("rt_event_init", "rt_event_create"), "struct rt_event")
+    cfg.using_mailbox = _enabled(("rt_mb_init", "rt_mb_create"), "struct rt_mailbox")
+    cfg.using_messagequeue = _enabled(
+        ("rt_mq_init", "rt_mq_create"), "struct rt_messagequeue"
+    )
+    cfg.using_memheap = _enabled(
+        ("rt_memheap_init", "rt_memheap_alloc"), "struct rt_memheap"
+    )
+    cfg.using_mempool = _enabled(("rt_mp_init", "rt_mp_create"), "struct rt_mempool")
+    cfg.using_device = _enabled(
+        ("rt_device_register", "rt_device_find"), "struct rt_device"
+    )
+    cfg.using_signals = symbol_exists("rt_signal_init") or symbol_exists(
+        "rt_signal_install"
+    )
     cfg.using_lwp = symbol_exists("lwp_pid_find")
     # NOTE: soft timers are optional and are unrelated to device support.
     # Their exported/list symbols are stable across the supported 3.1 and 4.x
@@ -433,9 +466,7 @@ def detect_config() -> RtConfig:
     cfg.using_memtrace = _probe_using_memtrace(lookup_type, symbol_exists)
 
     # CPU usage tracking adds a field to rt_thread; detect by type introspection
-    rt_thread_type = lookup_type("struct rt_thread")
     if rt_thread_type is not None:
-        thread_fields = type_field_names(rt_thread_type)
         cfg.thread_has_init_priority = "init_priority" in thread_fields
         cfg.thread_has_pthread_data = "pthread_data" in thread_fields
         cfg.using_cpu_usage = "duration_tick" in thread_fields

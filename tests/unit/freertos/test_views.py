@@ -16,6 +16,7 @@ import pytest
 import freertos.adapter as adapter_module
 import freertos.diagnostics as diagnostics
 import freertos.navigation as navigation
+import freertos.symbol_channel as symbol_channel
 import freertos.views as details_module
 from core.gdb_bridge import TARGET_ACCESS_ERRORS
 from freertos.adapter import (
@@ -149,26 +150,26 @@ def test_classify_queue_treats_unreadable_pc_head_as_mutex(monkeypatch):
 
 def _wire_discovery_channels(monkeypatch, **channels):
     """Patch each channel; bare lists are wrapped as one-shot iterators."""
-    names = {
-        "mpu": "iter_mpu_pool_objects",
-        "registry": "iter_registry_entries",
-        "active": "iter_active_timer_hosts",
-        "symbol": "iter_static_symbol_objects",
-        "waiter": "iter_waiter_hosts",
+    owners = {
+        "mpu": (navigation, "iter_mpu_pool_objects"),
+        "registry": (navigation, "iter_registry_entries"),
+        "active": (navigation, "iter_active_timer_hosts"),
+        "symbol": (symbol_channel, "iter_static_symbol_objects"),
+        "waiter": (navigation, "iter_waiter_hosts"),
     }
 
     def empty(_layout):
         return iter(())
 
-    for key, attribute in names.items():
+    for key, (module, attribute) in owners.items():
         value = channels.get(key)
         if value is None:
-            monkeypatch.setattr(navigation, attribute, empty)
+            monkeypatch.setattr(module, attribute, empty)
         elif callable(value):
-            monkeypatch.setattr(navigation, attribute, value)
+            monkeypatch.setattr(module, attribute, value)
         else:
             monkeypatch.setattr(
-                navigation, attribute, lambda _layout, value=value: iter(value)
+                module, attribute, lambda _layout, value=value: iter(value)
             )
 
 

@@ -222,6 +222,25 @@ def _sync_symbol_cache_owner() -> None:
         _symbol_cache_owner = owner
 
 
+def _lookup_global_or_static_symbol(name: str):
+    """Return the cached global or file-static descriptor for *name*, if any."""
+    _sync_symbol_cache_owner()
+    if name in _symbol_cache:
+        return _symbol_cache[name]
+    symbol = None
+    try:
+        symbol = gdb.lookup_global_symbol(name)
+    except (gdb.error, *_SYMBOL_LOOKUP_ERRORS):
+        symbol = None
+    if symbol is None:
+        try:
+            symbol = gdb.lookup_static_symbol(name)
+        except (gdb.error, *_SYMBOL_LOOKUP_ERRORS):
+            symbol = None
+    _symbol_cache[name] = symbol
+    return symbol
+
+
 def _lookup_gdb_symbol(name: str):
     """Return a ``gdb.Symbol`` for *name*, or ``None``.
 
@@ -242,33 +261,37 @@ def _lookup_gdb_symbol(name: str):
     if symbol is not None and getattr(symbol, "needs_frame", False):
         return symbol
     if symbol is None:
-        try:
-            symbol = gdb.lookup_global_symbol(name)
-        except (gdb.error, *_SYMBOL_LOOKUP_ERRORS):
-            symbol = None
-    if symbol is None:
-        try:
-            symbol = gdb.lookup_static_symbol(name)
-        except (gdb.error, *_SYMBOL_LOOKUP_ERRORS):
-            symbol = None
+        return _lookup_global_or_static_symbol(name)
     _symbol_cache[name] = symbol
     return symbol
 
 
 def _read_symbol_value(symbol) -> gdb.Value | None:
     try:
-        return symbol.value()
+        value = symbol.value()
     except (gdb.error, *_SYMBOL_LOOKUP_ERRORS):
         return None
+    if getattr(value, "is_optimized_out", False):
+        return None
+    return value
 
 
 def lookup_symbol(name: str) -> gdb.Value | None:
-    """Look up a global or file-static data symbol by identifier."""
+    """Look up a global or file-static data symbol by identifier.
+
+    A live frame-local value is returned when the current frame provides one;
+    an unreadable or optimized-out frame-local never shadows the global or
+    file-static symbol carrying the same identifier.
+    """
     if not is_plain_identifier(name):
         return None
     _ensure_gdb()
     symbol = _lookup_gdb_symbol(name)
-    return _read_symbol_value(symbol) if symbol is not None else None
+    value = _read_symbol_value(symbol) if symbol is not None else None
+    if value is None and getattr(symbol, "needs_frame", False):
+        fallback = _lookup_global_or_static_symbol(name)
+        value = _read_symbol_value(fallback) if fallback is not None else None
+    return value
 
 
 def lookup_symbols(name: str, *, single_lookup=None) -> list[gdb.Value]:
@@ -361,15 +384,25 @@ def source_location_at(addr: int) -> SourceLoc | None:
     return SourceLoc(sal.symtab.fullname(), int(sal.line), sal.symtab.filename)
 
 
+# GCC appends clone/local-static suffixes (`.constprop.0`, `.isra.3`,
+# `.cold`, `.part.1`, `.lto_priv.2`, or a bare local `.<digits>`) to emitted
+# symbols; the base identifier is what GDB's symbol tables can resolve.
+_GCC_LOCAL_SUFFIX = re.compile(
+    r"(?:\.(?:constprop|isra|part|cold|lto_priv)(?:\.\d+)?|\.\d+)+$"
+)
+
+
 def source_definition_at(addr: int) -> SourceLoc | None:
     """Resolve a data symbol's declaration, falling back to its code line.
 
-    Symbol lookup is identifier-only; offsets never become GDB expressions.
+    Symbol lookup is identifier-only; offsets never become GDB expressions and
+    GCC clone/local-static suffixes are stripped before resolution.
     """
     _ensure_gdb()
     name = lookup_symbol_at(addr)
     if name:
         name = re.split(r"[+-]", name, maxsplit=1)[0]
+        name = _GCC_LOCAL_SUFFIX.sub("", name)
         if is_plain_identifier(name):
             symbol = _lookup_gdb_symbol(name)
             if symbol is not None:

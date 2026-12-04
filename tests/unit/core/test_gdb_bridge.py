@@ -354,6 +354,51 @@ def test_lookup_symbol_never_caches_frame_local_symbols(monkeypatch):
     assert fake.lookups == [("block", "tmp"), ("block", "tmp")]
 
 
+class _OptimizedOut:
+    """GDB-like value reported for a variable the compiler optimized away."""
+
+    is_optimized_out = True
+
+
+@pytest.mark.parametrize(
+    "local",
+    [
+        _Symbol(_OptimizedOut(), needs_frame=True),
+        _Symbol(None, fail=True, needs_frame=True),
+    ],
+    ids=["optimized-out", "unreadable"],
+)
+def test_lookup_symbol_never_shadows_globals_with_dead_locals(local, monkeypatch):
+    """An unreadable or optimized-out frame-local never hides the global."""
+    global_sym = _Symbol(0x2000ABCD)
+    fake = _LookupGdb(
+        block={"system_heap": local}, globals_={"system_heap": global_sym}
+    )
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.lookup_symbol("system_heap") == 0x2000ABCD
+
+
+def test_lookup_symbol_keeps_live_frame_local_values(monkeypatch):
+    """A readable frame-local still wins over the same-named global."""
+    local_sym = _Symbol(123, needs_frame=True)
+    global_sym = _Symbol(0x2000ABCD)
+    fake = _LookupGdb(block={"heap_ptr": local_sym}, globals_={"heap_ptr": global_sym})
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.lookup_symbol("heap_ptr") == 123
+    assert fake.lookups == [("block", "heap_ptr")]
+
+
+def test_lookup_symbols_skips_optimized_out_values(monkeypatch):
+    """The multi-site lookup drops optimized-out values before resolution."""
+    global_sym = _Symbol(_OptimizedOut())
+    fake = _LookupGdb(globals_={"_heap": global_sym})
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.lookup_symbols("_heap") == []
+
+
 def test_lookup_symbols_caches_descriptors_and_reads_live_values(monkeypatch):
     """lookup_symbols caches global/static symbols while rereading live values."""
     s1 = _Symbol(0)
@@ -720,6 +765,77 @@ def test_source_location_at_is_none_without_line_info(monkeypatch):
         bridge, "gdb", _PcLineGdb(types.SimpleNamespace(symtab=symtab, line=0))
     )
     assert bridge.source_location_at(0x1000) is None
+
+
+class _DefinitionGdb:
+    """GDB stand-in mapping one ``info symbol`` name to one declaration."""
+
+    error = RuntimeError
+
+    def __init__(self, symbol_text: str, descriptor):
+        self.symbol_text = symbol_text
+        self.descriptor = descriptor
+        self.resolved: list[str] = []
+
+    def execute(self, command: str, *, to_string: bool) -> str:
+        assert to_string is True
+        assert command.startswith("info symbol ")
+        return self.symbol_text
+
+    def lookup_symbol(self, name: str):
+        self.resolved.append(name)
+        return self.descriptor, False
+
+    def lookup_global_symbol(self, _name: str):
+        return None
+
+    def lookup_static_symbol(self, _name: str):
+        return None
+
+    def find_pc_line(self, _addr):
+        raise self.error("no line info")
+
+
+@pytest.mark.parametrize(
+    ("symbol_text", "base", "addr"),
+    (
+        ("timer_cb.constprop.0 in section .text", "timer_cb", 0x80004000),
+        ("fn.isra.12 in section .text", "fn", 0x80004004),
+        ("x.cold in section .text", "x", 0x80004008),
+        ("local_buf.0 in section .rodata", "local_buf", 0x8000400C),
+        ("g_var+4 in section .data", "g_var", 0x20001000),
+    ),
+)
+def test_source_definition_at_strips_gcc_local_suffixes(
+    symbol_text, base, addr, monkeypatch
+):
+    """Clone and local-static symbols resolve their base identifier's line."""
+    symtab = types.SimpleNamespace(
+        fullname=lambda: "/src/timers.c", filename="timers.c"
+    )
+    descriptor = types.SimpleNamespace(symtab=symtab, line=42, needs_frame=False)
+    fake = _DefinitionGdb(symbol_text, descriptor)
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    located = bridge.source_definition_at(addr)
+
+    assert located == ("/src/timers.c", 42, "timers.c")
+    assert fake.resolved == [base]
+
+
+def test_source_definition_at_keeps_plain_identifiers(monkeypatch):
+    """A symbol without a suffix resolves unchanged."""
+    symtab = types.SimpleNamespace(
+        fullname=lambda: "/src/queues.c", filename="queues.c"
+    )
+    descriptor = types.SimpleNamespace(symtab=symtab, line=7, needs_frame=False)
+    fake = _DefinitionGdb("xQueueRegistry in section .bss", descriptor)
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    located = bridge.source_definition_at(0x20001004)
+
+    assert located == ("/src/queues.c", 7, "queues.c")
+    assert fake.resolved == ["xQueueRegistry"]
 
 
 def test_target_access_errors_excludes_keyerror():

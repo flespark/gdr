@@ -197,11 +197,28 @@ def test_queue_sets_absent_without_px_queue_set_container(monkeypatch):
 def test_static_and_dynamic_detected_via_uc_statically_allocated(monkeypatch):
     cfg = _tcb_config(monkeypatch, "ucStaticallyAllocated")
     assert cfg.static_and_dynamic is True
-    assert cfg.static_allocation is False
+    assert cfg.static_allocation is True
 
 
 def test_static_allocation_detected_via_x_task_create_static(monkeypatch):
     cfg = _make_config(monkeypatch, symbol_present={"xTaskCreateStatic"})
+    assert cfg.static_allocation is True
+    assert cfg.static_and_dynamic is False
+
+
+@pytest.mark.parametrize(
+    "api",
+    (
+        "xTaskCreateStatic",
+        "xQueueGenericCreateStatic",
+        "xTimerCreateStatic",
+        "xEventGroupCreateStatic",
+        "xStreamBufferGenericCreateStatic",
+    ),
+)
+def test_static_allocation_detected_via_each_static_create_api(api, monkeypatch):
+    """``--gc-sections`` static builds keep at least one ``x*CreateStatic`` API."""
+    cfg = _make_config(monkeypatch, symbol_present={api})
     assert cfg.static_allocation is True
     assert cfg.static_and_dynamic is False
 

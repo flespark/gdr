@@ -9,7 +9,6 @@ complete (FreeRTOS keeps no global registry for most object kinds).
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 
@@ -23,10 +22,8 @@ from core.gdb_bridge import (
     array_bound,
     array_item,
     get_arch_info,
-    list_variables,
     loadable_ranges,
     lookup_symbol,
-    lookup_symbols,
     read_bytes,
     read_cstring,
     read_int,
@@ -669,122 +666,6 @@ def iter_registry_entries(layout: FreeRtosLayout) -> Iterator[DiscoveredObject]:
         )
 
 
-def _info_variables_text() -> str:
-    """Return ``info variables`` output, or ``""`` when unavailable."""
-    if gdb is None:
-        return ""
-    output = list_variables()
-    if not output:
-        warn("symbol object scan failed: 'info variables' is unavailable")
-    return output
-
-
-# GDB's ``info variables`` prints one declaration per line as
-# ``<line>:	[static ][const ]<type> <name>[<dim>];``.  The type is the
-# typedef spelling used at the declaration site.
-_DECLARATION_RE = re.compile(
-    r"^\s*(?:[0-9]+:\s*)?(?:static\s+)?(?:const\s+)?(?:volatile\s+)?"
-    r"([A-Za-z_]\w*)\s+([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*;"
-)
-
-
-def _iter_declared_variables(text: str) -> Iterator[tuple[str, str]]:
-    """Yield ``(type_name, symbol_name)`` pairs from ``info variables``.
-
-    Stops at the ``Non-debugging symbols:`` section: those entries carry no
-    type information and cannot be classified by typedef name.
-    """
-    for line in text.splitlines():
-        if line.strip().startswith("Non-debugging symbols:"):
-            return
-        match = _DECLARATION_RE.match(line)
-        if match is None:
-            continue
-        yield match.group(1), match.group(2)
-
-
-def _timer_name_at(address: int, layout: FreeRtosLayout) -> str | None:
-    """Read a timer object's ``pcTimerName`` cast from a bare address."""
-    if gdb is None or not address:
-        return None
-    sl = layout.structs.get("struct tmrTimerControl")
-    if sl is None:
-        return None
-    value = value_at(address, sl)
-    if value is None:
-        return None
-    return read_cstring(read_field(value, sl, "name"))
-
-
-def _scan_symbol_declarations() -> tuple[tuple[str, str, str], ...]:
-    """Scan ``info variables`` once and return ``(kind, type_name, symbol_name)``."""
-    decls: list[tuple[str, str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for type_name, symbol_name in _iter_declared_variables(_info_variables_text()):
-        kind = KIND_BY_STATIC_TYPE.get(type_name)
-        if kind is None:
-            kind = KIND_BY_HANDLE_TYPE.get(type_name)
-        if kind is None or (type_name, symbol_name) in seen:
-            continue
-        seen.add((type_name, symbol_name))
-        decls.append((kind, type_name, symbol_name))
-    return tuple(decls)
-
-
-def _resolve_symbol_objects(
-    decls: tuple[tuple[str, str, str], ...], layout: FreeRtosLayout
-) -> Iterator[DiscoveredObject]:
-    """Resolve cached symbol declarations against current target memory."""
-    seen: set[tuple[str, int]] = set()
-    for kind, type_name, symbol_name in decls:
-        for value in lookup_symbols(symbol_name, single_lookup=lookup_symbol):
-            if type_name in KIND_BY_STATIC_TYPE:
-                address = value_address(value)
-            else:
-                address = safe_int(value)
-                if address and layout.config.mpu_object_pool:
-                    address = _opaque_mpu_symbol_address(address, layout)
-                    if address is None:
-                        continue
-            if not address or (symbol_name, address) in seen:
-                continue
-            seen.add((symbol_name, address))
-            if kind == "timer":
-                timer_name = _timer_name_at(address, layout)
-                if timer_name:
-                    yield DiscoveredObject(
-                        kind=kind, address=address, name=timer_name, source="symbol"
-                    )
-                    continue
-            yield DiscoveredObject(
-                kind=kind, address=address, name=symbol_name, source="symbol"
-            )
-
-
-_SYMBOL_DECL_CACHE: tuple[tuple[str, str, str], ...] | None = None
-
-
-def reset_symbol_object_cache() -> None:
-    """Drop the cached symbol-channel declaration scan (tests and repeated init)."""
-    global _SYMBOL_DECL_CACHE
-    _SYMBOL_DECL_CACHE = None
-
-
-def iter_static_symbol_objects(layout: FreeRtosLayout) -> Iterator[DiscoveredObject]:
-    """Yield symbol-channel objects, scanning DWARF declarations once per session.
-
-    The first call runs ``info variables`` and caches the filtered FreeRTOS
-    variable declarations because the session's ELF symbol table cannot change
-    while attached. Each call still reads handle values from live memory so
-    dynamic handles created after the first stop are discovered without needing
-    ``gdr reset``. ``reset_symbol_object_cache()`` forces a fresh scan.
-    """
-    global _SYMBOL_DECL_CACHE
-    if _SYMBOL_DECL_CACHE is None:
-        _SYMBOL_DECL_CACHE = _scan_symbol_declarations()
-    yield from _resolve_symbol_objects(_SYMBOL_DECL_CACHE, layout)
-
-
 def _pointer_size() -> int:
     """Return the target pointer width in bytes (32-bit fallback)."""
     arch = get_arch_info()
@@ -1253,6 +1134,8 @@ def discover(
     table instead of being double-counted as a queue.
     """
     kind = kind.strip().lower()
+    from .symbol_channel import iter_static_symbol_objects
+
     channels = [
         iter_mpu_pool_objects(layout),
         iter_registry_entries(layout),
@@ -1309,6 +1192,8 @@ def discover_all(layout: FreeRtosLayout) -> dict[str, list[DiscoveredObject]]:
     because target memory keeps changing while the target runs.
     """
     groups: dict[str, list[DiscoveredObject]] = {}
+    from .symbol_channel import iter_static_symbol_objects
+
     channels = [
         iter_mpu_pool_objects(layout),
         iter_registry_entries(layout),

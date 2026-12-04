@@ -635,7 +635,7 @@ class FreeRtosAdapter(RtosAdapter):
 
     def reset(self) -> None:
         """Drop the session symbol scan so a re-init sees the new image."""
-        from freertos.navigation import reset_symbol_object_cache
+        from freertos.symbol_channel import reset_symbol_object_cache
 
         global _context_cache
         reset_symbol_object_cache()
