@@ -33,8 +33,8 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
         if op == 35 and fn in (2, 3) and (fn == 2 or xlen == 64):
             offset = _sign_extend(((word >> 7) & 31) | ((word >> 25) << 5), 12)
             return ("sw" if fn == 2 else "sd", rt, rs, offset)
-        if op == 19 and fn in (0, 7):
-            return ("addi" if fn == 0 else "andi", rd, rs, imm)
+        if op == 19 and fn in (0, 6, 7):
+            return ({0: "addi", 6: "ori", 7: "andi"}[fn], rd, rs, imm)
         if op == 19 and fn == 4:
             return ("xori", rd, rs, imm)
         if op == 19 and fn == 1 and (word >> 20) < xlen:
@@ -47,6 +47,8 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
             return ({0: "add", 3: "sltu", 4: "xor", 6: "or", 7: "and"}[fn], rd, rs, rt)
         if op == 51 and fn == 0 and word >> 25 == 1:
             return ("mul", rd, rs, rt)
+        if op == 51 and fn == 0 and word >> 25 == 0x20:
+            return ("sub", rd, rs, rt)
         if op in (23, 55):
             return ("auipc" if op == 23 else "lui", rd, _sign_extend(word & ~4095, 32))
         if word == 0x30200073:
@@ -167,6 +169,15 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
             return ("sw", rt, 2, ((word >> 9) & 15) << 2 | ((word >> 7) & 3) << 6)
         if fn == 7 and xlen == 64:
             return ("sd", rt, 2, ((word >> 10) & 7) << 3 | ((word >> 7) & 7) << 6)
+    if quadrant == 0 and fn == 0:
+        offset = (
+            ((word >> 7) & 15) << 6
+            | ((word >> 11) & 3) << 4
+            | ((word >> 5) & 1) << 3
+            | ((word >> 6) & 1) << 2
+        )
+        if offset:
+            return ("addi", 8 + ((word >> 2) & 7), 2, offset)
     if quadrant == 0 and fn in (2, 3, 6, 7):
         wide = fn in (3, 7)
         if wide and xlen != 64:
@@ -393,6 +404,7 @@ def riscv_written_register(op: tuple) -> int | None:
         "addi",
         "addiw",
         "andi",
+        "ori",
         "xori",
         "slli",
         "srli",

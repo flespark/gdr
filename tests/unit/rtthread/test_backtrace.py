@@ -275,6 +275,7 @@ def test_rv64_context_is_closed_loop_verified_and_sp_is_above_it():
     for register, offset in context.registers:
         memory.word(top + offset, 0x100 + register, size=8)
     memory.word(top, 0x80000123, size=8)
+    memory.word(top + 32 * 8, top + 33 * 8, size=8)
     seed, reason = decode_saved_context(
         context,
         top,
@@ -351,6 +352,23 @@ def test_armv7a_user_mode_is_not_decoded_as_a_kernel_stack():
         None,
         "unsupported-privilege-context",
     )
+
+
+def test_vexpress_a9_zero_registers_do_not_prove_unstarted() -> None:
+    memory = _Memory()
+    top = 0x2000
+    for offset in range(0, 72, 4):
+        memory.word(top + offset, 0)
+    memory.word(top + 8, 0x13)
+    memory.word(top + 12, 0x12345678)
+    memory.word(top + 64, 0x1100)
+    memory.word(top + 68, 0x1000)
+    seed, reason = decode_saved_context(
+        ARMV7A_LWP_INTEGER, top, memory, endian="little", entry=0x1000
+    )
+    assert reason == "ok" and seed is not None
+    assert (seed.source, seed.pc, seed.sp) == ("saved", 0x1000, top + 72)
+    assert seed.regs[0] == 0x12345678 and seed.regs[14] == 0x1100
 
 
 def test_armv7m_saved_context_honors_alignment_and_refuses_handler_ipsr():

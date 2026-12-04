@@ -14,6 +14,7 @@ from freertos.backtrace.riscv_scheduler_switch import (
     build_riscv_profile,
     classify_riscv_stage,
 )
+from freertos.stack_frame_profile import select_context
 from tests.support.loader import cached_elfs, fixture_cache_root
 from tests.unit.core.oracle_support import attributes_blob
 
@@ -99,8 +100,11 @@ def _asm_la(words: list[int], base: int, reg: int, target: int) -> None:
     words.append(_encode_i(19, reg, 0, reg, lo))
 
 
-def _riscv_attributes(xlen: int) -> bytes:
-    return attributes_blob(b"riscv", ((4, 16), (5, f"rv{xlen}i2p1_m2p0_a2p1_zicsr2p0")))
+def _riscv_attributes(xlen: int, *, compressed: bool = False) -> bytes:
+    extension = "_c2p0" if compressed else ""
+    return attributes_blob(
+        b"riscv", ((4, 16), (5, f"rv{xlen}i2p1_m2p0_a2p1{extension}_zicsr2p0"))
+    )
 
 
 def _synthetic_freertos_elf(
@@ -297,6 +301,83 @@ def _synthetic_freertos_elf(
             ("pxReadyTasksLists", _READY_LISTS),
         ),
     )
+
+
+_COMPILED_INITIALIZERS = {
+    (32, "optimized"): """
+        300027f3 76f9 77768693 6709 8ff5 88070713 8fd9 fe052c23
+        fac52023 f8052423 f8b52223 fef52e23 f8450513 8082
+    """,
+    (64, "optimized"): """
+        300027f3 76f9 77768693 6709 8ff5 88070713 8fd9 fe053823
+        f4c53023 f0053823 f0b53423 fef53c23 f0850513 8082
+    """,
+    (32, "spill"): """
+        7179 d606 d422 1800 fca42e23 fcb42c23 fcc42a23 300027f3
+        fef42623 fdc42783 f8478793 fef42423 fec42703 77f9 77778793
+        00f776b3 fe842783 07878793 6709 88070713 8f55 c398 fe842783
+        07478793 0007a023 fe842783 07f1 fd442703 c398 fe842783 0791
+        0007a023 fd842703 fe842783 c398 fe842783 853e 50b2 5422 6145 8082
+    """,
+    (64, "spill"): """
+        7139 fc06 f822 0080 fca43c23 fcb43823 fcc43423 300027f3
+        fef43423 fd843783 f0878793 fef43023 fe843703 77f9 77778793
+        00f776b3 fe043783 0f078793 6709 88070713 8f55 e398 fe043783
+        0e878793 0007b023 fe043783 03878793 fc843703 e398 fe043783 07a1
+        0007b023 fd043703 fe043783 e398 fe043783 853e 70e2 7442 6121 8082
+    """,
+}
+
+
+def _compiled_initializer_elf(xlen: int, instructions: str) -> ElfImage:
+    elf = _synthetic_freertos_elf(xlen=xlen)
+    text, attributes = elf.sections
+    init = b"".join(
+        int(word, 16).to_bytes(len(word) // 2, "little")
+        for word in instructions.split()
+    )
+    offset = 0x1F00
+    return replace(
+        elf,
+        flags=1,
+        sections=(
+            replace(
+                text, data=text.data[:offset] + init + text.data[offset + len(init) :]
+            ),
+            replace(attributes, data=_riscv_attributes(xlen, compressed=True)),
+        ),
+        anchors=(*elf.anchors, ("pxPortInitialiseStack", text.address + offset)),
+    )
+
+
+@pytest.mark.parametrize(("xlen", "form"), _COMPILED_INITIALIZERS)
+def test_freertos_riscv_proves_compiled_initializer(xlen: int, form: str) -> None:
+    instructions = _COMPILED_INITIALIZERS[xlen, form]
+    elf = _compiled_initializer_elf(xlen, instructions)
+    selection = select_context(elf)
+    assert selection.reason == "ok" and selection.context is not None
+    assert selection.context.sp_offset == 31 * (xlen // 8)
+
+
+@pytest.mark.parametrize(
+    ("original", "changed"),
+    (
+        ("f8450513", "f8050513"),  # Return a 32-word frame.
+        ("f8b52223", "00000013"),  # Omit the PC store.
+        ("f8b52223", "f8c52223"),  # Store the parameter in the PC slot.
+        ("fac52023", "fab52023"),  # Store the PC in the parameter slot.
+        ("f8052423", "f8b52423"),  # Store the PC in the LR slot.
+        ("300027f3", "341027f3"),  # Read mepc instead of mstatus.
+        ("88070713", "80070713"),  # Leave MPIE unset.
+        ("fe052c23", "00052023"),  # Store beyond the task frame.
+    ),
+)
+def test_freertos_riscv_refuses_wrong_initializer(original: str, changed: str) -> None:
+    instructions = _COMPILED_INITIALIZERS[32, "optimized"].replace(original, changed)
+    elf = _compiled_initializer_elf(32, instructions)
+    selection = select_context(elf)
+    assert selection.reason == "unrecognizable-stack-frame-layout"
+    assert selection.context is None
 
 
 @pytest.mark.parametrize(
@@ -530,6 +611,10 @@ def _synthetic_variant_freertos_elf(
         _encode_s(35, store_fn, 10, 12, (10 - gpr_base_shift) * word)
     )  # a0 arg2
     init.append(_encode_i(115, 5, 2, 0, 0x300))  # csrr t0, mstatus
+    init.append(_encode_i(19, 5, 7, 5, -9))
+    init.append(_encode_u(55, 6, 0x2000))
+    init.append(_encode_i(19, 6, 0, 6, -1920))
+    init.append(0x0062E2B3)  # or t0, t0, t1
     init.append(_encode_s(35, store_fn, 10, 5, mstatus_off))
     if is_v10:
         init.append(_encode_s(35, store_fn, 10, 0, ra_off))  # ra = 0

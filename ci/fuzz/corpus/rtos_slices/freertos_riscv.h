@@ -1,0 +1,6 @@
+#define FRAME_WORDS 31
+#define PC_SLOT 0
+#define RA_SLOT 1
+#define ARGUMENT_SLOT 7
+#define CRITICAL_NESTING_SLOT 29
+#define MSTATUS_SLOT 30

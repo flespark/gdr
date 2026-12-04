@@ -56,10 +56,11 @@ _THUMB_PENDSV = (
     0xE921,
     0x0FF0,  # stmdb r1!, {r4-r11}
     0x6001,  # str r1, [r0, #0]
-    0xF381,
-    0x8809,  # msr psp, r1
+    0x6811,  # ldr r1, [r2, #0]
     0xE8B1,
     0x0FF0,  # ldmia r1!, {r4-r11}
+    0xF381,
+    0x8809,  # msr psp, r1
     0x4770,  # bx lr
 )
 
@@ -173,8 +174,9 @@ def test_a32_mutations_are_refused(offset, raw, label):
         (0x20, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no PSP read"),
         (0x24, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no core save"),
         (0x28, struct.pack("<H", _THUMB_NOP), "no from-SP store"),
-        (0x2A, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no PSP write"),
-        (0x2E, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no core restore"),
+        (0x2A, struct.pack("<H", _THUMB_NOP), "no incoming PSP load"),
+        (0x2C, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no core restore"),
+        (0x30, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP), "no PSP write"),
         (0x00, struct.pack("<H", _THUMB_NOP), "no switch request store"),
     ],
 )
@@ -190,6 +192,35 @@ def test_undecodable_port_instruction_is_refused():
     image, _data = _image("armv7-m")
     broken = _mutate(image, 0x1002, struct.pack("<H", _THUMB_UDF))
     assert select_context(broken).reason == "unrecognizable-stack-frame-layout"
+
+
+@pytest.mark.parametrize(
+    ("saved_flag", "skip_flag"),
+    ((True, False), (False, True), (True, True)),
+)
+def test_soft_armv7em_refuses_extra_psp_word(saved_flag: bool, skip_flag: bool) -> None:
+    image, _ = _image("armv7-m")
+    armv7em_attributes = attributes_blob(b"aeabi", ((6, 13), (7, "M"), (9, 2)))
+    image = replace(
+        image,
+        sections=tuple(
+            replace(section, data=armv7em_attributes)
+            if section.name == ".ARM.attributes"
+            else section
+            for section in image.sections
+        ),
+    )
+    selection = select_context(image)
+    assert selection.isa == "armv7e-m" and selection.reason == "ok"
+    pend: list[int] = list(_THUMB_PENDSV)
+    if skip_flag:
+        pend[6:6] = [0x3104]  # adds r1, #4
+    if saved_flag:
+        pend[4:4] = [0x2400, 0xF841, 0x4D04]  # movs r4, #0; str r4, [r1, #-4]!
+    broken = _mutate(image, 0x1020, struct.pack(f"<{len(pend)}H", *pend))
+    result = select_context(broken)
+    assert result.reason == "unrecognizable-stack-frame-layout"
+    assert result.context is None
 
 
 def test_og_style_initializer_body_is_accepted_when_symbol_is_present():

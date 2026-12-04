@@ -481,6 +481,79 @@ def _operand(instruction: _PortInstruction, name: str) -> int | None:
     return int(value) if isinstance(value, int) else None
 
 
+def _armv7m_psp_geometry(pend: tuple[ThumbInstruction, ...]) -> bool:
+    """Prove one writeback transfer in each direction for the basic PSP frame."""
+    reads = [
+        (i, insn.operands.get("rd"))
+        for i, insn in enumerate(pend)
+        if insn.mnemonic == "mrs" and insn.operands.get("sysm") == _PSP_SYSM
+    ]
+    writes = [
+        (i, insn.operands.get("rn"))
+        for i, insn in enumerate(pend)
+        if insn.mnemonic == "msr" and insn.operands.get("sysm") == _PSP_SYSM
+    ]
+    if len(reads) != 1 or len(writes) != 1:
+        return False
+    ((read_index, saved),), ((write_index, restored),) = reads, writes
+    if saved is None or restored is None:
+        return False
+
+    transfers = [
+        (
+            i,
+            insn.mnemonic,
+            insn.operands.get("rn"),
+            insn.operands.get("reglist"),
+            insn.operands.get("wback"),
+        )
+        for i, insn in enumerate(pend)
+        if insn.operands.get("rn") in (saved, restored)
+        and insn.mnemonic.startswith(("stm", "ldm", "vstm", "vldm"))
+    ]
+    if (
+        transfers
+        != [
+            (read_index + 1, "stmdb", saved, _M_PROFILE_CORE, True),
+            (write_index - 1, "ldmia", restored, _M_PROFILE_CORE, True),
+        ]
+        or write_index <= read_index + 3
+    ):
+        return False
+    load = pend[write_index - 2]
+    if (
+        load.mnemonic != "ldr_imm"
+        or load.operands.get("rt") != restored
+        or load.operands.get("imm") != 0
+    ):
+        return False
+    if any(
+        (
+            insn.operands.get("rn") in (saved, restored)
+            and insn.mnemonic.endswith(("_pre", "_post"))
+        )
+        or (
+            insn.operands.get("rd") in (saved, restored)
+            and insn.mnemonic.startswith(("add", "sub"))
+        )
+        for insn in pend
+    ):
+        return False
+    for insn in pend[read_index + 2 : write_index - 2]:
+        ops = insn.operands
+        if (
+            insn.mnemonic == "str_imm"
+            and ops.get("rt") == saved
+            and ops.get("imm") == 0
+        ):
+            return ops.get("rn") != saved
+        if ops.get("rd") == saved or (
+            insn.mnemonic.startswith("ldr") and ops.get("rt") == saved
+        ):
+            return False
+    return False
+
+
 def _m_profile_verify_context(elf: ElfImage, isa: str) -> bool:
     """Prove the compiled PendSV save/restore, PSP switch and symbol presence."""
     if elf.symbol_address("rt_hw_stack_init") is None:
@@ -491,8 +564,14 @@ def _m_profile_verify_context(elf: ElfImage, isa: str) -> bool:
     pend = _port_instructions(
         elf, "PendSV_Handler", "rt_hw_context_switch_to", decode_thumb
     )
-    if request is None or pend is None:
+    if (
+        request is None
+        or pend is None
+        or not any(insn.mnemonic == "str_imm" for insn in request)
+    ):
         return False
+    if isa == "armv7-m":
+        return _armv7m_psp_geometry(pend)
     psp_registers = {
         _operand(instruction, "rd")
         for instruction in pend
@@ -507,30 +586,24 @@ def _m_profile_verify_context(elf: ElfImage, isa: str) -> bool:
         return False
     saves = _reglists(pend, ("stmdb", "stmia", "stm"))
     restores = _reglists(pend, ("ldmia", "ldmdb", "ldm"))
-    if isa == "armv7-m":
-        if _M_PROFILE_CORE not in saves or _M_PROFILE_CORE not in restores:
-            return False
-    else:
-        if saves.count(_M_PROFILE_LOW) < 2 or restores.count(_M_PROFILE_LOW) < 2:
-            return False
-        high_moves = sum(
-            1
-            for instruction in pend
-            if instruction.mnemonic == "mov"
-            and _operand(instruction, "rd") in (4, 5, 6, 7)
-            and _operand(instruction, "rm") in (8, 9, 10, 11)
-        )
-        if high_moves < 4:
-            return False
+    if saves.count(_M_PROFILE_LOW) < 2 or restores.count(_M_PROFILE_LOW) < 2:
+        return False
+    high_moves = sum(
+        1
+        for instruction in pend
+        if instruction.mnemonic == "mov"
+        and _operand(instruction, "rd") in (4, 5, 6, 7)
+        and _operand(instruction, "rm") in (8, 9, 10, 11)
+    )
+    if high_moves < 4:
+        return False
     # rt_thread::sp is written once through a PSP-derived register.
-    if not any(
+    return any(
         instruction.mnemonic == "str_imm"
         and instruction.operands.get("rt") in psp_registers
         and instruction.operands.get("imm") == 0
         for instruction in pend
-    ):
-        return False
-    return any(instruction.mnemonic == "str_imm" for instruction in request)
+    )
 
 
 def _armv7m_verify_context(elf: ElfImage) -> bool:

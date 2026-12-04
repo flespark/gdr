@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
+from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
 from ci.fuzz.corpus import build
+from ci.fuzz.corpus.rtos_slices import build as slices
 from core.elf import ElfImage, cpu_of
+from freertos import stack_frame_profile as freertos_profiles
+from rtthread import stack_frame_profile as rtthread_profiles
+from tests.unit.core.oracle_support import (
+    SHF_ALLOC,
+    SHF_EXECINSTR,
+    SHT_ATTRIBUTES,
+    SHT_PROGBITS,
+    SectionSpec,
+    SymbolSpec,
+    attributes_blob,
+    build_elf,
+)
 
 
 def _toolchains_available() -> bool:
@@ -130,15 +146,6 @@ def test_build_corpus_real_smoke_across_arm_vfp_and_riscv(tmp_path):
 
 
 def test_validate_elf_rejects_empty_text(tmp_path):
-    from tests.unit.core.oracle_support import (
-        SHF_ALLOC,
-        SHF_EXECINSTR,
-        SHT_PROGBITS,
-        SectionSpec,
-        SymbolSpec,
-        build_elf,
-    )
-
     elf_bytes = build_elf(
         is_64=False,
         endian="little",
@@ -161,3 +168,182 @@ def test_main_returns_nonzero_when_toolchain_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     monkeypatch.setattr(build, "ROOT", tmp_path)
     assert build.main(["--output", str(tmp_path / "out")]) == 1
+
+
+def test_slice_matrix_covers_every_supported_port_at_each_optimization():
+    common = {
+        ("armv6-m", "basic"),
+        ("armv7-m", "basic"),
+        ("armv7e-m", "fpu"),
+        ("armv8-m.mainline", "basic"),
+        ("armv8-m.mainline", "fpu"),
+    }
+    ports = {
+        "rtthread": common
+        | {
+            ("armv7e-m", "basic"),
+            ("armv7-a", "lwp"),
+            ("riscv32", "basic"),
+            ("riscv64", "basic"),
+        },
+        "freertos": common
+        | {
+            ("armv7e-m", "softfp"),
+            ("riscv32", "asm"),
+            ("riscv32", "c"),
+            ("riscv64", "asm"),
+            ("riscv64", "c"),
+        },
+    }
+    cells = slices.default_slice_matrix()
+    assert len(cells) == len({cell.slice_id for cell in cells}) == 95
+    assert {(cell.rtos, cell.isa, cell.variant, cell.opt_flag) for cell in cells} == {
+        (rtos, isa, variant, opt)
+        for rtos, variants in ports.items()
+        for isa, variant in variants
+        for opt in ("-O0", "-Og", "-O2", "-Os", "-Ofast")
+    }
+
+
+@pytest.fixture
+def mock_slice_elf() -> bytes:
+    return build_elf(
+        is_64=False,
+        endian="little",
+        machine=40,
+        sections=(
+            SectionSpec(
+                ".text", 0x08000000, b"\x70\x47", flags=SHF_ALLOC | SHF_EXECINSTR
+            ),
+            SectionSpec(
+                ".ARM.attributes",
+                0,
+                attributes_blob(b"aeabi", ((6, 12), (7, "M"), (9, 1))),
+                SHT_ATTRIBUTES,
+            ),
+        ),
+        symbols=(SymbolSpec("rt_hw_stack_init", 0x08000000, 2, 2, thumb=True),),
+    )
+
+
+def test_slice_manifest_round_trip(tmp_path, monkeypatch, mock_slice_elf):
+    toolchain = build.ToolchainPaths("arm", Path("gcc"), Path("objcopy"), "gcc-test")
+    monkeypatch.setattr(slices, "resolve_toolchain", lambda _arch: toolchain)
+
+    def compile_elf(cmd, **_kwargs):
+        Path(cmd[-1]).write_bytes(mock_slice_elf)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(slices.subprocess, "run", compile_elf)
+    cell = next(
+        cell for cell in slices.default_slice_matrix() if cell.opt_flag == "-O2"
+    )
+    manifest = slices.build_rtos_slices(tmp_path, (cell,))
+    (item,) = slices.load_slice_manifest(manifest)
+    digest = sha256(mock_slice_elf).hexdigest()
+    assert item == slices.BuiltSliceArtifact(
+        slice_id="rtthread-armv6-m-basic-O2",
+        rtos="rtthread",
+        target="microbit",
+        isa="armv6-m",
+        arch="arm",
+        variant="basic",
+        opt_flag="-O2",
+        cflags=(
+            "-mcpu=cortex-m0",
+            "-mthumb",
+            "-mfloat-abi=soft",
+            "-O2",
+            "-fomit-frame-pointer",
+            "-g3",
+            "-Wall",
+            "-Wextra",
+            "-ffreestanding",
+            "-ffunction-sections",
+        ),
+        elf_relpath=f"elf/{digest}.elf",
+        init_symbol="rt_hw_stack_init",
+        arg_convention=("tentry", "parameter", "stack_addr", "texit"),
+        expected_fill_byte=0x23,
+        fpu=False,
+        macros={},
+        compiler_version="gcc-test",
+        sha256=digest,
+    )
+    assert (manifest.parent / item.elf_relpath).read_bytes() == mock_slice_elf
+
+
+@pytest.mark.parametrize("existing_manifest", [False, True])
+@pytest.mark.parametrize("failure", ["compiler", "elf"])
+def test_slice_cli_leaves_output_intact_after_build_failure(
+    tmp_path, monkeypatch, capsys, mock_slice_elf, existing_manifest, failure
+):
+    monkeypatch.setattr(
+        slices,
+        "resolve_toolchain",
+        lambda arch: build.ToolchainPaths(
+            arch, Path("gcc"), Path("objcopy"), "gcc-test"
+        ),
+    )
+    if existing_manifest:
+        (tmp_path / "elf").mkdir()
+        (tmp_path / "elf" / "last.elf").write_bytes(b"previous ELF")
+        (tmp_path / "manifest.json").write_text(
+            '{"version": 1, "artifacts": [{"elf_relpath": "elf/last.elf"}]}\n'
+        )
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    attempts = 0
+
+    def compile_elf(cmd, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2 and failure == "compiler":
+            return subprocess.CompletedProcess(cmd, 2, "", "mocked GCC failure")
+        Path(cmd[-1]).write_bytes(mock_slice_elf if attempts == 1 else b"invalid")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(slices.subprocess, "run", compile_elf)
+    assert slices.main(["--output", str(tmp_path)]) == 1
+    assert attempts == 2
+    error = (
+        "GCC exited 2: mocked GCC failure" if failure == "compiler" else "invalid ELF"
+    )
+    assert capsys.readouterr().err == f"rtthread-armv6-m-basic-Og: {error}\n"
+    after = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    assert after == before
+    assert not list(tmp_path.glob(".staging-*"))
+
+
+@pytest.mark.parametrize("arch", ["arm", "riscv"])
+def test_build_rtos_slices_with_real_toolchains(tmp_path, arch):
+    try:
+        slices.resolve_toolchain(arch)
+    except build.CorpusBuildError:
+        pytest.skip(f"xPack {arch} cross toolchain unavailable on host")
+
+    cells = [cell for cell in slices.default_slice_matrix() if cell.arch == arch]
+    manifest = slices.build_rtos_slices(tmp_path, cells)
+    artifacts = slices.load_slice_manifest(manifest)
+    assert [item.slice_id for item in artifacts] == [cell.slice_id for cell in cells]
+    for item in artifacts:
+        path = manifest.parent / item.elf_relpath
+        assert sha256(path.read_bytes()).hexdigest() == item.sha256
+        elf = ElfImage.from_path(path)
+        assert elf is not None, item.slice_id
+        assert cpu_of(elf).isa == item.isa
+        init = elf.symbol_address(item.init_symbol)
+        assert init is not None and elf.is_code(init), item.slice_id
+        assert ("-fomit-frame-pointer" in item.cflags) == (
+            item.opt_flag in {"-O2", "-Os", "-Ofast"}
+        )
+        if item.rtos == "rtthread":
+            selection = rtthread_profiles.select_context(elf)
+        elif arch == "riscv" and item.variant == "c":
+            trap = freertos_profiles.analyze_riscv_trap_blocks(elf)
+            assert not isinstance(trap, str), (item.slice_id, trap)
+            assert trap.prologue.frame_bytes == 31 * elf.pointer_size
+            continue
+        else:
+            selection = freertos_profiles.select_context(elf, macros=item.macros)
+        assert selection.reason == "ok" and selection.context is not None, item.slice_id
+        assert (selection.alt_context is not None) == item.fpu, item.slice_id

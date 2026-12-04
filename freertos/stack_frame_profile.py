@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal, cast
 
 from core.backtrace.unwind_riscv import (
     RiscvTrapFrameLayout,
     RiscvTrapSpan,
 )
-from core.elf import EM_RISCV, Cpu, ElfImage, Isa, cpu_of
+from core.elf import EM_RISCV, MAX_FRAME_READ, Cpu, ElfImage, Isa, cpu_of
 from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
@@ -71,6 +71,8 @@ def select_context(
 _CSR_MSTATUS = 0x300
 _CSR_MEPC = 0x341
 _CSR_MCAUSE = 0x342
+_INITIAL_MSTATUS_SET = 0x1880
+_MSTATUS_MIE = 1 << 3
 _ECALL_M_CAUSE = 11
 _EXPECTED_RISCV_GPRS = frozenset({1, *range(5, 32)})
 
@@ -813,22 +815,33 @@ def _riscv_verify_switch_parts(elf: ElfImage, analysis: RiscvTrapAnalysis) -> bo
         initial_size, initial_stores = initial
         if initial_size != prologue.frame_bytes:
             return False
-        expected_lr: object = (
+        expected_lr: _InitialValue = (
             ("symbol", "xTaskReturnAddress")
             if elf.symbol_address("xTaskReturnAddress") is not None
             else 0
         )
-        expected_initial: dict[int, object] = {
+        expected_initial: dict[int, _InitialValue] = {
             0: ("arg", 1),
             expected_saves[1]: expected_lr,
             expected_saves[10]: ("arg", 2),
-            prologue.mstatus_offset: ("csr", _CSR_MSTATUS),
         }
         if prologue.critical_nesting_offset is not None:
             expected_initial[prologue.critical_nesting_offset] = 0
         if any(
             initial_stores.get(offset) != value
             for offset, value in expected_initial.items()
+        ):
+            return False
+        mask = (1 << (word * 8)) - 1
+        expected_status = _InitialMstatus(
+            mask & ~(_INITIAL_MSTATUS_SET | _MSTATUS_MIE), _INITIAL_MSTATUS_SET
+        )
+        status = initial_stores.get(prologue.mstatus_offset)
+        # NOTE: The 30-word FreeRTOS 10.3 port preserves MIE in its initial mstatus.
+        if status != expected_status and (
+            prologue.critical_nesting_offset is not None
+            or status
+            != _InitialMstatus(mask & ~_INITIAL_MSTATUS_SET, _INITIAL_MSTATUS_SET)
         ):
             return False
         first = RiscvCodeParser(elf, "xPortStartFirstTask").instructions(
@@ -891,10 +904,85 @@ def riscv_zero_lr_sentinel(elf: ElfImage | None) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _InitialStackAddress:
+    region: Literal["task", "caller"]
+    offset: int
+
+
+@dataclass(frozen=True)
+class _InitialMstatus:
+    """mstatus bits propagated unchanged or forced to one by the initializer."""
+
+    passthrough: int
+    ones: int
+
+
+_InitialValue = int | tuple[str, int | str] | _InitialStackAddress | _InitialMstatus
+_INITIAL_IMMEDIATE_OPS = {
+    "addi": "add",
+    "addiw": "addiw",
+    "andi": "and",
+    "ori": "or",
+    "xori": "xor",
+    "slli": "slli",
+}
+
+
+def _riscv_initial_alu(
+    mnemonic: str, left: _InitialValue | None, right: _InitialValue | None, mask: int
+) -> _InitialValue | None:
+    if mnemonic in ("add", "sub"):
+        if right == 0:
+            return left
+        if mnemonic == "add":
+            if left == 0:
+                return right
+            if isinstance(right, _InitialStackAddress):
+                left, right = right, left
+        if isinstance(left, _InitialStackAddress) and isinstance(right, int):
+            signed = (mask + 1) // 2
+            delta = ((right + signed) & mask) - signed
+            offset = left.offset + (delta if mnemonic == "add" else -delta)
+            if -MAX_FRAME_READ <= offset <= MAX_FRAME_READ:
+                return _InitialStackAddress(left.region, offset)
+            return None
+    if mnemonic in ("and", "or", "xor") and isinstance(right, _InitialMstatus):
+        left, right = right, left
+    if isinstance(left, _InitialMstatus) and isinstance(right, int):
+        if mnemonic == "and":
+            return _InitialMstatus(left.passthrough & right, left.ones & right)
+        if mnemonic == "or":
+            return _InitialMstatus(
+                left.passthrough & ~right, (left.ones | right) & mask
+            )
+        if mnemonic == "xor" and not left.passthrough & right:
+            return _InitialMstatus(left.passthrough, (left.ones ^ right) & mask)
+    if not isinstance(left, int) or not isinstance(right, int):
+        return None
+    match mnemonic:
+        case "add":
+            return (left + right) & mask
+        case "addiw":
+            added = (left + right) & 0xFFFFFFFF
+            return (added - ((added & 0x80000000) << 1)) & mask
+        case "sub":
+            return (left - right) & mask
+        case "and":
+            return left & right
+        case "or":
+            return (left | right) & mask
+        case "xor":
+            return (left ^ right) & mask
+        case "slli":
+            return (left << right) & mask
+    return None
+
+
 def _riscv_initial_stack(
     elf: ElfImage, word: int
-) -> tuple[int, dict[int, object]] | None:
-    """Evaluate the bounded integer setup path and return its relative stack writes."""
+) -> tuple[int, dict[int, _InitialValue]] | None:
+    """Evaluate bounded initializer code with disjoint task and caller stacks."""
     init_addr = elf.symbol_address("pxPortInitialiseStack")
     if init_addr is None:
         return None
@@ -905,102 +993,124 @@ def _riscv_initial_stack(
         ).instructions()
     else:
         code = riscv_decode_until_return(elf, init_addr)
-    pcs = sorted(code)
-    registers: dict[int, object] = {
+
+    mask = (1 << (word * 8)) - 1
+    return_address = ("register", 1)
+    caller_sp = _InitialStackAddress("caller", 0)
+    registers: dict[int, _InitialValue | None] = {
         0: 0,
-        10: ("stack", 0),
+        1: return_address,
+        2: caller_sp,
+        10: _InitialStackAddress("task", 0),
         11: ("arg", 1),
         12: ("arg", 2),
-        13: ("arg", 3),
         **riscv_initial_const_addrs(elf),
     }
-    stores: dict[int, object] = {}
-    pc = pcs[0]
-    steps = 0
-    while pc in code and steps < len(code) * 2:
-        steps += 1
+    caller_slots: dict[int, _InitialValue | None] = {}
+    task_slots: dict[int, _InitialValue] = {}
+    ra_symbol = elf.symbol_address("xTaskReturnAddress")
+    native_store, native_load = ("sd", "ld") if word == 8 else ("sw", "lw")
+    pc = init_addr
+    for _ in range(2 * len(code)):
+        if pc not in code:
+            return None
         op = code[pc]
         following = riscv_next_pc(code, pc)
         mnemonic = op[0]
-        if mnemonic in ("sw", "sd"):
-            value = registers.get(op[1])
-            base = registers.get(op[2])
-            if isinstance(base, tuple) and base[0] == "stack":
-                offset = base[1] + op[3]
-                if offset in stores and stores[offset] != value:
+        value: _InitialValue | None = None
+        if mnemonic in (native_store, native_load):
+            address = _riscv_initial_alu("add", registers.get(op[2]), op[3], mask)
+            if isinstance(address, _InitialStackAddress):
+                offset = address.offset
+                if offset >= 0 or offset % word:
                     return None
-                stores[offset] = value
-        elif mnemonic in ("addi", "addiw"):
-            source = registers.get(op[2])
-            if isinstance(source, tuple) and source[0] == "stack":
-                registers[op[1]] = ("stack", source[1] + op[3])
-            elif isinstance(source, int):
-                registers[op[1]] = source + op[3]
+                if address.region == "caller":
+                    local_sp = registers[2]
+                    if (
+                        not isinstance(local_sp, _InitialStackAddress)
+                        or offset < local_sp.offset
+                    ):
+                        return None
+                    if mnemonic == native_store:
+                        caller_slots[offset] = registers.get(op[1])
+                    elif offset in caller_slots:
+                        value = caller_slots[offset]
+                    else:
+                        return None
+                elif mnemonic == native_store:
+                    source = registers.get(op[1])
+                    if source is None or (
+                        offset in task_slots and task_slots[offset] != source
+                    ):
+                        return None
+                    task_slots[offset] = source
+                else:
+                    return None
+            elif (
+                mnemonic == native_load
+                and isinstance(address, int)
+                and address == ra_symbol
+            ):
+                value = ("symbol", "xTaskReturnAddress")
             else:
-                registers[op[1]] = None
+                return None
+        elif mnemonic in _INITIAL_IMMEDIATE_OPS:
+            value = _riscv_initial_alu(
+                _INITIAL_IMMEDIATE_OPS[mnemonic], registers.get(op[2]), op[3], mask
+            )
+        elif mnemonic in ("add", "sub", "and", "or", "xor"):
+            value = _riscv_initial_alu(
+                mnemonic, registers.get(op[2]), registers.get(op[3]), mask
+            )
         elif mnemonic == "csrr":
-            registers[op[1]] = ("csr", op[2])
-        elif mnemonic == "andi":
-            source = registers.get(op[2])
-            registers[op[1]] = (
-                source
-                if isinstance(source, tuple) and source[0] == "csr"
-                else (source & op[3] if isinstance(source, int) else None)
-            )
-        elif mnemonic == "slli":
-            source = registers.get(op[2])
-            registers[op[1]] = source << op[3] if isinstance(source, int) else None
-        elif mnemonic in ("or", "add"):
-            left, right = registers.get(op[2]), registers.get(op[3])
-            registers[op[1]] = (
-                left
-                if isinstance(left, tuple) and left[0] == "csr"
-                else right
-                if isinstance(right, tuple) and right[0] == "csr"
-                else (
-                    left | right
-                    if isinstance(left, int)
-                    and isinstance(right, int)
-                    and mnemonic == "or"
-                    else left + right
-                    if isinstance(left, int) and isinstance(right, int)
-                    else None
-                )
-            )
+            if op[2] != _CSR_MSTATUS:
+                return None
+            value = _InitialMstatus(mask, 0)
         elif mnemonic in ("auipc", "lui"):
-            registers[op[1]] = pc + op[2] if mnemonic == "auipc" else op[2]
-        elif mnemonic in ("lw", "ld"):
-            base = registers.get(op[2])
-            value = None
-            if isinstance(base, int):
-                address = (base + op[3]) % (1 << (word * 8))
-                names = [
-                    name for name, candidate in elf.anchors if candidate == address
-                ]
-                if len(names) == 1:
-                    value = ("symbol", names[0])
-            registers[op[1]] = value
+            value = ((pc if mnemonic == "auipc" else 0) + op[2]) & mask
         elif mnemonic in ("beq", "bne"):
             left, right = registers.get(op[1]), registers.get(op[2])
             if not isinstance(left, int) or not isinstance(right, int):
                 return None
-            take = left == right if mnemonic == "beq" else left != right
-            if take:
+            if (left == right) == (mnemonic == "beq"):
                 pc = op[3]
                 continue
         elif mnemonic == "jal" and op[1] == 0:
             pc = op[2]
             continue
-        elif mnemonic == "nop":
-            pass
-        elif mnemonic in ("ret", "jalr"):
-            final_sp = registers.get(10)
-            if not isinstance(final_sp, tuple) or final_sp[0] != "stack":
+        elif mnemonic == "ret":
+            top = registers.get(10)
+            if (
+                not isinstance(top, _InitialStackAddress)
+                or top.region != "task"
+                or top.offset >= 0
+                or top.offset % word
+                or registers[2] != caller_sp
+                or registers[1] != return_address
+                or any(offset < top.offset for offset in task_slots)
+            ):
                 return None
-            size = -final_sp[1]
-            return size, {offset + size: value for offset, value in stores.items()}
-        elif mnemonic not in ("addi", "addiw"):
+            return -top.offset, {
+                offset - top.offset: val for offset, val in task_slots.items()
+            }
+        elif mnemonic != "nop":
             return None
+        destination = riscv_written_register(op)
+        if destination is not None:
+            if destination == 2:
+                if (
+                    not isinstance(value, _InitialStackAddress)
+                    or value.region != "caller"
+                    or value.offset > 0
+                    or value.offset % word
+                ):
+                    return None
+                caller_slots = {
+                    offset: slot
+                    for offset, slot in caller_slots.items()
+                    if offset >= value.offset
+                }
+            registers[destination] = value
         if following is None:
             break
         pc = following
