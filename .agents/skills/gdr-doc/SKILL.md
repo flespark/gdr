@@ -69,9 +69,8 @@ Apply these three granularity constraints across all repository documentation:
 
 Keep user-facing guides strictly separated from contributor/architecture references by audience; see [docs/AGENTS.md](../../../docs/AGENTS.md) for bilingual, terminology, and spillway rules, and [ci/AGENTS.md](../../../ci/AGENTS.md) for `ci/` and `ci/fixture/` rules.
 
-## Never hand-edit generated or scraped files
+## Never hand-edit generated files
 
-- `docs/dev/gdb_python_reference.md`: scraped upstream GDB Python API manual; read-only reference.
 - `docs/user/{en,zh}/reference/generated/*.md`: rendered by `python3 ci/scripts/gen_docs.py` from `core/help.py` `HelpTree` definitions (gated by `docs/generated.json`). Edit structured `HelpTree` / `CommandHelp` / `HelpField` definitions in `gdr.py`, `<rtos>/commands.py::build_help_tree()`, or `core/help.py` and regenerate. Both locales share the English body while the Chinese site prepends a Chinese notice.
 - `vscode/resources/gdr/`: vendored GDR runtime; regenerate via `cd vscode && npm run vendor`.
 

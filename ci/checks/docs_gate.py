@@ -92,11 +92,7 @@ EXCLUDED_REL_PREFIXES: tuple[str, ...] = (
     "vscode/resources/gdr",
 )
 
-EXCLUDED_REL_FILES: frozenset[str] = frozenset(
-    {
-        "docs/dev/gdb_python_reference.md",
-    }
-)
+EXCLUDED_REL_FILES: frozenset[str] = frozenset()
 
 EXTERNAL_LINK_SCHEMES: tuple[str, ...] = (
     "http://",
@@ -146,12 +142,7 @@ GENERATED_OR_IGNORED_PATH_PREFIXES: tuple[str, ...] = (
     "vscode/resources/gdr",
 )
 
-PATHS_SKIP_FILES: frozenset[str] = frozenset(
-    {
-        "docs/AGENTS.md",
-        "docs/dev/gdb_python_reference.md",
-    }
-)
+PATHS_SKIP_FILES: frozenset[str] = frozenset({"docs/AGENTS.md"})
 
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _ATX_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$")
