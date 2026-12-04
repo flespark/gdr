@@ -14,6 +14,18 @@ Accepts versions `10.3.0–11.3.x` across **Armv6-M** (`ARM_CM0`), **Armv7-M**
 event-group control flags occupy the top byte). Armv8-M Baseline and grow-up
 stacks (`portSTACK_GROWTH > 0`) are unsupported.
 
+GCC `-Os`, `-O2`, and `-O3` builds are supported with
+`-fno-lto -g3 -gdwarf-4 -funwind-tables` (see
+[`backtrace.md`](../backtrace.md#recommended-build-options)); closed-loop
+optimization lanes cover Armv7-M (`-Os`), Armv8-M Mainline FPU (`-Os`), and
+RV32 (`-Os`) (see
+[`ci/fixture/freertos/README.md`](../../../ci/fixture/freertos/README.md#optimization-lanes)).
+Static-allocation probing accepts any linked `x*CreateStatic` API or the TCB
+`ucStaticallyAllocated` marker so `--gc-sections` builds without
+`xTaskCreateStatic` still detect static allocation. On pre-SMP V10 builds where
+`INCLUDE_xTaskGetIdleTaskHandle == 0` allows the optimizer to eliminate
+`xIdleTaskHandle`, the idle task renders with `Type: Normal`.
+
 Version verification checks explicit `X.Y.Z` input against `10.3.0–11.3.x`,
 confirms target presence via FreeRTOS kernel symbols (overridable only with
 `--allow-unverified`), and reads target version constants via `-g3` macro info
@@ -44,8 +56,11 @@ per task; `Allocated`/`Freed` report cumulative successful operation counts.
 when `ucHeap` is absent) because allocations grow below the free-list head and
 `heap_2` sorts by size. `heap_5` skips linear walks unless
 `configENABLE_HEAP_PROTECTOR` exports region bounds (`TotalSize` requires a
-single contiguous region reaching `pxEnd`). Before heap initialization
-(`prvHeapInit`), `Heap used` is omitted and only `Heap total` is shown.
+single contiguous region reaching `pxEnd`); under `-Os`/`-O2`/`-O3` with
+`configASSERT` disabled, the compiler can eliminate `pucHeapLowAddress` and
+`pucHeapHighAddress` as write-only statics, degrading `heap_5` linear walks to
+`unavailable`. Before heap initialization (`prvHeapInit`), `Heap used` is
+omitted and only `Heap total` is shown.
 
 ## Diagnostics and `NextUnblockTime`
 
@@ -77,7 +92,8 @@ are refined before kind filtering: `ucQueueType` is definitive when
 `configUSE_TRACE_FACILITY == 1`; without it, `pcHead`/`uxItemSize` inference
 leaves binary vs. counting semaphores and plain vs. recursive mutexes
 indistinguishable (`?` marker). Unregistered dynamic objects without global
-handles and stopped/expired timers remain unreachable.
+handles and stopped/expired timers remain unreachable, as do write-only or
+constant-folded static handles eliminated under `-Os`/`-O2`/`-O3`.
 
 Singular commands redirect when `Queue_t` classification proves a mismatch,
 never on inferred results (`?` marker). `waiter` is heuristic (checked via
@@ -87,20 +103,21 @@ event-group and queue structural guards), so every earlier channel outranks it.
 
 | ISA / Target | Saved / Live task | Unstarted task | IRQ / Trap cross-stack | Fault cross-stack | Scheduler transition stop | SMP / MPU / FPU | Primary exclusion / gate |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Armv6-M (`microbit`, `ARM_CM0`) | Integer Thumb-1 (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-O0`/`-Og`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Refused (`fault-frame-imprecise`) | `ARM_CM0` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Cortex-M0+ & relocated VTOR unverified |
-| Armv7-M (`mps2-an385`, `ARM_CM3`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-O0`/`-Og`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Bounded external vector capacity |
-| Armv7E-M (`mps2-an386`: `ARM_CM3` `soft`, `ARM_CM4F` `softfp`/`fpu`) | Integer (`soft`, `aapcs32`) + basic/extended FPU (`softfp`/`fpu`, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-O0`/`-Og`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking (`softfp`/`fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` (`soft`) and `ARM_CM4F` basic/FPU (`softfp`/`fpu`) PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable` |
-| Armv8-M Mainline (`mps2-an505`, `ARM_CM33_NTZ`) | Integer & FPU (single-Secure NTZ, lazy FP, live/saved stack limit & control checks, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-O0`/`-Og`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking | Precise `UsageFault`/`BusFault` (`DACCVIOL` unavailable on AN505) | `ARM_CM33_NTZ` basic & FPU PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Dual-world TZ, `SecureFault`, MVE/PACBTI, MPU+FPU variants excluded |
-| Armv8-M SMP+MPU (`mps2-an521`) | Integer on selected core (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-O0`/`-Og`) | Refused (no scheduler profile) | Unsupported | Unsupported | Unsupported | SMP + MPU v2 | Other cores -> `smp-no-context`; SMP/MPU handlers refused |
-| RV32 / RV64 (`qemu-virt-rv32`, `qemu-virt-rv64`, `10.3.x–11.3.x`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-O0`/`-Og`; `pxPortInitialiseStack` recognizer verified `-O0`–`-Ofast`) | `xPortStartFirstTask` + incoming switch target (`unstarted`) | M-mode direct or vectored trap IRQ + yield trap | Refused (`exception-frame-type-unproven` for non-yield faults) | `xPortStartFirstTask`/trap assembly transitions and static/runtime `vTaskSwitchContext`, `processed_source` (`10.3.x`–`11.3.1` layouts) | — | Vendor IRQs/faults, SMP, RV FPU saved contexts, preempted first-start exit refused |
+| Armv6-M (`microbit`, `ARM_CM0`) | Integer Thumb-1 (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Refused (`fault-frame-imprecise`) | `ARM_CM0` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Cortex-M0+ & relocated VTOR unverified |
+| Armv7-M (`mps2-an385`, `ARM_CM3`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Bounded external vector capacity |
+| Armv7E-M (`mps2-an386`: `ARM_CM3` `soft`, `ARM_CM4F` `softfp`/`fpu`) | Integer (`soft`, `aapcs32`) + basic/extended FPU (`softfp`/`fpu`, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking (`softfp`/`fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` (`soft`) and `ARM_CM4F` basic/FPU (`softfp`/`fpu`) PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable` |
+| Armv8-M Mainline (`mps2-an505`, `ARM_CM33_NTZ`) | Integer & FPU (single-Secure NTZ, lazy FP, live/saved stack limit & control checks, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og`/`-Os`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking | Precise `UsageFault`/`BusFault` (`DACCVIOL` unavailable on AN505) | `ARM_CM33_NTZ` basic & FPU PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Dual-world TZ, `SecureFault`, MVE/PACBTI, MPU+FPU variants excluded |
+| Armv8-M SMP+MPU (`mps2-an521`) | Integer on selected core (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`) | Refused (no scheduler profile) | Unsupported | Unsupported | Unsupported | SMP + MPU v2 | Other cores -> `smp-no-context`; SMP/MPU handlers refused |
+| RV32 / RV64 (`qemu-virt-rv32`, `qemu-virt-rv64`, `10.3.x–11.3.x`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-Og` plus `rv32` `-Os`; `pxPortInitialiseStack` recognizer verified `-O0`–`-Ofast`) | `xPortStartFirstTask` + incoming switch target (`unstarted`) | M-mode direct or vectored trap IRQ + yield trap | Refused (`exception-frame-type-unproven` for non-yield faults) | `xPortStartFirstTask`/trap assembly transitions and static/runtime `vTaskSwitchContext`, `processed_source` (`10.3.x`–`11.3.1` layouts) | — | Vendor IRQs/faults, SMP, RV FPU saved contexts, preempted first-start exit refused |
 
 Without a retained TCB entry pointer, `source=unstarted` is accepted only
 inside verified `first-start` or incoming scheduler selection with ELF entry
-evidence. On Arm M-profile ports where static `vTaskSwitchContext`
+evidence. On Arm M-profile and RISC-V ports where static `vTaskSwitchContext`
 control-flow partitioning succeeds, instructions reachable on both pre-update
 and post-update paths delegate to runtime ownership classification, while
 unreachable tail or literal-pool addresses remain refused
-(`scheduler-stage-ambiguous:vTaskSwitchContext`). On RISC-V, a started first
+(`scheduler-stage-ambiguous:vTaskSwitchContext`). On RISC-V, identical-EPC
+runtime collisions across multiple halted tasks fail closed, a started first
 task terminates cleanly rather than treating its entry link as a caller (other
 tasks reach `xTaskReturnAddress`), and preemption inside the final first-start
 exit window fails closed (`scheduler-first-start-entry-unproven`).

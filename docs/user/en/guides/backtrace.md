@@ -106,9 +106,9 @@ Common `stop_reason` values:
 
 ### Recommended Settings
 
-- **`-fno-lto`** — Prevents cross-TU inlining or function splitting from altering `STT_FUNC` boundaries and compiled scheduler/port verification patterns.
+- **`-O0`, `-Og`, `-Os`, `-O2`, or `-O3`** — `-O0` and `-Og` preserve the fullest call stacks. `-Os`, `-O2`, and `-O3` are supported alongside the mandatory settings above; tail-call elision and inlining can shorten recovered call chains. (`-fno-omit-frame-pointer` is optional because EHABI and DWARF CFI run first.)
+- **`-fno-lto`** — Keep LTO disabled; `-flto` can drop `.debug_macro`, rename static kernel symbols, and disrupt port or allocator detection.
 - **`-g3 -gdwarf-4` in assembler flags (`AFLAGS`)** — Preserves symbol bounds and emits the CFI described by the assembly handlers' `.cfi_*` directives.
-- **`-O0` or `-Og`** — Keeps prologue/epilogue CFI and compiled port routines predictable. (`-fno-omit-frame-pointer` is optional because EHABI and DWARF CFI run first.)
 
 ## Related Documentation
 

@@ -81,7 +81,7 @@ Matrix groups are partitioned by architecture in `ci/testing/matrix.py`:
 | --- | --- | --- |
 | RT-Thread | `rtthread-arm-ports`, `rtthread-a9`, `rtthread-rv32`, `rtthread-rv64`, `rtthread-riscv`, `rtthread-ports`, `rtthread` | Cortex-M ports (`microbit`, `mps2-an385`, `mps2-an386` `soft`/`softfp`/`fpu`, `mps2-an505` default/`fpu`), Cortex-A9 (`3.1.0–4.1.1`), and RV32/RV64. |
 | FreeRTOS | `freertos-snapshot`, `freertos-config`, `freertos-arm-version`, `freertos-arm-m0`, `freertos-arm-m4`, `freertos-arm-m33`, `freertos-arm-smp-mpu`, `freertos-rv32`, `freertos-rv64`, `freertos-version`, `freertos-ports`, `freertos` | File-only snapshot, M3 10.3.1 config matrix and 10.4.6–11.1.0 sweep, M0/M4/M33/SMP+MPU ports, and RV32/RV64. |
-| Shared / compat | `bare`, `gdb12`, `gdb-latest`, `smoke`, `all` | Isolated RV64 `.eh_frame`, GDB 12/latest Cortex-A9 baselines, quick smoke set, and full catalog. |
+| Shared / compat | `bare`, `opt`, `gdb12`, `gdb-latest`, `smoke`, `all` | Isolated RV64 `.eh_frame`, cross-RTOS `-Os`/`-O2` optimization lanes, GDB 12/latest Cortex-A9 baselines, quick smoke set, and full catalog. |
 
 The `rtthread-a9` matrix compiles `3.1.1`, `3.1.2`, and `3.1.4` without running
 tests; explicit `run` or forwarded pytest arguments execute them. `list all`

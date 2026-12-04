@@ -49,10 +49,17 @@ operational boundaries and exclusions apply across all adapters:
   registers. Arm epilogue proofs (`method == "epilogue"`) run only on exact
   halted Arm PCs inside `.ARM.exidx`-covered functions and fail closed on
   predicated execution, branches, calls, unpopped indirect returns, and RISC-V.
-- **Optimization limits**: Tail-call elision omits intermediate frames. Without
-  `.debug_frame`, shrink-wrapped pre-prologue PCs or merged `.ARM.exidx` gaps
-  can fail closed. Stripped compiler save/restore runtime helpers without CFI
-  stop with `no-unwind-info`.
+- **Optimization limits**: GCC `-Os`, `-O2`, and `-O3` are supported with
+  `-fno-lto -g3 -gdwarf-4 -funwind-tables` (see
+  [`backtrace.md`](backtrace.md#firmware-build--configuration-requirements)).
+  Tail-call elision and inlining legitimately omit intermediate frames, and
+  identical code folding (`-fipa-icf`) can alias distinct callbacks to one
+  symbol name. Without `.debug_frame`, shrink-wrapped pre-prologue PCs or
+  merged `.ARM.exidx` gaps can fail closed; stripped compiler save/restore
+  helpers without CFI stop with `no-unwind-info`. `-flto` is unsupported
+  because it renames file-static kernel globals, drops `.debug_macro`, inlines
+  verified port and allocator routines across translation units, and can erase
+  DWARF typedef aliases.
 - **Unicorn verification scope**: Differential fuzzing covers pure core
   unwinding and Arm epilogue recovery across optimization levels. Compiled
   initializer checks cover initial-stack decoding across optimization levels,

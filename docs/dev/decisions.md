@@ -185,6 +185,51 @@ exact callers without requiring asynchronous unwind tables or a JSON schema
 bump. Any newly admitted Arm epilogue encoding stays localized to the built-in
 decoders and must carry differential decoder parity tests.
 
+## Optimized-firmware compatibility stays fail-closed and evidence-first
+
+**Problem**: Embedded firmware commonly builds with `-Os`, `-O2`, or `-O3` and
+`-ffunction-sections -fdata-sections -Wl,--gc-sections`. Optimizing compilers
+schedule stack-neutral instructions ahead of prologues, merge scheduler
+epilogues across pre-update and post-update paths, reorder sections between
+port routines, and discard uncalled init functions or dead local variables.
+
+**Decision**:
+
+- **Bounded Arm EHABI pre-prologue deferral**: An exact stop PC inside a
+  bounded straight-line, stack-neutral prefix ahead of a function prologue
+  defers to per-PC DWARF CFI or leaf proof (stopping fail-closed with
+  `ehabi-prologue-unexecuted` when neither recovers a caller) instead of
+  applying the post-prologue EHABI program to an unpushed stack.
+- **Symbol-size-first port spans**: Compiled port routines use their unique
+  non-zero ELF function symbol size first, falling back to adjacent assembly
+  labels only when a symbol carries zero size, so section reordering never
+  decodes intervening functions.
+- **Three-way scheduler partitioning**: When static scheduler-switch analysis
+  proves a unique task-pointer store with shared return paths, exclusive
+  pre-update and post-update PCs retain static stages while only shared PCs
+  delegate to runtime classification from verified handler state.
+- **GC-sections-resilient probing and symbol lookup**: Adapters probe optional
+  subsystems across init, dynamic-creation, lookup APIs, and guarded DWARF
+  structs; the GDB bridge ignores `<optimized out>` values, falls through from
+  unreadable frame-local symbols to kernel globals/statics, and strips GCC
+  clone suffixes when resolving source declarations.
+
+**Alternatives considered**:
+
+- **Stepping directly from a pre-prologue prefix without CFI or leaf proof**:
+  Risks fabricating caller frames if execution jumped into the prefix mid-block.
+- **Discarding the entire static scheduler partition on shared epilogues**:
+  Forces every scheduler PC into runtime classification, increasing ambiguity
+  when multiple tasks pause at identical call sites.
+- **Probing subsystems from init symbols alone**: Disables tables and checks on
+  `--gc-sections` builds that link only dynamic-creation APIs.
+
+**Consequences**: `-Os`, `-O2`, and `-O3` firmware compiled with
+`-fno-lto -g3 -gdwarf-4 -funwind-tables` works through the same fail-closed,
+metadata-first pipeline as `-O0`/`-Og`, guarded by closed-loop `opt` QEMU lanes
+(see [`testing.md`](testing.md)). `-flto` remains excluded under the limits in
+[`boundary.md`](boundary.md#task-backtraces).
+
 ## Isolated Unicorn verification complements live QEMU/GDB acceptance
 
 **Problem**: Live QEMU/GDB suites gate real kernel layouts, hardware

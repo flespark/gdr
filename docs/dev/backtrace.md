@@ -68,7 +68,10 @@ below:
      stack-bounds validation, failing closed on unsupported or truncated
      programs.
    - Because EHABI encodes one post-prologue program per function, an
-     unexecuted prologue at function entry defers to per-PC DWARF CFI, and a
+     unexecuted prologue at function entry — or at an exact stop PC inside a
+     bounded straight-line, stack-neutral prefix before the prologue — defers
+     to per-PC DWARF CFI or leaf proof (stopping with
+     `ehabi-prologue-unexecuted` when neither recovers a caller), and a
      successful per-PC CFI step takes precedence over a conflicting EHABI
      result. Explicit fatal `ehabi-*` stop reasons survive when CFI reports no
      covering FDE.
@@ -192,10 +195,14 @@ register against a readable saved Machine-mode status slot in the trap frame.
 
 ### Recommended Build Options
 
-- **`-fno-lto`**: Avoids cross-TU inlining/splitting that can alter function
-  symbol boundaries and compiled port verification patterns.
+- **`-O0`, `-Og`, `-Os`, `-O2`, or `-O3`**: `-O0` and `-Og` preserve the
+  fullest call chains; `-Os`, `-O2`, and `-O3` are supported alongside the
+  mandatory flags above (see [`boundary.md`](boundary.md#task-backtraces) for
+  optimization limits and [`testing.md`](testing.md) for verified `-Os`/`-O2`
+  QEMU lanes). `-fno-omit-frame-pointer` is optional because unwind metadata
+  runs before frame-pointer fallback.
+- **`-fno-lto`**: Keep LTO disabled; `-flto` can drop `.debug_macro`, rename
+  file-static kernel globals, and inline verified kernel routines across
+  translation units.
 - **`-g3 -gdwarf-4` in `AFLAGS`**: Preserves symbol bounds and emits `.debug_frame`
   CFI for assembly handlers.
-- **`-O0` or `-Og`**: Keeps prologue/epilogue CFI and compiled port routines
-  predictable (`-fno-omit-frame-pointer` is optional because metadata unwinds
-  first and `FP` runs only on clean metadata gaps).

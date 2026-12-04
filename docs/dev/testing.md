@@ -228,6 +228,10 @@ and cache `ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/rtthread.e
   `mps2-an505` (default and `fpu` single-core Armv8-M Mainline), and `rv32`
   run the shared suite plus compiled-port/saved-frame, initial entry/exit,
   IRQ/SysTick, fault, and scheduler-transition checks.
+- **Optimization lanes (`opt` group)**: `mps2-an385` `-Os`, `mps2-an505`
+  `fpu` `-Os`, and `rv32` `-O2` run the shared suite and DWARF optimization-flag
+  check via `python3 ci/test.py matrix opt` (build mechanics live in the
+  [RT-Thread fixture guide](../../ci/fixture/rtthread/README.md#optimization-lanes)).
 
 Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
 `locker`) contended on canonical IPC objects (`test_sem`/`wait_sem`,
@@ -257,7 +261,7 @@ FreeRTOS fixtures compile directly from `FreeRTOS-Kernel` git tags via
 (`profiles/config/<variant>/FreeRTOSConfig.h`) into
 `ci/.cache/fixtures/freertos/<target>/<version>/<variant>/freertos.elf`. Build
 details live in the [FreeRTOS fixture guide](../../ci/fixture/freertos/README.md).
-Verification spans three execution arms:
+Verification spans four execution arms:
 
 1. **Config-variant and version matrix on Armv7-M (`mps2-an385`)**:
    - **14 config variants at `10.3.1`**: `base` (default backward-compatible
@@ -298,7 +302,12 @@ Verification spans three execution arms:
      traps, synchronous `ecall` yield, `xPortStartFirstTask` first-start
      stages, `vTaskSwitchContext` before/after TCB writeback,
      `processed_source` restore stages, and fail-closed non-`ecall` sync faults.
-3. **File-only static snapshot for corruption negatives
+3. **Optimization lanes (`opt` group)**: `mps2-an385` `full` `-Os`,
+   `mps2-an505` `fpu` `-Os`, and `qemu-virt-rv32` `base` `-Os` run the shared
+   suite and DWARF optimization-flag check via `python3 ci/test.py matrix opt`
+   (build mechanics live in the
+   [FreeRTOS fixture guide](../../ci/fixture/freertos/README.md#optimization-lanes)).
+4. **File-only static snapshot for corruption negatives
    (`mps2-an521/11.1.0/snapshot`)**:
    - Loaded via `StaticElfSession` (`tests/support/freertos_elf_harness.py`)
      using GDB `file` only (no QEMU). Pre-initialized `.data` structures in

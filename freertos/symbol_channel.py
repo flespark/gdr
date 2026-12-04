@@ -17,6 +17,7 @@ except ImportError:
     gdb = None  # type: ignore[assignment]
 
 from core.gdb_bridge import (
+    array_bound,
     array_item,
     list_variables,
     lookup_symbol,
@@ -70,11 +71,10 @@ def _declared_array_count(value) -> int | None:
         stripped = value.type.strip_typedefs()
         if stripped.code != gdb.TYPE_CODE_ARRAY:
             return None
-        low, high = stripped.range()
     except (IndexError, TypeError, ValueError, AttributeError):
         return None
-    count = high - low + 1
-    return count if 0 < count <= _MAX_SYMBOL_ARRAY_ELEMENTS else None
+    count = array_bound(value)
+    return count if count is not None and count <= _MAX_SYMBOL_ARRAY_ELEMENTS else None
 
 
 def _iter_declared_variables(text: str) -> Iterator[tuple[str, str]]:

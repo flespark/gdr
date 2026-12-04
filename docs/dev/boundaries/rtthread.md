@@ -14,6 +14,17 @@ covers Armv7-A (`cortex-a9`, where `ObjectType` `Null` exists only prior to
 or RV64 support; `4.0.x–4.1.1` cover Armv6-M/Armv7-M/Armv7E-M/Armv8-M Mainline/Armv7-A,
 RV32 (`4.0.5`), and RV64 (`4.0.4–4.1.1`). Armv8-M Baseline is unsupported.
 
+GCC `-Os`, `-O2`, and `-O3` builds are supported with
+`-fno-lto -g3 -gdwarf-4 -funwind-tables` (see
+[`backtrace.md`](../backtrace.md#recommended-build-options)); closed-loop
+optimization lanes cover Armv7-M (`-Os`), Armv8-M Mainline FPU (`-Os`), and
+RV32 (`-O2`) (see
+[`ci/fixture/rtthread/README.md`](../../../ci/fixture/rtthread/README.md#optimization-lanes)).
+Subsystem probing checks init, dynamic-creation, and lookup APIs alongside
+guarded kernel DWARF structs and SMP thread/CPU markers so `--gc-sections`
+builds that omit `rt_*_init` or `rt_cpu_index` retain their tables and
+`rtt check` diagnostics without false positives on disabled subsystems.
+
 Version verification checks explicit `X.Y.Z` input against the supported
 ranges, confirms target presence via RT-Thread core symbols (overridable only
 with `--allow-unverified`), and probes target version constants in
@@ -35,11 +46,11 @@ walks dispatch from the probed heap manager type and render missing counters as
 | ISA / Target | Saved / Live task | Unstarted task | IRQ / Trap cross-stack | Fault cross-stack | Scheduler transition stop | SMP / MPU / FPU | Primary exclusion / gate |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Armv6-M (`microbit`, `4.0.5`) | Integer Thumb-1 (`EHABI`/`CFI`/`leaf`/`epilogue`) | Saved + `first-start` / PendSV restore | Single, nested, SysTick | Unsupported | `rt_hw_context_switch_to`, PendSV stages, `switch-return` | — | Cortex-M0+ & relocated VTOR unverified |
-| Armv7-M (`mps2-an385`, `4.0.5`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`) | Saved + `first-start` / PendSV restore | Single, nested, SysTick | Precise faults + `HardFault_Handler` trampoline | First-start, PendSV save/restore, `switch-return` | — | Bounded external vector capacity |
-| Armv7E-M (`mps2-an386`: `soft`/`softfp`/`fpu`) | Integer (`soft`) + basic/extended FPU (`softfp`/`fpu`, including VFP callee-saves and epilogue recovery; live QEMU `-O0`/`-Og`) | Saved + `first-start` / PendSV restore | Single, nested, SysTick, extended FPU lazy stacking (`softfp`/`fpu`) | Precise faults + trampoline | Verified M4 integer/`M4F` first-start, PendSV, `switch-return` | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable`; unverified profiles refused |
-| Armv8-M Mainline (`mps2-an505`: integer/`fpu`) | Integer + basic/extended FPU (`fpu`, including VFP callee-saves and epilogue recovery; live QEMU `-O0`/`-Og`), single-Secure `tz=0`, valid stack limit, privileged control state | Saved + `first-start` / PendSV restore | Single, nested, SysTick, extended FPU lazy stacking (`fpu`) | Precise faults + trampoline (`DACCVIOL` unavailable on AN505) | CM33 integer/`fpu` first-start, PendSV (secure FP control state admitted only alongside active FPU context), `switch-return` | FPU (`fpu`) | Non-secure TZ returns, invalid/unaligned stack limits, unprivileged or non-FPU secure-FP control states, SMP, Baseline refused |
+| Armv7-M (`mps2-an385`, `4.0.5`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-O0`/`-Os`) | Saved + `first-start` / PendSV restore | Single, nested, SysTick | Precise faults + `HardFault_Handler` trampoline | First-start, PendSV save/restore, `switch-return` | — | Bounded external vector capacity |
+| Armv7E-M (`mps2-an386`: `soft`/`softfp`/`fpu`) | Integer (`soft`) + basic/extended FPU (`softfp`/`fpu`, including VFP callee-saves and epilogue recovery; live QEMU `-O0`) | Saved + `first-start` / PendSV restore | Single, nested, SysTick, extended FPU lazy stacking (`softfp`/`fpu`) | Precise faults + trampoline | Verified M4 integer/`M4F` first-start, PendSV, `switch-return` | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable`; unverified profiles refused |
+| Armv8-M Mainline (`mps2-an505`: integer/`fpu`) | Integer + basic/extended FPU (`fpu`, including VFP callee-saves and epilogue recovery; live QEMU `-O0`/`-Os`), single-Secure `tz=0`, valid stack limit, privileged control state | Saved + `first-start` / PendSV restore | Single, nested, SysTick, extended FPU lazy stacking (`fpu`) | Precise faults + trampoline (`DACCVIOL` unavailable on AN505) | CM33 integer/`fpu` first-start, PendSV (secure FP control state admitted only alongside active FPU context), `switch-return` | FPU (`fpu`) | Non-secure TZ returns, invalid/unaligned stack limits, unprivileged or non-FPU secure-FP control states, SMP, Baseline refused |
 | Armv7-A (`cortex-a9`, `4.0.5`) | Integer SMP/signal/LWP (`EHABI`/`CFI`/`epilogue`; no FP fallback) | Saved context only (`4.0.0` zero-filled slots remain `saved`) | Refused | Refused | Unsupported | Kernel LWP context | `3.1.x` has no verified saved-context layout beyond saved-PC projection |
-| RV32 (`E310`, `4.0.5`) & RV64 (`virt64`, `4.0.4–4.1.1`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-O0`/`-Og`) | Saved + switch / trap / restore stages | M-mode direct or vectored trap dispatch (`E310` deferred EPC; `virt64` stacked EPC with saved Machine-mode status verification) | Unsupported (`exception-model-unverified`) | `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt` | — | `E310` nested trap (`nested-trap-epc-unproven`), `RT_USING_SMP`, `rt_signal_check`, RV FPU saved contexts, vendor IRQs refused |
+| RV32 (`E310`, `4.0.5`) & RV64 (`virt64`, `4.0.4–4.1.1`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-O0` plus `rv32` `-O2`) | Saved + switch / trap / restore stages | M-mode direct or vectored trap dispatch (`E310` deferred EPC; `virt64` stacked EPC with saved Machine-mode status verification) | Unsupported (`exception-model-unverified`) | `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt` | — | `E310` nested trap (`nested-trap-epc-unproven`), `RT_USING_SMP`, `rt_signal_check`, RV FPU saved contexts, vendor IRQs refused |
 
 Because `rt_thread.entry` persists in the TCB and `rt_hw_stack_init` fills
 initial saved slots with the port's unstarted sentinel (except `4.0.0`

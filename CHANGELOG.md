@@ -9,15 +9,22 @@ All notable changes to GDR are documented in this file.
 ### Added
 
 - `-h` and `--help` open structured help at GDR command roots and subcommands.
+- GCC `-Os`, `-O2`, and `-O3` firmware builds (with `-fno-lto -g3 -gdwarf-4 -funwind-tables`) are supported for RTOS inspection, diagnostics, saved task `PC`, and backtraces.
 
 ### Changed
 
+- Kernel subsystem and static-allocation probing stays accurate under `-Wl,--gc-sections` when uncalled init functions are stripped from dynamic-only or static-only firmware.
+- FreeRTOS symbol discovery iterates declared static-object and handle arrays per element instead of interpreting an array's own address as a handle.
+- Source location lookups normalize GCC clone and local-static suffixes (`.constprop.*`, `.isra.*`, `.part.*`, `.cold`, `.lto_priv.*`, `.N`).
 - GDR commands require double quotes around object names containing spaces.
   RTOS backtrace and watch accept `--max-depth` before or after the target.
 - `gdr api` diagnostics name missing subcommands and unknown operations.
 
 ### Fixed
 
+- Arm EHABI pre-prologue stops inside bounded stack-neutral prefixes defer to per-PC DWARF CFI or leaf proof and stop fail-closed with `ehabi-prologue-unexecuted` when uncovered, instead of shifting `SP`.
+- Optimized-out frame-local variables no longer shadow kernel global or file-static symbols of the same name.
+- RV32C compressed `c.jal` instructions and deferred-`mepc` RISC-V trap frames with a zeroed saved `epc` slot decode cleanly under `-Os`/`-O2`.
 - Unclosed double quotes preserve the active session. Invalid heap dimensions
   and missing `gdr api --out` paths are rejected before inspection or export.
 - `gdr init` rejects unknown options and `gdr reset` rejects surplus arguments

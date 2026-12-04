@@ -105,6 +105,39 @@ def test_lane_catalog_preserves_compile_only_policy():
     assert not matrix.matrix_build_only(matrix.select("rtthread", "rv64", "4.0.5"))
 
 
+@pytest.mark.parametrize(
+    ("variant", "level", "config"),
+    (
+        ("", "", ""),
+        ("base", "", "base"),
+        ("fpu", "", "fpu"),
+        ("os", "-Os", ""),
+        ("o2", "-O2", ""),
+        ("full-os", "-Os", "full"),
+        ("fpu-os", "-Os", "fpu"),
+        ("base-os", "-Os", "base"),
+        ("heap-5", "", "heap-5"),
+    ),
+)
+def test_optimization_suffixes_map_to_levels_and_config_names(variant, level, config):
+    assert matrix.opt_level_for(variant) == level, variant
+    assert matrix.config_name_for(variant) == config, variant
+
+
+def test_opt_group_registers_six_optimization_lanes():
+    lanes = matrix.GROUPS["opt"]
+    assert tuple(lane.key for lane in lanes) == (
+        "freertos/mps2-an385/11.1.0/full-os",
+        "freertos/mps2-an505/11.3.1/fpu-os",
+        "freertos/qemu-virt-rv32/11.1.0/base-os",
+        "rtthread/mps2-an385/4.0.5/os",
+        "rtthread/mps2-an505/4.0.5/fpu-os",
+        "rtthread/rv32/4.0.5/o2",
+    )
+    assert all(lane in matrix.SUPPORTED for lane in lanes)
+    assert all(matrix.opt_level_for(lane.variant) for lane in lanes)
+
+
 def test_architecture_matrix_groups_partition_rtos_suites():
     rtthread_parts = (
         *matrix.GROUPS["rtthread-arm-ports"],
