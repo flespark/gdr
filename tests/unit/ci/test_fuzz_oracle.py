@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from struct import pack
+
 import pytest
 
 from ci.fuzz.harness.runner import (
@@ -10,12 +12,13 @@ from ci.fuzz.harness.runner import (
     StackReaderStats,
 )
 from ci.fuzz.oracle import OracleCellPolicy, OracleTelemetry, classify_evaluation
-from ci.fuzz.shadow_stack import ShadowFrame
+from ci.fuzz.shadow_stack import ShadowFrame, StaticControlFlowTable
 from core.backtrace.unwind import UnwindFrame, UnwindMetadata, UnwindResult
 from core.elf import MAX_FRAMES, ElfImage
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,
+    SHT_ARM_EXIDX,
     SHT_ATTRIBUTES,
     SHT_PROGBITS,
     SectionSpec,
@@ -417,11 +420,10 @@ def test_oracle_accepts_stripped_libgcc_riscv_save_restore_gap():
     assert verdict.bucket == "libgcc-save-restore-no-cfi"
 
 
-def test_oracle_classifies_libgcc_asm_leaf_and_non_async_epilogue_buckets():
+def test_oracle_classifies_libgcc_asm_leaf_and_uncovered_arm_epilogues():
     import struct
 
-    from ci.fuzz.shadow_stack import ControlFlowSite, StaticControlFlowTable
-    from tests.unit.core.oracle_support import SHT_ARM_EXIDX
+    from ci.fuzz.shadow_stack import ControlFlowSite
 
     base = 0x08000000
     arm_attrs = attributes_blob(b"aeabi", ((5, "7E-M"), (6, 10), (7, "M")))
@@ -533,11 +535,8 @@ def test_oracle_classifies_libgcc_asm_leaf_and_non_async_epilogue_buckets():
         cfg_table=cfg_table,
     )
     assert v_epilogue.classification == "expected_fail_closed"
-    assert v_epilogue.bucket == "non-async-epilogue-gap"
+    assert v_epilogue.bucket == "arm-epilogue-no-exidx"
 
-    # Multi-instruction Thumb-1 epilogue teardown (4 bytes before return) without
-    # -fasynchronous-unwind-tables classifies both refusal and stale-CFA mismatch
-    # as non-async-epilogue-gap, while -fasynchronous-unwind-tables flags defects.
     v_teardown_refusal = classify_evaluation(
         SnapshotEvaluation(
             _snapshot(stop_pc=base + 0x44),
@@ -550,7 +549,7 @@ def test_oracle_classifies_libgcc_asm_leaf_and_non_async_epilogue_buckets():
         cfg_table=cfg_table,
     )
     assert v_teardown_refusal.classification == "expected_fail_closed"
-    assert v_teardown_refusal.bucket == "non-async-epilogue-gap"
+    assert v_teardown_refusal.bucket == "arm-epilogue-no-exidx"
 
     v_teardown_mismatch = classify_evaluation(
         SnapshotEvaluation(
@@ -564,7 +563,7 @@ def test_oracle_classifies_libgcc_asm_leaf_and_non_async_epilogue_buckets():
         cfg_table=cfg_table,
     )
     assert v_teardown_mismatch.classification == "expected_fail_closed"
-    assert v_teardown_mismatch.bucket == "non-async-epilogue-gap"
+    assert v_teardown_mismatch.bucket == "arm-epilogue-no-exidx"
 
     async_policy = OracleCellPolicy(
         "armv6m-async",
@@ -640,3 +639,177 @@ def test_oracle_classifies_libgcc_asm_leaf_and_non_async_epilogue_buckets():
     )
     assert v_sr_shared.classification == "expected_fail_closed"
     assert v_sr_shared.bucket == "libgcc-save-restore-shared-fde"
+
+
+_ARM_ENTRY = 0x08000040
+
+
+def _arm_epilogue_image(
+    code: bytes, *, exidx_start: int = _ARM_ENTRY
+) -> tuple[UnwindMetadata, StaticControlFlowTable]:
+    exidx_address = 0x08000200
+    attrs = attributes_blob(b"aeabi", ((6, 10), (7, "M")))
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(
+                    ".text",
+                    0x08000000,
+                    b"\x00\xbf" * 32 + code,
+                    flags=SHF_ALLOC | SHF_EXECINSTR,
+                ),
+                SectionSpec(".ARM.attributes", 0, attrs, SHT_ATTRIBUTES),
+                SectionSpec(
+                    ".ARM.exidx",
+                    exidx_address,
+                    pack("<II", (exidx_start - exidx_address) % 2**31, 0x8001A8B0),
+                    SHT_ARM_EXIDX,
+                ),
+            ),
+            symbols=(SymbolSpec("teardown", _ARM_ENTRY, len(code), 2, thumb=True),),
+        )
+    )
+    assert elf is not None
+    return UnwindMetadata.from_elf(elf), StaticControlFlowTable.from_elf(elf)
+
+
+@pytest.mark.parametrize("strip_mode", ["no-debug-frame", "full"])
+@pytest.mark.parametrize("offset", [2, 4], ids=["sp-release", "pop-pc"])
+def test_oracle_requires_covered_arm_epilogue_to_match_the_shadow_stack(
+    strip_mode: str, offset: int
+) -> None:
+    metadata, cfg = _arm_epilogue_image(pack("<HHH", 0xB510, 0xB002, 0xBD10))
+    pc = _ARM_ENTRY + offset
+    policy = OracleCellPolicy("arm-Os", "armv7m-thumb2", "arm", strip_mode=strip_mode)
+    snapshot = _snapshot(stop_pc=pc)
+    cases = (
+        (_result((pc, 0x08000024, 0x08000000)), "defect", "wrong-caller-pc"),
+        (
+            _result((pc,), stop_reason="eh-memory-error", complete=False),
+            "defect",
+            "unexpected-unwind-refusal",
+        ),
+        (
+            _result((pc,), stop_reason="cfi-stack-overflow", complete=False),
+            "defect",
+            "unexpected-unwind-refusal",
+        ),
+        (
+            _result(
+                (pc, *snapshot.expected_callers), methods=("seed", "epilogue", "ehabi")
+            ),
+            "pass",
+            "epilogue",
+        ),
+    )
+    for result, classification, bucket in cases:
+        verdict = classify_evaluation(
+            SnapshotEvaluation(snapshot, result, None, StackReaderStats()),
+            policy,
+            metadata=metadata,
+            cfg_table=cfg,
+        )
+        assert (verdict.classification, verdict.bucket) == (classification, bucket)
+
+
+@pytest.mark.parametrize(
+    "code,offset,entry",
+    [
+        pytest.param(
+            pack("<HHH", 0xB510, 0xB002, 0xBD10), 0, _ARM_ENTRY, id="prologue"
+        ),
+        pytest.param(
+            pack("<HHH", 0xB510, 0xB002, 0xBD10),
+            4,
+            _ARM_ENTRY - 8,
+            id="merged-exidx",
+        ),
+        pytest.param(
+            pack("<HHH", 0xBF04, 0xBF00, 0xBD10), 4, _ARM_ENTRY, id="it-return"
+        ),
+    ],
+)
+def test_oracle_keeps_arm_ehabi_only_uncovered_and_non_epilogue_gaps(
+    code: bytes, offset: int, entry: int
+) -> None:
+    metadata, cfg = _arm_epilogue_image(code, exidx_start=entry)
+    pc = _ARM_ENTRY + offset
+    policy = OracleCellPolicy(
+        "arm-ehabi-only", "armv7m-thumb2", "arm", strip_mode="no-debug-frame"
+    )
+    for result in (
+        _result((pc,), stop_reason="eh-memory-error", complete=False),
+        _result((pc, 0x08000024, 0x08000000)),
+    ):
+        verdict = classify_evaluation(
+            SnapshotEvaluation(_snapshot(stop_pc=pc), result, None, StackReaderStats()),
+            policy,
+            metadata=metadata,
+            cfg_table=cfg,
+        )
+        assert verdict.classification == "expected_fail_closed"
+        assert verdict.bucket == "ehabi-only-debug-frame-gap"
+
+
+def test_oracle_uses_control_flow_evidence_for_a_return_after_a_wide_instruction() -> (
+    None
+):
+    metadata, cfg = _arm_epilogue_image(pack("<HHH", 0xF000, 0xBF08, 0xBD10))
+    pc = _ARM_ENTRY + 4
+    assert cfg.sites[pc].kind == "return" and not cfg.sites[pc].conditional
+    policy = OracleCellPolicy(
+        "arm-ehabi-only", "armv7m-thumb2", "arm", strip_mode="no-debug-frame"
+    )
+    verdict = classify_evaluation(
+        SnapshotEvaluation(
+            _snapshot(stop_pc=pc),
+            _result((pc,), stop_reason="eh-memory-error", complete=False),
+            None,
+            StackReaderStats(),
+        ),
+        policy,
+        metadata=metadata,
+        cfg_table=cfg,
+    )
+    assert (verdict.classification, verdict.bucket) == (
+        "defect",
+        "unexpected-unwind-refusal",
+    )
+
+
+@pytest.mark.parametrize("offset", [0, 4], ids=["sp-release", "ret"])
+def test_oracle_preserves_the_riscv_non_async_epilogue_gap(offset: int) -> None:
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=243,
+            sections=(
+                SectionSpec(
+                    ".text",
+                    _ARM_ENTRY,
+                    pack("<II", 0x01010113, 0x00008067),
+                    flags=SHF_ALLOC | SHF_EXECINSTR,
+                ),
+            ),
+            symbols=(SymbolSpec("teardown", _ARM_ENTRY, 8, 2),),
+        )
+    )
+    assert elf is not None
+    pc = _ARM_ENTRY + offset
+    policy = OracleCellPolicy("rv32-Os", "rv32-ilp32", "riscv")
+    for result in (
+        _result((pc,), stop_reason="cfi-stack-overflow", complete=False),
+        _result((pc, 0x08000024, 0x08000000)),
+    ):
+        verdict = classify_evaluation(
+            SnapshotEvaluation(_snapshot(stop_pc=pc), result, None, StackReaderStats()),
+            policy,
+            metadata=UnwindMetadata.from_elf(elf),
+            cfg_table=StaticControlFlowTable.from_elf(elf),
+        )
+        assert verdict.classification == "expected_fail_closed"
+        assert verdict.bucket == "non-async-epilogue-gap"

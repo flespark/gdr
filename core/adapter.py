@@ -54,10 +54,9 @@ class SystemSummary:
 class BacktraceFrame:
     """One recovered task frame before symbol resolution.
 
-    ``pc`` is the even instruction address; ``method`` names the evidence
-    (``seed``, ``exception``, ``ehabi``, ``cfi`` or ``frame-pointer``).  The
-    adapter fills ``symbol`` and ``source`` from GDB's read-only symbol/line
-    tables; ``segment`` is the internal stack identity used by the driver.
+    ``pc`` is the even instruction address and ``method`` names the recovery
+    evidence. The adapter fills ``symbol`` and ``source`` from GDB's read-only
+    symbol and line tables. ``segment`` identifies the driver's stack segment.
     """
 
     index: int

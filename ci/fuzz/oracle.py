@@ -9,7 +9,14 @@ from ci.fuzz.corpus.build import BuiltArtifact
 from ci.fuzz.harness.runner import SnapshotEvaluation
 from ci.fuzz.shadow_stack import StaticControlFlowTable
 from core.backtrace.unwind import UnwindMetadata
-from core.elf import MAX_FRAMES
+from core.backtrace.unwind_epilogue import (
+    MAX_EPILOGUE_BYTES,
+    MAX_EPILOGUE_LOOKAHEAD,
+    _in_it_shadow,
+)
+from core.elf import MAX_FRAMES, cpu_of
+from core.insn_arm import decode_arm
+from core.insn_thumb import decode_thumb
 
 Classification = Literal["pass", "defect", "expected_fail_closed"]
 
@@ -108,12 +115,20 @@ def _metadata_covers_pc(metadata: UnwindMetadata | None, pc: int) -> bool:
     for table in metadata.cfi_tables:
         if table.row_for(pc) is not None:
             return True
-    if metadata.ehabi is not None:
-        sym = metadata.elf.function_containing(pc)
-        entry = metadata.ehabi.entry_for(pc)
-        if entry is not None and sym is not None and (entry.start & ~1) == sym.start:
-            return not entry.cant_unwind
-    return False
+    return _ehabi_covers_pc(metadata, pc)
+
+
+def _ehabi_covers_pc(metadata: UnwindMetadata, pc: int) -> bool:
+    if metadata.ehabi is None:
+        return False
+    sym = metadata.elf.function_containing(pc)
+    entry = metadata.ehabi.entry_for(pc)
+    return (
+        entry is not None
+        and sym is not None
+        and (entry.start & ~1) == sym.start
+        and not entry.cant_unwind
+    )
 
 
 def _is_save_restore_helper_gap(
@@ -213,7 +228,116 @@ def _is_non_async_epilogue_pc(
     return True
 
 
-def _is_no_debug_frame_prologue_or_epilogue(
+def _is_arm_epilogue(
+    metadata: UnwindMetadata | None,
+    cfg_table: StaticControlFlowTable | None,
+    pc: int,
+) -> bool:
+    """Recognize an unconditional return suffix without evaluating stack values."""
+    if metadata is None or metadata.arch != "arm":
+        return False
+    elf = metadata.elf
+    sym = metadata.elf.function_containing(pc)
+    if sym is None:
+        return False
+    first_site = cfg_table.sites.get(pc) if cfg_table is not None else None
+    if first_site is not None and first_site.kind == "return":
+        return not first_site.conditional
+    thumb = sym.thumb if sym.thumb is not None else cpu_of(elf).isa != "armv7-a"
+    if thumb and _in_it_shadow(elf, sym.start, pc, sym.end):
+        return False
+
+    decode = decode_thumb if thumb else decode_arm
+    end = min(sym.end, pc + MAX_EPILOGUE_BYTES)
+    popped: set[int] = set()
+    for _ in range(MAX_EPILOGUE_LOOKAHEAD):
+        site = cfg_table.sites.get(pc) if cfg_table is not None else None
+        if site is not None and (site.conditional or site.kind == "call"):
+            return False
+        if site is not None and site.kind == "return":
+            return True
+        insn = decode(elf, pc, end)
+        if isinstance(insn, str) or insn.operands.get("cond", "al") != "al":
+            return False
+        mnemonic, operands = insn.mnemonic, insn.operands
+        rn, rd, rm = operands.get("rn"), operands.get("rd"), operands.get("rm")
+        dest = operands.get("rd", operands.get("rt"))
+        if mnemonic == "bx":
+            return rm == 14 or (thumb and rm in (0, 1, 2, 3) and rm in popped)
+        if mnemonic == "mov" and rd == 15:
+            return rm == 14 and not operands.get("set_flags")
+        if site is not None and site.kind == "tail":
+            return False
+        if mnemonic in {"pop", "ldmia"}:
+            if mnemonic == "ldmia" and (
+                rn != 13 or not operands.get("wback") or operands.get("user_bank")
+            ):
+                return False
+            reglist = int(operands["reglist"])
+            if reglist & (0x100 if mnemonic == "pop" else 1 << 15):
+                return True
+            popped.update(reg for reg in range(4) if reglist & (1 << reg))
+        elif mnemonic == "ldr_post" or (mnemonic == "ldr" and not operands.get("pre")):
+            if rn != 13 or dest == 13 or operands.get("byte") or operands.get("wback"):
+                return False
+            if dest == 15:
+                return True
+            if isinstance(dest, int):
+                popped.add(dest)
+        elif mnemonic == "vldmia":
+            if rn != 13 or (not thumb and not operands.get("wback")):
+                return False
+        elif mnemonic == "add_sp":
+            pass
+        elif dest == 13:
+            if not (
+                (
+                    mnemonic in {"add", "addw", "sub", "subw"}
+                    and ("imm" in operands or "immediate" in operands)
+                    and (rn in (7, 11) or (rn == 13 and mnemonic in {"add", "addw"}))
+                )
+                or (mnemonic == "mov" and rm in (7, 11))
+            ):
+                return False
+        elif mnemonic == "mov" and isinstance(rm, int) and isinstance(rd, int):
+            if rm in popped:
+                popped.add(rd)
+            else:
+                popped.discard(rd)
+        elif mnemonic != "nop":
+            if (
+                dest not in (0, 1, 2, 3, 12)
+                or mnemonic.startswith(("str", "stm"))
+                or mnemonic == "mrs"
+                or operands.get("wback")
+            ):
+                return False
+            popped.discard(int(dest))
+        pc += insn.size
+    return False
+
+
+def _non_async_gap_bucket(
+    policy: OracleCellPolicy,
+    metadata: UnwindMetadata | None,
+    cfg_table: StaticControlFlowTable | None,
+    pc: int,
+) -> str | None:
+    if policy.has_async_unwind_tables:
+        return None
+    if policy.arch == "riscv" and _is_non_async_epilogue_pc(metadata, cfg_table, pc):
+        return "non-async-epilogue-gap"
+    if (
+        policy.arch == "arm"
+        and metadata is not None
+        and not _ehabi_covers_pc(metadata, pc)
+        and _is_arm_epilogue(metadata, cfg_table, pc)
+    ):
+        return "arm-epilogue-no-exidx"
+    return None
+
+
+def _is_ehabi_only_entry_or_branch_gap(
     metadata: UnwindMetadata | None,
     cfg_table: StaticControlFlowTable | None,
     pc: int,
@@ -223,13 +347,13 @@ def _is_no_debug_frame_prologue_or_epilogue(
     sym = metadata.elf.function_containing(pc)
     if sym is None:
         return False
-    if pc - sym.start <= 12:
+    if not _ehabi_covers_pc(metadata, pc):
         return True
-    if cfg_table is not None:
-        site = cfg_table.sites.get(pc)
-        if site is not None and site.kind in ("return", "tail"):
-            return True
-    return False
+    site = cfg_table.sites.get(pc) if cfg_table is not None else None
+    return (
+        pc - sym.start <= 12
+        or (site is not None and (site.kind == "tail" or site.conditional))
+    ) and not _is_arm_epilogue(metadata, cfg_table, pc)
 
 
 def classify_evaluation(
@@ -358,24 +482,26 @@ def classify_evaluation(
                 idx == 1
                 and policy.strip_mode == "no-debug-frame"
                 and policy.arch == "arm"
-                and _is_no_debug_frame_prologue_or_epilogue(
-                    metadata, cfg_table, prev_pc
-                )
+                and _is_ehabi_only_entry_or_branch_gap(metadata, cfg_table, prev_pc)
             ):
                 return OracleVerdict(
                     classification="expected_fail_closed",
                     bucket="ehabi-only-debug-frame-gap",
-                    detail=f"EHABI-only prologue/epilogue divergence at {prev_pc:#x}",
+                    detail=f"EHABI-only entry or branch divergence at {prev_pc:#x}",
                     stop_reason=result.stop_reason,
                 )
             if (
                 idx == 1
-                and not policy.has_async_unwind_tables
-                and _is_non_async_epilogue_pc(metadata, cfg_table, prev_pc)
+                and (
+                    bucket := _non_async_gap_bucket(
+                        policy, metadata, cfg_table, prev_pc
+                    )
+                )
+                is not None
             ):
                 return OracleVerdict(
                     classification="expected_fail_closed",
-                    bucket="non-async-epilogue-gap",
+                    bucket=bucket,
                     detail=(
                         f"epilogue teardown without -fasynchronous-unwind-tables at {prev_pc:#x}"
                     ),
@@ -416,7 +542,13 @@ def classify_evaluation(
         )
         return OracleVerdict(
             classification="pass",
-            bucket="tail-call-elided" if has_tail_elision else "clean",
+            bucket=(
+                "epilogue"
+                if any(frame.method == "epilogue" for frame in result.frames)
+                else "tail-call-elided"
+                if has_tail_elision
+                else "clean"
+            ),
             detail="complete unwind matches dynamic shadow stack",
             stop_reason=result.stop_reason,
         )
@@ -469,6 +601,20 @@ def classify_evaluation(
             stop_reason=reason,
         )
 
+    if (
+        arch == "arm"
+        and len(result.frames) == 1
+        and metadata is not None
+        and _ehabi_covers_pc(metadata, norm_seed)
+        and _is_arm_epilogue(metadata, cfg_table, norm_seed)
+    ):
+        return OracleVerdict(
+            classification="defect",
+            bucket="unexpected-unwind-refusal",
+            detail=f"covered Arm epilogue at {norm_seed:#x} stopped with {reason}",
+            stop_reason=reason,
+        )
+
     if reason == "cfi-expression-register-location":
         return OracleVerdict(
             classification="expected_fail_closed",
@@ -498,9 +644,14 @@ def classify_evaluation(
             stop_reason=reason,
         )
 
+    failing_pc = result.frames[-1].address_in_block
     if (
         policy.strip_mode == "no-debug-frame"
         and policy.arch == "arm"
+        and (
+            _is_ehabi_only_entry_or_branch_gap(metadata, cfg_table, failing_pc)
+            or (metadata is None and reason == "ehabi-no-matching-function")
+        )
         and (
             reason
             in (
@@ -522,7 +673,6 @@ def classify_evaluation(
             stop_reason=reason,
         )
 
-    failing_pc = result.frames[-1].address_in_block
     failing_sym = metadata.elf.function_containing(failing_pc) if metadata else None
     if (
         policy.expects_save_restore
@@ -608,9 +758,7 @@ def classify_evaluation(
         )
 
     if (
-        not policy.has_async_unwind_tables
-        and cfg_table is not None
-        and len(result.frames) == 1
+        len(result.frames) == 1
         and reason
         in (
             "cfi-stack-overflow",
@@ -619,11 +767,12 @@ def classify_evaluation(
             "return-address-zero",
             "ehabi-zero-return-address",
         )
-        and _is_non_async_epilogue_pc(metadata, cfg_table, snapshot.stop_pc)
+        and (bucket := _non_async_gap_bucket(policy, metadata, cfg_table, norm_seed))
+        is not None
     ):
         return OracleVerdict(
             classification="expected_fail_closed",
-            bucket="non-async-epilogue-gap",
+            bucket=bucket,
             detail=f"epilogue site without -fasynchronous-unwind-tables ({reason})",
             stop_reason=reason,
         )

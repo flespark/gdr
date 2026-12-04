@@ -167,6 +167,33 @@ def decode_arm_word(address: int, word: int) -> ArmInstruction:
             },
         )
 
+    if condition != 0xF and word & 0x0F900E00 == 0x0C900A00:
+        rn = (word >> 16) & 0xF
+        wback = bool(word & (1 << 21))
+        d_bit = (word >> 22) & 1
+        vd = (word >> 12) & 0xF
+        count = word & 0xFF
+        single = word & 0x100 == 0
+        if single:
+            first = (vd << 1) | d_bit
+        else:
+            if count & 1 or count > 32:
+                return _instruction(address, "other", {"word": word})
+            first = (d_bit << 4) | vd
+            count //= 2
+        if count == 0 or first + count > 32 or (rn == 15 and wback):
+            return _instruction(address, "other", {"word": word})
+        operands: dict[str, int | bool | str] = {
+            "rn": rn,
+            "first": first,
+            "count": count,
+            "wback": wback,
+            "cond": cond,
+        }
+        if single:
+            operands["single"] = True
+        return _instruction(address, "vldmia", operands)
+
     if word & 0x0C000000 == 0x04000000 and not word & (1 << 25):
         load = bool(word & (1 << 20))
         return _instruction(
@@ -204,7 +231,7 @@ def decode_arm_word(address: int, word: int) -> ArmInstruction:
         return _instruction(address, mnemonic, operands)
 
     if word & 0x0C000000 == 0 and not word & (1 << 25):
-        if word & 0x0FC000F0 == 0x00000090:
+        if word & 0x90 == 0x90:
             return _instruction(address, "other", {"word": word})
         operation = (word >> 21) & 0xF
         if operation in (8, 9, 10, 11) and word & (1 << 20):
@@ -234,6 +261,7 @@ def decode_arm_word(address: int, word: int) -> ArmInstruction:
             operands["shift_register"] = (word >> 8) & 0xF
         else:
             operands["shift"] = (word >> 5) & 0x1F
+            operands["shift_amount"] = (word >> 7) & 0x1F
         if mnemonic in {"mov", "mvn"}:
             operands["rd"] = (word >> 12) & 0xF
         else:

@@ -126,6 +126,13 @@ def decode_thumb16(address: int, hw: int) -> ThumbInstruction:
                 "imm": ((hw >> 6) & 0x1F) * 4,
             },
         )
+    if hw & 0xF800 == 0x9800:
+        return ThumbInstruction(
+            address,
+            2,
+            "ldr_imm",
+            {"rt": (hw >> 8) & 7, "rn": 13, "imm": (hw & 0xFF) * 4},
+        )
     if hw & 0xF800 == 0x6000:
         return ThumbInstruction(
             address,
@@ -424,33 +431,45 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
     block = decode_block_transfer(address, first, second)
     if block is not None:
         return block
-    if first & 0xFFB0 in (0xED20, 0xECB0) and second & 0x0F00 == 0x0B00:
+    if first & 0xFFB0 in (0xED20, 0xECB0) and second & 0x0F01 == 0x0B00:
+        first_register = (((first >> 6) & 1) << 4) | ((second >> 12) & 0xF)
+        count = (second & 0xFF) // 2
+        if not 1 <= count <= 16 or first_register + count > 32:
+            return ThumbInstruction(
+                address, 4, "other", {"first": first, "second": second}
+            )
         return ThumbInstruction(
             address,
             4,
             "vstmdb" if first & 0xFFB0 == 0xED20 else "vldmia",
             {
                 "rn": first & 0xF,
-                "first": (((first >> 6) & 0x1) << 4) | ((second >> 12) & 0xF),
-                "count": (second & 0xFF) // 2,
+                "first": first_register,
+                "count": count,
             },
         )
     if first & 0xFFB0 in (0xED20, 0xECB0) and second & 0x0F00 == 0x0A00:
+        first_register = (((second >> 12) & 0xF) << 1) | ((first >> 6) & 1)
+        count = second & 0xFF
+        if count == 0 or first_register + count > 32:
+            return ThumbInstruction(
+                address, 4, "other", {"first": first, "second": second}
+            )
         return ThumbInstruction(
             address,
             4,
             "vstmdb" if first & 0xFFB0 == 0xED20 else "vldmia",
             {
                 "rn": first & 0xF,
-                "first": (((second >> 12) & 0xF) << 1) | ((first >> 6) & 0x1),
-                "count": second & 0xFF,
+                "first": first_register,
+                "count": count,
                 "single": True,
             },
         )
     if first == 0xF3BF and second in (0x8F4F, 0x8F6F):
         return ThumbInstruction(address, 4, "dsb" if second == 0x8F4F else "isb", {})
-    mov_encoding = first & 0xFBF0
-    if mov_encoding in (0xF240, 0xF2C0):
+    wide_encoding = first & 0xFBF0
+    if wide_encoding in (0xF240, 0xF2C0) and second & 0x8000 == 0:
         immediate = (
             (((first >> 10) & 1) << 11)
             | ((first & 0xF) << 12)
@@ -460,8 +479,24 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
         return ThumbInstruction(
             address,
             4,
-            "movt" if mov_encoding == 0xF2C0 else "movw",
+            "movt" if wide_encoding == 0xF2C0 else "movw",
             {"rd": (second >> 8) & 0xF, "imm": immediate},
+        )
+    if wide_encoding in (0xF200, 0xF2A0) and second & 0x8000 == 0:
+        rn = first & 0xF
+        rd = (second >> 8) & 0xF
+        imm12 = (
+            (((first >> 10) & 1) << 11) | (((second >> 12) & 7) << 8) | (second & 0xFF)
+        )
+        if rn == 15:
+            return ThumbInstruction(
+                address, 4, "other", {"first": first, "second": second}
+            )
+        return ThumbInstruction(
+            address,
+            4,
+            "addw" if wide_encoding == 0xF200 else "subw",
+            {"rd": rd, "rn": rn, "imm": imm12},
         )
     if first & 0xFFF0 == 0xFAB0 and second & 0xF0F0 == 0xF080:
         return ThumbInstruction(
@@ -490,7 +525,7 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
                 "shift_amount": (second >> 4) & 3,
             },
         )
-    if first & 0xFE00 == 0xEA00:
+    if first & 0xFE00 == 0xEA00 and second & 0x8000 == 0:
         operation = (first >> 5) & 0xF
         if operation == 0xD:
             return ThumbInstruction(
@@ -517,7 +552,7 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
             25,
         )
         return ThumbInstruction(address, 4, "bl", {"target": address + 4 + offset})
-    if first & 0xF800 == 0xF000:
+    if first & 0xFA00 == 0xF000 and second & 0x8000 == 0:
         operation = (first >> 5) & 0xF
         names = {
             0: "and",
@@ -528,10 +563,17 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
             8: "add",
             10: "adc",
             11: "sbc",
-            13: "cmp",
+            13: "sub",
             14: "rsb",
         }
-        mnemonic = names.get(operation)
+        rd = (second >> 8) & 0xF
+        set_flags = bool(first & 0x10)
+        test_alias = rd == 15 and set_flags
+        mnemonic = (
+            {4: "teq", 8: "cmn", 13: "cmp"}.get(operation)
+            if test_alias
+            else names.get(operation)
+        )
         if mnemonic is not None:
             immediate = (
                 (((first >> 10) & 1) << 11)
@@ -541,27 +583,36 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
             operands = {
                 "rn": first & 0xF,
                 "immediate": _thumb_expand_imm(immediate),
-                "set_flags": mnemonic == "cmp" or bool(second & 0x1000),
+                "set_flags": set_flags,
             }
-            if mnemonic not in {"cmp", "cmn", "tst", "teq"}:
-                operands["rd"] = (second >> 8) & 0xF
+            if not test_alias:
+                operands["rd"] = rd
             return ThumbInstruction(address, 4, mnemonic, operands)
-    if first & 0xFE00 == 0xEA00:
+    if first & 0xFE00 == 0xEA00 and second & 0x8000 == 0:
         operation = (first >> 5) & 0xF
         names = {0: "and", 1: "bic", 2: "orr", 4: "eor", 8: "add", 13: "sub", 14: "rsb"}
         mnemonic = names.get(operation)
         if mnemonic is not None:
+            shift = (second >> 4) & 3
+            shift_amount = (((second >> 12) & 7) << 2) | ((second >> 6) & 3)
+            rd = (second >> 8) & 0xF
+            rm = second & 0xF
+            set_flags = bool(first & 0x10)
+            if first & 0xFFEF == 0xEA4F and shift == 0 and shift_amount == 0:
+                return ThumbInstruction(
+                    address, 4, "mov", {"rd": rd, "rm": rm, "set_flags": set_flags}
+                )
             return ThumbInstruction(
                 address,
                 4,
                 mnemonic,
                 {
                     "rn": first & 0xF,
-                    "rd": (second >> 8) & 0xF,
-                    "rm": second & 0xF,
-                    "shift": (second >> 4) & 3,
-                    "shift_amount": (((second >> 12) & 7) << 2) | ((second >> 6) & 3),
-                    "set_flags": bool(first & 0x10),
+                    "rd": rd,
+                    "rm": rm,
+                    "shift": shift,
+                    "shift_amount": shift_amount,
+                    "set_flags": set_flags,
                 },
             )
     return ThumbInstruction(address, 4, "other", {"first": first, "second": second})

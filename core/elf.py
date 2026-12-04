@@ -15,7 +15,9 @@ from typing import Literal, NamedTuple
 
 Endian = Literal["little", "big"]
 Arch = Literal["arm", "riscv"]
-Method = Literal["seed", "ehabi", "cfi", "leaf", "frame-pointer", "exception"]
+Method = Literal[
+    "seed", "ehabi", "cfi", "epilogue", "leaf", "frame-pointer", "exception"
+]
 
 Reader = Callable[[int, int], "bytes | None"]
 

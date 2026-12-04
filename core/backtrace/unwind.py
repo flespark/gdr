@@ -1,19 +1,19 @@
 """Bounded, read-only task stack unwinding over ELF unwind metadata (pure).
 
-The driver consumes :mod:`core.backtrace.unwind_ehabi` and :mod:`core.backtrace.unwind_cfi` tables and
-uses instruction-proven leaf returns or a validated frame-pointer chain only
-for clean uncovered PCs. It never calls an inferior function and never writes target
-memory.  Every ordinary frame preserves or advances SP inside the current stack
-segment; crossing to another segment requires an architecture-owned exception
-transition proof.  Each walk is bounded by a maximum depth, and a malformed or
-unsupported record becomes a stop reason, never a guessed register value.
+The driver consumes :mod:`core.backtrace.unwind_ehabi` and :mod:`core.backtrace.unwind_cfi`
+tables. Arm epilogue proofs recover caller state when metadata describes a stack
+that the epilogue has dismantled. Instruction-proven leaf returns and validated
+frame-pointer chains handle clean uncovered PCs. The driver never calls an
+inferior function or writes target memory. Every ordinary frame preserves or
+advances SP inside the current stack segment. Crossing to another segment
+requires an architecture-owned exception transition proof. The driver bounds
+walk depth and reports malformed or unsupported records as stop reasons.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from ..elf import (
     EM_RISCV,
@@ -23,11 +23,13 @@ from ..elf import (
     Endian,
     Method,
     Reader,
+    RegisterConvention,
     convention_for_arch,
 )
 from ..stack_frame_parser import read_block as read_block
 from ..stack_frame_parser import read_slot as read_slot
 from .unwind_cfi import (
+    CfaRule,
     CfiRow,
     CfiTable,
     EncodedPointerContext,
@@ -35,6 +37,7 @@ from .unwind_cfi import (
     parse_cfi_section,
 )
 from .unwind_ehabi import EhabiTable, parse_ehabi, unwind_ehabi
+from .unwind_epilogue import unwind_arm_epilogue
 from .unwind_expr import evaluate_cfi_expression
 from .unwind_leaf import prove_leaf_return
 from .unwind_segments import (
@@ -53,6 +56,23 @@ from .unwind_segments import (
 # ---------------------------------------------------------------------------
 # Unwind driver
 # ---------------------------------------------------------------------------
+
+_STALE_EHABI_ERRORS = {
+    "eh-memory-error",
+    "eh-stack-overflow",
+    "eh-stack-underflow",
+    "eh-no-progress",
+    "ehabi-zero-return-address",
+    "ehabi-set-vsp-unsupported",
+}
+_STALE_CFI_ERRORS = {
+    "cfi-memory-error",
+    "cfi-stack-overflow",
+    "cfi-stack-underflow",
+    "cfi-no-progress",
+    "cfi-return-address-missing",
+}
+_FrameState = tuple[dict[int, int], int, int]
 
 
 @dataclass(frozen=True)
@@ -505,6 +525,21 @@ def _lookup_cfi_row(
     return None, failures, saw_row_error
 
 
+def _caller_position(
+    state: _FrameState, convention: RegisterConvention
+) -> tuple[int, int]:
+    return state[1], convention.normalize_pc(state[2])
+
+
+def _cfi_return_rules(
+    row: CfiRow, return_register: int
+) -> tuple[CfaRule, int, RegisterRule | None]:
+    register = (
+        row.return_register if row.return_register is not None else return_register
+    )
+    return row.cfa, register, row.registers.get(register)
+
+
 def unwind_chain(
     seed: SeedFrame,
     metadata: UnwindMetadata | None,
@@ -791,9 +826,11 @@ def unwind_chain(
         parse_failures: list[str] = []
         exact_caller_pc = False
         frame_evidence: tuple[str, ...] = ()
-        new_regs: Any = regs
-        new_sp = sp
-        new_pc = pc
+        outcome: _FrameState | None = None
+        check_epilogue = False
+        cfi_row: CfiRow | None = None
+        cfi_outcome: _FrameState | str | None = None
+        saw_row_error = False
         step_method: Method = "cfi"
         if metadata is not None and metadata.ehabi is not None:
             symbol = metadata.elf.function_containing(lookup_pc)
@@ -804,7 +841,7 @@ def unwind_chain(
                 and (entry.start & ~1) == symbol.start
             ):
                 has_metadata = True
-                outcome = unwind_ehabi(
+                ehabi_outcome = unwind_ehabi(
                     entry,
                     table=metadata.ehabi,
                     sp=sp,
@@ -814,14 +851,23 @@ def unwind_chain(
                     stack_high=high,
                     endian=endian,
                 )
+                check_epilogue = (
+                    arch == "arm"
+                    and lookup_pc == pc
+                    and (
+                        isinstance(ehabi_outcome, tuple)
+                        or ehabi_outcome in _STALE_EHABI_ERRORS
+                    )
+                    and not entry.cant_unwind
+                )
                 # NOTE: .ARM.exidx encodes a single post-prologue unwind program
                 # per function. At the first instruction (lookup_pc == symbol.start)
                 # no prologue push has executed yet, so a non-zero VSP delta or
                 # clean-program evaluation failure from reading an unpushed frame
-                # cannot apply; defer to per-PC DWARF CFI or leaf proof.
+                # cannot apply.
                 if lookup_pc == symbol.start and (
-                    (isinstance(outcome, tuple) and outcome[1] != sp)
-                    or outcome
+                    (isinstance(ehabi_outcome, tuple) and ehabi_outcome[1] != sp)
+                    or ehabi_outcome
                     in (
                         "eh-memory-error",
                         "eh-stack-overflow",
@@ -830,56 +876,21 @@ def unwind_chain(
                 ):
                     ehabi_unexecuted_prologue = True
                     attempts.append("ehabi-prologue-unexecuted")
-                    outcome = None
-                elif isinstance(outcome, tuple):
-                    new_regs, new_sp, new_pc = outcome
-                    step_method: Method = "ehabi"
-                    # NOTE: Shrink-wrapped prologues/epilogues can place a
-                    # stack-neutral or partial-frame PC after symbol.start;
-                    # per-PC DWARF CFI is authoritative when it disagrees.
-                    if metadata.cfi_tables:
-                        cfi_row, _, _ = _lookup_cfi_row(metadata.cfi_tables, lookup_pc)
-                        if cfi_row is not None:
-                            cfi_outcome = _unwind_cfi(
-                                cfi_row,
-                                regs=regs,
-                                sp=sp,
-                                read=read,
-                                ptr_size=ptr_size,
-                                endian=endian,
-                                return_register=return_register,
-                                sp_register=sp_register,
-                                stack_low=low,
-                                stack_high=high,
-                            )
-                            if isinstance(cfi_outcome, tuple) and (
-                                cfi_outcome[1] != new_sp
-                                or convention.normalize_pc(cfi_outcome[2])
-                                != convention.normalize_pc(new_pc)
-                            ):
-                                new_regs, new_sp, new_pc = cfi_outcome
-                                step_method = "cfi"
-                                exact_caller_pc = cfi_row.signal_frame
+                elif isinstance(ehabi_outcome, tuple):
+                    outcome = ehabi_outcome
+                    step_method = "ehabi"
                 else:
-                    attempts.append(outcome)
-                    outcome = None
+                    attempts.append(ehabi_outcome)
             else:
                 attempts.append("ehabi-no-matching-function")
-                outcome = None
-        else:
-            outcome = None
-            step_method = "cfi"
-        if outcome is None and metadata is not None:
-            row, row_failures, saw_row_error = _lookup_cfi_row(
+        if metadata is not None:
+            cfi_row, parse_failures, saw_row_error = _lookup_cfi_row(
                 metadata.cfi_tables, lookup_pc
             )
-            if saw_row_error:
-                has_metadata = True
-            parse_failures.extend(row_failures)
-            if row is not None:
-                has_metadata = True
-                outcome = _unwind_cfi(
-                    row,
+            has_metadata |= cfi_row is not None or bool(parse_failures)
+            if cfi_row is not None:
+                cfi_outcome = _unwind_cfi(
+                    cfi_row,
                     regs=regs,
                     sp=sp,
                     read=read,
@@ -890,19 +901,26 @@ def unwind_chain(
                     stack_low=low,
                     stack_high=high,
                 )
-                if isinstance(outcome, tuple):
-                    new_regs, new_sp, new_pc = outcome
+                if isinstance(cfi_outcome, tuple) and (
+                    outcome is None
+                    or _caller_position(cfi_outcome, convention)
+                    != _caller_position(outcome, convention)
+                ):
+                    outcome = cfi_outcome
                     step_method = "cfi"
-                    exact_caller_pc = row.signal_frame
-                else:
-                    attempts.append(outcome)
-                    outcome = None
-            else:
-                has_metadata = has_metadata or bool(parse_failures)
+                    exact_caller_pc = cfi_row.signal_frame
+                elif isinstance(cfi_outcome, str) and outcome is None:
+                    attempts.append(cfi_outcome)
+            elif outcome is None:
                 attempts.extend(parse_failures or ["cfi-no-fde"])
         if (
             outcome is None
-            and (not has_metadata or (ehabi_unexecuted_prologue and not parse_failures))
+            and (
+                not has_metadata
+                or (
+                    ehabi_unexecuted_prologue and cfi_row is None and not parse_failures
+                )
+            )
             and metadata is not None
         ):
             exidx = metadata.elf.section(".ARM.exidx")
@@ -917,16 +935,91 @@ def unwind_chain(
                         regs, proof.return_register, "leaf-return-address-missing"
                     )
                     break
-                new_regs = _RecoveredRegisters(regs)
+                leaf_regs = _RecoveredRegisters(regs)
                 for register in (*proof.clobbered, proof.return_register):
-                    new_regs.pop(register, None)
-                    new_regs.unavailable[register] = "leaf-register-unavailable"
-                new_sp, new_pc = sp, raw_return
-                outcome = new_regs, new_sp, new_pc
+                    leaf_regs.pop(register, None)
+                    leaf_regs.unavailable[register] = "leaf-register-unavailable"
+                outcome = leaf_regs, sp, raw_return
                 step_method = "leaf"
                 frame_evidence = proof.evidence
+        if (
+            check_epilogue
+            and metadata is not None
+            and step_method != "leaf"
+            and not saw_row_error
+            and (cfi_row is not None or not parse_failures)
+            and (
+                cfi_outcome is None
+                or isinstance(cfi_outcome, tuple)
+                or cfi_outcome in _STALE_CFI_ERRORS
+            )
+        ):
+            exidx = metadata.elf.section(".ARM.exidx")
+            epilogue = (
+                unwind_arm_epilogue(
+                    metadata.elf,
+                    lookup_pc,
+                    sp=sp,
+                    regs=regs,
+                    read=read,
+                    stack_low=low,
+                    stack_high=high,
+                    endian=endian,
+                )
+                if exidx is None or len(exidx.data) % 8 == 0
+                else None
+            )
+            if epilogue is not None:
+                position = epilogue.sp, convention.normalize_pc(epilogue.pc)
+                cfi_agrees = (
+                    isinstance(cfi_outcome, tuple)
+                    and _caller_position(cfi_outcome, convention) == position
+                )
+                cfi_async = False
+                unsafe_return_row = False
+                if (
+                    cfi_row is not None
+                    and not cfi_agrees
+                    and epilogue.return_pc != lookup_pc
+                ):
+                    ret_row, ret_failures, ret_row_error = _lookup_cfi_row(
+                        metadata.cfi_tables, epilogue.return_pc
+                    )
+                    unsafe_return_row = ret_row_error or (
+                        ret_row is None and bool(ret_failures)
+                    )
+                    cfi_async = ret_row is not None and (
+                        _cfi_return_rules(cfi_row, return_register)
+                        != _cfi_return_rules(ret_row, return_register)
+                    )
+                if (
+                    cfi_row is not None
+                    and isinstance(cfi_outcome, tuple)
+                    and (cfi_agrees or (cfi_async and not unsafe_return_row))
+                ):
+                    outcome = cfi_outcome
+                    step_method = "cfi"
+                    exact_caller_pc = cfi_row.signal_frame
+                elif (
+                    not cfi_async
+                    and not unsafe_return_row
+                    and (
+                        outcome is None
+                        or _caller_position(outcome, convention) != position
+                    )
+                ):
+                    epilogue_regs = _RecoveredRegisters(epilogue.regs)
+                    for register in epilogue.clobbered:
+                        epilogue_regs.pop(register, None)
+                        epilogue_regs.unavailable[register] = (
+                            "epilogue-register-unavailable"
+                        )
+                    outcome = epilogue_regs, epilogue.sp, epilogue.pc
+                    step_method = "epilogue"
+                    exact_caller_pc = False
+                    frame_evidence = epilogue.evidence
         if outcome is None and allow_frame_pointer and not has_metadata:
-            outcome = _unwind_frame_pointer(
+            fp_outcome = _unwind_frame_pointer(
                 arch=arch,
                 regs=regs,
                 sp=sp,
@@ -937,12 +1030,11 @@ def unwind_chain(
                 stack_low=low,
                 stack_high=high,
             )
-            if isinstance(outcome, tuple):
-                new_regs, new_sp, new_pc = outcome
+            if isinstance(fp_outcome, tuple):
+                outcome = fp_outcome
                 step_method = "frame-pointer"
             else:
-                attempts.append(outcome)
-                outcome = None
+                attempts.append(fp_outcome)
         if outcome is None:
             cfi_failures = [
                 reason for reason in attempts if reason.startswith(("cfi-", "eh-"))
@@ -966,7 +1058,7 @@ def unwind_chain(
                     stop_reason = attempts[0] if attempts else "no-unwind-info"
             break
 
-        raw_caller = new_pc
+        new_regs, new_sp, raw_caller = outcome
         transition = _apply_transition(raw_caller, new_regs, new_sp, current)
         if isinstance(transition, str):
             stop_reason = transition

@@ -1,9 +1,8 @@
-"""capstone differential oracle: Thumb/A32/RISC-V decoders and leaf proofs.
+"""Capstone differential tests for Thumb, A32, and RISC-V decoders and leaf proofs.
 
-Layer 1 uses deterministic instruction streams plus seeded random bit patterns;
-layer 2 extracts pure-code intervals from cached firmware ELFs.  Instruction
-width is asserted to agree at every Capstone-recognised position, and the
-decoded semantics of branches, stack transfers and literal loads are compared.
+The tests use deterministic instruction streams, seeded random bit patterns, and
+code intervals from cached firmware ELFs. They compare instruction widths at
+Capstone-recognized positions and compare operands for selected encodings.
 """
 
 from __future__ import annotations
@@ -78,7 +77,7 @@ def _reglist(operands, *, thumb1: bool = False) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Layer 1: deterministic corpora
+# Deterministic instruction streams
 # ---------------------------------------------------------------------------
 
 _THUMB_HALFWORDS = (
@@ -469,6 +468,193 @@ def test_thumb_bare_or_reserved_it_encodings_stay_undecoded(halfwords):
     assert not isinstance(decoded, str) and decoded.mnemonic != "it"
 
 
+@pytest.mark.parametrize("halfword", [0x9800, 0x9B25, 0x9FFF])
+def test_thumb_sp_relative_load_matches_capstone(halfword: int) -> None:
+    blob = struct.pack("<H", halfword)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.id == arm.ARM_INS_LDR
+    reg, memory = reference.operands
+    assert memory.mem.base == arm.ARM_REG_SP
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1002)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "ldr_imm"
+    assert decoded.size == reference.size == 2
+    assert decoded.operands == {
+        "rt": _cap_reg(reg.reg),
+        "rn": _cap_reg(memory.mem.base),
+        "imm": memory.mem.disp,
+    }
+
+
+@pytest.mark.parametrize(
+    "first,second,mnemonic",
+    [
+        (0xF20D, 0x0D00, "addw"),
+        (0xF207, 0x4B56, "addw"),
+        (0xF60D, 0x7DFF, "addw"),
+        (0xF2A7, 0x0D00, "subw"),
+        (0xF2A7, 0x5D67, "subw"),
+        (0xF6AD, 0x7DFF, "subw"),
+    ],
+)
+def test_thumb_plain_immediate_arithmetic_matches_capstone(
+    first: int, second: int, mnemonic: str
+) -> None:
+    blob = struct.pack("<HH", first, second)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == mnemonic and not reference.update_flags
+    rd, rn, immediate = reference.operands
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == mnemonic
+    assert decoded.size == reference.size == 4
+    assert decoded.operands == {
+        "rd": _cap_reg(rd.reg),
+        "rn": _cap_reg(rn.reg),
+        "imm": immediate.imm,
+    }
+
+
+@pytest.mark.parametrize(
+    "first,second,cap_mnemonic,mnemonic",
+    [
+        (0xF10D, 0x0D08, "add.w", "add"),
+        (0xF10D, 0x1D08, "add.w", "add"),
+        (0xF50D, 0x7D80, "add.w", "add"),
+        (0xF11D, 0x0D08, "adds.w", "add"),
+        (0xF11D, 0x0F08, "cmn.w", "cmn"),
+        (0xF1A7, 0x0D08, "sub.w", "sub"),
+        (0xF5AD, 0x7D80, "sub.w", "sub"),
+        (0xF1B2, 0x0308, "subs.w", "sub"),
+        (0xF1B2, 0x33A5, "subs.w", "sub"),
+        (0xF1A2, 0x1FB0, "sub.w", "sub"),
+        (0xF1B2, 0x3FA5, "cmp.w", "cmp"),
+        (0xF1BD, 0x0F08, "cmp.w", "cmp"),
+        (0xF093, 0x2F25, "teq.w", "teq"),
+    ],
+)
+def test_thumb_modified_immediate_data_processing_matches_capstone(
+    first: int, second: int, cap_mnemonic: str, mnemonic: str
+) -> None:
+    blob = struct.pack("<HH", first, second)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == cap_mnemonic
+    *destination, rn, immediate = reference.operands
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == mnemonic
+    assert decoded.size == reference.size == 4
+    expected: dict[str, int | bool | None] = {
+        "rn": _cap_reg(rn.reg),
+        "immediate": immediate.imm & 0xFFFFFFFF,
+        "set_flags": reference.update_flags,
+    }
+    if destination:
+        expected["rd"] = _cap_reg(destination[0].reg)
+    assert decoded.operands == expected
+
+
+@pytest.mark.parametrize("halfwords", [(0xF20F, 0x0104), (0xF2AF, 0x0104)])
+def test_thumb_pc_relative_adr_is_excluded_from_wide_arithmetic(
+    halfwords: tuple[int, int],
+) -> None:
+    blob = struct.pack("<HH", *halfwords)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    if reference.id != arm.ARM_INS_ADR:
+        assert reference.mnemonic in {"addw", "subw"}
+        assert reference.operands[1].reg == arm.ARM_REG_PC
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
+    assert decoded.size == reference.size == 4
+
+
+@pytest.mark.parametrize(
+    "halfwords,cap_mnemonic",
+    [
+        ((0x97FF,), "str"),
+        ((0xA000,), "adr"),
+        ((0xF20D, 0x8104), "bhi.w"),
+        ((0xF1A7, 0x8104), "bvs.w"),
+        ((0xF2AD, 0x8104), "bge.w"),
+        ((0xF10D, 0x8D04), "bmi.w"),
+        ((0xF24D, 0x8104), "bls.w"),
+        ((0xF2C1, 0x8104), "blt.w"),
+        ((0xF300, 0x011F), "ssat"),
+    ],
+)
+def test_thumb_adjacent_encodings_have_distinct_mnemonics(
+    halfwords: tuple[int, ...], cap_mnemonic: str
+) -> None:
+    blob = struct.pack(f"<{len(halfwords)}H", *halfwords)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == cap_mnemonic
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1000 + len(blob))
+    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
+    assert decoded.size == reference.size
+
+
+@pytest.mark.parametrize(
+    "halfwords", [(0xEA47, 0x820B), (0xEA4F, 0x8D07), (0xEBA0, 0x8101)]
+)
+def test_thumb_wide_register_group_rejects_reserved_second_halfword(
+    halfwords: tuple[int, int],
+) -> None:
+    blob = struct.pack("<HH", *halfwords)
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
+    assert decoded.size == 4
+
+
+@pytest.mark.parametrize("halfwords", [(0xEA4F, 0x0D07), (0xEA5F, 0x0A0C)])
+def test_thumb_wide_register_move_matches_capstone(
+    halfwords: tuple[int, int],
+) -> None:
+    blob = struct.pack("<HH", *halfwords)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.id == arm.ARM_INS_MOV
+    rd, rm = reference.operands
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "mov"
+    assert decoded.size == reference.size == 4
+    assert decoded.operands == {
+        "rd": _cap_reg(rd.reg),
+        "rm": _cap_reg(rm.reg),
+        "set_flags": reference.update_flags,
+    }
+
+
+@pytest.mark.parametrize(
+    "halfwords,cap_mnemonic,shift,amount",
+    [
+        ((0xEA47, 0x020B), "orr.w", 0, 0),
+        ((0xEA47, 0x224B), "orr.w", 0, 9),
+        ((0xEA4F, 0x2247), "lsl.w", 0, 9),
+        ((0xEA4F, 0x0217), "lsr.w", 1, 0),
+    ],
+)
+def test_thumb_orr_and_shift_aliases_keep_their_operands(
+    halfwords: tuple[int, int], cap_mnemonic: str, shift: int, amount: int
+) -> None:
+    blob = struct.pack("<HH", *halfwords)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == cap_mnemonic
+    rd, rn_or_rm, rm_or_immediate = reference.operands
+    if reference.id == arm.ARM_INS_ORR:
+        rn, rm = _cap_reg(rn_or_rm.reg), _cap_reg(rm_or_immediate.reg)
+        assert rm_or_immediate.shift.value == amount
+    else:
+        rn, rm = 15, _cap_reg(rn_or_rm.reg)
+        assert rm_or_immediate.imm == (amount or 32)
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "orr"
+    assert decoded.size == reference.size == 4
+    assert decoded.operands == {
+        "rd": _cap_reg(rd.reg),
+        "rn": rn,
+        "rm": rm,
+        "shift": shift,
+        "shift_amount": amount,
+        "set_flags": reference.update_flags,
+    }
+
+
 # ---------------------------------------------------------------------------
 # A32 and RISC-V semantics
 # ---------------------------------------------------------------------------
@@ -505,6 +691,92 @@ def test_a32_control_flow_and_stack_transfers_match_capstone():
             )
             checked += 1
     assert checked > 0
+
+
+@pytest.mark.parametrize(
+    "word,cond,single",
+    [
+        (0xECBD8B08, "al", False),
+        (0xECBD8A04, "al", True),
+        (0x1CBD8B08, "ne", False),
+        (0xECB11B06, "al", False),
+        (0xEC9D8B08, "al", False),
+        (0xEC9D8A04, "al", True),
+        (0x0CD18A02, "eq", True),
+        (0xECDDFB02, "al", False),
+        (0xECBD0A20, "al", True),
+        (0xECFD0A01, "al", True),
+    ],
+)
+def test_a32_vldmia_matches_capstone(word: int, cond: str, single: bool) -> None:
+    blob = struct.pack("<I", word)
+    (reference,) = _arm_engine().disasm(blob, 0x1000)
+    assert reference.id in {arm.ARM_INS_VLDMIA, arm.ARM_INS_VPOP}
+    registers = [operand.reg for operand in reference.operands]
+    if reference.id == arm.ARM_INS_VPOP:
+        rn, wback = 13, True
+    else:
+        rn, wback = _cap_reg(registers.pop(0)), reference.writeback
+    register_base = arm.ARM_REG_S0 if single else arm.ARM_REG_D0
+    first = registers[0] - register_base
+    assert registers == list(
+        range(register_base + first, register_base + first + len(registers))
+    )
+    assert (
+        reference.cc
+        == {
+            "al": arm.ARM_CC_AL,
+            "eq": arm.ARM_CC_EQ,
+            "ne": arm.ARM_CC_NE,
+        }[cond]
+    )
+    expected: dict[str, int | bool | str | None] = {
+        "rn": rn,
+        "first": first,
+        "count": len(registers),
+        "wback": wback,
+        "cond": cond,
+    }
+    if single:
+        expected["single"] = True
+    decoded = decode_arm(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "vldmia"
+    assert decoded.size == reference.size == 4
+    assert decoded.operands == expected
+
+
+@pytest.mark.parametrize(
+    "word,cap_mnemonic",
+    [
+        (0xFCBD8B08, "ldc2"),
+        (0xED2D8B08, "vpush"),
+        (0xED9D8B08, "vldr"),
+        (0xECBD8B07, "fldmiax"),
+    ],
+)
+def test_a32_vldmia_excludes_neighboring_opcodes(word: int, cap_mnemonic: str) -> None:
+    blob = struct.pack("<I", word)
+    (reference,) = _arm_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == cap_mnemonic
+    decoded = decode_arm(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
+    assert decoded.size == reference.size == 4
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        pytest.param(0xECBD8B00, id="empty-double-list"),
+        pytest.param(0xECBD8A00, id="empty-single-list"),
+        pytest.param(0xECBD0B22, id="too-many-double-registers"),
+        pytest.param(0xECFDFB04, id="double-list-overflow"),
+        pytest.param(0xECFDFA02, id="single-list-overflow"),
+        pytest.param(0xECBF8B08, id="writeback-to-pc"),
+    ],
+)
+def test_a32_vldmia_refuses_unpredictable_encodings(word: int) -> None:
+    decoded = decode_arm(_image(struct.pack("<I", word)), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
 
 
 def test_riscv_stack_and_control_flow_match_capstone():
@@ -558,7 +830,7 @@ def test_riscv64_srli_decodes_high_shamt_against_capstone():
 
 
 # ---------------------------------------------------------------------------
-# Layer 2: cached firmware pure-code intervals
+# Cached firmware code intervals
 # ---------------------------------------------------------------------------
 
 
