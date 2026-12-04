@@ -551,7 +551,7 @@ def test_per_pc_cfi_overrides_ehabi_even_when_ehabi_sp_is_unchanged(monkeypatch)
         ("ehabi-cantunwind", "ehabi-cantunwind"),
         ("ehabi-opcode-unsupported", "ehabi-opcode-unsupported"),
         ("ehabi-no-matching-function", "no-unwind-info"),
-        ("ehabi-prologue-unexecuted", "no-unwind-info"),
+        ("ehabi-prologue-unexecuted", "ehabi-prologue-unexecuted"),
     ],
 )
 def test_explicit_ehabi_stop_reasons_survive_cfi_no_fde(

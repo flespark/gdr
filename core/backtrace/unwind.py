@@ -19,6 +19,7 @@ from ..elf import (
     EM_RISCV,
     MAX_FRAMES,
     Arch,
+    CodeSymbol,
     ElfImage,
     Endian,
     Method,
@@ -26,6 +27,8 @@ from ..elf import (
     RegisterConvention,
     convention_for_arch,
 )
+from ..insn_arm import ArmInstruction, decode_arm
+from ..insn_thumb import ThumbInstruction, decode_thumb
 from ..stack_frame_parser import read_block as read_block
 from ..stack_frame_parser import read_slot as read_slot
 from .unwind_cfi import (
@@ -540,6 +543,134 @@ def _cfi_return_rules(
     return row.cfa, register, row.registers.get(register)
 
 
+_EHABI_PRE_PROLOGUE_MAX_INSTRUCTIONS = 8
+_EHABI_PRE_PROLOGUE_MAX_BYTES = 24
+_ARM_SP_REGISTER = 13
+_ARM_LR_REGISTER = 14
+_ARM_PC_REGISTER = 15
+_EHABI_PRE_PROLOGUE_FLAG_TESTS = frozenset(("cmn", "cmp", "teq", "tst", "tst_imm"))
+_EHABI_PRE_PROLOGUE_SCALARS = frozenset(
+    (
+        "adc",
+        "adcs",
+        "add",
+        "add_imm",
+        "adds",
+        "addw",
+        "and",
+        "and_imm",
+        "ands",
+        "asrs",
+        "bic",
+        "bic_imm",
+        "bics",
+        "clz",
+        "eor",
+        "eors",
+        "ldr",
+        "ldr_imm",
+        "ldr_literal",
+        "ldr_reg",
+        "lsls",
+        "lsrs",
+        "rors",
+        "mov",
+        "mov_imm",
+        "movt",
+        "movw",
+        "muls",
+        "mvn",
+        "mvns",
+        "nop",
+        "orn",
+        "orr",
+        "orr_imm",
+        "orrs",
+        "rsb",
+        "rsbs",
+        "rsc",
+        "sbc",
+        "sbcs",
+        "sub",
+        "subs",
+        "subw",
+        "sxtb",
+        "sxth",
+        "uxtb",
+        "uxth",
+    )
+)
+
+
+def _is_pre_prologue_scalar(
+    instruction: ArmInstruction | ThumbInstruction,
+) -> bool:
+    """Whether one decoded instruction provably preserves SP, LR, and stack bytes.
+
+    Admits only unconditional flag tests and allowlisted scalar or load forms
+    whose destination register is neither SP, LR, nor PC; the A32 ``ldr`` form
+    must additionally avoid register writeback. Everything else, including
+    unknown encodings, fails closed.
+    """
+    mnemonic = instruction.mnemonic
+    operands = instruction.operands
+    if operands.get("cond") not in ("al", "unconditional", None):
+        return False
+    if mnemonic in _EHABI_PRE_PROLOGUE_FLAG_TESTS:
+        return True
+    if mnemonic not in _EHABI_PRE_PROLOGUE_SCALARS:
+        return False
+    if mnemonic == "ldr" and (
+        operands.get("pre") is not True or operands.get("wback") is not False
+    ):
+        return False
+    destination = operands.get("rd", operands.get("rt"))
+    return isinstance(destination, int) and destination not in (
+        _ARM_SP_REGISTER,
+        _ARM_LR_REGISTER,
+        _ARM_PC_REGISTER,
+    )
+
+
+def _is_arm_ehabi_pre_prologue(
+    elf: ElfImage, symbol: CodeSymbol, lookup_pc: int
+) -> bool:
+    """Whether the span ``[symbol.start, lookup_pc)`` proves an entry-state PC.
+
+    The span qualifies when it is empty or decodes completely into
+    SP/LR-preserving scalar instructions within the instruction and byte
+    budgets, without crossing a literal-pool anchor, switching ISA state, or
+    leaving any byte undecoded. Register state at such a *lookup_pc* equals
+    function entry, where a post-prologue EHABI program cannot apply. Reads
+    ELF file bytes only; every refusal is a fail-closed ``False``.
+    """
+    span = lookup_pc - symbol.start
+    if span == 0:
+        return True
+    if span < 0 or span > _EHABI_PRE_PROLOGUE_MAX_BYTES:
+        return False
+    if symbol.thumb is False:
+        decode, mode_anchor = decode_arm, "$t"
+    elif symbol.thumb is True:
+        decode, mode_anchor = decode_thumb, "$a"
+    else:
+        return False
+    for name, address in elf.anchors:
+        if symbol.start <= address < lookup_pc and name.startswith("$d"):
+            return False
+        if symbol.start < address < lookup_pc and name.startswith(mode_anchor):
+            return False
+    address = symbol.start
+    for _ in range(_EHABI_PRE_PROLOGUE_MAX_INSTRUCTIONS):
+        if address == lookup_pc:
+            return True
+        instruction = decode(elf, address, lookup_pc)
+        if isinstance(instruction, str) or not _is_pre_prologue_scalar(instruction):
+            return False
+        address += instruction.size
+    return address == lookup_pc
+
+
 def unwind_chain(
     seed: SeedFrame,
     metadata: UnwindMetadata | None,
@@ -861,11 +992,20 @@ def unwind_chain(
                     and not entry.cant_unwind
                 )
                 # NOTE: .ARM.exidx encodes a single post-prologue unwind program
-                # per function. At the first instruction (lookup_pc == symbol.start)
-                # no prologue push has executed yet, so a non-zero VSP delta or
-                # clean-program evaluation failure from reading an unpushed frame
-                # cannot apply.
-                if lookup_pc == symbol.start and (
+                # per function. No prologue push has executed at the first
+                # instruction, and compilers under -Os schedule bounded
+                # straight-line SP/LR-preserving scalar instructions ahead of
+                # the prologue, so an exact stop PC inside such a span is still
+                # pre-prologue. A non-zero VSP delta or clean-program
+                # evaluation failure from reading an unpushed frame cannot apply
+                # there.
+                if (
+                    lookup_pc == symbol.start
+                    or (
+                        lookup_pc == pc
+                        and _is_arm_ehabi_pre_prologue(metadata.elf, symbol, lookup_pc)
+                    )
+                ) and (
                     (isinstance(ehabi_outcome, tuple) and ehabi_outcome[1] != sp)
                     or ehabi_outcome
                     in (
@@ -1052,6 +1192,8 @@ def unwind_chain(
                 ]
                 if fatal_ehabi:
                     stop_reason = fatal_ehabi[0]
+                elif ehabi_unexecuted_prologue:
+                    stop_reason = "ehabi-prologue-unexecuted"
                 elif cfi_failures:
                     stop_reason = "no-unwind-info"
                 else:

@@ -676,6 +676,38 @@ def _arm_epilogue_image(
     return UnwindMetadata.from_elf(elf), StaticControlFlowTable.from_elf(elf)
 
 
+def _arm_pre_prologue_image() -> tuple[UnwindMetadata, StaticControlFlowTable]:
+    """An EHABI-covered sized function whose -Os prologue follows a scalar prefix."""
+    exidx_address = 0x08000200
+    attrs = attributes_blob(b"aeabi", ((6, 10), (7, "M")))
+    code = pack("<10H", 0x07C3, *([0x2000] * 6), 0xB410, 0xBC10, 0x4770)
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(
+                    ".text",
+                    0x08000000,
+                    b"\x00\xbf" * 32 + code,
+                    flags=SHF_ALLOC | SHF_EXECINSTR,
+                ),
+                SectionSpec(".ARM.attributes", 0, attrs, SHT_ATTRIBUTES),
+                SectionSpec(
+                    ".ARM.exidx",
+                    exidx_address,
+                    pack("<II", (_ARM_ENTRY - exidx_address) % 2**31, 0x80A0B0B0),
+                    SHT_ARM_EXIDX,
+                ),
+            ),
+            symbols=(SymbolSpec("prelude", _ARM_ENTRY, len(code), 2, thumb=True),),
+        )
+    )
+    assert elf is not None
+    return UnwindMetadata.from_elf(elf), StaticControlFlowTable.from_elf(elf)
+
+
 @pytest.mark.parametrize("strip_mode", ["no-debug-frame", "full"])
 @pytest.mark.parametrize("offset", [2, 4], ids=["sp-release", "pop-pc"])
 def test_oracle_requires_covered_arm_epilogue_to_match_the_shadow_stack(
@@ -752,6 +784,75 @@ def test_oracle_keeps_arm_ehabi_only_uncovered_and_non_epilogue_gaps(
         )
         assert verdict.classification == "expected_fail_closed"
         assert verdict.bucket == "ehabi-only-debug-frame-gap"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        _result(
+            (_ARM_ENTRY + 2, 0x08000020),
+            methods=("seed", "ehabi"),
+            stop_reason="ehabi-zero-return-address",
+            complete=False,
+        ),
+        _result(
+            (_ARM_ENTRY + 2, 0x08000020),
+            methods=("seed", "ehabi"),
+            stop_reason="no-unwind-info",
+            complete=False,
+        ),
+        _result(
+            (_ARM_ENTRY + 2,),
+            stop_reason="ehabi-prologue-unexecuted",
+            complete=False,
+        ),
+    ],
+    ids=["propagated-zero-return", "propagated-no-info", "fail-closed"],
+)
+def test_oracle_tolerates_ehabi_only_pre_prologue_frame0_stops(
+    result: UnwindResult,
+) -> None:
+    """EHABI steps from a pre-prologue seed stay a stripped .debug_frame gap."""
+    metadata, cfg = _arm_pre_prologue_image()
+    policy = OracleCellPolicy(
+        "arm-Os-ehabi-only", "armv7m-thumb2", "arm", strip_mode="no-debug-frame"
+    )
+    verdict = classify_evaluation(
+        SnapshotEvaluation(
+            _snapshot(stop_pc=_ARM_ENTRY + 2), result, None, StackReaderStats()
+        ),
+        policy,
+        metadata=metadata,
+        cfg_table=cfg,
+    )
+    assert verdict.classification == "expected_fail_closed"
+    assert verdict.bucket == "ehabi-only-debug-frame-gap"
+
+
+def test_oracle_flags_ehabi_propagation_outside_pre_prologue_windows() -> None:
+    """An EHABI frame step from a mid-body seed keeps its refusal a defect."""
+    metadata, cfg = _arm_pre_prologue_image()
+    policy = OracleCellPolicy(
+        "arm-Os-ehabi-only", "armv7m-thumb2", "arm", strip_mode="no-debug-frame"
+    )
+    verdict = classify_evaluation(
+        SnapshotEvaluation(
+            _snapshot(stop_pc=_ARM_ENTRY + 14),
+            _result(
+                (_ARM_ENTRY + 14, 0x08000020),
+                methods=("seed", "ehabi"),
+                stop_reason="ehabi-zero-return-address",
+                complete=False,
+            ),
+            None,
+            StackReaderStats(),
+        ),
+        policy,
+        metadata=metadata,
+        cfg_table=cfg,
+    )
+    assert verdict.is_defect is True
+    assert verdict.bucket == "unexpected-unwind-refusal"
 
 
 def test_oracle_uses_control_flow_evidence_for_a_return_after_a_wide_instruction() -> (

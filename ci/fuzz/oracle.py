@@ -651,6 +651,11 @@ def classify_evaluation(
         and (
             _is_ehabi_only_entry_or_branch_gap(metadata, cfg_table, failing_pc)
             or (metadata is None and reason == "ehabi-no-matching-function")
+            or (
+                len(result.frames) >= 2
+                and result.frames[1].method == "ehabi"
+                and _is_ehabi_only_entry_or_branch_gap(metadata, cfg_table, norm_seed)
+            )
         )
         and (
             reason
