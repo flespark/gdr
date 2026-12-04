@@ -283,6 +283,7 @@ def decode_profile_slots(
     context_low: int | None = None,
     context_high: int | None = None,
     check_ipsr_and_align: bool = True,
+    pc_override: int | None = None,
 ) -> tuple[DecodedProfileSlots | None, str]:
     """Read and validate the common register/SP/PC/status slots of a profile."""
     if top <= 0:
@@ -291,14 +292,17 @@ def decode_profile_slots(
         return None, "context-bounds-unavailable"
     read_low = context_low if context_low is not None else stack_low
     read_high = context_high if context_high is not None else stack_high
-    pc = read_slot(
-        read,
-        top + context.pc_offset,
-        context.pointer_size,
-        endian,
-        stack_low=read_low,
-        stack_high=read_high,
-    )
+    if pc_override is not None:
+        pc: int | None = pc_override
+    else:
+        pc = read_slot(
+            read,
+            top + context.pc_offset,
+            context.pointer_size,
+            endian,
+            stack_low=read_low,
+            stack_high=read_high,
+        )
     if pc is None or pc == 0:
         return None, "no-saved-context"
     registers: dict[int, int] = {}

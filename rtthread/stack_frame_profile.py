@@ -400,18 +400,25 @@ def _armv8m_mainline_fpu_verify_context(elf: ElfImage) -> bool:
 def _code_span(
     elf: ElfImage, name: str, end_name: str | None = None
 ) -> tuple[int, int] | None:
-    """Resolve a bounded executable span using unique named ELF symbols."""
+    """Resolve a bounded executable span using unique named ELF symbols.
+
+    A unique sized function symbol bounds the span to its own bytes so section
+    reordering under ``-ffunction-sections`` never decodes an intervening
+    function; adjacent assembly labels keep the boundary-symbol fallback.
+    """
     start = elf.symbol_address(name)
     if start is None:
         return None
-    end = elf.symbol_address(end_name) if end_name is not None else None
+    sized = [
+        symbol
+        for symbol in elf.symbols
+        if symbol.name == name and symbol.start == start and 0 < symbol.size <= 1024
+    ]
+    if len(sized) == 1:
+        end = sized[0].end
+    else:
+        end = elf.symbol_address(end_name) if end_name is not None else None
     if end is None or not 0 < end - start <= 1024:
-        symbols = [symbol for symbol in elf.symbols if symbol.name == name]
-        if len(symbols) == 1 and symbols[0].start == start:
-            end = symbols[0].end
-        else:
-            return None
-    if not 0 < end - start <= 1024:
         return None
     if not elf.is_code(start) or not elf.is_code(end - 1):
         return None

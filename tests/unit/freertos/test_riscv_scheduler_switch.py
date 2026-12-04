@@ -14,7 +14,7 @@ from freertos.backtrace.riscv_scheduler_switch import (
     build_riscv_profile,
     classify_riscv_stage,
 )
-from freertos.stack_frame_profile import select_context
+from freertos.stack_frame_profile import _unique_port_span, select_context
 from tests.support.loader import cached_elfs, fixture_cache_root
 from tests.unit.core.oracle_support import attributes_blob
 
@@ -117,6 +117,7 @@ def _synthetic_freertos_elf(
     clobber_t0_early: bool = False,
     missing_ecall_branch: bool = False,
     cycle_across_store: bool = False,
+    shared_switch_epilogue: bool = False,
     bad_insn_in_switch: bool = False,
 ) -> ElfImage:
     word = xlen // 8
@@ -162,6 +163,10 @@ def _synthetic_freertos_elf(
     else:
         sw.append(_encode_i(19, 2, 0, 2, -16))
     sw.append(_encode_s(35, store_fn, 2, 1, 8))
+    shared_branch_idx: int | None = None
+    if shared_switch_epilogue:
+        shared_branch_idx = len(sw)
+        sw.append(0)  # placeholder: beq t0, zero, shared epilogue
     if bad_insn_in_switch:
         sw.append(0x00000000)  # illegal
     _asm_la(sw, sw_base, 14, _READY_LISTS)
@@ -177,6 +182,14 @@ def _synthetic_freertos_elf(
         # Branch back across the store from post-store to entry!
         cur_pc = sw_base + len(sw) * 4
         sw.append(_encode_b(0, 14, 0, sw_base - cur_pc))
+    if shared_switch_epilogue:
+        assert shared_branch_idx is not None
+        # One post-store exclusive reload before the shared return epilogue.
+        sw.append(_encode_i(3, 10, load_fn, 15, 0))
+        epilogue_pc = sw_base + len(sw) * 4
+        sw[shared_branch_idx] = _encode_b(
+            0, 5, 0, epilogue_pc - (sw_base + shared_branch_idx * 4)
+        )
     sw.append(_encode_i(3, 1, load_fn, 2, 8))
     sw.append(_encode_i(19, 2, 0, 2, 16))
     sw.append(_encode_i(103, 0, 0, 1, 0))  # ret
@@ -518,6 +531,68 @@ def test_freertos_riscv_profile_fails_closed_on_mutations():
     )
 
 
+def test_freertos_riscv_shared_switch_epilogue_keeps_static_partition() -> None:
+    """An optimized shared return epilogue keeps exclusive static stages."""
+    profile, reason = build_riscv_profile(
+        _synthetic_freertos_elf(xlen=32, shared_switch_epilogue=True)
+    )
+    assert reason == "ok" and profile is not None
+    assert profile.switch_static_reason == "ok"
+    assert profile.switch_update_pc is not None
+    assert profile.switch_after_update_pc is not None
+
+    after_pc = profile.switch_after_update_pc
+    shared = frozenset((after_pc + 4, after_pc + 8, after_pc + 12))
+    assert profile.switch_shared_pcs == shared
+    assert not shared & set(profile.stages)
+
+    before = classify_riscv_stage(profile, profile.switch_start)
+    assert isinstance(before, RiscvSchedulerStage)
+    assert before.name == "switch-before-update"
+    post = classify_riscv_stage(profile, after_pc)
+    assert isinstance(post, RiscvSchedulerStage)
+    assert post.name == "switch-after-update"
+    for pc in sorted(shared):
+        pending = classify_riscv_stage(profile, pc)
+        assert isinstance(pending, RiscvSchedulerStage)
+        assert pending.name == "switch-runtime-pending"
+        assert pending.owner == "runtime"
+
+
+def test_freertos_riscv_sized_initializer_bounds_the_decode_span() -> None:
+    """A unique sized pxPortInitialiseStack ignores reordered neighbours."""
+    instructions = _COMPILED_INITIALIZERS[32, "optimized"]
+    elf = _synthetic_freertos_elf(xlen=32)
+    text, attributes = elf.sections
+    init = b"".join(
+        int(word, 16).to_bytes(len(word) // 2, "little")
+        for word in instructions.split()
+    )
+    offset = 0x40
+    bystander = (0x00008067).to_bytes(4, "little")
+    init_addr = _TEXT_BASE + offset
+    moved = (
+        text.data[:offset]
+        + init
+        + bystander
+        + text.data[offset + len(init) + len(bystander) :]
+    )
+    sized = replace(
+        elf,
+        sections=(replace(text, data=moved), attributes),
+        anchors=(*elf.anchors, ("pxPortInitialiseStack", init_addr)),
+        symbols=(
+            *elf.symbols,
+            CodeSymbol("pxPortInitialiseStack", init_addr, len(init)),
+            CodeSymbol("unrelated_bystander", init_addr + len(init), 4),
+        ),
+    )
+    assert _unique_port_span(sized, "pxPortInitialiseStack", init_addr) == len(init)
+    selection = select_context(sized)
+    assert selection.reason == "ok" and selection.context is not None
+    assert selection.context.sp_offset == 31 * 4
+
+
 _CACHED_FREERTOS_RISCV_ELFS = tuple(
     path
     for path in cached_elfs()
@@ -543,8 +618,18 @@ def test_cached_freertos_riscv_elfs_build_scheduler_profile(path):
     assert elf is not None
     profile, reason = build_riscv_profile(elf)
     assert reason == "ok" and profile is not None, reason
-    assert profile.switch_update_pc is not None
-    assert profile.switch_start < profile.switch_update_pc < profile.switch_end
+    variant = path.relative_to(fixture_cache_root()).parts[3]
+    if profile.switch_update_pc is not None:
+        assert profile.switch_start < profile.switch_update_pc < profile.switch_end
+        allowed_switch = (
+            "switch-before-update",
+            "switch-after-update",
+            "switch-runtime-pending",
+        )
+    else:
+        assert variant.endswith(("-os", "-o2")), profile.switch_static_reason
+        assert "vTaskSwitchContext" in profile.switch_static_reason
+        allowed_switch = ("switch-runtime-pending",)
     assert profile.trap_start < profile.async_epc_store_pc < profile.trap_end
     assert (
         profile.start_first_start
@@ -552,11 +637,10 @@ def test_cached_freertos_riscv_elfs_build_scheduler_profile(path):
         < profile.start_first_ret_pc
     )
     assert len(profile.trap_saved_slots) == 28
-    # Cold branch after ret in vTaskSwitchContext must still classify as pre-store.
     for pc in range(profile.switch_start, profile.switch_end, 2):
         stage = classify_riscv_stage(profile, pc)
         if isinstance(stage, RiscvSchedulerStage):
-            assert stage.name in ("switch-before-update", "switch-after-update")
+            assert stage.name in allowed_switch
 
 
 def _synthetic_variant_freertos_elf(

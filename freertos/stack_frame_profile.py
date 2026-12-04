@@ -979,6 +979,21 @@ def _riscv_initial_alu(
     return None
 
 
+_MAX_PORT_SPAN_BYTES = 1024
+
+
+def _unique_port_span(elf: ElfImage, name: str, start: int) -> int | None:
+    """Return the unique bounded function size for *name* at *start*, if any."""
+    sizes = {
+        symbol.size
+        for symbol in elf.symbols
+        if symbol.name == name
+        and symbol.start == start
+        and 0 < symbol.size <= _MAX_PORT_SPAN_BYTES
+    }
+    return next(iter(sizes)) if len(sizes) == 1 else None
+
+
 def _riscv_initial_stack(
     elf: ElfImage, word: int
 ) -> tuple[int, dict[int, _InitialValue]] | None:
@@ -986,13 +1001,19 @@ def _riscv_initial_stack(
     init_addr = elf.symbol_address("pxPortInitialiseStack")
     if init_addr is None:
         return None
-    first_addr = elf.symbol_address("xPortStartFirstTask")
-    if first_addr is not None and init_addr < first_addr:
-        code = RiscvCodeParser(
-            elf, "pxPortInitialiseStack", "xPortStartFirstTask"
-        ).instructions()
+    # A unique sized initializer function bounds the decode to its own bytes so
+    # section reordering under -ffunction-sections never decodes an intervening
+    # function; adjacent assembly labels keep the boundary-symbol fallback.
+    if _unique_port_span(elf, "pxPortInitialiseStack", init_addr) is not None:
+        code = RiscvCodeParser(elf, "pxPortInitialiseStack").instructions()
     else:
-        code = riscv_decode_until_return(elf, init_addr)
+        first_addr = elf.symbol_address("xPortStartFirstTask")
+        if first_addr is not None and init_addr < first_addr:
+            code = RiscvCodeParser(
+                elf, "pxPortInitialiseStack", "xPortStartFirstTask"
+            ).instructions()
+        else:
+            code = riscv_decode_until_return(elf, init_addr)
 
     mask = (1 << (word * 8)) - 1
     return_address = ("register", 1)

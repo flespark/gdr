@@ -841,6 +841,8 @@ def _riscv_restore_from_frame(
     mask = u_xlen_mask(profile.xlen)
     if not frame_in_bounds(low, high, frame_base, profile.frame_bytes):
         return None, "scheduler-frame-outside-task-stack"
+    if epc_override is not None and (epc_override <= 0 or (epc_override & 1)):
+        return None, "exception-context-unproven"
     decoded, reason = decode_profile_slots(
         context,
         frame_base,
@@ -848,6 +850,7 @@ def _riscv_restore_from_frame(
         endian=endian,
         stack_low=low,
         stack_high=high,
+        pc_override=epc_override,
     )
     if decoded is None:
         return None, reason

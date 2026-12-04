@@ -103,6 +103,7 @@ class RiscvSchedulerProfile:
     trap_saved_slots: tuple[tuple[int, int, int], ...]
     stages: dict[int, RiscvSchedulerStage]
     switch_static_reason: str = "ok"
+    switch_shared_pcs: frozenset[int] = frozenset()
 
 
 def _symbol_span(elf: ElfImage, name: str) -> tuple[int, int] | str:
@@ -201,8 +202,14 @@ def _verify_start_first(
 
 def _verify_vtask_switch(
     elf: ElfImage, start: int, end: int, word: int, tcb_ptr: int
-) -> tuple[dict[int, tuple], int, set[int], set[int], str] | str:
-    """Prove one unique ``pxCurrentTCB`` store and a disjoint CFG partition."""
+) -> tuple[dict[int, tuple], int, set[int], set[int], frozenset[int], str] | str:
+    """Prove one unique ``pxCurrentTCB`` store and a 3-way CFG partition.
+
+    Returns the instruction map, the store PC, the pre-store and post-store
+    exclusive PC sets, the PCs both sides share (typically an optimized return
+    epilogue), and a structural signature. An unreachable partition, a store
+    reachable from post-store code, or an empty post-store side is refused.
+    """
     try:
         insns = RiscvCodeParser(elf, "vTaskSwitchContext").instructions()
     except EvidenceError:
@@ -388,18 +395,28 @@ def _verify_vtask_switch(
 
     pre_pcs = _reachable(start, stop_at=store_pc)
     post_pcs = _reachable(after_pc, stop_at=None)
+    exclusive_pre = pre_pcs - post_pcs
+    exclusive_post = post_pcs - pre_pcs
+    shared_pcs = pre_pcs & post_pcs
     if (
-        store_pc not in pre_pcs
-        or not post_pcs
-        or not pre_pcs.isdisjoint(post_pcs)
+        store_pc not in exclusive_pre
+        or not exclusive_post
         or (pre_pcs | post_pcs) != set(pcs)
     ):
         return "scheduler-profile-mismatch:vTaskSwitchContext:cfg-partition"
     signature = (
         f"vTaskSwitchContext:count={len(pcs)}:store={insns[store_pc][0]}"
-        f":pre={len(pre_pcs)}:post={len(post_pcs)}"
+        f":pre={len(exclusive_pre)}:post={len(exclusive_post)}"
+        f":shared={len(shared_pcs)}"
     )
-    return insns, store_pc, pre_pcs, post_pcs, signature
+    return (
+        insns,
+        store_pc,
+        exclusive_pre,
+        exclusive_post,
+        frozenset(shared_pcs),
+        signature,
+    )
 
 
 def _build_stage_map(
@@ -664,6 +681,7 @@ def build_riscv_profile(
     start_insns, sp_load_pc, start_pop_pc, start_ret_pc = start_res
 
     switch_res = _verify_vtask_switch(elf, switch_start, switch_end, word, tcb_ptr)
+    switch_shared_pcs: frozenset[int] = frozenset()
     if isinstance(switch_res, str):
         switch_update_pc: int | None = None
         switch_after_pc: int | None = None
@@ -677,6 +695,7 @@ def build_riscv_profile(
             switch_update_pc,
             switch_pre_pcs,
             switch_post_pcs,
+            switch_shared_pcs,
             switch_sig,
         ) = switch_res
         switch_after_pc = riscv_next_pc(switch_insns, switch_update_pc)
@@ -765,6 +784,7 @@ def build_riscv_profile(
             trap_saved_slots=prologue.saved_slots,
             stages=stages,
             switch_static_reason=switch_static_reason,
+            switch_shared_pcs=switch_shared_pcs,
         ),
         "ok",
     )
@@ -777,6 +797,15 @@ def classify_riscv_stage(
     stage = profile.stages.get(pc)
     if stage is not None:
         return stage
+    if pc in profile.switch_shared_pcs:
+        return RiscvSchedulerStage(
+            name="switch-runtime-pending",
+            owner="runtime",
+            seed="saved-tcb",
+            pc=pc,
+            function="vTaskSwitchContext",
+            detail="vTaskSwitchContext shared epilogue pending runtime TCB classification",
+        )
     if (
         profile.switch_update_pc is None
         and profile.switch_start <= pc < profile.switch_end

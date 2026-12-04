@@ -217,6 +217,12 @@ def test_compressed_wide_loads_are_rejected_on_rv32():
         riscv_code_decoder(0xE02A, 2, 0x1000, 32)
 
 
+def test_compressed_jal_decodes_on_rv32_without_breaking_rv64_addiw():
+    assert riscv_code_decoder(0x2021, 2, 0x1000, 32) == ("jal", 1, 0x1008)
+    assert riscv_code_decoder(0x352D, 2, 0x800028CC, 32) == ("jal", 1, 0x800026F6)
+    assert riscv_code_decoder(0x2505, 2, 0x1000, 64) == ("addiw", 10, 10, 1)
+
+
 def test_unsupported_instruction_size_is_rejected():
     with pytest.raises(EvidenceError, match="size"):
         riscv_code_decoder(0, 3, 0x1000, 64)

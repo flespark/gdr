@@ -17,6 +17,7 @@ from core.elf import ElfImage, cpu_of
 from rtthread.stack_frame_profile import (
     _armv7em_fpu_verify_context,
     _armv8m_mainline_fpu_verify_context,
+    _code_span,
     analyze_hardfault_trampoline,
     select_context,
 )
@@ -190,7 +191,7 @@ def test_thumb_mutations_are_refused(offset, raw, label):
 
 def test_undecodable_port_instruction_is_refused():
     image, _data = _image("armv7-m")
-    broken = _mutate(image, 0x1002, struct.pack("<H", _THUMB_UDF))
+    broken = _mutate(image, 0x1000, struct.pack("<H", _THUMB_UDF))
     assert select_context(broken).reason == "unrecognizable-stack-frame-layout"
 
 
@@ -276,6 +277,43 @@ def test_missing_port_symbols_are_refused():
     image, _data = _image("armv7-m")
     stripped = replace(image, anchors=(), symbols=())
     assert select_context(stripped).reason == "unrecognizable-stack-frame-layout"
+
+
+def test_sized_pendsv_span_ignores_reordered_intervening_code():
+    """A unique sized port function never decodes an intervening function."""
+    attributes = attributes_blob(b"aeabi", ((5, "7-M"), (6, 10), (7, "M"), (9, 2)))
+    text = bytearray(b"\x00" * 0x100)
+    req_raw = struct.pack("<H", 0x6010)
+    pend_raw = b"".join(struct.pack("<H", word) for word in _THUMB_PENDSV)
+    text[0x00 : len(req_raw)] = req_raw
+    text[0x40 : 0x40 + len(pend_raw)] = pend_raw
+    # Undecodable bytes of an unrelated function sit between the sized
+    # PendSV_Handler and the assembly end boundary.
+    for offset in range(0x40 + len(pend_raw), 0x80, 2):
+        text[offset : offset + 2] = struct.pack("<H", _THUMB_UDF)
+    data = build_elf(
+        is_64=False,
+        endian="little",
+        machine=40,
+        sections=(
+            SectionSpec(".text", 0x1000, bytes(text), _SHT_PROGBITS, _SHF_CODE),
+            SectionSpec(".ARM.attributes", 0, attributes, _SHT_ATTRIBUTES, 0),
+        ),
+        symbols=(
+            SymbolSpec("rt_hw_context_switch", 0x1000, len(req_raw), 2),
+            SymbolSpec("PendSV_Handler", 0x1040, len(pend_raw), 2),
+            SymbolSpec("rt_hw_context_switch_to", 0x1090, 0, 2),
+            SymbolSpec("rt_hw_stack_init", 0x10A0, 4, 2),
+        ),
+    )
+    image = ElfImage.from_bytes(data)
+    assert image is not None
+    assert _code_span(image, "PendSV_Handler", "rt_hw_context_switch_to") == (
+        0x1040,
+        0x1040 + len(pend_raw),
+    )
+    selected = select_context(image)
+    assert selected.reason == "ok" and selected.context is not None
 
 
 _CACHE_ELFS = tuple(

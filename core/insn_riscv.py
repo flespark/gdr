@@ -129,12 +129,12 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
                 0,
                 pc + _sign_extend(offset, 9),
             )
-        if fn == 5:
+        if fn == 5 or (fn == 1 and xlen == 32):
             offset = ((word >> 3) & 7) << 1 | ((word >> 11) & 1) << 4
             offset |= ((word >> 2) & 1) << 5 | ((word >> 7) & 1) << 6
             offset |= ((word >> 6) & 1) << 7 | ((word >> 9) & 3) << 8
             offset |= ((word >> 8) & 1) << 10 | ((word >> 12) & 1) << 11
-            return ("jal", 0, pc + _sign_extend(offset, 12))
+            return ("jal", 1 if fn == 1 else 0, pc + _sign_extend(offset, 12))
     if quadrant == 2:
         if fn == 0 and rd == 0:
             return ("nop",)

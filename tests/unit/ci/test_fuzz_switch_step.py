@@ -315,6 +315,7 @@ def _riscv_trace(
     profile.start_first_start, profile.start_first_end = 0x1100, 0x1140
     profile.switch_start, profile.switch_end = 0x1200, 0x1240
     profile.switch_update_pc = 0x1204
+    profile.switch_shared_pcs = frozenset()
     monkeypatch.setattr(
         switch_step, "_build_scheduler_profile", lambda *_: (profile, "ok")
     )

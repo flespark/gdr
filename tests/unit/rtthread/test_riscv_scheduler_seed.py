@@ -779,6 +779,55 @@ def test_build_riscv_stage_seed_fails_closed_on_conflicts():
         == "live-registers-unavailable"
     )
 
+    assert profile.spurious_start is not None
+    st_spur = classify_riscv_stage(profile, profile.spurious_start)
+    assert not isinstance(st_spur, str) and st_spur is not None
+    mem_zero_epc = _Mem(4)
+    mem_zero_epc.write_frame(_OLD_SP, epc=0, ra=_OLD_ENTRY + 12, fill=0x23)
+    res_zero_epc = build_riscv_stage_seed(
+        profile,
+        sel,
+        st_spur,
+        flag_value=0,
+        from_ptr=0,
+        to_ptr=0,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=_OLD_ENTRY,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem_zero_epc.read,
+        snapshot=_snap(profile, profile.spurious_start, sp=_OLD_SP, mepc=_OLD_LEAF + 8),
+        nest_count=0,
+    )
+    assert isinstance(res_zero_epc, SchedulerSeed), res_zero_epc
+    assert res_zero_epc.seed.pc == _OLD_LEAF + 8
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            sel,
+            st_spur,
+            flag_value=0,
+            from_ptr=0,
+            to_ptr=0,
+            sp_offset=_SP_OFFSET,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            thread_entry=_OLD_ENTRY,
+            current_addr=_OLD_ADDR,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            read=mem_zero_epc.read,
+            snapshot=_snap(profile, profile.spurious_start, sp=_OLD_SP, mepc=0),
+            nest_count=0,
+        )
+        == "exception-context-unproven"
+    )
+
 
 def test_rtthread_riscv_bridge_routes_current_and_pending_trap_owner(monkeypatch):
     elf = _build_rtt_elf(xlen=64, epc_mode="stacked-epc")
