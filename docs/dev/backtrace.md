@@ -39,8 +39,9 @@ seed ([`core/backtrace/unwind.py`](../../core/backtrace/unwind.py)):
      `freertos_risc_v_trap_handler`, `rt_hw_context_switch`, `trap_entry`)
      independently of compiled-C `vTaskSwitchContext`. Optional static store
      offsets (`freertos/backtrace/arm_switch_static.py`,
-     `riscv_scheduler_switch.py`) enrich the profile when provable; when absent
-     (such as `-O0` codegen), assembly transition profiles remain active and
+     `riscv_scheduler_switch.py`) distinguish pre-update and post-update PCs.
+     The assembly profiles remain active when static offsets are unavailable.
+     For missing offsets or reachable Arm PCs shared by both paths,
      `freertos/backtrace/switch_runtime.py` classifies `switch-before-update`
      versus `switch-after-update` from verified runtime handler stack linkage,
      M-profile `MSP`/`PSP`/`pxCurrentTCB` alignment, or RISC-V M-mode trap CSRs
@@ -65,7 +66,7 @@ rtt/frt backtrace [<task>] / gdr api backtrace -> adapter (backtrace/unwind_gdb.
   -> saved task profile (backtrace/unwind.py + stack_frame_profile.py)
      or live/handler/scheduler seed (backtrace/scheduler_seed.py / unwind_arm.py / unwind_riscv.py)
   -> core.elf (ELF sections, sized STT_FUNC symbols, CPU attributes, code bytes)
-  -> step order: .ARM.exidx (EHABI) -> DWARF CFI -> leaf instruction proof -> FP fallback
+  -> step order: EHABI -> DWARF CFI -> leaf proof -> Arm epilogue proof -> FP fallback
   -> core.backtrace.unwind (PC - 1 normalization, exception hooks, bounds, budgets)
   -> frames + method + complete/stop_reason + messages
 ```
@@ -73,7 +74,7 @@ rtt/frt backtrace [<task>] / gdr api backtrace -> adapter (backtrace/unwind_gdb.
 ### 2. Per-Frame Step and Fallback Order
 
 At each frame (`lookup_pc`), [`core/backtrace/unwind.py`](../../core/backtrace/unwind.py) tries
-unwinding mechanisms in strict priority order:
+unwinding mechanisms in the order below.
 
 1. **ARM `.ARM.exidx` / `.ARM.extab` (EHABI) first** *(ARM ELFs only)*:
    - Matches only when an `.ARM.exidx` entry pairs with an enclosing sized
@@ -89,8 +90,8 @@ unwinding mechanisms in strict priority order:
    - Marks `has_metadata = True`. Because EHABI encodes a single post-prologue
      program per function, if `lookup_pc == symbol.start` and EHABI computes
      `new_sp != sp`, it logs `ehabi-prologue-unexecuted` and defers to per-PC
-     DWARF CFI; whenever both EHABI and per-PC DWARF CFI resolve and disagree on
-     `(sp, pc)`, per-PC DWARF CFI overrides EHABI unconditionally. Explicit
+     DWARF CFI. A successful per-PC DWARF CFI step takes precedence over a
+     conflicting EHABI result before the instruction checks below. Explicit
      `ehabi-*` stop reasons (`ehabi-cantunwind`, `ehabi-opcode-unsupported`, and
      so on) survive when CFI only reports `cfi-no-fde`.
 2. **DWARF CFI second**:
@@ -121,7 +122,22 @@ unwinding mechanisms in strict priority order:
      function (`core/backtrace/unwind_leaf.py`) to prove SP preservation and return
      through `LR`/`ra`, stripping any clobbered registers so stale values are
      not reused by callers.
-4. **Frame-pointer (`FP`) fallback last — strictly gap-only**:
+4. **Arm epilogue proof**:
+   - At an exact halted Arm instruction PC (`lookup_pc == pc`),
+     [`unwind_epilogue.py`](../../core/backtrace/unwind_epilogue.py) simulates the
+     remaining straight-line epilogue within the sized ELF function. The proof
+     scans up to eight instructions (`MAX_EPILOGUE_LOOKAHEAD = 8`) and checks
+     stack bounds and an unconditional return. A backward Thumb-2 `IT`-shadow
+     check and the A32 condition code rule refuse potentially predicated
+     instructions.
+   - GDR requires a matching EHABI entry whose program succeeds or reports
+     a recognized stale-state error. The proof can recover the caller when
+     EHABI and any non-async `.debug_frame` row describe a frame the epilogue
+     has dismantled. GDR records `method == "epilogue"` when the proof supplies
+     the caller. A valid per-PC asynchronous CFI row takes precedence when its
+     CFA or return rules change through the epilogue. CFI also takes precedence
+     when it agrees with the proof. RISC-V uses its CFI and metadata-gap rules.
+5. **Frame-pointer (`FP`) fallback last — strictly gap-only**:
    - Runs **only** when `outcome is None`, `allow_frame_pointer` is enabled,
      and `not has_metadata` (disabled unconditionally on Armv7-A).
    - **No fallback after metadata failure**: whenever EHABI or DWARF CFI
@@ -181,11 +197,13 @@ bounds, and external vector capacity checks:
 ### RISC-V M-Mode Trap & Scheduler Verification
 
 RISC-V unwinding (`core/backtrace/unwind_riscv.py`, `<rtos>/backtrace/riscv_scheduler_switch.py`)
-requires direct-mode `mtvec` dispatch (`mstatus.MPP == M`), resolved ISR stack
-bounds (`__freertos_irq_stack_top` / `xISRStackTop` /
-`configISR_STACK_SIZE_WORDS`), and compiled instruction verification of the
-port's trap and context-switch blocks (`scheduler-stage-ambiguous:*` when
-unverified).
+verifies that the direct or vectored `mtvec` slot reaches the trap entry
+directly or through a single decoded jump. It requires resolved ISR stack bounds
+(`__freertos_irq_stack_top`, `xISRStackTop`, or `configISR_STACK_SIZE_WORDS`) and
+compiled instruction evidence for the trap and switch blocks
+(`scheduler-stage-ambiguous:*` when unverified). Machine-mode entry requires
+live `mstatus.MPP == M`. After the trap saves its frame, GDR can verify a
+cleared live `mstatus` against a readable saved Machine-mode status slot.
 
 ## Firmware Build & Configuration Requirements
 

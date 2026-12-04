@@ -31,6 +31,7 @@ known limits in [`boundary.md`](boundary.md).
   printers.py                         backtrace/unwind_gdb.py
   backtrace/unwind_gdb.py              backtrace/unwind_context.py
   backtrace/scheduler_seed.py
+  backtrace/unwind_epilogue.py
   cli.py
 ```
 
@@ -57,13 +58,14 @@ known limits in [`boundary.md`](boundary.md).
 | `insn_riscv.py` | Bounded RISC-V instruction decoding, ELF code ranges, and control-flow analysis for compiled port checks. |
 | `insn_thumb.py` | Bounded Arm Thumb/Thumb-2 instruction and stream decoder for port evidence checks. |
 | `stack_frame_parser.py` | Immutable saved-frame profiles with buffer spans, explicit slot aliases, bounded slot readers, typed xPSR/CPSR decoding and synthetic/file-only/live validation tiers. |
-| `backtrace/unwind.py` | Pure bounded task unwind driver: seed validation, EHABI/CFI/instruction-leaf/frame-pointer selection, stack-segment/PC/progress validation, evidence-gated transitions, per-frame method and stop reason. |
+| `backtrace/unwind.py` | Pure bounded task unwind driver: seed validation, EHABI/CFI/instruction proof/frame-pointer selection, stack-segment/PC/progress validation, evidence-gated transitions, per-frame method and stop reason. |
 | `backtrace/unwind_gdb.py` | GDB-facing live-register seed readers, ELF unwind metadata cache, M-profile/RISC-V boot stack bounds, and task and standalone live backtrace assembly. |
 | `backtrace/scheduler_seed.py` | Scheduler-stage seed records, frame bounds and saved-register comparisons. |
 | `backtrace/unwind_segments.py` | RTOS-neutral stack-segment ownership, transition evidence and independent exception-depth/read budgets. |
 | `backtrace/unwind_arm.py` | Shared eight-word Arm M-profile integer frame recovery, Armv6-M/Armv7-M exception policies, SCB/VTOR/vector-table readers, agnostic MSP/vector-capacity resolvers and handler-mode unwind setup. |
 | `backtrace/unwind_riscv.py` | Shared RISC-V Machine-mode trap frame recovery, generic trap-block prologue/epilogue/store analysis, IRQ stack bounds resolution and handler-mode unwind setup. |
 | `backtrace/unwind_leaf.py` | Architecture-neutral, bounded scalar instruction proofs for straight-line functions that preserve SP/LR and return through LR. ELF function types and instruction state define the scan; unknown code, calls, branches and stack-bank changes refuse the proof. |
+| `backtrace/unwind_epilogue.py` | Bounded Arm epilogue simulation that recovers caller registers, SP, and PC from decoded instructions and checked stack reads. |
 | `backtrace/unwind_cfi.py` | Bounded DWARF CFI (`.debug_frame`/`.eh_frame`), `.eh_frame_hdr` binary search on demand with safe fallback to linear `.eh_frame` parsing, and encoded pointers; rejects unsupported rules and unavailable pointer bases. |
 | `backtrace/unwind_expr.py` | Pure integer evaluation of DWARF expressions for CFA, register-save addresses and direct register values, with independent bytecode, step, stack and memory-read budgets. |
 | `backtrace/unwind_ehabi.py` | Bounded ARM EHABI (`.ARM.exidx`/`.ARM.extab`) tables and virtual-register unwinding. |

@@ -10,11 +10,10 @@ GDR verifies its runtime across three complementary Python tiers:
 - **Closed-loop suites (`tests/integration/`)**: live QEMU/GDB and static-ELF
   tests against real firmware images that catch silent kernel-state decode
   drift when Python code raises no exception.
-- **Differential unwind fuzzing (`ci/fuzz/`)**: offline `angr` seed synthesis
-  and `AFL++` / `unicornafl` concrete execution feeding `core.backtrace.unwind`
-  across `-O0`/`-Og`/`-O2`/`-Os`/`-Ofast`, `-fshrink-wrap`, `-msave-restore`,
-  and `-flto` Arm and RISC-V builds; complements rather than replaces live
-  QEMU/GDB acceptance suites (see [`ci/fuzz/README.md`](../../ci/fuzz/README.md)).
+- **Unwind and fixture verification (`ci/fuzz/`)**: differential unwinding of
+  optimized Arm and RISC-V builds, initial-stack verification, and
+  scheduler-switch invariants. See
+  [Unwind fuzzing and fixture verification](#cifuzz--unwind-fuzzing-and-fixture-verification).
 
 The VS Code extension has a separate Node 24 test suite under `vscode/test/`
 covering pure panel/transport logic plus an optional QEMU/GDB live-session
@@ -89,16 +88,16 @@ Locate existing unit tests and place new cases by following four conventions:
 - **Cross-check binary decoders against external oracles**:
   `tests/unit/core/test_oracle_*.py` (built on `oracle_support.py`)
   cross-checks bounded ELF/section, CFI, EHABI, DWARF-expression, and
-  Thumb/A32/RISC-V decoders against dev-only `pyelftools` and `capstone`. Layer
-  1 deterministic in-memory corpora always run in CI; Layer 2 cached firmware
-  ELFs under `ci/.cache/fixtures` are scanned when the local cache exists. Add
-  encoding or decoder parity regressions here whenever extending binary
-  parsers.
+  Thumb/A32/RISC-V decoders against dev-only `pyelftools` and `capstone`.
+  CI always runs deterministic in-memory corpora and scans firmware ELFs
+  under `ci/.cache/fixtures` when the cache exists. Add encoding or decoder
+  parity regressions here whenever extending binary parsers.
 - **Keep CI unit scope narrow**: `tests/unit/ci/test_ci_testing.py` tests
   the shared integration framework (`ci/testing/`), and
-  `tests/unit/ci/test_fuzz_*.py` tests pure host `ci/fuzz/` logic without
-  `angr` or `unicornafl`; do not add unit tests for standalone CI scripts under
-  `ci/checks/`, `ci/scripts/`, or `ci/release/`.
+  `tests/unit/ci/test_fuzz_*.py` exercises host `ci/fuzz/` logic in the default
+  dev environment. Tests that execute an initializer or switch in Unicorn
+  use the optional `fuzz-smoke` group. Keep standalone scripts under
+  `ci/checks/`, `ci/scripts/`, and `ci/release/` outside these suites.
 
 ### `tests/support/` — Harnesses and independent test oracles
 
@@ -141,25 +140,15 @@ session-scoped `qemu` / `gdb` fixtures and per-test `gdb_session`, and isolates
 - **RTOS-independent unwind encodings**: place standalone DWARF CFI encoding
   and `.eh_frame_hdr` checks in `tests/integration/bare/test_eh_frame.py`.
 
-### `ci/fuzz/` — Differential unwind fuzzing
+### `ci/fuzz/` — Unwind fuzzing and fixture verification
 
-The differential fuzzing tier exercises `core.backtrace.unwind.unwind_chain`,
-DWARF CFI, Arm EHABI (including VFP `d8-d15` pops and merged `.ARM.exidx`
-entries), leaf-return proofs, and gap-only frame-pointer fallback directly over
-optimized Arm (`armv6m-thumb1`, `armv7m-thumb2`, `armv7em-fpu`,
-`armv8m-mainline`, `armv7a-a32`) and RISC-V (`rv32-ilp32`, `rv64-lp64`) ELF
-builds without launching GDB or QEMU. It complements rather than replaces
-`tests/integration/` live QEMU/GDB suites for RTOS kernel layouts, saved-context
-profiles, IRQ/fault cross-stack transitions, and scheduler windows.
-
-```bash
-uv run --group fuzz-smoke python ci/fuzz/run.py --mode smoke --no-angr
-python3 ci/test.py container run --profile fuzz -- --mode smoke
-```
-
-Corpus compilation flags, `angr` seed synthesis budgets, differential oracle
-buckets, and minimized regression promotion to `tests/unit/core/` live in
-[`ci/fuzz/README.md`](../../ci/fuzz/README.md).
+The runner checks the pure unwinder in `--mode smoke` and `--mode campaign`,
+compiled task initializers in `--mode init-slice`, and scheduler transitions
+in `--mode switch-step`. These checks complement live QEMU/GDB acceptance in
+`tests/integration/`, which gates RTOS kernel layouts, saved-context profiles,
+IRQ and fault transitions, and scheduler stops. See
+[`ci/fuzz/README.md`](../../ci/fuzz/README.md) for commands, fixture inputs,
+and regression promotion.
 
 ## Closed-loop verification flow
 
@@ -305,8 +294,9 @@ Verification spans three execution arms:
    - **Dual-core SMP & MPU (`mps2-an521` / `11.3.1` / `smp`, `mpu`)**: Dual
      Cortex-M33 on SSE-200 (`cpu1_start.c` wakes CPU1 via `INITSVTOR1` then
      `CPUWAIT`) verifying `pxCurrentTCBs[]`, `CPU`, and `Affinity` without
-     `target extended-remote`; MPU wrappers v2 verifying `xKernelObjectPool`
-     discovery and external-index-to-handle translation.
+     `target extended-remote`. The MPU fixture
+     (`configUSE_MPU_WRAPPERS_V1 = 0`) verifies `xKernelObjectPool` discovery
+     and external-index-to-handle translation.
    - **RISC-V (`qemu-virt-rv32` `10.3.1`/`10.4.6`/`11.1.0`/`11.3.1` `base`,
      `qemu-virt-rv64` `10.4.6`/`11.1.0`/`11.3.1` `rv64`)**: `rv32imac_zicsr`
      (`ilp32`) and `rv64imac_zicsr` (`lp64`, 64-bit ticks and heap bitmasks);

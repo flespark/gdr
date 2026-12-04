@@ -8,10 +8,11 @@ import json
 import struct
 import sys
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Literal, TypedDict
+from types import ModuleType
+from typing import Literal, Protocol, TypedDict
 
 from core.backtrace.unwind import SeedFrame
 from core.backtrace.unwind_arm import BASIC_EXC_RETURNS, EXTENDED_EXC_RETURNS
@@ -51,6 +52,7 @@ MAX_INSTRUCTIONS = 4_000
 MAX_MAPPED_BYTES = 256 * 1024 * 1024
 ARM_CPACR_ADDR = 0xE000ED88
 ALIGNMENT_OFFSETS = (0, 4, 8)
+DEFAULT_FIXTURES_DIR = ROOT / "ci" / ".cache" / "fixtures"
 SHF_ALLOC = 0x2
 PT_LOAD = 1
 
@@ -362,6 +364,116 @@ def _code_canaries(elf: ElfImage, init: int, *, thumb: bool) -> tuple[int, int]:
 # --- Concrete execution -----------------------------------------------------
 
 
+class _Unicorn(Protocol):
+    def ctl_set_cpu_model(self, model: int) -> None: ...
+    def reg_read(self, reg: int) -> int: ...
+    def reg_write(self, reg: int, value: int) -> None: ...
+    def mem_map(self, address: int, size: int) -> None: ...
+    def mem_read(self, address: int, size: int) -> bytearray: ...
+    def mem_write(self, address: int, data: bytes) -> None: ...
+    def mmio_map(
+        self,
+        address: int,
+        size: int,
+        read_cb: Callable[..., int],
+        read_data: object,
+        write_cb: Callable[..., None],
+        write_data: object,
+    ) -> None: ...
+    def hook_add(self, kind: int, callback: Callable[..., object]) -> int: ...
+    def hook_del(self, handle: int) -> None: ...
+    def emu_start(self, begin: int, until: int, *, count: int) -> None: ...
+    def emu_stop(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class _UnicornCpu:
+    uc: _Unicorn
+    gprs: dict[int, int]
+    sysregs: dict[str, int]
+    pc: int
+    fp: tuple[int, ...] = ()
+
+
+def _create_unicorn_cpu(
+    unicorn: ModuleType, target: InitSliceTarget, elf: ElfImage, *, arm_fpu: bool
+) -> _UnicornCpu:
+    if target.arch == "arm":
+        arm = importlib.import_module("unicorn.arm_const")
+        models = {
+            "armv6-m": arm.UC_CPU_ARM_CORTEX_M0,
+            "armv7-m": arm.UC_CPU_ARM_CORTEX_M3,
+            "armv7e-m": arm.UC_CPU_ARM_CORTEX_M4,
+            "armv8-m.mainline": arm.UC_CPU_ARM_CORTEX_M33,
+            "armv7-a": arm.UC_CPU_ARM_CORTEX_A9,
+        }
+        mode = (
+            unicorn.UC_MODE_ARM
+            if target.isa == "armv7-a"
+            else unicorn.UC_MODE_THUMB | unicorn.UC_MODE_MCLASS
+        )
+        uc: _Unicorn = unicorn.Uc(unicorn.UC_ARCH_ARM, mode)
+        uc.ctl_set_cpu_model(models[target.isa])
+        fp = ()
+        if arm_fpu:
+            uc.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xF << 20)
+            uc.reg_write(arm.UC_ARM_REG_FPEXC, 1 << 30)
+            fp = tuple(getattr(arm, f"UC_ARM_REG_S{i}") for i in range(32)) + (
+                arm.UC_ARM_REG_FPSCR,
+            )
+        gprs = {i: getattr(arm, f"UC_ARM_REG_R{i}") for i in range(13)}
+        gprs.update(
+            {13: arm.UC_ARM_REG_SP, 14: arm.UC_ARM_REG_LR, 15: arm.UC_ARM_REG_PC}
+        )
+        sysregs = {
+            name: getattr(arm, f"UC_ARM_REG_{name}")
+            for name in (
+                "PSP",
+                "MSP",
+                "XPSR",
+                "CONTROL",
+                "BASEPRI",
+                "PRIMASK",
+                "IPSR",
+                "LR",
+            )
+        }
+        return _UnicornCpu(uc, gprs, sysregs, arm.UC_ARM_REG_PC, fp)
+
+    rv = importlib.import_module("unicorn.riscv_const")
+    xlen = elf.pointer_size * 8
+    uc = unicorn.Uc(unicorn.UC_ARCH_RISCV, getattr(unicorn, f"UC_MODE_RISCV{xlen}"))
+    uc.ctl_set_cpu_model(getattr(rv, f"UC_CPU_RISCV{xlen}_BASE{xlen}"))
+    gprs = {i: getattr(rv, f"UC_RISCV_REG_X{i}") for i in range(1, 32)}
+    sysregs = {
+        name: getattr(rv, f"UC_RISCV_REG_{name}")
+        for name in ("MEPC", "MCAUSE", "MSTATUS", "MTVEC")
+    }
+    return _UnicornCpu(uc, gprs, sysregs, rv.UC_RISCV_REG_PC)
+
+
+def _initializer_args(
+    target: InitSliceTarget,
+    *,
+    entry: int,
+    param: int,
+    exit_pc: int,
+    stack_arg: int,
+    stack_low: int,
+) -> tuple[int, ...]:
+    values = {
+        "tentry": entry,
+        "parameter": param,
+        "stack_addr": stack_arg,
+        "texit": exit_pc,
+        "pxTopOfStack": stack_arg,
+        "pxEndOfStack": stack_low,
+        "pxCode": entry,
+        "pvParameters": param,
+    }
+    return tuple(values[name] for name in target.arg_convention)
+
+
 def run_init_in_unicorn(
     target: InitSliceTarget, elf: ElfImage, alignment_offset: int
 ) -> InitExecutionResult:
@@ -421,64 +533,18 @@ def run_init_in_unicorn(
             stack_low, stack_high, stack_arg, None, b"", entry, param, exit_address, 0
         )
 
-        if target.arch == "arm":
-            arm = importlib.import_module("unicorn.arm_const")
-            mode = (
-                unicorn.UC_MODE_THUMB | unicorn.UC_MODE_MCLASS
-                if thumb
-                else unicorn.UC_MODE_ARM
-            )
-            models = {
-                "armv6-m": arm.UC_CPU_ARM_CORTEX_M0,
-                "armv7-m": arm.UC_CPU_ARM_CORTEX_M3,
-                "armv7e-m": arm.UC_CPU_ARM_CORTEX_M4,
-                "armv8-m.mainline": arm.UC_CPU_ARM_CORTEX_M33,
-                "armv7-a": arm.UC_CPU_ARM_CORTEX_A9,
-            }
-            uc = unicorn.Uc(unicorn.UC_ARCH_ARM, mode)
-            uc.ctl_set_cpu_model(models[target.isa])
-            if arm_fpu:
-                uc.reg_write(arm.UC_ARM_REG_FPEXC, 1 << 30)
-            regs = (
-                arm.UC_ARM_REG_R0,
-                arm.UC_ARM_REG_R1,
-                arm.UC_ARM_REG_R2,
-                arm.UC_ARM_REG_R3,
-            )
-            sp_reg, lr_reg, pc_reg = (
-                arm.UC_ARM_REG_SP,
-                arm.UC_ARM_REG_LR,
-                arm.UC_ARM_REG_PC,
-            )
-        else:
-            rv = importlib.import_module("unicorn.riscv_const")
-            mode = (
-                unicorn.UC_MODE_RISCV64
-                if elf.pointer_size == 8
-                else unicorn.UC_MODE_RISCV32
-            )
-            uc = unicorn.Uc(unicorn.UC_ARCH_RISCV, mode)
-            model = (
-                rv.UC_CPU_RISCV64_BASE64
-                if elf.pointer_size == 8
-                else rv.UC_CPU_RISCV32_BASE32
-            )
-            uc.ctl_set_cpu_model(model)
-            regs = (
-                rv.UC_RISCV_REG_A0,
-                rv.UC_RISCV_REG_A1,
-                rv.UC_RISCV_REG_A2,
-                rv.UC_RISCV_REG_A3,
-            )
-            sp_reg, lr_reg, pc_reg = (
-                rv.UC_RISCV_REG_SP,
-                rv.UC_RISCV_REG_RA,
-                rv.UC_RISCV_REG_PC,
-            )
-            uc.reg_write(rv.UC_RISCV_REG_MSTATUS, 0x1880)
+        machine = _create_unicorn_cpu(unicorn, target, elf, arm_fpu=arm_fpu)
+        uc = machine.uc
+        convention = convention_for_arch(target.arch)
+        first_arg = 0 if target.arch == "arm" else 10
+        sp_reg = machine.gprs[convention.sp_register]
+        lr_reg = machine.gprs[convention.return_register]
+        pc_reg = machine.pc
+        if target.arch == "riscv":
+            uc.reg_write(machine.sysregs["MSTATUS"], 0x1880)
             gp = elf.symbol_address("__global_pointer$")
             if gp is not None:
-                uc.reg_write(rv.UC_RISCV_REG_GP, gp)
+                uc.reg_write(machine.gprs[3], gp)
 
         for low, high in ranges:
             uc.mem_map(low, high - low)
@@ -492,19 +558,16 @@ def run_init_in_unicorn(
         uc.mem_map(call_low, PAGE_SIZE)
         uc.reg_write(sp_reg, call_low + PAGE_SIZE)
         uc.reg_write(lr_reg, return_sentinel | int(thumb))
-        abi = {
-            "tentry": entry,
-            "parameter": param,
-            "stack_addr": stack_arg,
-            "texit": exit_address,
-            "pxTopOfStack": stack_arg,
-            "pxEndOfStack": stack_low,
-            "pxCode": entry,
-            "pvParameters": param,
-        }
-        args = tuple(abi[name] for name in target.arg_convention)
-        for register, value in zip(regs[: len(args)], args, strict=True):
-            uc.reg_write(register, value)
+        args = _initializer_args(
+            target,
+            entry=entry,
+            param=param,
+            exit_pc=exit_address,
+            stack_arg=stack_arg,
+            stack_low=stack_low,
+        )
+        for i, value in enumerate(args, start=first_arg):
+            uc.reg_write(machine.gprs[i], value)
 
         uc.hook_add(unicorn.UC_HOOK_CODE, count_instruction)
         try:
@@ -524,7 +587,7 @@ def run_init_in_unicorn(
             )
         return replace(
             result,
-            returned_top=uc.reg_read(regs[0]),
+            returned_top=uc.reg_read(machine.gprs[first_arg]),
             stack_bytes=bytes(uc.mem_read(stack_low, PAGE_SIZE)),
             insn_count=insn_count,
         )
@@ -859,6 +922,34 @@ def run_slice_init_suite(targets: Iterable[InitSliceTarget]) -> SliceSuiteReport
     )
 
 
+def select_init_slice_targets(
+    slices_dir: Path,
+    fixtures_dir: Path,
+    *,
+    source: Literal["all", "slices", "fixtures"] = "all",
+    rtos: Rtos | None = None,
+    targets: Sequence[str] | None = None,
+    isa: str | None = None,
+    rebuild: bool = False,
+) -> tuple[InitSliceTarget, ...]:
+    """Select initializer ELFs and compile the slices when needed."""
+    candidates: list[InitSliceTarget] = []
+    if source in ("all", "slices"):
+        manifest = slices_dir / "manifest.json"
+        if rebuild or not manifest.is_file():
+            manifest = build_rtos_slices(slices_dir)
+        candidates.extend(targets_from_slice_manifest(manifest))
+    if source in ("all", "fixtures"):
+        candidates.extend(discover_fixture_targets(fixtures_dir))
+    return tuple(
+        target
+        for target in candidates
+        if (rtos is None or target.rtos == rtos)
+        and (not targets or target.target in targets)
+        and (isa is None or target.isa == isa)
+    )
+
+
 def _print_report(report: SliceSuiteReport, targets: Sequence[InitSliceTarget]) -> None:
     by_id = {target.target_id: target for target in targets}
     print(
@@ -897,23 +988,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--slices-dir", type=Path, default=cache / "fuzz" / "rtos_slices"
     )
-    parser.add_argument("--fixtures-dir", type=Path, default=cache / "fixtures")
+    parser.add_argument("--fixtures-dir", type=Path, default=DEFAULT_FIXTURES_DIR)
     parser.add_argument("--rtos", choices=("freertos", "rtthread"))
     parser.add_argument("--isa", choices=sorted(set(_FIXTURE_ISAS.values())))
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args(argv)
     try:
-        manifest = args.slices_dir / "manifest.json"
-        if not manifest.is_file():
-            manifest = build_rtos_slices(args.slices_dir)
-        targets = tuple(
-            target
-            for target in (
-                *targets_from_slice_manifest(manifest),
-                *discover_fixture_targets(args.fixtures_dir),
-            )
-            if (args.rtos is None or target.rtos == args.rtos)
-            and (args.isa is None or target.isa == args.isa)
+        targets = select_init_slice_targets(
+            args.slices_dir, args.fixtures_dir, rtos=args.rtos, isa=args.isa
         )
         if not targets:
             parser.error("no initial-stack targets match the requested filters")

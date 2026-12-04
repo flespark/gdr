@@ -131,6 +131,7 @@ class SchedulerProfile:
     switch_pre_pcs: frozenset[int] = frozenset()
     switch_post_pcs: frozenset[int] = frozenset()
     switch_static_reason: str = "ok"
+    switch_shared_pcs: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -949,6 +950,7 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
     switch_after_update: int | None = None
     switch_pre_pcs: frozenset[int] = frozenset()
     switch_post_pcs: frozenset[int] = frozenset()
+    switch_shared_pcs: frozenset[int] = frozenset()
     switch_static_reason = "ok"
     update = _find_switch_update(elf, switch_start, switch_end, tcb_pointer)
     if isinstance(update, str):
@@ -965,7 +967,7 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
         else:
             switch_update = store.address
             switch_after_update = store.address + store.size
-            switch_pre_pcs, switch_post_pcs = _switch_cfg_partition(
+            switch_pre_pcs, switch_post_pcs, switch_shared_pcs = _switch_cfg_partition(
                 switch_insns, store.address
             )
 
@@ -1034,6 +1036,7 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
             switch_pre_pcs=switch_pre_pcs,
             switch_post_pcs=switch_post_pcs,
             switch_static_reason=switch_static_reason,
+            switch_shared_pcs=switch_shared_pcs,
         ),
         "ok",
     )
@@ -1116,6 +1119,8 @@ def classify_stage(profile: SchedulerProfile, pc: int) -> SchedulerStage | str |
         exact[profile.pendsv_psp_written] = SchedulerStage(
             "pendsv-psp-written", "new", "live-frame-new", profile.pendsv_psp_written
         )
+    if pc in profile.switch_shared_pcs:
+        return SchedulerStage("switch-runtime-pending", "runtime", "saved-tcb", pc)
     if pc in exact:
         return exact[pc]
     if pc in profile.switch_pre_pcs:

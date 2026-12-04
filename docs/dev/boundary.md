@@ -47,16 +47,22 @@ and exclusions apply across all adapters:
   architectural FP/VFP callee-save target rules (Arm `64..95` and `256..287`;
   RISC-V `32..63`) during integer frame recovery, while unknown register
   numbers and non-core CFA, return, or source registers fail closed.
-- **Compiler optimization fuzzing boundaries**: Differential fuzzing
-  ([`ci/fuzz/README.md`](../../ci/fuzz/README.md)) validates pure
-  `core/backtrace/` unwinding across `-O0`, `-Og`, `-O2`, `-Os`, `-Ofast`,
-  `-fshrink-wrap`, `-flto`, `-msave-restore`, Arm VFP `d8-d15` spills, and
-  merged `.ARM.exidx` tables. Tail-call/sibcall elision omits intermediate
-  frames, stripped `.debug_frame` cells fail closed on shrink-wrapped
-  pre-prologue PCs or merged `.ARM.exidx` gaps, and stripped `libgcc`
-  `__riscv_save_*`/`__riscv_restore_*` helpers without CFI stop fail-closed
-  (`no-unwind-info`). Optimization fuzzing never establishes RTOS port support
-  or IRQ/fault/scheduler acceptance, which remain gated on live QEMU/GDB suites.
+- **Optimization limits**: Tail-call elision omits intermediate frames. Without
+  `.debug_frame`, shrink-wrapped pre-prologue PCs or merged `.ARM.exidx` gaps
+  can fail closed. Stripped RISC-V `libgcc` save/restore helpers without CFI
+  stop with `no-unwind-info`.
+- **Unicorn verification scope**: Differential fuzzing covers Arm epilogue
+  recovery (`method == "epilogue"`) at exact halted Arm PCs without
+  asynchronous CFI. Compiled initializer slices cover initial-stack decoding
+  across optimization levels. Cached fixture ELFs cover per-PC Cortex-M and
+  RISC-V scheduler switches. Live QEMU/GDB suites gate
+  `ValidationLevel = "live"` for RTOS ports and IRQ, fault, and scheduler
+  acceptance. See the
+  [verification workflows](../../ci/fuzz/README.md).
+- **Unicorn exclusions**: Armv8-M Baseline has no supported CPU model.
+  Armv6-M and Armv7-M have no VFP. FreeRTOS Armv7-A, Armv8-M MPU, SMP, and
+  TrustZone switches, and hardware fault suites are outside the current
+  Unicorn fixture scope.
 - **Arm M-profile exclusions**: IRQ cross-stack unwinding enforces external
   vector capacity `<= 47` and rejects `NMI`/`DebugMonitor`
   (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M VTOR are
@@ -65,10 +71,10 @@ and exclusions apply across all adapters:
   Armv8-M Mainline requires explicit FPU/TrustZone/MPU compile macros
   (`port-configuration-unavailable`); **Armv8-M Baseline** (`Cortex-M23`) is
   unsupported (`unverified-port`).
-- **RISC-V exclusions**: Requires compiled direct-mode `mtvec` dispatch
-  (`mstatus.MPP == M`), resolved ISR stack bounds, and verified scheduler/trap
-  instructions (`scheduler-stage-ambiguous:*` on unverified PCs); vendor IRQ
-  extensions and non-`ecall` sync faults remain unsupported.
+- **RISC-V exclusions**: Unwinding requires the
+  [verified Machine-mode trap and scheduler model](backtrace.md#risc-v-m-mode-trap--scheduler-verification).
+  Vendor IRQ extensions and non-`ecall` synchronous fault fixture suites
+  are outside the current Unicorn scope.
 
 ## Per-RTOS Boundaries
 

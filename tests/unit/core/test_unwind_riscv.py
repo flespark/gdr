@@ -17,6 +17,7 @@ from core.backtrace.unwind_riscv import (
     MSTATUS_MPP_MACHINE,
     RiscvSnapshot,
     RiscvTrapFrameLayout,
+    RiscvTrapSetup,
     RiscvTrapSpan,
     decode_riscv_mcause,
     prepare_riscv_handler_unwind,
@@ -352,6 +353,72 @@ def test_prepare_handler_refuses_bad_csrs_bounds_and_regions():
         task_frame_resolver=lambda _ctx: 0x80011E00,
     )
     assert isinstance(res_nested, tuple) and res_nested[0] == "nested-trap-epc-unproven"
+
+
+@pytest.mark.parametrize(
+    "at_entry,live_mstatus,saved_mstatus,has_status_slot,accepted",
+    [
+        pytest.param(False, 0, 0x1880, True, True, id="saved-machine-mpp"),
+        pytest.param(False, 0, 0, True, False, id="saved-user-mpp"),
+        pytest.param(False, 0x880, 0x1880, True, False, id="live-supervisor-mpp"),
+        pytest.param(False, 0, 0x1880, False, False, id="no-saved-status-slot"),
+        pytest.param(True, 0, 0x1880, True, False, id="raw-entry"),
+    ],
+)
+def test_rv64_trap_dispatch_uses_saved_mpp_when_live_mstatus_is_clear(
+    at_entry, live_mstatus, saved_mstatus, has_status_slot, accepted
+):
+    span = _span_with_layout()
+    span = replace(
+        span,
+        layout=RiscvTrapFrameLayout(
+            frame_bytes=256,
+            total_frame_bytes=256,
+            reg_offsets={1: 8},
+            epc_offset=0,
+            mstatus_offset=16 if has_status_slot else None,
+        ),
+    )
+    task = StackSegment(
+        ident="task",
+        owner="task",
+        low=0x80011000,
+        high=0x80012000,
+        source="task-stack",
+        stack="process",
+        kind="task",
+    )
+    frame_addr, task_pc = 0x80011E00, 0x80003000
+    mem = _Memory(
+        _pack_words(frame_addr, [task_pc, 0, saved_mstatus] + [0] * 29, word=8)
+    )
+    pc = span.entry if at_entry else span.call_start
+    sp = frame_addr if at_entry else 0x8001FFE0
+    setup = prepare_riscv_handler_unwind(
+        RiscvSnapshot(
+            xlen=64,
+            pc=pc,
+            sp=sp,
+            mstatus=live_mstatus,
+            mcause=0x8000000000000007,
+            mepc=task_pc,
+            mtvec=span.entry,
+            registers={2: sp, 8: frame_addr},
+        ),
+        root_pc=task_pc,
+        span=span,
+        task_segment=task,
+        irq_stack_bounds=lambda: (0x8001F000, 0x80020000, "symbol:isr_stack"),
+        nest_count=1,
+        endian="little",
+        task_frame_resolver=lambda ctx: ctx.registers[8],
+        read=mem,
+    )
+    if accepted:
+        assert isinstance(setup, RiscvTrapSetup)
+        assert setup.seed.at_exception_entry
+    else:
+        assert isinstance(setup, tuple) and setup[0] == "unsupported-exception-model"
 
 
 def _make_riscv_cross_stack_env(

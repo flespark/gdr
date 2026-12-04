@@ -132,6 +132,14 @@ def _select_effective_context(
     return ctx, exc_return, "ok"
 
 
+def _armv8m_control_valid(control: int | None, *, allow_fpu: bool) -> bool:
+    if control is None or control & ~0xE:
+        return False
+    fpca = bool(control & 0x4)
+    sfpa = bool(control & 0x8)
+    return not sfpa or (allow_fpu and fpca)
+
+
 def _save_written_core_matches(
     *,
     profile: SchedulerProfile,
@@ -162,8 +170,9 @@ def _save_written_core_matches(
                 saved_psplim, stack_low=low, sp=top + context.sp_offset
             )
             or registers.get(4) != saved_psplim
-            or saved_ctrl is None
-            or (saved_ctrl & ~0x6) != 0
+            or not _armv8m_control_valid(
+                saved_ctrl, allow_fpu=profile.fpu and context.fpu
+            )
             or registers.get(5) != saved_ctrl
         ):
             return False
@@ -328,14 +337,12 @@ def _check_restored_state(
                 return "scheduler-exc-return-inconsistent"
         return None
     if profile.isa == "armv8-m.mainline":
-        # NOTE: In Handler mode ARMv8-M reads CONTROL.SPSEL (bit 1) as 0; allow
-        # bit 1 (SPSEL) and bit 2 (FPCA) while rejecting nPRIV (bit 0) or
-        # extension bits outside 0..2.
         if (
             not armv8m_psplim_valid(live_psplim, stack_low=stack_low, sp=expected_sp)
             or (expected_psplim is not None and live_psplim != expected_psplim)
-            or live_control is None
-            or (live_control & ~0x6) != 0
+            or not _armv8m_control_valid(
+                live_control, allow_fpu=profile.fpu and context.fpu
+            )
         ):
             return "unsupported-extension-context"
         if live_regs.get(14) != sw_meta:

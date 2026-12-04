@@ -21,6 +21,7 @@ from core.backtrace.unwind_segments import StackSegment
 from core.elf import Cpu
 from core.stack_frame_parser import StackContextSelection
 from freertos.adapter import FreeRtosTask
+from freertos.backtrace.arm_scheduler_switch import SchedulerProfile
 from freertos.backtrace.unwind import (
     ARMV6M_INTEGER,
     ARMV7M_CM4F_BASIC,
@@ -1229,8 +1230,8 @@ class _WordMemory(dict[int, int]):
         return b"".join(values)
 
 
-def _scheduler_profile():
-    return SimpleNamespace(
+def _scheduler_profile() -> SchedulerProfile:
+    return SchedulerProfile(
         profile_id="test/profile",
         fingerprint="test",
         pendsv_start=0x3000,
@@ -1837,7 +1838,7 @@ def test_arm_runtime_switch_classification(monkeypatch):
     from core.backtrace.unwind import UnwindMetadata
     from core.backtrace.unwind_cfi import parse_cfi_section
     from core.elf import CodeSymbol, ElfImage
-    from freertos.backtrace.arm_scheduler_switch import SchedulerProfile, classify_stage
+    from freertos.backtrace.arm_scheduler_switch import classify_stage
     from tests.unit.core.test_unwind import _cfi_bytes, _elf
 
     profile = SchedulerProfile(

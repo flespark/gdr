@@ -38,6 +38,7 @@ core/                  RTOS-agnostic core (bounded modules; adapters mirror its 
     unwind_gdb.py      GDB task and boot unwind orchestration, live seeds, and ELF metadata cache
     scheduler_seed.py  scheduler stage seed and bounded saved-register comparisons
     unwind_leaf.py     bounded instruction proofs for stack-neutral scalar leaf returns
+    unwind_epilogue.py bounded instruction proofs for Arm epilogue returns
     unwind_cfi.py      bounded DWARF CFI decoding and encoded-pointer decoding
     unwind_expr.py     bounded integer DWARF expressions and guarded memory reads
     unwind_segments.py typed stack segments, transition evidence and exception budgets

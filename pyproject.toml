@@ -194,6 +194,7 @@ source = [
     "core.backtrace.scheduler_seed",
     "core.backtrace.unwind",
     "core.backtrace.unwind_leaf",
+    "core.backtrace.unwind_epilogue",
     "core.backtrace.unwind_segments",
     "core.backtrace.unwind_arm",
     "core.backtrace.unwind_riscv",

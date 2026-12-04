@@ -972,6 +972,93 @@ def test_armv8m_scheduler_stages_admit_valid_nonzero_psplim_and_reject_invalid(
     assert bad_saved_hdr == "unsupported-extension-context"
 
 
+@pytest.mark.parametrize(
+    "fpu,control,accepted",
+    [
+        pytest.param(True, 0x0E, True, id="sfpa-fpca-spsel"),
+        pytest.param(True, 0x0C, True, id="sfpa-fpca-handler"),
+        pytest.param(True, 0x0F, False, id="unprivileged"),
+        pytest.param(True, 0x0A, False, id="sfpa-without-fpca"),
+        pytest.param(False, 0x0E, False, id="sfpa-on-integer-port"),
+        pytest.param(True, 0x16, False, id="reserved-bit"),
+    ],
+)
+def test_armv8m_scheduler_stages_validate_control(fpu, control, accepted):
+    port = "armv8m-fpu" if fpu else "armv8m-integer"
+    fix = next(f for f in _FIXTURES if f.name == port)
+    profile = build_profile(_elf_for(fix))
+    assert profile is not None
+    assert profile.pendsv_save_written is not None
+    assert profile.pendsv_restored_pending_psp is not None
+    low, high = 0x20004000, 0x20004400
+    top = high - 240
+    task_pc = 0x4020
+    mem = bytearray(high - low)
+    psp, regs = _build_saved_frame(
+        mem, low, top=top, fix=fix, fpu=fpu, pc=task_pc, lr=0x4004
+    )
+    _write_u32(mem, low, top + 8, low)
+    exc_return = 0xFFFFFFED if fpu else 0xFFFFFFFD
+    old_tcb, new_tcb = 0x20000100, 0x20000200
+    sp_offset = 16
+
+    for pc, tcb, saved_control, live_regs, failure in (
+        (
+            profile.pendsv_save_written,
+            old_tcb,
+            control,
+            {
+                **regs,
+                0: old_tcb + sp_offset,
+                1: top,
+                2: 0,
+                3: exc_return,
+                4: low,
+                5: control,
+            },
+            "unsupported-extension-context"
+            if control & 1
+            else "scheduler-save-window-inconsistent",
+        ),
+        (
+            profile.pendsv_restored_pending_psp,
+            new_tcb,
+            6 if fpu else 2,
+            {**regs, 1: psp, 14: exc_return},
+            "unsupported-extension-context",
+        ),
+    ):
+        _write_u32(mem, low, top + 12, saved_control)
+        outcome = build_stage_seed(
+            profile,
+            fix.selection,
+            flag_value=0,
+            from_ptr=old_tcb + sp_offset,
+            to_ptr=new_tcb + sp_offset,
+            sp_offset=sp_offset,
+            thread_addr=tcb,
+            thread_sp=top,
+            thread_entry=0x4000,
+            current_addr=new_tcb,
+            low=low,
+            high=high,
+            endian="little",
+            stkalign=True,
+            read=_memory_reader(mem, low, tz_addr=fix.tz),
+            live_pc=pc,
+            live_sp=0x20001800,
+            live_psp=psp,
+            live_exc=14,
+            live_regs=live_regs,
+            live_psplim=low,
+            live_control=control,
+        )
+        if accepted:
+            assert isinstance(outcome, SchedulerSeed) and outcome.seed.pc == task_pc
+        else:
+            assert outcome == failure
+
+
 def test_build_profile_accepts_non_adjacent_sized_assembly_symbols():
     import struct
 

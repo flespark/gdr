@@ -18,6 +18,7 @@ from ..insn_riscv import (
 )
 from .unwind_arm import FaultPrecision
 from .unwind_segments import (
+    MAX_EXCEPTION_READ_BYTES,
     ExceptionDetector,
     ExceptionHook,
     ExceptionTransitionContext,
@@ -557,9 +558,16 @@ def prepare_riscv_handler_unwind(
             f"live mtvec ({snapshot.mtvec:#x}) does not target verified trap entry {span.entry:#x}",
         )
 
-    if (
+    at_raw_entry = pc == span.entry
+    needs_saved_mstatus = (
         require_machine_mpp
         and (snapshot.mstatus & MSTATUS_MPP_MASK) != MSTATUS_MPP_MACHINE
+    )
+    if needs_saved_mstatus and (
+        at_raw_entry
+        or snapshot.mstatus != 0
+        or read is None
+        or span.layout.mstatus_offset is None
     ):
         return (
             "unsupported-exception-model",
@@ -579,7 +587,6 @@ def prepare_riscv_handler_unwind(
             f"live mcause ({snapshot.mcause:#x}) is refused by trap unwind policy",
         )
 
-    at_raw_entry = pc == span.entry
     at_trap_span = at_raw_entry or span.call_start <= pc < span.call_end
     if at_raw_entry:
         if not task_segment.contains(snapshot.sp, 0):
@@ -651,6 +658,30 @@ def prepare_riscv_handler_unwind(
         task_frame_resolver=task_frame_resolver,
         require_machine_mpp=require_machine_mpp,
     )
+    if needs_saved_mstatus and at_trap_span and read is not None:
+        # NOTE: Dispatch registers already identify the interrupted frame. A
+        # C handler's registers need unwinding before resolving that frame.
+        transition = hook(
+            ExceptionTransitionContext(
+                value=pc,
+                registers=snapshot.registers,
+                frame_sp=snapshot.sp,
+                current_segment=exception_segment,
+                segments={
+                    task_segment.ident: task_segment,
+                    exception_segment.ident: exception_segment,
+                },
+                process_sp=None,
+                read=read,
+                stkalign=True,
+                remaining_exception_bytes=MAX_EXCEPTION_READ_BYTES,
+                guard=guard,
+            )
+        )
+        if isinstance(transition, str):
+            return transition, f"saved trap frame could not be verified at {pc:#x}"
+        if transition is None:
+            return "exception-context-unproven", f"no saved trap transition at {pc:#x}"
     return RiscvTrapSetup(
         seed=seed,
         exception_segment=exception_segment,

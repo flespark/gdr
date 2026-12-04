@@ -6,12 +6,14 @@ import json
 import struct
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from ci.fuzz import run as fuzz_run
+from ci.fuzz import slice_init, switch_step
 from ci.fuzz.corpus.build import BuiltArtifact, CorpusBuildError
 from ci.fuzz.harness.runner import (
     ExecutionSnapshot,
@@ -108,6 +110,307 @@ def test_cli_parser_modes_and_filter_errors():
 
     with pytest.raises(ValueError, match="no corpus cells match"):
         fuzz_run._filter_cells(["unknown-target"], None)
+
+
+@pytest.mark.parametrize(
+    "source,rebuild,outcome",
+    [
+        ("fixtures", True, "pass"),
+        ("slices", False, "pass"),
+        ("slices", True, "defect"),
+        ("all", False, "error"),
+    ],
+)
+def test_init_slice_mode_selects_targets_and_persists_report(
+    monkeypatch, tmp_path, capsys, source, rebuild, outcome
+):
+    cache = tmp_path / "cache"
+    fixtures = tmp_path / "fixtures"
+    elf, _, _ = _sample_thumb_elf(tmp_path)
+    for relative in (
+        "rtthread/microbit/4.0.5/rtthread.elf",
+        "rtthread/mps2-an385/4.0.5/rtthread.elf",
+        "freertos/microbit/11.3.1/full/freertos.elf",
+    ):
+        path = fixtures / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(elf.read_bytes())
+    (fixture,) = (
+        t
+        for t in slice_init.discover_fixture_targets(fixtures)
+        if t.rtos == "rtthread" and t.target == "microbit"
+    )
+    generated = replace(
+        fixture,
+        target_id="rtthread-microbit-test",
+        source_kind="slice",
+        elf_path=elf,
+        opt_flag="-O2",
+        version=None,
+    )
+    manifest = cache / "rtos_slices" / "manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.touch()
+    build = Mock(return_value=manifest)
+    manifest_targets = Mock(return_value=(generated,))
+    monkeypatch.setattr(slice_init, "build_rtos_slices", build)
+    monkeypatch.setattr(slice_init, "targets_from_slice_manifest", manifest_targets)
+    report = slice_init.SliceSuiteReport(
+        1,
+        int(outcome == "pass"),
+        int(outcome == "defect"),
+        0,
+        (
+            slice_init.SliceCheckResult(
+                fixture.target_id if source == "fixtures" else generated.target_id,
+                0,
+                "defect" if outcome == "defect" else "pass",
+                "initializer",
+                "detail",
+            ),
+        ),
+    )
+    execute = Mock(
+        return_value=report,
+        side_effect=RuntimeError("initializer unavailable")
+        if outcome == "error"
+        else None,
+    )
+    monkeypatch.setattr(slice_init, "run_slice_init_suite", execute)
+    status = fuzz_run.main(
+        [
+            "--mode",
+            "init-slice",
+            "--cache-dir",
+            str(cache),
+            "--fixtures-dir",
+            str(fixtures),
+            "--rtos",
+            "rtthread",
+            "--target",
+            "microbit",
+            "--target",
+            "other-board",
+            "--source",
+            source,
+            *(["--rebuild"] if rebuild else []),
+        ]
+    )
+    assert status == int(outcome != "pass")
+    if source == "fixtures":
+        execute.assert_called_once_with((fixture,))
+        manifest_targets.assert_not_called()
+    else:
+        manifest_targets.assert_called_once_with(manifest)
+        execute.assert_called_once_with(
+            (generated, fixture) if source == "all" else (generated,)
+        )
+    if source == "slices" and rebuild:
+        build.assert_called_once_with(manifest.parent)
+    else:
+        build.assert_not_called()
+    path = cache / "init_slice_report.json"
+    saved = json.loads(path.read_text())
+    assert saved["errors"] == (
+        ["initializer unavailable"] if outcome == "error" else []
+    )
+    assert (saved["passed"], saved["defects"]) == (
+        int(outcome == "pass"),
+        int(outcome == "defect"),
+    )
+    assert str(path) in capsys.readouterr().out
+
+
+def _switch_report(outcome: str) -> switch_step.SwitchSuiteReport:
+    if outcome == "empty":
+        return switch_step.SwitchSuiteReport((), ())
+    if outcome == "error":
+        return switch_step.SwitchSuiteReport(
+            (),
+            ({"elf": "fixture.elf", "scenario": "pendsv", "error": "resume failed"},),
+        )
+    defects = ()
+    if outcome == "defect":
+        defects = (
+            switch_step.SwitchDefect(
+                target="fixture/freertos/microbit/test/full",
+                elf="fixture.elf",
+                scenario="pendsv",
+                invariant="classification",
+                symbol="PendSV_Handler",
+                pc=0x1000,
+                instruction="nop",
+                stage=None,
+                seed_reason="scheduler-stage-unclassified",
+                owner=None,
+                task=None,
+                gprs={},
+                sysregs={},
+                globals={},
+                task_tops=None,
+                expected_stack=(),
+                actual_stack=(),
+                stop_reason="",
+            ),
+        )
+    check = switch_step.SwitchCheckResult(2, 2, 0, {}, {}, 1, defects)
+    return switch_step.SwitchSuiteReport((({"scenario": "pendsv"}, check),), ())
+
+
+@pytest.mark.parametrize("outcome", ["pass", "defect", "error", "empty"])
+def test_switch_step_mode_persists_report_and_uses_filters(
+    monkeypatch, tmp_path, capsys, outcome
+):
+    cache = tmp_path / "cache"
+    fixtures = tmp_path / "fixtures"
+    elf = fixtures / "fixture.elf"
+    run = Mock(return_value=_switch_report(outcome))
+    monkeypatch.setattr(switch_step, "run_switch_suite", run)
+    status = fuzz_run.main(
+        [
+            "--mode",
+            "switch-step",
+            "--cache-dir",
+            str(cache),
+            "--fixtures-dir",
+            str(fixtures),
+            "--rtos",
+            "freertos",
+            "--target",
+            "microbit",
+            "--elf",
+            str(elf),
+            "--scenario",
+            "pendsv",
+        ]
+    )
+    run.assert_called_once_with(
+        fixtures, rtos="freertos", targets=["microbit"], elf=elf, scenario="pendsv"
+    )
+    assert status == int(outcome != "pass")
+    report = cache / "switch_step_report.json"
+    saved = json.loads(report.read_text())
+    assert saved["failed"] == int(outcome != "pass")
+    assert saved["defects"] == int(outcome == "defect")
+    assert saved["emulation_errors"] == int(outcome in ("error", "empty"))
+    assert saved["passed"] == int(outcome == "pass")
+    if outcome == "defect":
+        assert saved["traces"][0]["defects"][0]["pc"] == 0x1000
+    if outcome == "empty":
+        assert "no cached switch-step scenarios" in saved["errors"][0]["error"]
+    assert str(report) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "flags,slice_status,switch_status,expected",
+    [
+        ((), "pass", "pass", 0),
+        (("--include-init-slice",), "defect", "pass", 1),
+        (("--include-switch-step",), "pass", "error", 1),
+        (("--include-init-slice", "--include-switch-step"), "pass", "pass", 0),
+        (("--include-init-slice", "--include-switch-step"), "error", "defect", 1),
+    ],
+)
+def test_smoke_folds_only_opted_in_checks_into_report(
+    monkeypatch, tmp_path, flags, slice_status, switch_status, expected
+):
+    cache = tmp_path / "cache"
+    fixtures = tmp_path / "fixtures"
+    monkeypatch.setattr(
+        fuzz_run, "_ensure_corpus", lambda *_a, **_kw: (Mock(spec=BuiltArtifact),)
+    )
+    monkeypatch.setattr(fuzz_run, "_validate_corpus_artifacts", lambda *_: None)
+    monkeypatch.setattr(
+        fuzz_run,
+        "_run_smoke_cell",
+        lambda *_a, **_kw: (
+            {"cell_id": "sample"},
+            fuzz_run.OracleTelemetry(total=1, passes=1),
+            [],
+        ),
+    )
+    select = Mock(return_value=(object(),))
+    run_slice = Mock(
+        return_value=slice_init.SliceSuiteReport(
+            1, int(slice_status == "pass"), int(slice_status == "defect"), 0, ()
+        ),
+        side_effect=RuntimeError("slices unavailable")
+        if slice_status == "error"
+        else None,
+    )
+    run_switch = Mock(return_value=_switch_report(switch_status))
+    monkeypatch.setattr(slice_init, "select_init_slice_targets", select)
+    monkeypatch.setattr(slice_init, "run_slice_init_suite", run_slice)
+    monkeypatch.setattr(switch_step, "run_switch_suite", run_switch)
+
+    assert (
+        fuzz_run.main(
+            [
+                "--mode",
+                "smoke",
+                "--cache-dir",
+                str(cache),
+                "--fixtures-dir",
+                str(fixtures),
+                "--target",
+                "armv7m-thumb2",
+                "--rtos",
+                "freertos",
+                "--source",
+                "fixtures",
+                "--scenario",
+                "pendsv",
+                "--jobs",
+                "1",
+                *flags,
+            ]
+        )
+        == expected
+    )
+    telemetry = json.loads((cache / "telemetry.json").read_text())
+    assert telemetry["summary"]["passes"] == 1
+    assert telemetry["cells"] == [{"cell_id": "sample"}]
+    path = cache / "smoke_report.json"
+    if flags:
+        combined = json.loads(path.read_text())
+        assert {key: combined[key] for key in telemetry} == telemetry
+    else:
+        assert not path.exists()
+        combined = {}
+    if "--include-init-slice" in flags:
+        select.assert_called_once_with(
+            cache / "rtos_slices",
+            fixtures,
+            source="fixtures",
+            rtos="freertos",
+            targets=None,
+            rebuild=False,
+        )
+        assert combined["init_slice"] == {
+            "passed": int(slice_status == "pass"),
+            "defects": int(slice_status == "defect"),
+            "errors": int(slice_status == "error"),
+            "report": str(cache / "init_slice_report.json"),
+        }
+        assert (cache / "init_slice_report.json").is_file()
+    else:
+        select.assert_not_called()
+        run_slice.assert_not_called()
+        assert "init_slice" not in combined
+    if "--include-switch-step" in flags:
+        run_switch.assert_called_once_with(
+            fixtures, rtos="freertos", targets=None, elf=None, scenario="pendsv"
+        )
+        assert combined["switch_step"] == {
+            "passed": int(switch_status == "pass"),
+            "defects": int(switch_status == "defect"),
+            "errors": int(switch_status == "error"),
+            "report": str(cache / "switch_step_report.json"),
+        }
+        assert (cache / "switch_step_report.json").is_file()
+    else:
+        run_switch.assert_not_called()
+        assert "switch_step" not in combined
 
 
 def test_corpus_mode_validates_elfs_and_writes_summary(monkeypatch, tmp_path):

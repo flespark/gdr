@@ -1,4 +1,4 @@
-"""Unified CLI driver for differential unwind corpus, smoke, campaign, and replay."""
+"""Run differential unwind fuzzing and deterministic RTOS fixture checks."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from ci.fuzz import slice_init, switch_step  # noqa: E402
 from ci.fuzz.corpus.build import (  # noqa: E402
     BuiltArtifact,
     CorpusBuildError,
@@ -228,9 +229,10 @@ def _cgroup_cpu_limit() -> int | None:
 
 def _available_cpus() -> int:
     limits: list[int] = []
-    if hasattr(os, "sched_getaffinity"):
+    get_affinity = getattr(os, "sched_getaffinity", None)
+    if get_affinity is not None:
         try:
-            aff = len(os.sched_getaffinity(0))
+            aff = len(get_affinity(0))
             if aff > 0:
                 limits.append(aff)
         except OSError:
@@ -567,7 +569,114 @@ def _run_smoke_mode(args: argparse.Namespace) -> int:
         jobs=jobs,
         telemetry_path=telemetry_path,
     )
-    return 0 if telemetry.defects == 0 else 1
+    deterministic: dict[str, _CheckSummary] = {}
+    if args.include_init_slice:
+        deterministic["init_slice"] = _write_init_slice_report(args, targets=None)
+    if args.include_switch_step:
+        deterministic["switch_step"] = _write_switch_step_report(args, targets=None)
+    if deterministic:
+        smoke_report = {
+            **telemetry_payload,
+            **{name: asdict(summary) for name, summary in deterministic.items()},
+        }
+        (cache_dir / "smoke_report.json").write_text(
+            json.dumps(smoke_report, indent=2) + "\n", encoding="utf-8"
+        )
+    return int(telemetry.defects != 0 or any(s.failed for s in deterministic.values()))
+
+
+@dataclass(frozen=True)
+class _CheckSummary:
+    passed: int
+    defects: int
+    errors: int
+    report: str
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.defects or self.errors)
+
+
+def _write_check_report(
+    path: Path,
+    mode: str,
+    payload: dict[str, object],
+    *,
+    passed: int,
+    defects: int,
+    errors: int,
+) -> _CheckSummary:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"[fuzz-{mode}] {passed} passed, {defects} defects, {errors} errors -> {path}",
+        flush=True,
+    )
+    return _CheckSummary(passed, defects, errors, str(path))
+
+
+def _write_init_slice_report(
+    args: argparse.Namespace, *, targets: Sequence[str] | None
+) -> _CheckSummary:
+    errors: list[str] = []
+    try:
+        selected = slice_init.select_init_slice_targets(
+            args.cache_dir / "rtos_slices",
+            args.fixtures_dir,
+            source=args.source,
+            rtos=args.rtos,
+            targets=targets,
+            rebuild=args.rebuild,
+        )
+        if not selected:
+            raise ValueError("no initial-stack targets match the requested filters")
+        report = slice_init.run_slice_init_suite(selected)
+    except (OSError, RuntimeError, ValueError, KeyError, ImportError) as exc:
+        errors.append(str(exc))
+        report = slice_init.SliceSuiteReport(0, 0, 0, 0, ())
+    return _write_check_report(
+        args.cache_dir / "init_slice_report.json",
+        "init-slice",
+        {**report.to_dict(), "errors": errors},
+        passed=report.passed,
+        defects=report.defects,
+        errors=len(errors),
+    )
+
+
+def _write_switch_step_report(
+    args: argparse.Namespace, *, targets: Sequence[str] | None
+) -> _CheckSummary:
+    try:
+        report = switch_step.run_switch_suite(
+            args.fixtures_dir,
+            rtos=args.rtos,
+            targets=targets,
+            elf=args.elf,
+            scenario=args.scenario,
+        )
+        if not report.summaries and not report.errors:
+            raise ValueError("no cached switch-step scenarios match the filters")
+    except (OSError, RuntimeError, ValueError, KeyError, ImportError) as exc:
+        report = switch_step.SwitchSuiteReport(
+            (), ({"elf": "", "scenario": "", "error": str(exc)},)
+        )
+    return _write_check_report(
+        args.cache_dir / "switch_step_report.json",
+        "switch-step",
+        report.to_dict(),
+        passed=report.passed,
+        defects=report.defects,
+        errors=len(report.errors),
+    )
+
+
+def _run_init_slice_mode(args: argparse.Namespace) -> int:
+    return int(_write_init_slice_report(args, targets=args.targets).failed)
+
+
+def _run_switch_step_mode(args: argparse.Namespace) -> int:
+    return int(_write_switch_step_report(args, targets=args.targets).failed)
 
 
 def _run_afl_worker_mode(args: argparse.Namespace) -> int:
@@ -1038,7 +1147,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("corpus", "smoke", "campaign", "replay", "afl-worker"),
+        choices=(
+            "corpus",
+            "smoke",
+            "campaign",
+            "replay",
+            "afl-worker",
+            "init-slice",
+            "switch-step",
+        ),
         required=True,
         help="Execution mode",
     )
@@ -1052,7 +1169,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         action="append",
         dest="targets",
-        help="Optional target name filter (repeatable)",
+        help="Target name filter for the selected mode (repeatable)",
+    )
+    parser.add_argument(
+        "--fixtures-dir",
+        type=Path,
+        default=slice_init.DEFAULT_FIXTURES_DIR,
+        help="Cached RTOS fixture directory for init-slice and switch-step",
+    )
+    parser.add_argument(
+        "--rtos",
+        choices=("rtthread", "freertos"),
+        help="RTOS filter for init-slice and switch-step",
+    )
+    parser.add_argument(
+        "--source",
+        choices=("all", "slices", "fixtures"),
+        default="all",
+        help="ELF source for init-slice (default: all)",
+    )
+    parser.add_argument("--scenario", help="Scenario name filter for switch-step")
+    parser.add_argument(
+        "--include-init-slice",
+        action="store_true",
+        help="Include init-slice in smoke using its RTOS and source filters",
+    )
+    parser.add_argument(
+        "--include-switch-step",
+        action="store_true",
+        help="Include switch-step in smoke using its RTOS, ELF, and scenario filters",
     )
     parser.add_argument(
         "--cell",
@@ -1063,7 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rebuild",
         action="store_true",
-        help="Force corpus recompilation even when manifest.json matches",
+        help="Recompile the selected mode's corpus or initializer slices",
     )
     parser.add_argument(
         "--no-angr",
@@ -1122,7 +1267,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--elf",
         type=Path,
         default=None,
-        help="Corpus ELF path for --mode afl-worker",
+        help="Corpus ELF for afl-worker or fixture ELF filter for switch-step",
     )
     parser.add_argument(
         "--manifest",
@@ -1171,6 +1316,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_afl_worker_mode(args)
         if args.mode == "replay":
             return _run_replay_mode(args)
+        if args.mode == "init-slice":
+            return _run_init_slice_mode(args)
+        if args.mode == "switch-step":
+            return _run_switch_step_mode(args)
     except (CorpusBuildError, OSError, RuntimeError, ValueError, KeyError) as exc:
         print(f"[fuzz-run] error: {exc}", file=sys.stderr)
         return 1

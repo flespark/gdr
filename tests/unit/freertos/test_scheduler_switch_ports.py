@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from core.backtrace.unwind import UnwindMetadata
+from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
 from core.elf import SHF_EXECINSTR, CodeSymbol, ElfImage, ElfSection
 from freertos.backtrace.arm_scheduler_switch import (
     SchedulerStage,
@@ -11,6 +13,7 @@ from freertos.backtrace.arm_scheduler_switch import (
     classify_stage,
 )
 from freertos.backtrace.scheduler_seed import build_stage_seed
+from freertos.backtrace.switch_runtime import resolve_arm_switch_runtime_stage
 from freertos.backtrace.unwind import (
     ARMV6M_INTEGER,
     ARMV7M_CM4F_BASIC,
@@ -217,6 +220,87 @@ def _write_basic_frame(
     hw = [0x01010101, 0, 0, 0, 0, lr, pc, 0x01000000]
     for idx, word in enumerate(words + hw):
         mem[base + idx * 4] = word
+
+
+def test_cm0_shared_switch_epilogue_resolves_both_owners():
+    elf = _cm0_image()
+    profile, reason = build_profile(elf)
+    assert reason == "ok" and profile is not None
+    epilogue = 0x11F8
+    assert epilogue in profile.switch_shared_pcs
+    assert classify_stage(profile, epilogue) == SchedulerStage(
+        "switch-runtime-pending", "runtime", "saved-tcb", epilogue
+    )
+    assert (
+        classify_stage(profile, profile.switch_end - 2)
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+
+    metadata = UnwindMetadata(
+        elf=elf,
+        arch="arm",
+        cfi_tables=(
+            CfiTable.from_rows(
+                [
+                    (
+                        epilogue,
+                        epilogue + 2,
+                        CfiRow(
+                            CfaRule(13, 8),
+                            {
+                                4: RegisterRule("offset", -8),
+                                14: RegisterRule("offset", -4),
+                            },
+                        ),
+                    )
+                ],
+                return_register=14,
+                address_size=4,
+            ),
+        ),
+        ehabi=None,
+        return_register=14,
+        frame_pointer_register=7,
+    )
+    msp = 0x20004100
+    mem = _Memory({msp: 0x4444, msp + 4: profile.pendsv_after_switch | 1})
+    top_offset = 0x104
+    for owner, tcb, low, stage_name in (
+        ("old", TASK_TCB, TASK_LOW, "switch-before-update"),
+        ("new", TASK_TCB + 0x1000, TASK_LOW + 0x1000, "switch-after-update"),
+    ):
+        top = low + top_offset
+        _write_basic_frame(
+            mem,
+            top,
+            core=tuple(range(4, 12)),
+            pc=ENTRY_PC + 4,
+            lr=EXIT_PC | 1,
+            exc=0xFFFFFFFD,
+        )
+        assert resolve_arm_switch_runtime_stage(
+            profile,
+            epilogue,
+            elf=elf,
+            metadata=metadata,
+            read=mem.read,
+            context=ARMV6M_INTEGER,
+            fpu_context=None,
+            task_tcb=tcb,
+            task_top=top,
+            task_low=low,
+            task_high=low + 0x1000,
+            psp=TASK_LOW + top_offset + 36,
+            msp=msp,
+            registers={13: msp},
+            xpsr=0x0100000E,
+            stkalign=True,
+            current_tcb=tcb,
+            irq_low=msp - 0x100,
+            irq_high=msp + 0x100,
+            exit_pc=EXIT_PC,
+            is_entry=lambda pc: pc == ENTRY_PC,
+        ) == SchedulerStage(stage_name, owner, "saved-tcb", epilogue)
 
 
 def test_cm33_fpu_pendsv_and_live_psplim_gates():

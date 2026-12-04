@@ -303,13 +303,13 @@ def find_switch_update(
 def switch_cfg_partition(
     instructions: tuple[ThumbInstruction, ...],
     store_address: int,
-) -> tuple[frozenset[int], frozenset[int]]:
+) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
     """Partition ``vTaskSwitchContext`` PCs relative to the unique TCB store.
 
     Follows intra-function Thumb control flow so cold blocks placed after the
     normal return (such as ready-list wrap-around or assert paths that branch
-    back before ``store_address``) keep their true pre-update ownership, while
-    excluding any instruction reachable on both sides of the store.
+    back before ``store_address``) keep their pre-update ownership. Returns
+    the pre-update, post-update and shared sets.
     """
     by_addr = {instruction.address for instruction in instructions}
     edges: dict[int, list[int]] = {
@@ -373,4 +373,4 @@ def switch_cfg_partition(
             if nxt not in post:
                 queue.append(nxt)
 
-    return frozenset(pre - post), frozenset(post - pre)
+    return frozenset(pre - post), frozenset(post - pre), frozenset(pre & post)
