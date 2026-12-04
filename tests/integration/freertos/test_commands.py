@@ -18,8 +18,8 @@ from tests.support.loader import load_integration_spec
 
 SPEC = load_integration_spec()
 _PROFILE = (
-    get_freertos_test_profile(SPEC.variant, SPEC.version, SPEC.target)
-    if SPEC.rtos == "freertos" and SPEC.variant != "snapshot"
+    get_freertos_test_profile(SPEC.config_variant, SPEC.version, SPEC.target)
+    if SPEC.rtos == "freertos" and SPEC.config_variant != "snapshot"
     else None
 )
 # The registry slot names the queue "gdr_queue" (main.c pcQueueName); without
@@ -31,7 +31,7 @@ _FIXTURE_QUEUE_NAME = (
 )
 
 pytestmark = pytest.mark.skipif(
-    SPEC.rtos != "freertos" or SPEC.variant == "snapshot",
+    SPEC.rtos != "freertos" or SPEC.config_variant == "snapshot",
     reason="requires the FreeRTOS QEMU profile",
 )
 
@@ -326,7 +326,7 @@ def test_freertos_high_water_matches_variant(gdb_session):
     high_water = [line for line in idle.splitlines() if "HighWater" in line]
     assert high_water, idle
     assert "N/A" not in high_water[0] and "unavailable" not in high_water[0], idle
-    if SPEC.variant == "mpu":
+    if SPEC.config_variant == "mpu":
         detail = gdb_session.run("freertos task gdr_ready", timeout=20)
         values = {}
         for key in ("StackSize", "Used", "HighWater"):

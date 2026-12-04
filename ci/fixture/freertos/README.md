@@ -35,6 +35,26 @@ preparation.
 | `qemu-virt-rv32` | RV32 | `10.3.1`, `10.4.6`, `11.1.0`, `11.3.1` | `base` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv32/` | Saved/live CFI (`ilp32`), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.3.x–11.3.1` trap layouts (non-`ecall` sync faults fail closed); no vendor IRQ/fault extensions |
 | `qemu-virt-rv64` | RV64 | `10.4.6`, `11.1.0`, `11.3.1` | `rv64` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv64/` | Saved/live CFI (`lp64`, 64-bit tick), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.4.x–11.3.1` trap layouts (non-`ecall` sync faults fail closed); no vendor IRQ/fault extensions |
 
+## Optimization lanes
+
+Appending `-os`/`-o2` to a supported variant compiles the same config,
+port, board and sources with `-Os`/`-O2` instead of the default `-Og`
+(`-g3 -fno-lto -funwind-tables`, `-ffunction-sections -fdata-sections` and
+`-Wl,--gc-sections` unchanged); the cache coordinate keeps the full variant
+name, so every baseline lane stays byte-identical. Test handles stay anchored
+with `GDR_USED` (`__attribute__((used))`) so garbage collection cannot strip
+them. The closed-loop group:
+
+```bash
+python3 ci/test.py matrix opt
+```
+
+| Lane | Config reused |
+| --- | --- |
+| `freertos` / `mps2-an385` / `11.1.0` / `full-os` | `full` (includes `-Wl,--no-merge-exidx-entries`) |
+| `freertos` / `mps2-an505` / `11.3.1` / `fpu-os` | `fpu` (hardware-float CM33 port flags) |
+| `freertos` / `qemu-virt-rv32` / `11.1.0` / `base-os` | `base` (`ilp32`) |
+
 ## Container tools and cache
 
 For container runs, `ci/.cache/tools/linux-*` holds registered tool links,

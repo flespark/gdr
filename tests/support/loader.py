@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ci.testing.cache import CACHE
+from ci.testing.matrix import config_name_for, opt_level_for
 
 _DEFAULT_FREERTOS_CACHE = CACHE / "fixtures" / "freertos"
 _DEFAULT_RTTHREAD_CACHE = CACHE / "fixtures" / "rtthread"
@@ -69,9 +70,10 @@ class IntegrationSpec:
         rtos: ``rtthread``, ``freertos`` or ``bare``.
         version: Kernel version string passed to ``gdr init``.
         target: QEMU board / ISA selector.
-        variant: FreeRTOS fixture variant; ``snapshot`` selects the file-only
-            lane. Empty for all RT-Thread lanes except FPU-capable ports,
-            where ``fpu`` selects the hardware-float fixture.
+        variant: Cache coordinate and lane name. FreeRTOS selects its fixture
+            config by variant (``snapshot`` is the file-only lane); RT-Thread
+            lanes are empty except FPU-capable ports. An ``-os``/``-o2`` suffix
+            requests that optimization level without changing the config.
         gdb: GDB binary with an embedded Python interpreter.
         boot_wait: Seconds to wait for the QEMU ready marker.
         fixture_cache: Root of the built-firmware cache: the compiled fixture
@@ -89,6 +91,16 @@ class IntegrationSpec:
     boot_wait: float
     fixture_cache: Path
     qemu: str | None = None
+
+    @property
+    def config_variant(self) -> str:
+        """The fixture config name; an optimization suffix is not a config."""
+        return config_name_for(self.variant)
+
+    @property
+    def opt_level(self) -> str:
+        """The optimization flag this lane's variant suffix requests."""
+        return opt_level_for(self.variant)
 
     def fixture_dir(self) -> Path:
         """Return the cache directory holding this session's built firmware.

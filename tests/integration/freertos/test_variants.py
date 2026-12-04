@@ -9,13 +9,13 @@ from tests.support.loader import load_integration_spec
 
 SPEC = load_integration_spec()
 _PROFILE = (
-    get_freertos_test_profile(SPEC.variant, SPEC.version, SPEC.target)
-    if SPEC.rtos == "freertos" and SPEC.variant != "snapshot"
+    get_freertos_test_profile(SPEC.config_variant, SPEC.version, SPEC.target)
+    if SPEC.rtos == "freertos" and SPEC.config_variant != "snapshot"
     else None
 )
 
 pytestmark = pytest.mark.skipif(
-    SPEC.rtos != "freertos" or SPEC.variant == "snapshot",
+    SPEC.rtos != "freertos" or SPEC.config_variant == "snapshot",
     reason="requires the FreeRTOS QEMU profile",
 )
 

@@ -19,7 +19,7 @@ from tests.support.qemu_harness import (
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = load_integration_spec()
 pytestmark = pytest.mark.skipif(
-    SPEC.rtos != "bare" or SPEC.variant != "eh-frame",
+    SPEC.rtos != "bare" or SPEC.config_variant != "eh-frame",
     reason="requires the bare eh-frame fixture lane",
 )
 

@@ -9,7 +9,7 @@ from tests.support.loader import load_integration_spec
 SPEC = load_integration_spec()
 
 pytestmark = pytest.mark.skipif(
-    SPEC.rtos != "freertos" or SPEC.variant == "snapshot",
+    SPEC.rtos != "freertos" or SPEC.config_variant == "snapshot",
     reason="requires the FreeRTOS QEMU profile",
 )
 
@@ -49,3 +49,11 @@ def test_freertos_boot_is_clean(gdb_session):
         "Traceback (most recent call last)",
     ):
         assert marker not in output, output
+
+
+@pytest.mark.skipif(not SPEC.opt_level, reason="lane carries no optimization suffix")
+def test_freertos_opt_lane_compiles_with_the_requested_optimization():
+    """The suffixed lane's DWARF producer records the requested -O level."""
+    from tests.support.dwarf_info import producer_flags
+
+    assert SPEC.opt_level in producer_flags(SPEC.elf_path())

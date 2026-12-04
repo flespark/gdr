@@ -238,7 +238,18 @@ print(json.dumps({{
 
 
 def compiled_sched_oracle(session, prof: SchedulerProfile) -> dict:
-    """Read compiled scheduler transition instructions directly from target memory."""
+    """Read compiled scheduler transition instructions directly from target memory.
+
+    The ``switch_update``/``switch_after`` bytes are omitted when the static
+    ``vTaskSwitchContext`` analysis fails closed and the switch stages resolve
+    at runtime instead.
+    """
+    switch_fields = (
+        f'    "switch_update": u16({prof.switch_update:#x}),\n'
+        f'    "switch_after": u16({prof.switch_after_update:#x}),\n'
+        if prof.switch_update is not None
+        else ""
+    )
     return json_line(
         session.run_python(
             f"""
@@ -264,9 +275,7 @@ print(json.dumps({{
     "svc_restored": u32({prof.svc_restored_pending_psp:#x}),
     "svc_return": u16({prof.svc_exception_return:#x}),
     "start_svc": u16({prof.start_first_svc:#x}),
-    "switch_update": u16({prof.switch_update:#x}),
-    "switch_after": u16({prof.switch_after_update:#x}),
-    "sys_tick": int(gdb.parse_and_eval("&SysTick_Handler")),
+{switch_fields}    "sys_tick": int(gdb.parse_and_eval("&SysTick_Handler")),
     "timer0": int(gdb.parse_and_eval("&Timer0_Handler")),
     "timer1": int(gdb.parse_and_eval("&Timer1_Handler")),
 }}))

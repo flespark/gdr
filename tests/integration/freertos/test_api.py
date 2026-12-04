@@ -20,8 +20,8 @@ from tests.support.loader import load_integration_spec
 
 SPEC = load_integration_spec()
 _PROFILE = (
-    get_freertos_test_profile(SPEC.variant, SPEC.version, SPEC.target)
-    if SPEC.rtos == "freertos" and SPEC.variant != "snapshot"
+    get_freertos_test_profile(SPEC.config_variant, SPEC.version, SPEC.target)
+    if SPEC.rtos == "freertos" and SPEC.config_variant != "snapshot"
     else None
 )
 

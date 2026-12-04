@@ -13,6 +13,7 @@ from dataclasses import replace
 
 import pytest
 
+from ci.testing.matrix import config_name_for
 from core.elf import ElfImage, cpu_of
 from rtthread.stack_frame_profile import (
     _armv7em_fpu_verify_context,
@@ -475,7 +476,8 @@ def test_soft_abi_armv7em_admits_integer_and_softfp_fpu(monkeypatch):
 def test_cached_firmware_fpu_verifier_matches_only_fpu_lanes(path):
     image = ElfImage.from_path(path)
     assert image is not None
-    if "fpu" in path.parts or "softfp" in path.parts:
+    variant = config_name_for(path.parts[-2])
+    if variant in {"fpu", "softfp"}:
         isa = cpu_of(image).isa
         verifier = _FPU_VERIFIERS.get(isa or "")
         assert verifier is not None, isa
@@ -485,7 +487,7 @@ def test_cached_firmware_fpu_verifier_matches_only_fpu_lanes(path):
         assert selected.context is not None
         assert selected.alt_context is not None
         assert selected.alt_context.fpu
-    elif "mps2-an386" in path.parts and "soft" not in path.parts:
+    elif "mps2-an386" in path.parts and variant != "soft":
         # Hard-float and softfp AN386 builds emit the CM4F FPU flag word even
         # for integer-only lanes; selection must still prefer the integer
         # profile and keep FPU as the per-task alternate.

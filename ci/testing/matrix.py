@@ -127,6 +127,7 @@ FREERTOS_SNAPSHOT = (Lane("freertos", "mps2-an521", "11.1.0", "snapshot"),)
 FREERTOS_CONFIG = tuple(
     Lane("freertos", "mps2-an385", "10.3.1", v) for v in FREERTOS_CONFIG_VARIANTS
 )
+
 FREERTOS_ARM_VERSION = (
     *(Lane("freertos", "mps2-an385", v, "base") for v in ("10.4.6", "10.5.1")),
     *(
@@ -188,6 +189,21 @@ FREERTOS_PORTS = (
 )
 BARE = (Lane("bare", "qemu-virt-rv64", "none", "eh-frame"),)
 
+# Optimization lanes reuse an existing config variant and append the requested
+# optimization level to its name; the builders split the suffix so the config,
+# port and patch selection stay byte-identical to the -O0/-Og baselines.
+FREERTOS_OPT = (
+    Lane("freertos", "mps2-an385", "11.1.0", "full-os"),
+    Lane("freertos", "mps2-an505", "11.3.1", "fpu-os"),
+    Lane("freertos", "qemu-virt-rv32", "11.1.0", "base-os"),
+)
+RTTHREAD_OPT = (
+    Lane("rtthread", "mps2-an385", "4.0.5", "os"),
+    Lane("rtthread", "mps2-an505", "4.0.5", "fpu-os"),
+    Lane("rtthread", "rv32", "4.0.5", "o2"),
+)
+OPT_LANES = FREERTOS_OPT + RTTHREAD_OPT
+
 GROUPS = {
     "rtthread-arm-ports": RTTHREAD_ARM_PORTS,
     "rtthread-a9": RTTHREAD_A9,
@@ -206,6 +222,7 @@ GROUPS = {
     "freertos-rv64": FREERTOS_RV64,
     "freertos-version": FREERTOS_VERSION,
     "freertos-ports": FREERTOS_PORTS,
+    "opt": OPT_LANES,
     "bare": BARE,
     "gdb12": (Lane("rtthread", "cortex-a9", "4.0.5"),),
     "gdb-latest": (Lane("rtthread", "cortex-a9", "4.0.5"),),
@@ -235,6 +252,7 @@ SUPPORTED = tuple(
     dict.fromkeys(
         (
             *GROUPS["all"],
+            *OPT_LANES,
             *(
                 Lane("rtthread", "cortex-a9", v)
                 for v in ("4.0.1", "4.0.2", "4.0.3", "4.0.4", "4.1.0")
@@ -242,6 +260,29 @@ SUPPORTED = tuple(
         )
     )
 )
+
+_OPT_SUFFIX_LEVELS = (("-os", "-Os"), ("-o2", "-O2"))
+_BARE_OPT_VARIANTS = {"os": ("-Os", ""), "o2": ("-O2", "")}
+
+
+def opt_level_for(variant: str) -> str:
+    """Return the optimization flag a suffixed variant requests, or ``""``."""
+    if variant in _BARE_OPT_VARIANTS:
+        return _BARE_OPT_VARIANTS[variant][0]
+    for suffix, level in _OPT_SUFFIX_LEVELS:
+        if variant.endswith(suffix):
+            return level
+    return ""
+
+
+def config_name_for(variant: str) -> str:
+    """Return the fixture config name; an optimization suffix is not a config."""
+    if variant in _BARE_OPT_VARIANTS:
+        return _BARE_OPT_VARIANTS[variant][1]
+    for suffix, _level in _OPT_SUFFIX_LEVELS:
+        if variant.endswith(suffix):
+            return variant[: -len(suffix)]
+    return variant
 
 
 def matrix_build_only(lane: Lane) -> bool:

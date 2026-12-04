@@ -45,7 +45,7 @@ from tests.support.qemu_harness import GdbSession, QemuSession, check_tools
 
 SPEC = load_integration_spec()
 PROFILE = (
-    get_freertos_test_profile(SPEC.variant, SPEC.version, SPEC.target)
+    get_freertos_test_profile(SPEC.config_variant, SPEC.version, SPEC.target)
     if SPEC.rtos == "freertos"
     else None
 )
@@ -64,11 +64,14 @@ _ISA = _ISA_BY_TARGET.get(SPEC.target, "")
 _XLEN = 64 if _ISA == "riscv64" else 32
 _M_FULL_TARGETS = {"microbit", "mps2-an385", "mps2-an386", "mps2-an505"}
 _HAS_FULL_BACKTRACE = SPEC.target in _M_FULL_TARGETS and (
-    (SPEC.target == "mps2-an386" and SPEC.variant in {"fpu", "soft", "softfp"})
-    or (SPEC.target == "mps2-an505" and SPEC.variant in {"full", "fpu"})
-    or (SPEC.target not in {"mps2-an386", "mps2-an505"} and SPEC.variant == "full")
+    (SPEC.target == "mps2-an386" and SPEC.config_variant in {"fpu", "soft", "softfp"})
+    or (SPEC.target == "mps2-an505" and SPEC.config_variant in {"full", "fpu"})
+    or (
+        SPEC.target not in {"mps2-an386", "mps2-an505"}
+        and SPEC.config_variant == "full"
+    )
 )
-_ABI = "aapcs32-vfp" if SPEC.variant == "fpu" else "aapcs32"
+_ABI = "aapcs32-vfp" if SPEC.config_variant == "fpu" else "aapcs32"
 _TIMER0_EXC = 19 if SPEC.target == "mps2-an505" else 24
 _TIMER1_EXC = 20 if SPEC.target == "mps2-an505" else 25
 _T_BIT = 1 << 24
@@ -81,13 +84,13 @@ _PORT_SPECS = {
     "mps2-an385": ("arm-cm3", 0x20, 0x00, False),
     "mps2-an386": (
         ("arm-cm3", 0x20, 0x00, False)
-        if SPEC.variant == "soft"
+        if SPEC.config_variant == "soft"
         else ("arm-cm4f", 0x24, 0x00, False)
     ),
     "microbit": ("arm-cm0", 0x24, 0x04, True),
     "mps2-an505": (
         ("arm-cm33-fpu", 0x28, 0x08, True)
-        if SPEC.variant in {"fpu", "softfp"}
+        if SPEC.config_variant in {"fpu", "softfp"}
         else ("arm-cm33", 0x28, 0x08, True)
     ),
 }
@@ -98,7 +101,7 @@ _PROFILE_CACHE: SchedulerProfile | None = None
 _RV_PROFILE_CACHE: RiscvSchedulerProfile | None = None
 
 pytestmark = pytest.mark.skipif(
-    SPEC.rtos != "freertos" or SPEC.variant == "snapshot",
+    SPEC.rtos != "freertos" or SPEC.config_variant == "snapshot",
     reason="requires a live FreeRTOS QEMU profile",
 )
 
@@ -109,7 +112,8 @@ def _recorded_bounds() -> bool:
 
 def _irq_skip(*, fpu_only: bool = False):
     return pytest.mark.skipif(
-        not _HAS_FULL_BACKTRACE or (fpu_only and SPEC.variant not in {"fpu", "softfp"}),
+        not _HAS_FULL_BACKTRACE
+        or (fpu_only and SPEC.config_variant not in {"fpu", "softfp"}),
         reason="requires a FreeRTOS M-profile full/fpu IRQ fixture lane",
     )
 
@@ -139,7 +143,7 @@ def _fault_skip(*, precise: bool = False, mm: bool = False, m0: bool = False):
 
 def _fpu_skip():
     return pytest.mark.skipif(
-        SPEC.variant not in {"fpu", "softfp"},
+        SPEC.config_variant not in {"fpu", "softfp"},
         reason="requires the live ARM_CM4F FPU fixture",
     )
 
@@ -273,6 +277,16 @@ def _wait_stage(session, address: int, predicate, attempts: int = 40) -> dict:
     raise AssertionError(f"stage {address:#x} was not reached in {attempts} hits")
 
 
+def _step_until_current(session, handle_key: str, limit: int = 96) -> dict:
+    """Single-step until ``pxCurrentTCB`` names *handle_key*; return that state."""
+    for _ in range(limit):
+        state = _state(session)
+        if state["current"] == state["handles"][handle_key]:
+            return state
+        session.run("stepi", timeout=10)
+    raise AssertionError(f"pxCurrentTCB did not reach {handle_key} in {limit} steps")
+
+
 def _finish_cycle(session) -> dict:
     state: dict = {}
     for _ in range(4):
@@ -367,9 +381,16 @@ def test_saved_task_backtrace_has_a_known_chain(gdb_session):
     assert "port" not in data and "isa" not in data
     assert data["frames"], data
     functions = [frame["symbol"] or "" for frame in data["frames"]]
-    assert any("vTaskDelay" in function for function in functions), functions
+    # -Os may tail-call vTaskDelay's port yield, eliding the vTaskDelay frame.
+    assert any(
+        "vTaskDelay" in function or "vPortYield" in function for function in functions
+    ), functions
     assert any("gdr_ready_task" in function for function in functions), functions
-    delay = next(i for i, name in enumerate(functions) if "vTaskDelay" in name)
+    delay = next(
+        i
+        for i, name in enumerate(functions)
+        if "vTaskDelay" in name or "vPortYield" in name
+    )
     entry = next(i for i, name in enumerate(functions) if "gdr_ready_task" in name)
     assert delay < entry, functions
     assert data["bounds"] == "recorded"
@@ -954,11 +975,14 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
 
         # Single-step inside vTaskSwitchContext body before pxCurrentTCB update
         # (including C body statements such as xYieldPendings[0] = pdFALSE).
+        # Without a statically proven store the window is bounded by the old
+        # owner instead, and the stage resolves at runtime.
         for _ in range(4):
             gdb_session.run("stepi", timeout=10)
             mid_state = _state(gdb_session)
             if (
-                prof.switch_start < mid_state["pc"] < prof.switch_update
+                prof.switch_start < mid_state["pc"]
+                and (prof.switch_update is None or mid_state["pc"] < prof.switch_update)
                 and mid_state["current"]
                 == mid_state["handles"]["gdr_sched_task_handle"]
             ):
@@ -979,28 +1003,32 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
                     mid_data
                 )
 
-        assert prof.switch_update is not None
-        state = _wait_stage(
-            gdb_session,
-            prof.switch_update,
-            lambda item: item["current"] == item["handles"]["gdr_sched_task_handle"],
-        )
-        assert (
-            state["tcbs"]["gdr_sched_task_handle"]["top"] == state["psp"] - _SW_SIZE
-        ), state
-        data = _backtrace(gdb_session, "gdr_sched")
-        assert data["source"] == "saved" and data["complete"], data
-        assert "stage=switch-before-update" in " ".join(data["messages"]), data
+        if prof.switch_update is not None:
+            state = _wait_stage(
+                gdb_session,
+                prof.switch_update,
+                lambda item: (
+                    item["current"] == item["handles"]["gdr_sched_task_handle"]
+                ),
+            )
+            assert (
+                state["tcbs"]["gdr_sched_task_handle"]["top"] == state["psp"] - _SW_SIZE
+            ), state
+            data = _backtrace(gdb_session, "gdr_sched")
+            assert data["source"] == "saved" and data["complete"], data
+            assert "stage=switch-before-update" in " ".join(data["messages"]), data
 
-        gdb_session.run("stepi", timeout=10)
-        after = _state(gdb_session)
+            gdb_session.run("stepi", timeout=10)
+            after = _state(gdb_session)
+            assert after["pc"] == prof.switch_after_update, after
+        else:
+            after = _step_until_current(gdb_session, "gdr_sched_tick_handle")
         assert after["current"] == after["handles"]["gdr_sched_tick_handle"], after
-        assert after["pc"] == prof.switch_after_update, after
         tick = after["tcbs"]["gdr_sched_tick_handle"]
         _assert_sched_task_frame(after, "gdr_sched_tick_handle")
         data = _backtrace(gdb_session, "gdr_sched_tick")
         assert data["source"] == "saved", data
-        assert data["frames"][0]["pc"] == prof.switch_after_update, (data, after)
+        assert data["frames"][0]["pc"] == after["pc"], (data, after)
         assert "vTaskSwitchContext" in (data["frames"][0]["symbol"] or ""), data
         assert "PendSV_Handler" in (data["frames"][1]["symbol"] or ""), data
         assert data["frames"][2]["pc"] == tick["frame"][6] & ~1, (data, after)
@@ -1020,7 +1048,12 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
         assert data["source"] == "saved" and data["complete"], data
         assert "stage=pendsv-after-switch" in " ".join(data["messages"]), data
         symbols = [frame["symbol"] or "" for frame in data["frames"]]
-        delay = next(i for i, name in enumerate(symbols) if "vTaskDelay" in name)
+        # -Os may tail-call vTaskDelay's port yield, eliding the vTaskDelay frame.
+        delay = next(
+            i
+            for i, name in enumerate(symbols)
+            if "vTaskDelay" in name or "vPortYield" in name
+        )
         tick_entry = next(
             i for i, name in enumerate(symbols) if "gdr_sched_tick_hi_task" in name
         )
@@ -1202,13 +1235,27 @@ def test_nested_irq_requesting_scheduling_keeps_the_interrupted_task_owner(
         symbols = " ".join(frame["symbol"] or "" for frame in data["frames"])
         assert "Timer0_Handler" not in symbols and "Timer1_Handler" not in symbols, data
 
-        assert prof.switch_update is not None
-        _wait_stage(
-            gdb_session,
-            prof.switch_update,
-            lambda item: item["current"] == item["handles"]["gdr_sched_task_handle"],
-        )
-        gdb_session.run("stepi", timeout=10)
+        if prof.switch_update is not None:
+            _wait_stage(
+                gdb_session,
+                prof.switch_update,
+                lambda item: (
+                    item["current"] == item["handles"]["gdr_sched_task_handle"]
+                ),
+            )
+            gdb_session.run("stepi", timeout=10)
+        else:
+            # Without a statically proven store the switch stages resolve at
+            # runtime; cross the update by stepping until the incoming task
+            # owns pxCurrentTCB and verify the runtime owner there.
+            _wait_stage(
+                gdb_session,
+                prof.switch_entry,
+                lambda item: (
+                    item["current"] == item["handles"]["gdr_sched_task_handle"]
+                ),
+            )
+            _step_until_current(gdb_session, "gdr_sched_irq_handle")
         after = _state(gdb_session)
         assert after["current"] == after["handles"]["gdr_sched_irq_handle"], after
         data = _backtrace(gdb_session, "gdr_sched_irq")
@@ -1517,10 +1564,17 @@ def test_fault_backtrace_inside_handler_callee_unwinds_msp_and_psp_frames(gdb_se
             hf_data
         )
         hf_symbols = [frame["symbol"] or "" for frame in hf_data["frames"]]
-        assert "gdr_fault_frame" in hf_symbols[0], hf_symbols
-        assert "HardFault_Handler" in hf_symbols[1], hf_symbols
-        assert hf_data["frames"][2]["method"] == "exception", hf_data
-        assert "gdr_fault_undefinstr_leaf" in hf_symbols[2], hf_symbols
+        # The static frame decoder is either its own frame (-Og) or inlined
+        # into the handler (-Os); the faulting leaf follows it across the
+        # exception transition either way.
+        if "gdr_fault_frame" in hf_symbols[0]:
+            assert "HardFault_Handler" in hf_symbols[1], hf_symbols
+            faulting_index = 2
+        else:
+            assert "HardFault_Handler" in hf_symbols[0], hf_symbols
+            faulting_index = 1
+        assert hf_data["frames"][faulting_index]["method"] == "exception", hf_data
+        assert "gdr_fault_undefinstr_leaf" in hf_symbols[faulting_index], hf_symbols
         assert any("gdr_fault_task" in sym for sym in hf_symbols), hf_symbols
 
         if _ISA in _MM_ISAS:
@@ -1532,10 +1586,14 @@ def test_fault_backtrace_inside_handler_callee_unwinds_msp_and_psp_frames(gdb_se
                 mm_data["complete"] and mm_data["stop_reason"] == "synchronous-fault"
             ), mm_data
             mm_symbols = [frame["symbol"] or "" for frame in mm_data["frames"]]
-            assert "gdr_fault_frame" in mm_symbols[0], mm_symbols
-            assert "MemManage_Handler" in mm_symbols[1], mm_symbols
-            assert mm_data["frames"][2]["method"] == "exception", mm_data
-            assert "gdr_fault_memmanage_leaf" in mm_symbols[2], mm_symbols
+            if "gdr_fault_frame" in mm_symbols[0]:
+                assert "MemManage_Handler" in mm_symbols[1], mm_symbols
+                faulting_index = 2
+            else:
+                assert "MemManage_Handler" in mm_symbols[0], mm_symbols
+                faulting_index = 1
+            assert mm_data["frames"][faulting_index]["method"] == "exception", mm_data
+            assert "gdr_fault_memmanage_leaf" in mm_symbols[faulting_index], mm_symbols
             assert any("gdr_fault_task" in sym for sym in mm_symbols), mm_symbols
 
 
@@ -1877,10 +1935,16 @@ def test_riscv_ecall_yield_and_switch_stages(gdb_session):
         assert "stage=trap-sync-dispatch" in " ".join(disp_data["messages"]), disp_data
         assert disp_data["frames"][0]["pc"] == disp_raw["mepc"] + 4, disp_data
 
-        _stop_at(
-            gdb_session,
-            f"*{prof.switch_update_pc:#x} if pxCurrentTCB == gdr_ready_spin_task",
-        )
+        if prof.switch_update_pc is not None:
+            _stop_at(
+                gdb_session,
+                f"*{prof.switch_update_pc:#x} if pxCurrentTCB == gdr_ready_spin_task",
+            )
+        else:
+            _stop_at(
+                gdb_session,
+                f"*{prof.switch_start:#x} if pxCurrentTCB == gdr_ready_spin_task",
+            )
         before_raw = riscv_trap_state(gdb_session)
         old_tcb = before_raw["tcb"]
         before_named = _backtrace(gdb_session, "gdr_spin")
@@ -1895,9 +1959,20 @@ def test_riscv_ecall_yield_and_switch_stages(gdb_session):
                 "gdr_ready_spin" in (frame["symbol"] or "") for frame in data["frames"]
             ), data
 
-        gdb_session.run("stepi 1")
-        after_raw = riscv_trap_state(gdb_session)
-        assert after_raw["pc"] == prof.switch_after_update_pc, after_raw
+        if prof.switch_update_pc is not None:
+            gdb_session.run("stepi 1")
+            after_raw = riscv_trap_state(gdb_session)
+            assert after_raw["pc"] == prof.switch_after_update_pc, after_raw
+        else:
+            after_raw = before_raw
+            for _ in range(128):
+                gdb_session.run("stepi 1")
+                after_raw = riscv_trap_state(gdb_session)
+                if after_raw["tcb"] != old_tcb or not (
+                    prof.switch_start <= after_raw["pc"] < prof.switch_end
+                ):
+                    break
+            assert after_raw["tcb"] != old_tcb, after_raw
         new_name = current_task_name(gdb_session)
         after_current = _backtrace(gdb_session)
         assert after_current["complete"] is True, after_current

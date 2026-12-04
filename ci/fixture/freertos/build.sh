@@ -79,7 +79,7 @@ board_flags() {
         echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=soft"
         ;;
     mps2-an505)
-        case "$VARIANT" in
+        case "$CONFIG_VARIANT" in
         fpu) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16" ;;
         softfp) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16" ;;
         *) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=soft" ;;
@@ -107,7 +107,7 @@ board_flags() {
 compile_fixture() {
     local cc="$TOOLCHAIN_PATH/$(toolchain_prefix_for)gcc"
     local objcopy="$TOOLCHAIN_PATH/$(toolchain_prefix_for)objcopy"
-    local config_dir="$SCRIPT_DIR/profiles/config/$VARIANT"
+    local config_dir="$SCRIPT_DIR/profiles/config/$CONFIG_VARIANT"
     local board_dir="$SCRIPT_DIR/profiles/board/$TARGET"
     local heap
     local -a cflags sources cpu_flags
@@ -121,7 +121,7 @@ compile_fixture() {
     case "$TARGET" in
     mps2-an385) port_dir="$KERNEL_DIR/portable/GCC/ARM_CM3" ;;
     mps2-an386)
-        if [[ "$VARIANT" == "soft" ]]; then
+        if [[ "$CONFIG_VARIANT" == "soft" ]]; then
             port_dir="$KERNEL_DIR/portable/GCC/ARM_CM3"
         else
             port_dir="$KERNEL_DIR/portable/GCC/ARM_CM4F"
@@ -149,7 +149,7 @@ compile_fixture() {
         # wrong-port error.  cpu1_start.c is this board's secondary-core
         # bootstrap and lives alongside the other board sources.
         port_sources+=("$port_dir/portasm.c" "$board_dir/cpu1_start.c")
-        if [[ "$VARIANT" == "mpu" ]]; then
+        if [[ "$CONFIG_VARIANT" == "mpu" ]]; then
             # NOTE: the MPU wrappers v2 (portable/Common/mpu_wrappers_v2.c
             # + this port's mpu_wrappers_v2_asm.c) implement the SVC gate;
             # without them a configENABLE_MPU build fails to link on the
@@ -173,12 +173,12 @@ compile_fixture() {
 
     mkdir -p "$BUILD_DIR" "$(dirname "$OUT_ELF")" "$(dirname "$OUT_BIN")"
     echo "[gdr-ci] FreeRTOS-Kernel: $REPO@$TAG ($(git -C "$KERNEL_DIR" rev-parse HEAD))"
-    echo "[gdr-ci] target: $TARGET variant: $VARIANT"
+    echo "[gdr-ci] target: $TARGET variant: $VARIANT optimization: $OPT_FLAG"
     echo "[gdr-ci] compiler: $($cc --version | head -1)"
 
     cflags=(
         "${cpu_flags[@]}"
-        -Og -g3 -ffunction-sections -fdata-sections -fno-lto
+        "$OPT_FLAG" -g3 -ffunction-sections -fdata-sections -fno-lto
         -Wall -Wextra -Werror -std=c11
         -I"$config_dir"
         -I"$SCRIPT_DIR/profiles/config"
@@ -190,7 +190,7 @@ compile_fixture() {
     # The AN386 CM4F port uses hard-float (fpu) or softfp, while the soft
     # variant compiles the integer-only ARM_CM3 port with soft float ABI.
     if [[ "$TARGET" == "mps2-an386" ]]; then
-        case "$VARIANT" in
+        case "$CONFIG_VARIANT" in
         soft) cflags+=(-mfloat-abi=soft) ;;
         softfp) cflags+=(-mfloat-abi=softfp -mfpu=fpv4-sp-d16) ;;
         *) cflags+=(-mfloat-abi=hard -mfpu=fpv4-sp-d16) ;;
@@ -203,12 +203,12 @@ compile_fixture() {
     # does not discard it as an orphan.
     cflags+=(-funwind-tables)
     local -a link_flags=(-Wl,--gc-sections -Wl,--undefined=gdr_freertos_version_num)
-    if [[ "$TARGET" == "mps2-an385" && "$VARIANT" == "full" ]]; then
+    if [[ "$TARGET" == "mps2-an385" && "$CONFIG_VARIANT" == "full" ]]; then
         # NOTE: merged entries hide function-start evidence from the EHABI
         # fixture; preserve it independently from CFI.
         link_flags+=(-Wl,--no-merge-exidx-entries)
     fi
-    if [[ "$VARIANT" == "mpu" ]]; then
+    if [[ "$CONFIG_VARIANT" == "mpu" ]]; then
         # NOTE: upstream portable/Common/mpu_wrappers_v2.c and the CM33
         # mpu_wrappers_v2_asm.c are not -Werror-clean (unused parameters in
         # the wrapper thunks that only mirror their FreeRTOS.h prototypes);
@@ -247,9 +247,9 @@ compile_fixture() {
     if [[ -n "$heap" ]]; then
         sources+=("$heap")
     fi
-    if [[ ("$TARGET" == "mps2-an385" || "$TARGET" == "microbit") && "$VARIANT" == "full" ]] ||
-       [[ ("$TARGET" == "mps2-an505") && ("$VARIANT" == "full" || "$VARIANT" == "fpu" || "$VARIANT" == "softfp") ]] ||
-       [[ "$TARGET" == "mps2-an386" && ("$VARIANT" == "fpu" || "$VARIANT" == "soft" || "$VARIANT" == "softfp") ]]; then
+    if [[ ("$TARGET" == "mps2-an385" || "$TARGET" == "microbit") && "$CONFIG_VARIANT" == "full" ]] ||
+       [[ ("$TARGET" == "mps2-an505") && ("$CONFIG_VARIANT" == "full" || "$CONFIG_VARIANT" == "fpu" || "$CONFIG_VARIANT" == "softfp") ]] ||
+       [[ "$TARGET" == "mps2-an386" && ("$CONFIG_VARIANT" == "fpu" || "$CONFIG_VARIANT" == "soft" || "$CONFIG_VARIANT" == "softfp") ]]; then
         sources+=("$board_dir/irq.c" "$board_dir/sched.c" "$board_dir/fault.c")
     fi
 
@@ -393,6 +393,24 @@ parse_args() {
     fi
 }
 
+# Variants may append -os/-o2 to request -Os/-O2; the suffix selects only the
+# optimization flag while config, port and cache coordinates keep the full name
+# so existing -O0/-Og lanes stay byte-identical. A bare os/o2 names no known
+# config and fails closed at the config-directory check.
+resolve_variant_parts() {
+    CONFIG_VARIANT="$VARIANT"
+    OPT_FLAG="-Og"
+    case "$VARIANT" in
+    os | o2) CONFIG_VARIANT="" ;;
+    *-os) CONFIG_VARIANT="${VARIANT%-os}"; OPT_FLAG="-Os" ;;
+    *-o2) CONFIG_VARIANT="${VARIANT%-o2}"; OPT_FLAG="-O2" ;;
+    esac
+    case "$VARIANT" in
+    os) OPT_FLAG="-Os" ;;
+    o2) OPT_FLAG="-O2" ;;
+    esac
+}
+
 main() {
     REPO="$DEFAULT_REPO"
     TAG="$DEFAULT_TAG"
@@ -409,6 +427,7 @@ main() {
     TOOLCHAIN_PATH=""
 
     parse_args "$@"
+    resolve_variant_parts
     [[ -n "$BUILD_DIR" ]] || die "--build-dir is required; use python3 ci/test.py build"
     OUT_ELF="${OUT_ELF:-$BUILD_DIR/freertos.elf}"
     OUT_BIN="${OUT_BIN:-$BUILD_DIR/freertos.bin}"

@@ -294,7 +294,9 @@ print(json.dumps({'isa': cpu.isa, 'abi': cpu.abi, 'word': elf.pointer_size,
         )
     )
     assert evidence["isa"] == "armv8-m.mainline"
-    assert evidence["abi"] == ("aapcs32-vfp" if SPEC.variant == "fpu" else "aapcs32")
+    assert evidence["abi"] == (
+        "aapcs32-vfp" if SPEC.config_variant == "fpu" else "aapcs32"
+    )
     assert evidence["word"] == 4 and evidence["matched"]
     assert evidence["metadata"] and evidence["ticks"] >= 20
     assert evidence["size"] == 80
@@ -642,3 +644,11 @@ print(json.dumps({'return': int(frame.read_register('r0')) & 0xffffffff,
     finally:
         session.stop()
         target.stop()
+
+
+@pytest.mark.skipif(not SPEC.opt_level, reason="lane carries no optimization suffix")
+def test_rtthread_opt_lane_compiles_with_the_requested_optimization():
+    """The suffixed lane's DWARF producer records the requested -O level."""
+    from tests.support.dwarf_info import producer_flags
+
+    assert SPEC.opt_level in producer_flags(SPEC.elf_path())

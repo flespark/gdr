@@ -27,7 +27,7 @@ CACHED_SNAPSHOT_ELF = SPEC.fixture_dir() / "freertos.elf"
 CACHED_HEAP_SNAPSHOT_ELF = SPEC.fixture_dir() / "snapshot_heap.elf"
 
 pytestmark = pytest.mark.skipif(
-    SPEC.variant != "snapshot",
+    SPEC.config_variant != "snapshot",
     reason="requires the FreeRTOS snapshot variant",
 )
 

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .cache import CACHE, ROOT, host_id, initialize
-from .matrix import Lane
+from .matrix import Lane, opt_level_for
 
 REPOSITORIES = {
     "freertos": "https://github.com/FreeRTOS/FreeRTOS-Kernel.git",
@@ -575,6 +575,7 @@ def _pytest(lane: Lane, pytest_args: list[str], *, gdb: str | None = None) -> No
             "GDR_QEMU_TARGET": lane.target,
             "GDR_VERSION": lane.version,
             "GDR_FIXTURE_VARIANT": lane.variant,
+            "GDR_OPT_LEVEL": opt_level_for(lane.variant),
             "GDR_GDB": gdb_for(lane, gdb) if gdb else gdb_for(lane),
         }
     )

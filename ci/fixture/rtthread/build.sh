@@ -124,10 +124,10 @@ collect_patch_dirs() {
         return
     fi
     PATCH_DIRS+=("$PATCH_ROOT/$TARGET/$PATCH_SET")
-    if [[ -n "$VARIANT" && -d "$PATCH_ROOT/$TARGET/$PATCH_SET/$VARIANT" ]]; then
+    if [[ -n "$BASE_VARIANT" && -d "$PATCH_ROOT/$TARGET/$PATCH_SET/$BASE_VARIANT" ]]; then
         # NOTE: per-variant overlays (currently only the AN505 FPU fixture)
         # apply after the base series so the base lane stays byte-identical.
-        PATCH_DIRS+=("$PATCH_ROOT/$TARGET/$PATCH_SET/$VARIANT")
+        PATCH_DIRS+=("$PATCH_ROOT/$TARGET/$PATCH_SET/$BASE_VARIANT")
     fi
     if [[ "$TARGET" == "cortex-a9" ]]; then
         case "$REF" in
@@ -236,6 +236,32 @@ else:
     path.write_text(updated)
     print("[gdr-ci] debug macros: %d flag group(s) set to -g3 -gdwarf-4" % count)
 PYMACRO
+}
+
+# Rewrite the BSP's optimization level so -Os/-O2 lanes share one patch series.
+set_optimization_level() {
+    local level="$1"
+    local rtconfig="$BUILD_DIR/$BSP_DIR/rtconfig.py"
+    [[ -f "$rtconfig" ]] || die "no rtconfig.py at $rtconfig"
+    python3 - "$rtconfig" "$level" <<'PYOPT'
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+level = sys.argv[2]
+lines = path.read_text().splitlines(keepends=True)
+count = 0
+for index, line in enumerate(lines):
+    if line.startswith("CFLAGS =") and "-O0" in line:
+        lines[index] = line.replace("-O0", level, 1)
+        count += 1
+if count == 0:
+    raise SystemExit(
+        "set_optimization_level: no CFLAGS -O0 group in " + str(path)
+    )
+path.write_text("".join(lines))
+print("[gdr-ci] optimization: %d CFLAGS group(s) set to %s" % (count, level))
+PYOPT
 }
 
 build_bsp() {
@@ -355,6 +381,20 @@ parse_args() {
     fi
 }
 
+# Variants may append -os/-o2 to request -Os/-O2; a bare os/o2 names the
+# default config with that level. The suffix selects only the optimization
+# level while patch overlays stay keyed on the base name.
+resolve_variant_parts() {
+    BASE_VARIANT="$VARIANT"
+    OPT_LEVEL=""
+    case "$VARIANT" in
+    os) BASE_VARIANT=""; OPT_LEVEL="-Os" ;;
+    o2) BASE_VARIANT=""; OPT_LEVEL="-O2" ;;
+    *-os) BASE_VARIANT="${VARIANT%-os}"; OPT_LEVEL="-Os" ;;
+    *-o2) BASE_VARIANT="${VARIANT%-o2}"; OPT_LEVEL="-O2" ;;
+    esac
+}
+
 main() {
     TARGET="cortex-a9"
     REF="v4.0.5"
@@ -373,6 +413,7 @@ main() {
     local -a PATCH_DIRS
 
     parse_args "$@"
+    resolve_variant_parts
     [[ -n "$BUILD_DIR" ]] || die "--build-dir is required; use python3 ci/test.py build"
     resolve_target_defaults
     OUT_ELF="${OUT_ELF:-$BUILD_DIR/$BSP_DIR/rtthread.elf}"
@@ -384,6 +425,7 @@ main() {
     echo "[gdr-ci] target: $TARGET ($BSP_DIR)"
     echo "[gdr-ci] toolchain: $TOOLCHAIN_PATH/${TOOLCHAIN_PREFIX}gcc"
     echo "[gdr-ci] build dir: $BUILD_DIR"
+    echo "[gdr-ci] variant: ${VARIANT:-<none>}"
     if [[ "$G3" == 1 ]]; then
         echo "[gdr-ci] debug macros: -g3 -gdwarf-4"
     fi
@@ -396,6 +438,9 @@ main() {
     apply_patches
     if [[ "$G3" == 1 ]]; then
         enable_debug_macros
+    fi
+    if [[ -n "$OPT_LEVEL" ]]; then
+        set_optimization_level "$OPT_LEVEL"
     fi
     build_bsp
 }

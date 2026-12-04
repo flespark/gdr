@@ -69,23 +69,26 @@ def _bt_fixture_skip():
 def _fpu_skip(*targets: str):
     allowed = targets or ("mps2-an386", "mps2-an505")
     return pytest.mark.skipif(
-        SPEC.variant not in {"fpu", "softfp"} or SPEC.target not in allowed,
+        SPEC.config_variant not in {"fpu", "softfp"} or SPEC.target not in allowed,
         reason=f"requires RT-Thread FPU fixture on {allowed}",
     )
 
 
 def _irq_skip(*, fpu_only: bool = False):
-    invalid_an386 = SPEC.target == "mps2-an386" and SPEC.variant not in {
+    invalid_an386 = SPEC.target == "mps2-an386" and SPEC.config_variant not in {
         "fpu",
         "soft",
         "softfp",
     }
-    invalid_an505 = SPEC.target == "mps2-an505" and SPEC.variant not in {"", "fpu"}
+    invalid_an505 = SPEC.target == "mps2-an505" and SPEC.config_variant not in {
+        "",
+        "fpu",
+    }
     return pytest.mark.skipif(
         SPEC.target not in _M_PROFILE_TARGETS
         or invalid_an386
         or invalid_an505
-        or (fpu_only and SPEC.variant not in {"fpu", "softfp"}),
+        or (fpu_only and SPEC.config_variant not in {"fpu", "softfp"}),
         reason="requires an RT-Thread Arm M-profile IRQ fixture",
     )
 
@@ -95,7 +98,7 @@ def _systick_skip():
         SPEC.target not in {"mps2-an385", "mps2-an386", "mps2-an505"}
         or (
             SPEC.target == "mps2-an386"
-            and SPEC.variant not in {"fpu", "soft", "softfp"}
+            and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         ),
         reason="requires an RT-Thread SysTick-driven M-profile lane",
     )
@@ -104,10 +107,10 @@ def _systick_skip():
 def _sched_skip():
     return pytest.mark.skipif(
         SPEC.target not in _M_PROFILE_TARGETS
-        or SPEC.variant not in {"", "fpu", "soft", "softfp"}
+        or SPEC.config_variant not in {"", "fpu", "soft", "softfp"}
         or (
             SPEC.target == "mps2-an386"
-            and SPEC.variant not in {"fpu", "soft", "softfp"}
+            and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         ),
         reason="requires an RT-Thread Arm M-profile scheduler fixture lane",
     )
@@ -123,9 +126,9 @@ def _fault_skip(*, memmanage: bool = False):
         SPEC.target not in targets
         or (
             SPEC.target == "mps2-an386"
-            and SPEC.variant not in {"fpu", "soft", "softfp"}
+            and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         )
-        or (SPEC.target == "mps2-an505" and SPEC.variant not in {"", "fpu"}),
+        or (SPEC.target == "mps2-an505" and SPEC.config_variant not in {"", "fpu"}),
         reason="requires an RT-Thread M-profile synchronous-fault fixture",
     )
 
@@ -428,10 +431,10 @@ def _symbol_address(session, symbol: str) -> int:
 def first_start_session():
     if (
         SPEC.target not in _M_PROFILE_TARGETS
-        or SPEC.variant not in {"", "fpu", "soft", "softfp"}
+        or SPEC.config_variant not in {"", "fpu", "soft", "softfp"}
         or (
             SPEC.target == "mps2-an386"
-            and SPEC.variant not in {"fpu", "soft", "softfp"}
+            and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         )
     ):
         pytest.skip("requires an RT-Thread Arm M-profile scheduler fixture lane")
@@ -467,9 +470,18 @@ def test_blocked_thread_backtrace_reaches_the_entry(gdb_session):
     }.get(SPEC.target, {"leaf"})
     assert data["method"] in expected_methods, data
     functions = [frame["symbol"] or "" for frame in data["frames"]]
-    assert any("rt_thread_mdelay" in function for function in functions), functions
+    # -Os may tail-call rt_thread_mdelay's sleep conversion, eliding the
+    # rt_thread_mdelay frame.
+    assert any(
+        "rt_thread_mdelay" in function or "rt_thread_sleep" in function
+        for function in functions
+    ), functions
     assert any("worker1_entry" in function for function in functions), functions
-    delay = next(i for i, name in enumerate(functions) if "rt_thread_mdelay" in name)
+    delay = next(
+        i
+        for i, name in enumerate(functions)
+        if "rt_thread_mdelay" in name or "rt_thread_sleep" in name
+    )
     entry = next(i for i, name in enumerate(functions) if "worker1_entry" in name)
     assert delay < entry < len(functions) - 1, functions
     assert "thread_exit" in functions[-1], functions
@@ -481,14 +493,13 @@ def test_blocked_thread_backtrace_reaches_the_entry(gdb_session):
     )
     assert data["frames"][-1]["pc"] == root["pc"], data
     assert [frame["index"] for frame in data["frames"]] == list(range(len(functions)))
-    assert all(
-        frame["method"]
-        in (
-            expected_methods
-            | ({"leaf"} if SPEC.target in {"rv32", "rv64"} else {"ehabi", "leaf"})
-        )
-        for frame in data["frames"][1:]
-    ), data
+    allowed_methods = expected_methods | (
+        {"leaf"} if SPEC.target in {"rv32", "rv64"} else {"ehabi", "leaf"}
+    )
+    if SPEC.opt_level:
+        # Optimized C frames may resolve through per-PC .debug_frame rows.
+        allowed_methods = allowed_methods | {"cfi"}
+    assert all(frame["method"] in allowed_methods for frame in data["frames"][1:]), data
     if SPEC.target in _M_PROFILE_TARGETS:
         assert any("instruction leaf" in message for message in data["messages"]), data
     assert data["stop_reason"] == "task-exit"
@@ -557,14 +568,24 @@ print(json.dumps({{'pc': int(frame.pc()), 'function': frame.name(), 'registers':
     assert data["frames"][0]["pc"] == before["pc"] & ~1, data
     assert before["function"] == "gdr_bt_live_leaf", before
     functions = [frame["symbol"] or "" for frame in data["frames"]]
-    leaf = next(
-        i
-        for i, name in enumerate(functions)
-        if "gdr_bt_live_leaf" in name or "gdr_bt_live_stop" in name
-    )
-    middle = next(i for i, name in enumerate(functions) if "gdr_bt_live_middle" in name)
-    entry = next(i for i, name in enumerate(functions) if "worker3_entry" in name)
-    assert leaf < middle < entry < len(functions) - 1, functions
+    if any("gdr_bt_live_leaf" in name for name in functions) or any(
+        "gdr_bt_live_stop" in name for name in functions
+    ):
+        leaf = next(
+            i
+            for i, name in enumerate(functions)
+            if "gdr_bt_live_leaf" in name or "gdr_bt_live_stop" in name
+        )
+        middle = next(
+            i for i, name in enumerate(functions) if "gdr_bt_live_middle" in name
+        )
+        entry = next(i for i, name in enumerate(functions) if "worker3_entry" in name)
+        assert leaf < middle < entry < len(functions) - 1, functions
+    else:
+        # The static leaf/middle helpers are inlined into the task entry; the
+        # halted PC then names the entry and the chain keeps the exit root.
+        assert "worker3_entry" in functions[0], functions
+        assert "thread_exit" in functions[-1], functions
     assert data["complete"] and data["stop_reason"] == "task-exit", data
 
 
@@ -643,7 +664,9 @@ def test_fpu_saved_slot_names_the_extended_frame(gdb_session):
 def test_fpu_task_backtrace_is_complete(gdb_session):
     data = _backtrace(gdb_session, "worker_fpu")
     assert data["architecture"] == _ISA, data
-    assert data["abi"] == ("aapcs32-vfp" if SPEC.variant == "fpu" else "aapcs32"), data
+    assert data["abi"] == (
+        "aapcs32-vfp" if SPEC.config_variant == "fpu" else "aapcs32"
+    ), data
     assert data["source"] == "saved", data
     assert data["bounds"] == "recorded", data
     assert data["method"] == "leaf", data
@@ -695,7 +718,12 @@ def test_single_irq_returns_to_the_exact_task_pc(gdb_session):
     assert data["complete"] and data["stop_reason"] == "task-exit", data
     transitions = _transitions(data)
     assert len(transitions) == 1 and transitions[0]["pc"] == raw["pc"], data
-    assert "gdr_irq_wait" in transitions[0]["symbol"], data
+    # -Os inlines the static wait into the task entry; the interrupted PC
+    # then names the entry's inlined wait loop.
+    assert (
+        "gdr_irq_wait" in transitions[0]["symbol"]
+        or "gdr_irq_entry" in (transitions[0]["symbol"])
+    ), data
     assert any("EXC_RETURN=0xfffffffd" in message for message in data["messages"]), data
 
 
@@ -751,7 +779,12 @@ def test_nested_handler_entry_recovers_both_hardware_frames(gdb_session):
     transitions = _transitions(data)
     assert [frame["pc"] for frame in transitions] == [nested["pc"], task["pc"]], data
     assert data["complete"] and data["stop_reason"] == "task-exit", data
-    assert "gdr_irq_nested_wait" in transitions[0]["symbol"], data
+    # -Os inlines the static nested wait into Timer0_Handler; the interrupted
+    # PC then names the handler's inlined wait loop.
+    assert (
+        "gdr_irq_nested_wait" in transitions[0]["symbol"]
+        or "Timer0_Handler" in (transitions[0]["symbol"])
+    ), data
     assert any(
         f"exception:{_TIMER1_EXC} -> exception:{_TIMER0_EXC}" in message
         for message in data["messages"]
@@ -1232,7 +1265,8 @@ print(json.dumps({
 
         symbols = [frame["symbol"] or "" for frame in data["frames"]]
         assert any("rt_tick_increase" in sym for sym in symbols), symbols
-        assert any("handle_trap" in sym for sym in symbols), symbols
+        if not SPEC.opt_level:
+            assert any("handle_trap" in sym for sym in symbols), symbols
         assert any("gdr_bt_live_leaf" in sym for sym in symbols), symbols
         assert any("gdr_bt_live_middle" in sym for sym in symbols), symbols
         assert any("worker3_entry" in sym for sym in symbols), symbols
@@ -1397,6 +1431,35 @@ def test_riscv_first_start_switch_to_stages():
         qemu.stop()
 
 
+def _assert_rv_owner(
+    data: dict,
+    *,
+    stage: str | tuple[str, ...],
+    sources: set[str],
+) -> None:
+    # NOTE: Upstream RT-Thread RV32 context_gcc.S omits .type/.cfi on
+    # rt_hw_interrupt_enable; when an optimized thread is preempted on its
+    # ret instruction, fail-closed no-unwind-info at Frame 0 is exact.
+    stages = (stage,) if isinstance(stage, str) else stage
+    if (
+        SPEC.opt_level
+        and data.get("stop_reason") == "no-unwind-info"
+        and data.get("frames")
+        and (data["frames"][0].get("symbol") or "").startswith("rt_hw_interrupt_enable")
+    ):
+        assert data["source"] in sources, data
+        joined = " ".join(data["messages"])
+        assert any(f"stage={item}" in joined for item in stages), data
+        return
+    if len(stages) == 1:
+        _assert_completed_owner(data, stage=stages[0], sources=sources)
+        return
+    assert data["complete"] is True, data
+    assert data["source"] in sources, data
+    joined = " ".join(data["messages"])
+    assert any(f"stage={item}" in joined for item in stages), data
+
+
 @_riscv_skip()
 def test_riscv_context_switch_and_restore_stages(gdb_session):
     prof = _rv_profile()
@@ -1435,7 +1498,7 @@ print(json.dumps({
             )
             assert d["task"] == from_name, d
         to_entry = _backtrace(gdb_session, to_name)
-        _assert_completed_owner(
+        _assert_rv_owner(
             to_entry, stage="context-switch-entry", sources={"saved", "unstarted"}
         )
 
@@ -1447,7 +1510,7 @@ print(json.dumps({
             d_sav, stage="context-switch-saving", sources={"current"}
         )
         assert d_sav["task"] == from_name, d_sav
-        _assert_completed_owner(
+        _assert_rv_owner(
             _backtrace(gdb_session, to_name),
             stage="context-switch-saving",
             sources={"saved", "unstarted"},
@@ -1457,7 +1520,7 @@ print(json.dumps({
         _stop_at_address(gdb_session, prof.switch_load_to_pc)
         gdb_session.run("stepi 1")
         d_loaded = _backtrace(gdb_session)
-        _assert_completed_owner(
+        _assert_rv_owner(
             d_loaded,
             stage="context-switch-sp-loaded",
             sources={"saved", "unstarted"},
@@ -1470,7 +1533,7 @@ print(json.dumps({
         )
 
         _stop_at_address(gdb_session, prof.exit_start)
-        _assert_completed_owner(
+        _assert_rv_owner(
             _backtrace(gdb_session),
             stage="restore-window",
             sources={"saved", "unstarted"},
@@ -1478,7 +1541,7 @@ print(json.dumps({
 
         _stop_at_address(gdb_session, prof.exit_mret_pc)
         d_pop = _backtrace(gdb_session)
-        _assert_completed_owner(
+        _assert_rv_owner(
             d_pop, stage="restore-sp-popped", sources={"current", "unstarted"}
         )
         assert d_pop["task"] == to_name, d_pop
@@ -1550,11 +1613,11 @@ def test_riscv_trap_prologue_and_epilogue_stages(gdb_session):
         assert from_name and to_name and from_name != to_name, (from_name, to_name)
 
         d_sw_before = _backtrace(gdb_session)
-        _assert_completed_owner(
+        _assert_rv_owner(
             d_sw_before, stage="trap-epilogue-before-switch-store", sources={"saved"}
         )
         assert d_sw_before["task"] == from_name, d_sw_before
-        _assert_completed_owner(
+        _assert_rv_owner(
             _backtrace(gdb_session, to_name),
             stage="trap-epilogue-before-switch-store",
             sources={"saved", "unstarted"},
@@ -1563,7 +1626,7 @@ def test_riscv_trap_prologue_and_epilogue_stages(gdb_session):
         # Past `sw zero, flag` and `store sp, (from_thread)` -> trap-epilogue-before-switch-load.
         _stop_at_address(gdb_session, prof.trap_load_to_pc)
         d_load = _backtrace(gdb_session)
-        _assert_completed_owner(
+        _assert_rv_owner(
             d_load, stage="trap-epilogue-before-switch-load", sources={"saved"}
         )
         assert d_load["task"] == from_name, d_load
@@ -1571,14 +1634,12 @@ def test_riscv_trap_prologue_and_epilogue_stages(gdb_session):
         # Step past `LOAD sp, (to_thread)`: incoming thread now owns live sp!
         gdb_session.run("stepi 1")
         d_after = _backtrace(gdb_session)
-        assert d_after["complete"] is True and d_after["task"] == to_name, d_after
-        assert any(
-            (
-                "scheduler stage trap-epilogue-after-switch-load " in m
-                or "scheduler stage restore-window " in m
-            )
-            for m in d_after["messages"]
-        ), d_after
+        _assert_rv_owner(
+            d_after,
+            stage=("trap-epilogue-after-switch-load", "restore-window"),
+            sources={"saved", "unstarted"},
+        )
+        assert d_after["task"] == to_name, d_after
     finally:
         _clear_breakpoints(gdb_session)
         gdb_session.run("set var gdr_irq_hold = 0")

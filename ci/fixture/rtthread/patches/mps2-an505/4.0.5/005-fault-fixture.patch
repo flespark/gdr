@@ -3,7 +3,7 @@ new file mode 100644
 index 00000000..c1d5d259
 --- /dev/null
 +++ b/bsp/gdr-mps2-an505/fault.c
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,130 @@
 +/* Deterministic synchronous-fault fixture for the RT-Thread M33 port.
 + *
 + * UsageFault stays disabled so an undefined instruction escalates to
@@ -89,20 +89,38 @@ index 00000000..c1d5d259
 +    return RT_EOK;
 +}
 +
++/*
++ * NOTE: the M33 hard-fault resume path (libcpu trampoline + gdr_fault_hook)
++ * restores only the hardware exception frame; callee-saved registers hold
++ * handler leftovers after a resumed fault. The fault-entry loop therefore
++ * reads the gate and stores the scenario through non-inlined accessors so
++ * an optimizing compiler never keeps their addresses in registers across a
++ * faulting trigger call.
++ */
++__attribute__((noinline)) static rt_uint32_t gdr_fault_gate_value(void)
++{
++    return gdr_fault_gate;
++}
++
++__attribute__((noinline)) static void gdr_fault_set_scenario(rt_uint32_t value)
++{
++    gdr_fault_scenario = value;
++}
++
 +static void gdr_fault_entry(void *argument)
 +{
 +    (void)argument;
 +    while (1)
 +    {
-+        if (!gdr_fault_gate)
++        if (!gdr_fault_gate_value())
 +        {
 +            rt_thread_mdelay(20);
 +            continue;
 +        }
-+        gdr_fault_scenario = GDR_FAULT_SCENARIO_UNDEFINSTR;
++        gdr_fault_set_scenario(GDR_FAULT_SCENARIO_UNDEFINSTR);
 +        gdr_fault_trigger();
 +        rt_thread_mdelay(100);
-+        gdr_fault_scenario = GDR_FAULT_SCENARIO_BUS;
++        gdr_fault_set_scenario(GDR_FAULT_SCENARIO_BUS);
 +        gdr_fault_trigger();
 +        rt_thread_mdelay(100);
 +    }

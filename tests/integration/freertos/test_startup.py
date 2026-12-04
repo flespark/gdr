@@ -12,7 +12,9 @@ from tests.support.qemu_harness import GdbSession, QemuSession, check_tools
 
 SPEC = load_integration_spec()
 pytestmark = pytest.mark.skipif(
-    SPEC.rtos != "freertos" or SPEC.variant != "full" or SPEC.target != "mps2-an385",
+    SPEC.rtos != "freertos"
+    or SPEC.config_variant != "full"
+    or SPEC.target != "mps2-an385",
     reason="requires the single-core FreeRTOS full fixture",
 )
 

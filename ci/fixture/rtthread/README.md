@@ -40,6 +40,24 @@ the corresponding macro evidence. GDB reads the ELF; the RISC-V QEMU machine
 boots its raw BIN sibling as BIOS. Build logs and patched private checkouts
 remain under the shared cache for inspection.
 
+## Optimization lanes
+
+Appending `-os`/`-o2` to a supported variant rewrites only the BSP's
+`rtconfig.py` optimization group (`-O0` becomes `-Os`/`-O2`); the patch
+series, overlay selection, `-g3 -gdwarf-4` macro flags and every baseline
+lane stay byte-identical, and the cache coordinate keeps the full variant
+name. The closed-loop group:
+
+```bash
+python3 ci/test.py matrix opt
+```
+
+| Lane | Variant overlay reused |
+| --- | --- |
+| `rtthread` / `mps2-an385` / `4.0.5` / `os` | default integer config |
+| `rtthread` / `mps2-an505` / `4.0.5` / `fpu-os` | `fpu` overlay (hardware-float `rt_hw_thread_exit` path) |
+| `rtthread` / `rv32` / `4.0.5` / `o2` | default RV32 config |
+
 ## `cortex-a9` (Armv7-A)
 
 ```bash
@@ -250,6 +268,12 @@ return without adding saved slots or CFI directives to `libcpu`; `004-irq-fixtur
 and `005-fault-fixture.patch` add the runtime-gated IRQ and fault threads. The
 `fpu` overlay switches to `-mfloat-abi=hard -mfpu=fpv5-sp-d16`, enables CP10/CP11
 in board init, wraps `VSTMDBEQ`/`VLDMIAEQ` in `IT eq`, and adds `worker_fpu`.
+The M33 hard-fault resume path (libcpu trampoline plus the fixture hook's
+`PSP+52` fixup) restores only the hardware exception frame; the saved
+callee-saved registers on the pushed block are skipped, so the fixture's
+fault-entry loop reads the gate and stores the scenario through non-inlined
+accessors — code that keeps their addresses in registers across a faulting
+trigger call does not survive a resumed fault under `-Os`/`-O2`.
 
 ### QEMU boot
 

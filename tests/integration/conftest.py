@@ -26,7 +26,7 @@ SPEC = load_integration_spec()
 def pytest_ignore_collect(collection_path: Path) -> bool | None:
     """Keep isolated eh-frame fixtures separate from RTOS suites."""
     if (
-        SPEC.variant == "eh-frame"
+        SPEC.config_variant == "eh-frame"
         and collection_path.name.startswith("test_")
         and collection_path.name != "test_eh_frame.py"
     ):
@@ -38,19 +38,19 @@ def get_qemu_profile() -> QemuProfile:
     """Resolve the selected RTOS profile without coupling the harness to it."""
     if SPEC.rtos == "rtthread":
         return get_rtthread_qemu_profile(GDR_ROOT, SPEC)
-    if SPEC.rtos == "freertos" and SPEC.variant != "snapshot":
+    if SPEC.rtos == "freertos" and SPEC.config_variant != "snapshot":
         from tests.support.freertos_qemu_profiles import get_freertos_qemu_profile
 
         return get_freertos_qemu_profile(GDR_ROOT, SPEC)
     raise RuntimeError(
-        f"no QEMU profile for GDR_RTOS={SPEC.rtos!r} variant={SPEC.variant!r}"
+        f"no QEMU profile for GDR_RTOS={SPEC.rtos!r} variant={SPEC.config_variant!r}"
     )
 
 
 @pytest.fixture(scope="session")
 def qemu_profile() -> QemuProfile:
     """Expose the selected profile to integration tests."""
-    if SPEC.variant == "snapshot":
+    if SPEC.config_variant == "snapshot":
         pytest.skip("snapshot lane has no QEMU profile")
     return get_qemu_profile()
 
