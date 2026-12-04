@@ -54,10 +54,8 @@ tests/
 across the runtime modules listed in `[tool.coverage.run]` of `pyproject.toml`
 (hardware-independent `core/`, `rtthread/`, and `freertos/` modules, ELF and
 instruction decoders, stack parsers, and `backtrace/` subpackages). Focused
-unit tests and closed-loop QEMU suites verify the layout and navigation
-modules (`core/layout.py`, `rtthread/navigation.py`, and
-`freertos/navigation.py`), where correctness depends on live target types and
-memory. Host coverage includes the GDB bridge and macro queries, source path
+unit tests and closed-loop QEMU suites verify layout and navigation modules
+where correctness depends on live target types and memory. Host coverage includes the GDB bridge and macro queries, source path
 resolution, terminal output, argument parsing and completion, and printer registration.
 
 Locate existing unit tests and place new cases by following four conventions:
@@ -73,13 +71,11 @@ Locate existing unit tests and place new cases by following four conventions:
 - **Enforce architecture and hygiene invariants**: two static suites run on
   every unit invocation and own repository-wide rules:
   - `tests/unit/core/test_boundary.py` enforces zero RTOS identifiers or
-    adapter imports in `core/`; keeps kernel symbol/type literals inside owning
-    domain modules (`layout.py`, `navigation.py`, `diagnostics.py`,
-    `objects.py`, `heap.py`); requires adapters to use `read_field` /
-    `value_at` / bridge primitives rather than inline `read_path`, raw
-    `gdb.lookup_type`, or raw DWARF `.sizeof` / `.fields()` access; and blocks
-    third-party runtime dependencies or production imports of dev-only
-    `pyelftools` / `capstone`.
+    adapter imports in `core/`; keeps kernel symbol and type literals inside
+    their owning adapter domain modules; requires adapters to use core bridge
+    primitives rather than inline `read_path`, raw `gdb.lookup_type`, or raw
+    DWARF `.sizeof` / `.fields()` access; and blocks third-party runtime
+    dependencies or production imports of dev-only `pyelftools` / `capstone`.
   - `tests/unit/core/test_code_hygiene.py` enforces the file line ceiling on
     production modules, `N/A` cell sentinels (reserving `"unavailable: <reason>"`
     for verdicts), shared `TARGET_ACCESS_ERRORS` handling without bare
@@ -250,7 +246,7 @@ Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
 | `test_api.py` | `$gdr_json`, `$gdr_json_chunk`, `$gdr_dump`, `gdr api <subcommand>`, `gdr probe` evidence, and `gdr reset` / `--force` / `--allow-unverified` session lifecycle. |
 | `test_startup.py` | Separate paused-at-reset QEMU session verifying that snapshots taken before kernel initialization safely stop on `NULL` timer-list heads instead of fabricating wrapped object addresses, and recover once the scheduler starts. |
 | `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386 and `worker_fpu` FPU frames on AN386/AN505), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding, real Arm M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` hook frames, `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, and unchanged target state. |
-| `test_fixtures.py` | Consolidated port/fixture oracles: Armv6-M/Armv7-M instructions, DWARF offsets, raw frames and bounded MSP/heap/vector evidence; Armv8-M Mainline 80-byte DWARF/Secure header/raw-seed exit checks; RV32 128-byte DWARF/raw-seed exit checks; and `microbit` PendSV `0xFFFFFFFD` return, TIMER2 tick registers, IRQ10 vector and unused SysTick vector. |
+| `test_fixtures.py` | Consolidated port/fixture oracles: Armv6-M/Armv7-M, Armv8-M Mainline, and RV32 saved-frame offsets, raw-seed exit checks, bounded interrupt-stack/heap/vector evidence, and `microbit` PendSV/timer/IRQ vector checks. |
 
 ### FreeRTOS (`tests/integration/freertos/`)
 
@@ -283,14 +279,12 @@ Verification spans three execution arms:
      `fault-frame-imprecise` refusal, and Armv6-M scheduler transitions.
    - **Armv7E-M (`mps2-an386` / `11.3.1` / `fpu`, `softfp`, `soft`)**:
      `ARM_CM4F` (`fpu`, `softfp`) and `ARM_CM3` (`soft`) on Cortex-M4;
-     `aapcs32` integer and `aapcs32`/`aapcs32-vfp` extended FPU task/handler
-     frames (`0xFFFFFFE1/E9/ED`), synchronous faults, SysTick, and CM3/CM4F
-     scheduler stages.
+     integer and extended FPU task/handler frames, synchronous faults, SysTick,
+     and CM3/CM4F scheduler stages.
    - **Single-core Armv8-M Mainline (`mps2-an505` / `11.3.1` / `full`, `fpu`)**:
      `ARM_CM33_NTZ/non_secure` in single-Secure-state QEMU execution; integer
-     and FPU (`aapcs32-vfp`) saved frames (`0xFFFFFFFD`/`ED`), external IRQ
-     `19`/`20`, `FPCA` lazy stacking, SysTick, synchronous faults, and CM33
-     basic/FPU scheduler transitions.
+     and FPU saved frames, external IRQs, lazy FPU stacking, SysTick,
+     synchronous faults, and CM33 basic/FPU scheduler transitions.
    - **Dual-core SMP & MPU (`mps2-an521` / `11.3.1` / `smp`, `mpu`)**: Dual
      Cortex-M33 on SSE-200 (`cpu1_start.c` wakes CPU1 via `INITSVTOR1` then
      `CPUWAIT`) verifying `pxCurrentTCBs[]`, `CPU`, and `Affinity` without
@@ -366,28 +360,26 @@ rejection behavior, not live port support.
 
 | Layer | Acceptance requirements | Evidence |
 | --- | --- | --- |
-| Architecture | ISA-specific EXC_RETURN/IPSR widths and exception tables; shared eight-word frame register layout; Armv6-M mandatory 8-byte entry alignment versus Armv7-M `CCR.STKALIGN`; exact stacked PC, padding, bounds and independent budgets. | `core/backtrace/unwind_arm.py`, `tests/unit/core/test_unwind_armv6m.py`, `test_unwind_armv7m.py`, and shared driver tests. |
+| Architecture | ISA-specific exception return and vector policies, shared integer exception-frame recovery, entry stack-alignment rules, bounds, and independent exception budgets. | `tests/unit/core/test_unwind_armv6m.py`, `test_unwind_armv7m.py`, and shared unwinder tests. |
 | RTOS port | Proven task ownership and stack spans, target-specific capacity/vector evidence, ISA hook selection and fail-before-unwind refusals; actual IRQ, nested handler and handler C-call chains; raw frame oracles and unchanged target state. | `tests/unit/freertos/test_backtrace_armv6m.py`, `test_backtrace_gdb.py`, and `tests/integration/freertos/test_backtrace.py`. |
 
 Live IRQ tests select `freertos/microbit/11.1.0/full`, `mps2-an385/full`,
 `mps2-an386/11.3.1/{fpu,softfp,soft}`, or `mps2-an505/11.3.1/{full,fpu}`
-(gated by `gdr_irq_gate`). Their oracle reads GDB MSP/PSP, xPSR, CONTROL, raw
-hardware frames, task bounds, and linker symbols independently of GDR's
-transition result. Register, task/IRQ-stack hashes, current TCB, and tick
-snapshots must remain unchanged across a query. Both Armv6-M and Armv7-M lanes
-exercise single IRQs, nesting, ordinary handler calls, four-byte alignment
-padding, vector-entry proof, missing MSP bounds, and separate exception budgets.
+(gated by `gdr_irq_gate`). Their oracle reads live system state, raw hardware
+frames, task bounds, and linker symbols independently of GDR's transition
+result. Register, task/IRQ-stack hashes, current TCB, and tick snapshots must
+remain unchanged across a query. Both Armv6-M and Armv7-M lanes exercise single
+IRQs, nesting, ordinary handler calls, alignment padding, vector-entry proof,
+missing interrupt-stack bounds, and separate exception budgets.
 
-Armv6-M port tests require Cortex-M0 CPUID (`0x410CC200`), fixed-zero vectors,
-and explicit linker capacity; the live read oracle rejects ICTR, VTOR, and CCR
-accesses. Missing/conflicting CPUID, vector, or capacity facts and missing
-scheduler ownership fail closed. Reserved IPSR values, faults, and scheduler
-exceptions retain separate refusal reasons. Armv7-M capacity tests check ICTR
-upper bound 47 and reject malformed/unreadable ICTR or out-of-capacity
-live/restored exception numbers. Only exception numbers 24/25 have live
-vector/handler coverage; capacity acceptance of 47 is not a live handler proof.
-Other ports and extended frames require their own fixtures. Build facts live in
-the [microbit](../../ci/fixture/freertos/README.md#microbit-armv6-m) and
+Armv6-M port tests require verified Cortex-M0 identity, fixed-zero vector
+tables, and explicit linker vector capacity; missing or conflicting identity,
+vector, capacity, or scheduler-ownership evidence fails closed. Reserved
+exception numbers, faults, and scheduler exceptions retain separate refusal
+reasons. Armv7-M capacity tests validate bounded vector capacity and reject
+malformed, unreadable, or out-of-capacity exception numbers; capacity checks do
+not substitute for live handler fixtures on unverified ports. Build facts live
+in the [microbit](../../ci/fixture/freertos/README.md#microbit-armv6-m) and
 [AN385](../../ci/fixture/freertos/README.md#mps2-an385-armv7-m) fixture guides.
 
 ```bash
@@ -403,14 +395,12 @@ Scheduler transition tests span Arm M-profile (`freertos/mps2-an385/full`,
 `freertos/mps2-an505/11.3.1/{full,fpu}`, `rtthread/{microbit,mps2-an385,mps2-an386,mps2-an505}/4.0.5`)
 and RISC-V (`freertos/qemu-virt-rv32/{10.3.1,10.4.6,11.1.0,11.3.1}/base`,
 `freertos/qemu-virt-rv64/{10.4.6,11.1.0,11.3.1}/rv64`, `rtthread/rv32/4.0.5`,
-`rtthread/rv64/4.0.5`). Tests check compiled instruction bytes, raw TCBs, saved
-core registers, hardware frames, PSP/MSP, and xPSR independently of GDR's stage
-decision.
+`rtthread/rv64/4.0.5`). Tests check compiled transition sequences, raw TCBs, saved task context,
+hardware frames, and live handler state independently of GDR's stage decision.
 
-Breakpoints observe SysTick before PendSV, the current-TCB store before/after
-execution, restored registers before PSP writeback, real timer preemption
-before scheduling, and the first SVC / `xPortStartFirstTask` /
-`rt_hw_context_switch_to` paths. Refusal tests cover unmatched profiles and
+Breakpoints observe timer ticks before context switch, the current-TCB update
+before and after execution, restored context before stack-pointer writeback,
+real timer preemption before scheduling, and first-task start paths. Refusal tests cover unmatched profiles and
 unproven stops. Unit/synthetic mutations and offline ELF perturbations test
 rejection but do not establish additional live support. Build facts live in the
 [FreeRTOS](../../ci/fixture/freertos/README.md#mps2-an385-armv7-m) and

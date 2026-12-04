@@ -18,27 +18,61 @@ Execute these six steps in order for every documentation change:
 5. **Link** to each owning document with a relative path that resolves at `HEAD`.
 6. **Audit and gate** — run [gdr-prose-audit](../gdr-prose-audit/SKILL.md), `uv run vale <changed-files>` (after `uv run vale sync`, enforcing `GDR.CoTLeakage` / `GDR.CoTLeakageZH` on Markdown, Python comments/docstrings, and C/TypeScript comments), and `python3 ci/checks/docs_gate.py` (which enforces budgets, links, HEAD paths, `CHANGELOG.md` scope, generated references, and adapter completeness). For new core docs or substantial rewrites, run `gdr-prose-audit` in fresh-context single-language mode (an isolated subagent given only minimal project context, the target file, and `git diff` — zero authoring conversation history) to detect over-compression and implicit session references from a cold-reader vantage, applying minimal targeted patches without re-churning compliant prose; routine small edits remain single-pass.
 
+## Granularity and isolation rules
+
+Apply these three granularity constraints across all repository documentation:
+
+1. **Per-file module ownership belongs exclusively to `docs/dev/architecture.md`**:
+   No other document (`AGENTS.md`, `docs/dev/decisions.md`, `docs/dev/backtrace.md`,
+   `docs/dev/boundary.md`, `docs/dev/boundaries/<rtos>.md`, `docs/dev/testing.md`,
+   or `ci/` READMEs) may list per-file module responsibilities or attribute runtime
+   behaviors to individual source files. Name packages, architectural layers, or
+   capabilities and link to `docs/dev/architecture.md` instead. Operational CLI
+   entrypoints (`gdr.py`, `ci/test.py`, `ci/fuzz/run.py`, `ci/checks/docs_gate.py`,
+   `ci/scripts/gen_docs.py`) may appear only inside runnable commands or tooling
+   references.
+2. **No instruction- or register-operation procedures in any document**:
+   No documentation file (including `docs/dev/architecture.md`, `backtrace.md`,
+   `decisions.md`, `boundary.md`, `boundaries/<rtos>.md`, and `ci/fuzz/README.md`)
+   may record instruction sequences, raw opcode encodings, register-number ranges,
+   bit-position arithmetic, scan-window byte math, or step-by-step register and
+   stack manipulation flows. State capabilities, behavioral contracts, configuration
+   prerequisites, and failure modes / stop reasons instead.
+3. **No RTOS-specific content in non-RTOS-dedicated documents**:
+   Non-RTOS-dedicated documents — especially `docs/dev/decisions.md`,
+   `docs/dev/boundary.md` (everything above its per-RTOS index table), and
+   `docs/dev/backtrace.md` — must stay RTOS-agnostic. Do not name concrete RTOSes
+   or cite RTOS-specific kernel symbols, struct fields, configuration macros, or
+   port quirks; state the generic core/adapter contract and link to
+   `docs/dev/boundaries/<rtos>.md` for per-RTOS details.
+
 ## Tier taxonomy and ownership
 
 | Tier / Path | Audience | Owns | Must not carry |
 | --- | --- | --- | --- |
-| `AGENTS.md`, `docs/AGENTS.md`, `ci/AGENTS.md` | Contributors, agents | Global routing, file map, setup/commands, CI lane table, doc/CI ownership rules | Per-module prose, worked examples, fixture recipes |
+| `AGENTS.md`, `docs/AGENTS.md`, `ci/AGENTS.md` | Contributors, agents | Global routing, top-level directory map, setup/commands, CI lane table, doc/CI ownership rules | Per-file inventories (`docs/dev/architecture.md`), instruction/register procedures, worked examples, fixture recipes |
 | `README.md`, `README.zh-CN.md` | Users | Project landing summary, supported RTOS overview, quick start, doc/extension links (<=110 lines, mirrored EN/zh-CN) | Detailed guides (`docs/user/`), kernel internals, CI/fixture mechanics, design rationale |
 | `docs/user/{en,zh}/` *(Zensical site)* | Users | Bilingual user guides, support matrix, and generated command references (`docs/user/{en,zh}/reference/generated/`) | Contributor architecture (`docs/dev/`), CI/fixture builds, hand-edited generated pages |
-| `docs/dev/architecture.md`, `docs/dev/backtrace.md`, `docs/dev/boundary.md`, `docs/dev/boundaries/<rtos>.md`, `docs/dev/testing.md` | Design readers, contributors | Layering and module contracts (`architecture.md`), unwind flow and firmware build rules (`backtrace.md`), cross-RTOS limits and RTOS boundary index (`boundary.md`), per-RTOS/ISA support matrices and exclusions (`boundaries/<rtos>.md`), test tiers and harnesses (`testing.md`) | Fixture build steps, trial-and-error logs, PR history, VSCode DOM detail |
-| `docs/dev/decisions.md` | Design readers | Durable shipped Architecture Decision Records (context, decision, alternatives considered, consequences) | Unshipped proposals, experiment logs, mechanism restatement |
+| `zensical.toml`, `zensical.zh.toml` | Docs maintainers | Bilingual Zensical build config, theme, language switcher, and 1:1 mirrored `nav` trees | Prose content |
+| `docs/dev/terminology.md` | Contributors | Canonical English and Simplified Chinese terms and definitions | Command or implementation details |
+| `docs/dev/architecture.md` | Design readers, contributors | Layering, **the sole per-file module responsibility inventory**, runtime flows, core mechanisms, RTOS capability comparison | Instruction/register operation procedures, VS Code DOM detail, trial-and-error history, fixture build steps |
+| `docs/dev/backtrace.md` | Design readers | RTOS-agnostic unwind flow, fallback precedence, cross-stack verification contracts, firmware build requirements | Per-file ownership (`architecture.md`), RTOS-specific symbols/matrices (`boundaries/<rtos>.md`), instruction/register procedures, fixture builds |
+| `docs/dev/boundary.md` | Design readers | RTOS-agnostic operational limits, cross-adapter backtrace exclusions, and per-RTOS boundary index table | Per-file ownership (`architecture.md`), RTOS-specific details above the index table (`boundaries/<rtos>.md`), instruction/register procedures, CI/test history |
+| `docs/dev/boundaries/<rtos>.md` | Design readers | Per-RTOS version/ISA scope, version-verification rules, allocator/discovery limits, and RTOS backtrace matrix | Per-file ownership (`architecture.md`), cross-RTOS rules (`boundary.md`), instruction/register procedures, fixture build steps |
+| `docs/dev/testing.md` | Contributors | Test tiers, directory layout, harnesses, QEMU profiles, suite coverage, unwind acceptance | Per-file runtime ownership (`architecture.md`), instruction/register procedures, fixture build steps |
+| `docs/dev/decisions.md` | Design readers | Durable RTOS-agnostic shipped Architecture Decision Records (problem, decision, alternatives considered, consequences) | Per-file ownership (`architecture.md`), RTOS-specific details, instruction/register procedures, unshipped proposals, experiment logs |
 | `openspec/changes/<change>/` *(OpenSpec CLI spillway, archived via `/opsx:archive`)* | Contributors, agents | Proposals, exploratory research, rejected alternatives, experiment logs, migration deltas | Durable user-facing references or HEAD-only runtime contracts |
-| `ci/README.md` | Contributors | Hosted CI pipelines (`.cnb.yml`, `.github/workflows/`), `python3 ci/test.py` CLI, cache layout, containers, checks/scripts/releases | RTOS build mechanics, adapter design |
-| `ci/fixture/<rtos>/README.md`, `ci/fixture/bare/eh-frame/README.md`, or `ci/<tier>/README.md` | Lane / tier maintainers | Measured firmware build facts, toolchains, linker traps, unreachable variants, 4-section per-target entries, tier-specific corpus/harness/repro mechanics | Adapter architecture, top-level test-tier policy |
+| `ci/README.md` | Contributors | Hosted CI pipelines (`.cnb.yml`, `.github/workflows/`), `python3 ci/test.py` CLI, cache layout, containers, checks/scripts/releases | RTOS build mechanics (`ci/fixture/*/README.md`), adapter design |
+| `ci/fixture/<rtos>/README.md`, `ci/fixture/bare/eh-frame/README.md`, or `ci/<tier>/README.md` | Lane / tier maintainers | Measured firmware build facts, toolchains, linker traps, unreachable variants, 4-section per-target entries, tier CLI commands and triage | Per-file runtime ownership (`architecture.md`), instruction/register operation flows, adapter architecture, top-level test-tier policy |
 | `vscode/README.md` | Extension users, maintainers | Extension build, vendor, schema check, test, supported debug adapters, extension limits | GDR core internals, JSON schema |
 | `CHANGELOG.md` | Users | User-visible behavior changes (<=3 lines per bullet) | Fixture patches, CI tweaks, same-cycle test fixes, internal refactors |
 
-Keep user-facing guides strictly separated from contributor/architecture references by audience; see [docs/AGENTS.md](../../../docs/AGENTS.md) for the full documentation map and [ci/AGENTS.md](../../../ci/AGENTS.md) for `ci/` and `ci/fixture/` rules.
+Keep user-facing guides strictly separated from contributor/architecture references by audience; see [docs/AGENTS.md](../../../docs/AGENTS.md) for bilingual, terminology, and spillway rules, and [ci/AGENTS.md](../../../ci/AGENTS.md) for `ci/` and `ci/fixture/` rules.
 
 ## Never hand-edit generated or scraped files
 
 - `docs/dev/gdb_python_reference.md`: scraped upstream GDB Python API manual; read-only reference.
-- `docs/user/{en,zh}/reference/generated/*.md`: rendered by `python3 ci/scripts/gen_docs.py` from `core/help.py` `HelpTree` definitions (gated by `docs/generated.json`). Edit structured `HelpTree` / `CommandHelp` / `HelpField` definitions in `gdr.py`, `<rtos>/commands.py::build_help_tree()`, or `core/help.py` and regenerate.
+- `docs/user/{en,zh}/reference/generated/*.md`: rendered by `python3 ci/scripts/gen_docs.py` from `core/help.py` `HelpTree` definitions (gated by `docs/generated.json`). Edit structured `HelpTree` / `CommandHelp` / `HelpField` definitions in `gdr.py`, `<rtos>/commands.py::build_help_tree()`, or `core/help.py` and regenerate. Both locales share the English body while the Chinese site prepends a Chinese notice.
 - `vscode/resources/gdr/`: vendored GDR runtime; regenerate via `cd vscode && npm run vendor`.
 
 ## User-visible behavior gate
@@ -95,7 +129,7 @@ Use this checklist when adding a new RTOS adapter package `<rtos>/`:
   - `### Unwind testcase`
 - [ ] Update top-level index tables with concise one-line rows and relative links only:
   - `README.md`, `README.zh-CN.md`, and `docs/user/{en,zh}/reference/support-matrix.md` (supported RTOS table, mirrored in both languages)
-  - `AGENTS.md` (architecture file map and CI pipeline table)
+  - `AGENTS.md` (top-level package map and CI pipeline table)
   - [`docs/dev/architecture.md`](../../../docs/dev/architecture.md) (adapter module responsibility table)
   - [`docs/dev/testing.md`](../../../docs/dev/testing.md) (integration suite directory entry and fixture README link)
   - [`ci/README.md`](../../../ci/README.md) (matrix groups table and fixture README link)

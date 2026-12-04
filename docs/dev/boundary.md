@@ -1,9 +1,10 @@
 # Boundaries and Limits
 
-Cross-RTOS operational boundaries, functional limits of GDR's non-intrusive
-debugging model, and index of per-RTOS verification matrices. Development rules
-live in [`AGENTS.md`](../../AGENTS.md); acceptance profiles and fixture setups
-live in [`testing.md`](testing.md).
+RTOS-agnostic operational boundaries, functional limits of GDR's non-intrusive
+debugging model, and index of per-RTOS verification matrices. Module ownership
+lives in [`architecture.md`](architecture.md); development rules live in
+[`AGENTS.md`](../../AGENTS.md); acceptance profiles and fixture setups live in
+[`testing.md`](testing.md).
 
 ## General
 
@@ -15,66 +16,66 @@ addresses. Because targets are read in a stopped snapshot, interrupted kernel
 state updates can appear transient in diagnostic output.
 
 Adapters derive versions, type widths, config features, and struct layouts from
-ELF DWARF and `-g3` macro tables rather than `.config` parsing or version
+ELF DWARF and `-g3` macro tables rather than kernel config files or version
 strings. Stripped ELF images or halts outside macro scope degrade affected
 probes to safe defaults with warnings instead of guessing.
 
 ### SMP core context
 
-For SMP hardware, core assignments and per-core pointers come from shared kernel memory
-(`pxCurrentTCBs[]` on FreeRTOS, `rt_cpu_index` on RT-Thread) rather than
-switching GDB inferiors or per-core register banks. Tasks actively executing on
-cores other than the halted GDB core always fail backtrace with
-`smp-no-context`.
+For SMP hardware, core assignments and per-core task pointers come from shared
+kernel memory rather than switching GDB inferiors or per-core register banks.
+Tasks actively executing on cores other than the halted GDB core always fail
+backtrace with `smp-no-context`.
 
 ### Stack direction and bounds
 
-Both RTOS adapters support downward-growing stacks only and require recorded stack
-bounds (`configRECORD_STACK_HIGH_ADDRESS` on FreeRTOS; `stack_addr`/`stack_size`
-on RT-Thread) for stack usage metrics and unwinding (`stack-bounds-unavailable`
-when absent).
+All adapters support downward-growing stacks only and require kernel-recorded
+stack bounds for stack usage metrics and unwinding (`stack-bounds-unavailable`
+when absent). Required kernel macros or TCB fields are listed in each per-RTOS
+boundary reference below.
 
 ### Task backtraces
 
-Unwind flow, fallback precedence, cross-stack symbol resolution, and firmware
-build requirements live in [`backtrace.md`](backtrace.md); operational boundaries
-and exclusions apply across all adapters:
+Unwind flow, fallback precedence, cross-stack verification contracts, and
+firmware build requirements live in [`backtrace.md`](backtrace.md); cross-RTOS
+operational boundaries and exclusions apply across all adapters:
 
-- **Metadata and fallback limits**: Frame-pointer fallback is prohibited whenever
-  CFI or `EXIDX` metadata fails to parse or evaluates with an error, and is
-  disabled on Armv7-A. `DW_CFA_*` expressions support bounded integers with
-  terminal `DW_OP_stack_value` only (`DW_OP_reg*` rejected). DWARF CFI tolerates
-  architectural FP/VFP callee-save target rules (Arm `64..95` and `256..287`;
-  RISC-V `32..63`) during integer frame recovery, while unknown register
-  numbers and non-core CFA, return, or source registers fail closed.
+- **Metadata and fallback limits**: Frame-pointer fallback is prohibited
+  whenever CFI or EHABI metadata fails to parse or evaluates with an error, and
+  is disabled on Armv7-A. DWARF expressions are limited to bounded integer
+  value evaluation (register-location expressions are rejected). DWARF CFI
+  tolerates architectural FP/VFP callee-save rules during integer frame
+  recovery while failing closed on unknown or non-core CFA, return, or source
+  registers. Arm epilogue proofs (`method == "epilogue"`) run only on exact
+  halted Arm PCs inside `.ARM.exidx`-covered functions and fail closed on
+  predicated execution, branches, calls, unpopped indirect returns, and RISC-V.
 - **Optimization limits**: Tail-call elision omits intermediate frames. Without
   `.debug_frame`, shrink-wrapped pre-prologue PCs or merged `.ARM.exidx` gaps
-  can fail closed. Stripped RISC-V `libgcc` save/restore helpers without CFI
+  can fail closed. Stripped compiler save/restore runtime helpers without CFI
   stop with `no-unwind-info`.
-- **Unicorn verification scope**: Differential fuzzing covers Arm epilogue
-  recovery (`method == "epilogue"`) at exact halted Arm PCs without
-  asynchronous CFI. Compiled initializer slices cover initial-stack decoding
-  across optimization levels. Cached fixture ELFs cover per-PC Cortex-M and
-  RISC-V scheduler switches. Live QEMU/GDB suites gate
-  `ValidationLevel = "live"` for RTOS ports and IRQ, fault, and scheduler
-  acceptance. See the
+- **Unicorn verification scope**: Differential fuzzing covers pure core
+  unwinding and Arm epilogue recovery across optimization levels. Compiled
+  initializer checks cover initial-stack decoding across optimization levels,
+  and cached fixture ELFs cover per-PC Cortex-M and RISC-V scheduler switches.
+  Live QEMU/GDB suites remain the sole gate for `ValidationLevel = "live"`
+  port support and IRQ, fault, and scheduler acceptance. See the
   [verification workflows](../../ci/fuzz/README.md).
 - **Unicorn exclusions**: Armv8-M Baseline has no supported CPU model.
-  Armv6-M and Armv7-M have no VFP. FreeRTOS Armv7-A, Armv8-M MPU, SMP, and
-  TrustZone switches, and hardware fault suites are outside the current
-  Unicorn fixture scope.
-- **Arm M-profile exclusions**: IRQ cross-stack unwinding enforces external
-  vector capacity `<= 47` and rejects `NMI`/`DebugMonitor`
-  (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M VTOR are
-  unverified. Imprecise, stacking, vector-fetch, and debug-event faults refuse
-  (`fault-frame-imprecise`), and `IACCVIOL` has no live QEMU fault path.
-  Armv8-M Mainline requires explicit FPU/TrustZone/MPU compile macros
-  (`port-configuration-unavailable`); **Armv8-M Baseline** (`Cortex-M23`) is
-  unsupported (`unverified-port`).
+  Armv6-M and Armv7-M have no VFP. Armv7-A scheduler switches, Armv8-M MPU,
+  SMP, and TrustZone switches, and hardware fault suites are outside the
+  current Unicorn fixture scope.
+- **Arm M-profile exclusions**: IRQ cross-stack unwinding enforces bounded
+  external vector capacity and rejects `NMI`/`DebugMonitor`
+  (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M vector
+  tables are unverified. Imprecise, stacking, vector-fetch, and debug-event
+  faults refuse (`fault-frame-imprecise`), and `IACCVIOL` has no live QEMU
+  fault path. Armv8-M Mainline requires explicit FPU/TrustZone/MPU compile
+  macros (`port-configuration-unavailable`); **Armv8-M Baseline**
+  (`Cortex-M23`) is unsupported (`unverified-port`).
 - **RISC-V exclusions**: Unwinding requires the
   [verified Machine-mode trap and scheduler model](backtrace.md#risc-v-m-mode-trap--scheduler-verification).
-  Vendor IRQ extensions and non-`ecall` synchronous fault fixture suites
-  are outside the current Unicorn scope.
+  Vendor IRQ extensions and non-yield synchronous fault fixture suites are
+  outside the current Unicorn scope.
 
 ## Per-RTOS Boundaries
 

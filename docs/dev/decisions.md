@@ -1,15 +1,16 @@
 # Decisions
 
-The architecture decisions behind GDR's layering. Each entry states the rule
-and why it exists; the mechanisms themselves are described in
-`architecture.md`, and current limitations in `boundary.md`.
+The RTOS-agnostic architecture decisions behind GDR's layering. Each entry
+states the rule and why it exists; module ownership and runtime mechanisms live
+in [`architecture.md`](architecture.md), and cross-adapter limits live in
+[`boundary.md`](boundary.md).
 
 ## Explicit initialization, never auto-detection
 
-Users specify the RTOS and exact version (`gdr init rtthread 4.0.5`).
-Probing a version string from symbols and matching struct patterns failed on
-attach and across remote configurations, so GDR never selects an adapter on
-the user's behalf.
+Users specify the RTOS and exact version (`gdr init <rtos> <version>`).
+Probing a version string from symbols and matching struct patterns fails on
+attach and across remote configurations, so GDR never selects an adapter on the
+user's behalf.
 
 `gdr probe` and `gdr init` read the same evidence in the same order — the
 adapter's presence markers, then the version constants — and differ only in
@@ -25,48 +26,43 @@ Two deliberate asymmetries keep real workflows working:
   `undetected` probe.
 - **`--allow-unverified`** registers anyway, for a kernel whose symbols were
   deliberately modified or stripped. The override is not silent: the verdict's
-  note is stored on the session and prepended to every subsequent JSON response's
-  `warnings`, so a client keeps it available without silently trusting the
-  reads.
+  note is stored on the session and prepended to every subsequent JSON
+  response's `warnings`, so a client keeps it available without silently
+  trusting the reads.
 
 ## Kernel configuration is probed, not specified
 
-RTOS kernels vary by *configuration* far more than by version. For RT-Thread,
-`RT_USING_SMP` adds `oncpu` to `rt_thread`, the heap manager changes the heap
-structures entirely, and IPC components may be absent. Probing these by symbol
-presence is reliable and cheap, and spares users from reciting their `.config`.
-Probing falls back to safe defaults with a warning when a symbol is ambiguous.
-Symbol presence uses DWARF/ELF lookup, never a GDB expression that could call
+Kernel structures vary by *configuration* (such as SMP support, heap allocator
+selection, and optional IPC components) far more than by release version.
+Probing configuration toggles by ELF symbol and DWARF macro presence is
+reliable and cheap, and spares users from reciting their kernel config. Probing
+falls back to safe defaults with a warning when a symbol is ambiguous, using
+only non-intrusive DWARF/ELF lookup rather than GDB expressions that could call
 into the target.
 
 ## The target is never driven
 
-GDR inspects a halted RTOS. `gdb.parse_and_eval("foo()")` resumes the core
-until the dummy frame returns, so SysTick and pending peripheral ISRs can
-mutate ticks, thread state, and IPC objects. Collection therefore uses only
-symbol lookup for identifiers, `gdb.Value` field/index access for members and
-arrays, and identifier-only `eval_identifier` so GDB expands macros such as
-packed version constants on the host. Target helpers such as `rt_tick_get()`
-are never called; SMP current-CPU identity comes from the halted register file
-or GDB's selected thread.
+GDR inspects a halted target only. Inferior calls resume the core until the
+dummy frame returns, allowing pending timers and peripheral ISRs to mutate
+ticks, task state, and IPC objects. Collection therefore uses only
+identifier-only symbol lookup, `gdb.Value` member access, and host-side macro
+expansion. Target helper functions are never called; SMP current-CPU identity
+comes from the halted core state or GDB's selected thread.
 
 ## Layouts are adapter-owned dataclasses, not YAML schemas
 
 Structs vary by **config**, not version. A YAML schema would need conditional
 fields and overlays, turning the loader into a mini interpreter; per-version
-files would be 99% duplicate. Python dataclasses handle config-conditional
-fields naturally via factory functions (`build_layouts(config)`), with
-minimal conditional fields for small version deltas.
+files would be largely duplicate. Python dataclasses handle config-conditional
+fields cleanly through factory functions with minimal version conditionals.
 
-The adapter owns concrete type names, field paths, display labels, state
-encodings, target symbols, and object-registry traversal. The core only
-consumes generic layout metadata, so another RTOS can use different wrappers
-and object types without changing `core/`.
+Each adapter owns concrete type names, field paths, display labels, state
+encodings, target symbols, and object-registry traversal. The core consumes
+generic layout metadata only, so adding an RTOS requires no changes in `core/`.
 
 ## Kernel object references accept name, symbol, or address
 
-RT-Thread embeds a `name` field in every kernel object, whereas FreeRTOS and
-Zephyr do not guarantee kernel-stored names across object kinds. Command,
+Not every RTOS stores a name field inside every kernel object struct. Command,
 watch, convenience-function, and API parameters that identify a kernel object
 therefore follow a three-tier compatibility contract:
 
@@ -75,23 +71,22 @@ therefore follow a three-tier compatibility contract:
   pointer/handle variable holding a dynamically allocated object.
 - Every parameter that accepts a **symbol** must also accept an explicit
   **address** (`0x`-hex or decimal) of a static or dynamic object.
-- All RTOS adapters resolve object references through the shared core resolver
-  (`core/object_ref.py`) using identifier-only symbol lookup without driving
-  the target. When a name or symbol matches more than one distinct object, GDR
-  refuses to pick arbitrarily and reports the conflicting addresses with a
-  prompt to use a more specific reference (a unique symbol or an explicit
-  address).
+- All adapters resolve object references through the shared core resolver using
+  identifier-only lookup without driving the target. When a name or symbol
+  matches more than one distinct object, GDR refuses to pick arbitrarily and
+  reports the conflicting addresses with a prompt for a more specific
+  reference.
 
 ## Coupling is explicit and localised
 
-All RT-Thread coupling lives under `rtthread/` (ABI field paths and state
-encodings in `layout.py`, symbols and raw traversal in `navigation.py`,
-presentation models and tables in `adapter.py`, bounded raw-memory walks in
-`diagnostics.py`). `gdr.py` is the composition root; modules inside `core/`
-never import or identify an RTOS. An adapter depends only on `core/`
-contracts and its own package, never on another adapter. Presentation flows
-inward as `adapter -> ObjectTable/ObjectDetail -> core renderer`; the core
-does not inspect RTOS model fields.
+All RTOS-specific ABI layouts, symbols, traversal, presentation models, and
+diagnostics stay localized inside the owning adapter package (see
+[`architecture.md`](architecture.md) for per-module ownership). `gdr.py` is the
+composition root; `core/` never imports or identifies an RTOS. An adapter
+depends only on `core/` contracts and its own package, never on another
+adapter. Presentation flows inward as
+`adapter -> ObjectTable/ObjectDetail -> core renderer`; the core does not
+inspect RTOS model fields.
 
 ## Commands aggregate, functions navigate
 
@@ -105,51 +100,122 @@ commands silently breaking when a field is renamed.
 
 IDE clients read responses that follow GDR's versioned JSON schema.
 `$gdr_json_chunk` serves all base64 slices from one serialized response so
-clients can reassemble it without mixing snapshots. `core/api.py` routes API
-requests to the same collectors as the text commands so their results agree.
-`GDR_API_SCHEMA_VERSION` changes only when a change breaks compatibility,
+clients can reassemble it without mixing snapshots. API requests route to the
+same collectors as text commands so both outputs agree.
+`GDR_API_SCHEMA_VERSION` changes only on breaking contract changes,
 independently of the GDR release version.
 
-## A thread's last PC is proven, never guessed
+## A task's last PC is proven, never guessed
 
-No supported RTOS keeps a program counter in its TCB, so the
-PC column is read from the thread's saved switch frame and admitted only with
-proof. For RT-Thread the frame slot is keyed by version and pointer width,
-and a value must equal the thread's entry, follow a call to
-`rt_hw_context_switch`, or name a symbolised code address. For FreeRTOS the
-slot is keyed by port evidence (build attributes and port symbols, since
-Armv6-M, Armv7-M and Armv8-M Mainline ports share `PendSV_Handler`), and a
-frame must name code with the Thumb bit set (Arm M-profile) or a symbol
-(RISC-V). Anything unproven renders `N/A`.
+When a kernel TCB does not retain a live program counter, GDR reads the task's
+last PC from its saved switch frame only when port evidence proves the frame
+layout and the decoded address resolves to valid executable code or a proven
+entry/call site. Anything unproven renders `N/A`.
 
 ## Backtrace verification separates ABI assembly, runtime switch state, and metadata
 
-Backtrace verification separates three layers so compiler optimization levels
-(`-O0`, `-Og`) never break ABI recognition or mask valid unwind tables:
+**Problem**: Compiler optimization levels (`-O0` through `-Ofast`,
+shrink-wrapping, save/restore outlining, and LTO) reshape compiled C prologues,
+epilogues, and scheduler routines, breaking naive template matchers or masking
+valid unwind metadata.
 
-- **Saved-context profile selection**: `<rtos>/stack_frame_profile.py` proves
-  saved-context layouts exclusively from ELF CPU/ABI attributes, kernel
-  configuration macros, and pure-assembly or naked port handlers
-  (`PendSV_Handler`, `rt_hw_context_switch`, `freertos_risc_v_trap_handler`,
-  `xPortStartFirstTask`), never disassembling C initialization functions such as
-  `rt_hw_stack_init` or requiring inlinable static C helpers such as
-  `prvSetupFPU`.
+**Decision**: Backtrace verification separates three layers:
+
+- **Saved-context profile selection**: Adapters select saved-context layouts
+  from ELF CPU/ABI attributes, kernel configuration macros, and pure-assembly
+  or naked port handlers, avoiding rigid instruction-template matching against
+  compiled C initialization or helper functions.
 - **Assembly transition profiles vs. runtime switch classification**:
-  `<rtos>/backtrace/*_scheduler_switch.py` verifies pure-assembly/naked handlers
-  independently of compiled-C `vTaskSwitchContext`. Static `vTaskSwitchContext`
-  store-offset partitioning is an optional hint; when static partitioning is
-  absent, `freertos/backtrace/switch_runtime.py` classifies `switch-before-update`
-  versus `switch-after-update` from verified runtime handler stack linkage,
-  Arm `MSP`/`PSP`/`pxCurrentTCB` alignment, or RISC-V M-mode trap CSRs and
-  interrupted frames, failing closed with `scheduler-stage-ambiguous:vTaskSwitchContext`
-  on contradiction.
-- **Metadata frame unwinding**: `core/backtrace/` steps solely from
-  `.ARM.exidx` (advancing `vsp` across VFP pops), DWARF CFI (skipping
-  architectural FP/VFP target-register saves while rejecting unknown registers,
-  and overriding EHABI unconditionally when both resolve and disagree),
-  leaf instruction proofs, and gap-only FP fallback, seeded with all 31
-  non-zero RISC-V integer GPRs for live frames.
+  Pure-assembly and naked scheduler/trap handlers are verified independently of
+  compiled-C task-selection routines. Optional static store-offset partitioning
+  enriches compiled-C switch classification when provable; when static
+  partitioning is absent or a reachable PC belongs to both pre-update and
+  post-update control-flow paths, runtime classification resolves task
+  ownership from verified live handler state and fails closed on ambiguity.
+- **Metadata-first frame unwinding**: Core unwinding steps in strict priority
+  from ELF unwind tables (EHABI and DWARF CFI, with per-PC CFI overriding
+  conflicting EHABI), to bounded instruction proofs (leaf and Arm epilogue), to
+  strictly gap-only frame-pointer fallback.
 
-Coupling saved-context profile selection or assembly transition verification to
-C instruction templates across every GCC optimization pass was rejected as
-brittle and combinatorial, while raw stack scanning remains prohibited.
+**Alternatives considered**:
+
+- **Matching rigid C instruction templates across compiler optimization
+  passes**: Brittle and combinatorial across compiler versions and flags.
+- **Raw stack scanning for candidate return addresses**: Violates GDR's
+  fail-closed unwind contract and fabricates frames on stale stack data.
+
+**Consequences**: Optimization changes in C kernel code do not break assembly
+ABI recognition or mask valid unwind tables, while unproven states fail closed
+with explicit stop reasons.
+
+## Bounded Arm epilogue proofs recover mid-epilogue stops without async CFI
+
+**Problem**: `.ARM.exidx` encodes one post-prologue unwind program per
+function, and default Arm builds without `-fasynchronous-unwind-tables` keep
+body CFA rules constant across epilogue teardown in `.debug_frame`. Halting
+mid-epilogue therefore causes post-prologue metadata to overshoot the caller
+frame and fail.
+
+**Decision**: On exact halted Arm instruction PCs inside `.ARM.exidx`-covered
+sized functions, GDR runs a bounded, zero-dependency forward epilogue proof
+using its built-in instruction decoders and bounds-checked stack reads. The
+proof supersedes stale post-prologue EHABI or constant-CFA non-async
+`.debug_frame` rows while leaving per-PC asynchronous DWARF CFI authoritative,
+and reports `method == "epilogue"`. Predicated blocks, conditional execution,
+branches, calls, unpopped indirect returns, out-of-bounds reads, and non-Arm
+architectures fail closed.
+
+**Alternatives considered**:
+
+- **Tighter lookahead ceiling covering only short epilogues**: Covers common
+  Thumb-2 and A32 epilogues but leaves longer Thumb-1 high-register epilogues
+  unresolved.
+- **Embedding an external disassembler inside the core unwinder**: Violates
+  GDR's zero-external-runtime-dependency contract inside GDB's Python
+  interpreter.
+- **Ignoring predicated execution blocks or scanning raw stack words**: Risks
+  fabricating caller frames on false-predicated early returns and breaks
+  fail-closed guarantees.
+- **Applying forward lookahead to call-return frames or RISC-V**: Call-return
+  sites are not epilogues, and RISC-V uses per-PC DWARF CFI rather than
+  `.ARM.exidx`.
+
+**Consequences**: Mid-epilogue stops across Arm M-profile and Armv7-A recover
+exact callers without requiring asynchronous unwind tables or a JSON schema
+bump. Any newly admitted Arm epilogue encoding stays localized to the built-in
+decoders and must carry differential decoder parity tests.
+
+## Isolated Unicorn verification complements live QEMU/GDB acceptance
+
+**Problem**: Live QEMU/GDB suites gate real kernel layouts, hardware
+interrupts, faults, and GDB wire behavior, but GDB stepping overhead and
+asynchronous timer jitter prevent exhaustive optimization-matrix fuzzing,
+multi-optimization initial-stack sweeps, and per-instruction scheduler-switch
+verification.
+
+**Decision**: GDR runs host-side Unicorn harnesses under `ci/fuzz/` directly
+against its GDB-independent unwinding, profile-selection, and
+scheduler-classification layers: differential unwinder fuzzing with offline
+concolic seed synthesis, multi-optimization initial-stack verification, and
+per-PC scheduler-switch invariant verification. Heavy fuzzing tools stay
+isolated inside the dedicated fuzz container image, and Unicorn stays confined
+to an optional dependency group so runtime dependencies remain empty and
+default developer installs stay lightweight. Confirmed defects promote into
+standalone deterministic unit regressions under `tests/unit/`.
+
+**Alternatives considered**:
+
+- **Driving QEMU and GDB single-step for fuzzing or exhaustive per-PC switch
+  sweeps**: Orders of magnitude slower, exposed to asynchronous timer
+  preemption jitter, and redundant with live acceptance suites.
+- **Mocking compiled scheduler routines or testing synthetic byte blobs
+  alone**: Misses real compiler optimization and ABI interactions across
+  compiled firmware targets.
+- **Adding fuzzing or emulation packages to runtime or default dev
+  dependencies**: Bloats standard contributor setups and violates GDR's
+  zero-dependency runtime boundary.
+
+**Consequences**: Optimization fuzzing, initial-stack parity checks, and per-PC
+scheduler invariants execute deterministically in seconds, while live QEMU/GDB
+suites remain the sole gate for `ValidationLevel = "live"` port support,
+hardware faults, and GDB wire behavior.

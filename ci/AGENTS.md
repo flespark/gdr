@@ -14,7 +14,8 @@ Scoped rules for documentation under `ci/`. Load alongside root
 
 Never duplicate firmware build flags, linker addresses, patch series, or QEMU
 invocation lines into [`docs/dev/testing.md`](../docs/dev/testing.md). Link from
-`docs/dev/testing.md` to the owning fixture README instead.
+`docs/dev/testing.md` to the owning fixture README instead. Place build
+investigations and rejected toolchain experiments in `openspec/changes/`.
 
 ## Per-target fixture README template
 
@@ -36,10 +37,3 @@ with a ``## `<target>` (<ISA>)`` heading containing a runnable
 Include `<!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->`
 at the top of multi-target fixture READMEs so repeated per-target subsection
 headings pass `markdownlint`.
-
-## Audit before finishing
-
-Describe current HEAD behavior only; place build investigations and rejected
-toolchain experiments in `openspec/changes/`. Run `gdr-prose-audit`,
-`uv run vale <files>`, and `python3 ci/checks/docs_gate.py` after editing any
-doc under `ci/`.
