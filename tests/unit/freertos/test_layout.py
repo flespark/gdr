@@ -246,6 +246,25 @@ def test_dynamic_only_has_neither_static_flag(monkeypatch):
     assert cfg.static_and_dynamic is False
 
 
+def test_mpu_tcb_uc_statically_allocated_does_not_imply_static_allocation(monkeypatch):
+    """MPU builds emit ``ucStaticallyAllocated`` even when static allocation is off."""
+    cfg = _tcb_config(monkeypatch, "ucStaticallyAllocated", "xMPUSettings")
+    assert cfg.static_and_dynamic is True
+    assert cfg.static_allocation is False
+
+
+def test_mpu_tcb_with_mpu_static_create_api_detects_static_allocation(monkeypatch):
+    cfg = _make_config(
+        monkeypatch,
+        fields={
+            "struct tskTaskControlBlock": {"ucStaticallyAllocated", "xMPUSettings"}
+        },
+        symbol_present={"MPU_xTaskCreateStatic"},
+    )
+    assert cfg.static_and_dynamic is True
+    assert cfg.static_allocation is True
+
+
 # --- TCB optional capability fields -----------------------------------------
 
 _TCB_FIELD_CONFIGS = [

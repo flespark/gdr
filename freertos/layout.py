@@ -326,13 +326,17 @@ def detect_config() -> FreeRtosConfig:
         lookup_symbol("xTimerTaskHandle") is not None
         or lookup_symbol("xTimerQueue") is not None
     )
-    # NOTE: tskSTATIC_AND_DYNAMIC_ALLOCATION_POSSIBLE (FreeRTOS.h) is what
-    # actually emits ucStaticallyAllocated; that is only true when *both*
-    # static and dynamic allocation are possible. static-only builds still
-    # export the x*CreateStatic APIs but have no TCB marker, so the two facts
-    # are probed separately.
+    # NOTE: tskSTATIC_AND_DYNAMIC_ALLOCATION_POSSIBLE (FreeRTOS.h) emits
+    # ucStaticallyAllocated when both allocation modes are enabled OR when
+    # portUSING_MPU_WRAPPERS is enabled alongside dynamic allocation
+    # (proven by xMPUSettings in the TCB). On non-MPU builds,
+    # ucStaticallyAllocated proves static allocation even if --gc-sections
+    # strips uncalled x*CreateStatic symbols; on MPU builds, static
+    # allocation requires a static creation symbol.
     cfg.static_and_dynamic = "ucStaticallyAllocated" in fields
-    cfg.static_allocation = cfg.static_and_dynamic or any(
+    cfg.static_allocation = (
+        cfg.static_and_dynamic and "xMPUSettings" not in fields
+    ) or any(
         symbol_exists(name)
         for name in (
             "xTaskCreateStatic",
@@ -340,6 +344,11 @@ def detect_config() -> FreeRtosConfig:
             "xTimerCreateStatic",
             "xEventGroupCreateStatic",
             "xStreamBufferGenericCreateStatic",
+            "MPU_xTaskCreateStatic",
+            "MPU_xQueueGenericCreateStatic",
+            "MPU_xTimerCreateStatic",
+            "MPU_xEventGroupCreateStatic",
+            "MPU_xStreamBufferGenericCreateStatic",
         )
     )
 
