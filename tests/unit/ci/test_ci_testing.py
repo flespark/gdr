@@ -136,6 +136,7 @@ def test_opt_group_registers_six_optimization_lanes():
     )
     assert all(lane in matrix.SUPPORTED for lane in lanes)
     assert all(matrix.opt_level_for(lane.variant) for lane in lanes)
+    assert matrix.GROUPS["freertos-opt"] + matrix.GROUPS["rtthread-opt"] == lanes
 
 
 def test_architecture_matrix_groups_partition_rtos_suites():
@@ -143,6 +144,7 @@ def test_architecture_matrix_groups_partition_rtos_suites():
         *matrix.GROUPS["rtthread-arm-ports"],
         *matrix.GROUPS["rtthread-a9"],
         *matrix.GROUPS["rtthread-riscv"],
+        *matrix.GROUPS["rtthread-opt"],
     )
     assert rtthread_parts == matrix.GROUPS["rtthread"]
     assert len(rtthread_parts) == len(set(rtthread_parts))
@@ -157,6 +159,7 @@ def test_architecture_matrix_groups_partition_rtos_suites():
         *matrix.GROUPS["freertos-arm-smp-mpu"],
         *matrix.GROUPS["freertos-rv32"],
         *matrix.GROUPS["freertos-rv64"],
+        *matrix.GROUPS["freertos-opt"],
     )
     assert freertos_parts == matrix.GROUPS["freertos"]
     assert len(freertos_parts) == len(set(freertos_parts))

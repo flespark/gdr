@@ -253,6 +253,8 @@
       script: python3 ci/test.py matrix rtthread-a9
     - name: RT-Thread RISC-V (RV32 / RV64)
       script: python3 ci/test.py matrix rtthread-riscv
+    - name: RT-Thread -Os/-O2 optimization lanes (M3 / M33 / RV32)
+      script: python3 ci/test.py matrix rtthread-opt
 
 .freertos: &freertos
   name: freertos
@@ -280,6 +282,8 @@
       script: python3 ci/test.py matrix freertos-rv32
     - name: FreeRTOS RISC-V RV64 (qemu-virt-rv64, 10.4.6–11.3.1)
       script: python3 ci/test.py matrix freertos-rv64
+    - name: FreeRTOS -Os optimization lanes (M3 / M33 / RV32)
+      script: python3 ci/test.py matrix freertos-opt
 
 .fuzz-unwind: &fuzz-unwind
   name: fuzz-unwind
@@ -292,7 +296,7 @@
     - name: Differential unwind corpus, angr seeds, and smoke check
       script: /opt/fuzz-venv/bin/python ci/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"
     - name: Bounded AFL++ unicornafl campaign
-      script: /opt/fuzz-venv/bin/python ci/fuzz/run.py --mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-120}"
+      script: /opt/fuzz-venv/bin/python ci/fuzz/run.py --mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-300}"
   endStages:
     - name: Archive fuzz telemetry and crash bundles
       script: |

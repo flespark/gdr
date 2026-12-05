@@ -210,6 +210,7 @@ GROUPS = {
     "rtthread-rv32": RTTHREAD_RV32,
     "rtthread-rv64": RTTHREAD_RV64,
     "rtthread-riscv": RTTHREAD_RISCV,
+    "rtthread-opt": RTTHREAD_OPT,
     "rtthread-ports": RTTHREAD_PORTS,
     "freertos-snapshot": FREERTOS_SNAPSHOT,
     "freertos-config": FREERTOS_CONFIG,
@@ -220,6 +221,7 @@ GROUPS = {
     "freertos-arm-smp-mpu": FREERTOS_ARM_SMP_MPU,
     "freertos-rv32": FREERTOS_RV32,
     "freertos-rv64": FREERTOS_RV64,
+    "freertos-opt": FREERTOS_OPT,
     "freertos-version": FREERTOS_VERSION,
     "freertos-ports": FREERTOS_PORTS,
     "opt": OPT_LANES,
@@ -227,7 +229,7 @@ GROUPS = {
     "gdb12": (Lane("rtthread", "cortex-a9", "4.0.5"),),
     "gdb-latest": (Lane("rtthread", "cortex-a9", "4.0.5"),),
 }
-GROUPS["rtthread"] = RTTHREAD_ARM_PORTS + RTTHREAD_A9 + RTTHREAD_RISCV
+GROUPS["rtthread"] = RTTHREAD_ARM_PORTS + RTTHREAD_A9 + RTTHREAD_RISCV + RTTHREAD_OPT
 GROUPS["freertos"] = (
     FREERTOS_SNAPSHOT
     + FREERTOS_CONFIG
@@ -238,6 +240,7 @@ GROUPS["freertos"] = (
     + FREERTOS_ARM_SMP_MPU
     + FREERTOS_RV32
     + FREERTOS_RV64
+    + FREERTOS_OPT
 )
 GROUPS["all"] = GROUPS["rtthread"] + GROUPS["freertos"] + BARE
 GROUPS["smoke"] = (
