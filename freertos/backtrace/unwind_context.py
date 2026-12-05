@@ -478,7 +478,7 @@ def _scheduler_live_decision(
                 reason=profile_reason,
                 message=(
                     "the compiled scheduler transition does not match a "
-                    "verified Arm M-profile transition profile"
+                    "verified ARM M-profile transition profile"
                 ),
             )
         return None

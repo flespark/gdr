@@ -236,7 +236,7 @@ def test_rv64_slot_is_eight_bytes_at_the_frame_base():
 
 
 def test_verified_mprofile_and_rv32_saved_pc_handles_fpu_and_basic_frames():
-    """Verified M-profile (including FPU basic/extended) and RV32 decode saved PC."""
+    """Verified ARM M-profile (including FPU basic/extended) and RV32 decode saved PC."""
     from core.stack_frame_parser import StackContextSelection
     from rtthread.backtrace.unwind import (
         ARMV7EM_FPU,

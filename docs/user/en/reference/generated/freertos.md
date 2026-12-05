@@ -24,7 +24,7 @@ Shows every task reachable from the scheduler lists in one diagnostic table.
 | `Runtime` | Raw run-time counter when statistics are enabled. |
 | `CPU` | Current SMP core, when configured. |
 | `Affinity` | SMP core-affinity mask, when present. |
-| `PC` | Last PC as <symbol+offset>, proven from the saved context frame (Arm M-profile and RISC-V ports). N/A when no proof admits it. |
+| `PC` | Last PC as <symbol+offset>, proven from the saved context frame (ARM M-profile and RISC-V ports). N/A when no proof admits it. |
 | `Addr` | Task control block address; the row identity. |
 
 ### Usage

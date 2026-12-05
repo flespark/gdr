@@ -1,4 +1,4 @@
-"""RT-Thread Arm M-Profile scheduler-switch profile and seed unit tests."""
+"""RT-Thread ARM M-profile scheduler-switch profile and seed unit tests."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from rtthread.backtrace.unwind import (
 from tests.support.loader import cached_elfs, fixture_cache_root
 from tests.unit.core.oracle_support import attributes_blob
 
-# Compiled RT-Thread context_gcc.S switch + literal pools per M-profile port.
+# Compiled RT-Thread context_gcc.S switch + literal pools per ARM M-profile port.
 _CM0_SWITCH = bytes.fromhex(
     "2d4a1368012b03d0012313602b4a10602b4a11602b482b4901607047eff3108272b62448"
     "016800291dd0002101602248016800290ad0eff30981203900680160f0c144464d465646"
@@ -694,7 +694,9 @@ _CACHED_RTT_M_ELFS = tuple(
 )
 
 
-@pytest.mark.skipif(not _CACHED_RTT_M_ELFS, reason="no cached RT-Thread M-profile ELFs")
+@pytest.mark.skipif(
+    not _CACHED_RTT_M_ELFS, reason="no cached RT-Thread ARM M-profile ELFs"
+)
 @pytest.mark.parametrize(
     "path",
     _CACHED_RTT_M_ELFS,

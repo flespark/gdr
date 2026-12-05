@@ -6,7 +6,7 @@
  * there.
  *
  * Why the image lives at 0x10000000 and not 0x00000000: QEMU reads the
- * M-profile reset SP/PC from the vector table at init_svtor (0x10000000)
+ * ARM M-profile reset SP/PC from the vector table at init_svtor (0x10000000)
  * during the *first* reset, when the -kernel ROM blob has not yet been
  * copied into RAM and only rom_ptr_for_as() (which matches the blob's
  * registered address) can see the image.  With the image at 0x00000000 the

@@ -1,4 +1,4 @@
-"""Compiled Arm M-Profile scheduler-switch stage verification for RT-Thread.
+"""Compiled ARM M-profile scheduler-switch stage verification for RT-Thread.
 
 The module inspects compiled ``rt_hw_context_switch``, ``PendSV_Handler`` and
 ``rt_hw_context_switch_to`` instructions in the loaded ELF through
@@ -39,7 +39,7 @@ ARM_SCHEDULER_SYMBOLS = frozenset(
 
 @dataclass(frozen=True)
 class SchedulerStage:
-    """One verified PC inside RT-Thread's M-Profile scheduler transition."""
+    """One verified PC inside RT-Thread's ARM M-profile scheduler transition."""
 
     name: str
     function: str
@@ -48,7 +48,7 @@ class SchedulerStage:
 
 @dataclass(frozen=True)
 class SchedulerProfile:
-    """Verified addresses and stages of RT-Thread's M-Profile switch code."""
+    """Verified addresses and stages of RT-Thread's ARM M-profile switch code."""
 
     port: str
     isa: Isa
@@ -657,7 +657,7 @@ def _match_armv8m(
 
 
 def build_profile(elf: ElfImage | None) -> SchedulerProfile | None:
-    """Prove compiled RT-Thread M-Profile switch handlers in ``elf``."""
+    """Prove compiled RT-Thread ARM M-profile switch handlers in ``elf``."""
     if elf is None:
         return None
     cpu = cpu_of(elf)

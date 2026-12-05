@@ -1,4 +1,4 @@
-"""Compiled FreeRTOS Arm M-profile scheduler-transition evidence (pure).
+"""Compiled FreeRTOS ARM M-profile scheduler-transition evidence (pure).
 
 The module proves the PendSV/SVC/start-first-task instruction sequences of the
 supported FreeRTOS GCC ports (``ARM_CM0``, ``ARM_CM3``, ``ARM_CM4F``, and
@@ -85,7 +85,7 @@ ARM_SCHEDULER_SYMBOLS = frozenset(
 
 @dataclass(frozen=True)
 class SchedulerProfile:
-    """Verified symbol-relative addresses of one Arm M-profile switch sequence.
+    """Verified symbol-relative addresses of one ARM M-profile switch sequence.
 
     Stage addresses are instruction addresses: a breakpoint there stops
     *before* that instruction executes.  The profile is invalid unless every
@@ -276,7 +276,7 @@ def _stream_has_fpu_stacking(elf: ElfImage, symbol: str) -> bool:
 
 
 def _select_port(elf: ElfImage) -> str:
-    """Identify which compiled FreeRTOS M-profile port the image carries."""
+    """Identify which compiled FreeRTOS ARM M-profile port the image carries."""
     if _has_sized_symbol(elf, "vStartFirstTask") or _has_sized_symbol(
         elf, "vRestoreContextOfFirstTask"
     ):

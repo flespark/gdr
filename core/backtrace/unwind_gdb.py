@@ -147,7 +147,7 @@ def build_arm_scheduler_handler(
     bounds: tuple[int, int],
     return_pc: int | None = None,
 ) -> SchedulerHandlerContext:
-    """Capture active M-profile handler MSP state for scheduler-stage unwinding."""
+    """Capture active ARM M-profile handler MSP state for scheduler-stage unwinding."""
     from .unwind_arm import XPSR_IPSR_MAX_MASK
 
     lr_val = snapshot.registers.get(14, 0) & 0xFFFFFFFF
@@ -623,7 +623,7 @@ def arm_boot_state(
     snapshot_reader: Callable[[], tuple[Any, str]] | None = None,
     gdb_module: Any = None,
 ) -> str:
-    """Classify an Arm M-profile stop as ``scheduler-symbol``, ``pre-first-task``, or ``other``."""
+    """Classify an ARM M-profile stop as ``scheduler-symbol``, ``pre-first-task``, or ``other``."""
     if isa not in (
         "armv6-m",
         "armv7-m",
@@ -743,7 +743,7 @@ def live_boot_unwind(
             return (
                 None,
                 "scheduler-not-running",
-                "an M-profile exception handler is active before the scheduler is started",
+                "an ARM M-profile exception handler is active before the scheduler is started",
                 "unknown",
             )
         if snapshot.msp <= 0 or snapshot.sp != snapshot.msp:

@@ -6,6 +6,7 @@ paths, command aliases, and quoted GDB output verbatim in code spans or code blo
 | English | 简体中文 | Use for |
 | --- | --- | --- |
 | API operation | API 操作 | A named request such as `tasks` passed to a GDB convenience function or dispatched by GDR. In `gdr api` usage, call it a subcommand. |
+| ARM M-profile | ARM M-profile | The Arm microcontroller profile family (Armv6-M, Armv7-M, Armv7E-M, Armv8-M). Write `ARM M-profile` rather than standalone `M-profile` or `Arm M-profile`. |
 | backtrace | 栈回溯 | The frame chain that GDR reports and the inspection that produces it. An unwind step recovers a caller frame. |
 | call frame information (CFI) | 调用帧信息（CFI） | Per-PC rules for recovering the caller's registers. DWARF defines `.debug_frame`. The LSB defines `.eh_frame` and the optional index in `.eh_frame_hdr`. |
 | call frame instruction | 调用帧指令 | An instruction such as `DW_CFA_def_cfa` that builds or updates the rules. GNU assembler `.cfi_*` directives control the CFI emitted by the assembler. |
@@ -22,7 +23,8 @@ paths, command aliases, and quoted GDB output verbatim in code spans or code blo
 | pretty-printer | pretty-printer | The GDB formatter that renders a registered kernel struct as a one-line summary. |
 | RT-Thread | RT-Thread | The RTOS name in prose. The CLI selectors are `rtthread` and `rtt`. |
 | RTOS adapter | RTOS 适配器 | The GDR implementation that reads and presents one RTOS's state. |
-| unwind tables | 栈展开表 | Tables for recovering caller frames, including EHABI tables and CFI used for unwinding. |
+| sized function symbol | 含大小信息的函数符号 | An ELF `STT_FUNC` symbol with a non-zero `st_size`. Avoid translating `sized` as `带尺寸`. |
+| unwind tables | 栈展开表 | Tables for recovering caller frames, including EHABI tables and CFI used for unwinding. Name the exact data source (for example, unwind tables or DWARF debugging information) instead of unqualified metadata. |
 | version verification | 版本验证 | Checking a requested RTOS version against target evidence. `gdr probe` reports candidate versions and confidence. |
 | VS Code | VS Code | The editor that hosts the GDB RTOS Views extension. |
 
@@ -31,3 +33,4 @@ Add unambiguous substitutions to the Vale rules. Review context where an
 expression can name several concepts. [General rule](../../.vale/styles/GDR/Terminology.yml)
 · [Simplified Chinese rule](../../.vale/styles/GDR/TerminologyZH.yml)
 · [Controlled prose](../../.vale/styles/GDR/ControlledProse.yml)
+· [Simplified Chinese controlled prose](../../.vale/styles/GDR/ControlledProseZH.yml)

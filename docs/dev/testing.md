@@ -249,7 +249,7 @@ Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
 | `test_commands.py` | Every `rtt` list and detail command (`threads`/`thread`, `semaphores`, `mutexes`, `events`, `mailboxes`, `msgqueues`, `mempools`, `timers`, `objects`, `system`, `heap`, `heap dump`, `check`, `watch`/`unwatch`), waiter chains (`count@names`), mailbox slot addresses, timer `Src` discovery channels (`registry+active`), and proven saved-frame `PC`. |
 | `test_api.py` | `$gdr_json`, `$gdr_json_chunk`, `$gdr_dump`, `gdr api <subcommand>`, `gdr probe` evidence, and `gdr reset` / `--force` / `--allow-unverified` session lifecycle. |
 | `test_startup.py` | Separate paused-at-reset QEMU session verifying that snapshots taken before kernel initialization safely stop on `NULL` timer-list heads instead of fabricating wrapped object addresses, and recover once the scheduler starts. |
-| `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386 and `worker_fpu` FPU frames on AN386/AN505), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding, real Arm M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` hook frames, `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, and unchanged target state. |
+| `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386 and `worker_fpu` FPU frames on AN386/AN505), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding, real ARM M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` hook frames, `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, and unchanged target state. |
 | `test_fixtures.py` | Consolidated port/fixture oracles: Armv6-M/Armv7-M, Armv8-M Mainline, and RV32 saved-frame offsets, raw-seed exit checks, bounded interrupt-stack/heap/vector evidence, and `microbit` PendSV/timer/IRQ vector checks. |
 
 ### FreeRTOS (`tests/integration/freertos/`)
@@ -327,7 +327,7 @@ Verification spans four execution arms:
 | `test_smp.py` | Dual-core `pxCurrentTCBs[0..1]` running-task resolution, `CPU` placement, core-affinity masks (`gdr_bound`), and preemption-disable state (`gdr_preempt`). |
 | `test_snapshot.py` | File-only negative testing for `frt check` and inline `Check[...]` failure/mismatch/corrupt verdicts on `freertos.elf` and `snapshot_heap.elf`. |
 | `test_startup.py` | Pre-task-creation vs post-scheduler-startup command output on `mps2-an385/full`. |
-| `test_backtrace.py` | Saved-context and live chains across all ports, proven exit completeness versus partial RISC-V first-task chains, external IRQ & SysTick cross-stack unwinding (including extended FPU frames on `mps2-an386`), real M-profile PendSV/SVC and RISC-V `xPortStartFirstTask`/`ecall`/trap-prologue/`vTaskSwitchContext`/`processed_source` transition stages with raw oracles, deterministic synchronous faults (`synchronous-fault` on M3/M4/M33, `fault-frame-imprecise` on M0, `exception-frame-type-unproven` on non-`ecall` RISC-V), bounded depth, explicit refusals, and unchanged halted target state. |
+| `test_backtrace.py` | Saved-context and live chains across all ports, proven exit completeness versus partial RISC-V first-task chains, external IRQ & SysTick cross-stack unwinding (including extended FPU frames on `mps2-an386`), real ARM M-profile PendSV/SVC and RISC-V `xPortStartFirstTask`/`ecall`/trap-prologue/`vTaskSwitchContext`/`processed_source` transition stages with raw oracles, deterministic synchronous faults (`synchronous-fault` on M3/M4/M33, `fault-frame-imprecise` on M0, `exception-frame-type-unproven` on non-`ecall` RISC-V), bounded depth, explicit refusals, and unchanged halted target state. |
 
 ### Isolated `.eh_frame` variant
 
@@ -399,7 +399,7 @@ python3 ci/test.py run freertos mps2-an385 11.1.0 full -- tests/integration/free
 
 ### Scheduler unwind acceptance
 
-Scheduler transition tests span Arm M-profile (`freertos/mps2-an385/full`,
+Scheduler transition tests span ARM M-profile (`freertos/mps2-an385/full`,
 `freertos/microbit/11.1.0/full`, `freertos/mps2-an386/11.3.1/{fpu,softfp,soft}`,
 `freertos/mps2-an505/11.3.1/{full,fpu}`, `rtthread/{microbit,mps2-an385,mps2-an386,mps2-an505}/4.0.5`)
 and RISC-V (`freertos/qemu-virt-rv32/{10.3.1,10.4.6,11.1.0,11.3.1}/base`,

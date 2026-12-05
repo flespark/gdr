@@ -1,4 +1,4 @@
-"""Bounded, read-only task stack unwinding over ELF unwind metadata (pure).
+"""Bounded, read-only task stack unwinding over ELF unwind tables (pure).
 
 The driver consumes :mod:`core.backtrace.unwind_ehabi` and :mod:`core.backtrace.unwind_cfi`
 tables. Arm epilogue proofs recover caller state when metadata describes a stack

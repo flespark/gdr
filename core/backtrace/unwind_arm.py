@@ -1,4 +1,4 @@
-"""Arm M-profile exception frames, SCB/vector readers and handler unwind setup."""
+"""ARM M-profile exception frames, SCB/vector readers and handler unwind setup."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-# Common Arm M-profile frame model
+# Common ARM M-profile frame model
 
 EXCEPTION_FRAME_SIZE = 0x20
 
@@ -1111,7 +1111,7 @@ def resolve_arm_irq_stack_bounds_detail(
     live_msp: int | None = None,
     task_bounds: tuple[int, int] | None = None,
 ) -> tuple[int, int, str] | None:
-    """Resolve the Arm M-profile interrupt stack ``(low, high, source)``.
+    """Resolve the ARM M-profile interrupt stack ``(low, high, source)``.
 
     Resolution tiers:
     1. Explicit ``__gdr_irq_stack_low`` and ``__gdr_irq_stack_top`` override

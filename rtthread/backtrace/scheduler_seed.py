@@ -1,4 +1,4 @@
-"""Owner-consistent M-Profile scheduler-transition seeds for RT-Thread (pure).
+"""Owner-consistent ARM M-profile scheduler-transition seeds for RT-Thread (pure).
 
 RT-Thread updates ``rt_current_thread`` to the incoming thread before calling
 ``rt_hw_context_switch`` / ``rt_hw_context_switch_to`` and leaves

@@ -47,7 +47,7 @@ task and validates its initial seed:
 
 ```text
 gdr backtrace [--max-depth N] [--json] / pre-init gdr api backtrace
-  -> core live-register seed, linker/ELF stack bounds, ELF unwind metadata
+  -> core live-register seed, linker/ELF stack bounds, ELF unwind tables
 adapter backtrace [<task>] / post-init gdr api backtrace
   -> adapter saved-context, live, handler, or scheduler-stage seed
   -> ELF unwind sections, sized symbols, CPU attributes, executable ranges
@@ -120,7 +120,7 @@ After each frame step recovers caller state:
   exception frame and switches segments under independent exception-depth and
   byte-read budgets.
 - **Call-site lookup normalization**: Ordinary call sites resolve unwind
-  metadata inside the call instruction rather than the following instruction;
+  tables inside the call instruction rather than the following instruction;
   halted seeds, signal frames, crossed exception frames, and proven task roots
   retain exact addresses.
 - **Safety checks**: Every step requires an executable caller address,
@@ -129,9 +129,9 @@ After each frame step recovers caller state:
 
 ## Cross-Stack Exception, Fault, and Scheduler Gates
 
-### Arm M-Profile IRQ, Fault, and Vector Resolution
+### ARM M-profile IRQ, Fault, and Vector Resolution
 
-Cross-stack M-profile unwinding requires readable live exception/stack system
+Cross-stack ARM M-profile unwinding requires readable live exception/stack system
 state, proven running-scheduler task ownership, resolved interrupt-stack
 bounds, and external vector capacity verification:
 
@@ -180,7 +180,7 @@ register against a readable saved Machine-mode status slot in the trap frame.
      `gdr probe` (`.debug_macinfo` is not scanned).
 3. **Unwind tables (`-funwind-tables`)**: Emits `.ARM.exidx`/`.ARM.extab` on Arm
    and `.eh_frame` on RISC-V so every C frame carries deterministic unwind
-   metadata.
+   tables.
 4. **Unstripped `.elf` and linker section retention**:
    - Keep full debug info and sized function symbols in the `.elf` loaded into
      GDB (flashing a separate `.bin` is fine).
@@ -195,14 +195,16 @@ register against a readable saved Machine-mode status slot in the trap frame.
 
 ### Recommended Build Options
 
-- **`-O0`, `-Og`, `-Os`, `-O2`, or `-O3`**: `-O0` and `-Og` preserve the
-  fullest call chains; `-Os`, `-O2`, and `-O3` are supported alongside the
-  mandatory flags above (see [`boundary.md`](boundary.md#task-backtraces) for
-  optimization limits and [`testing.md`](testing.md) for verified `-Os`/`-O2`
-  QEMU lanes). `-fno-omit-frame-pointer` is optional because unwind metadata
-  runs before frame-pointer fallback.
-- **`-fno-lto`**: Keep LTO disabled; `-flto` can drop `.debug_macro`, rename
-  file-static kernel globals, and inline verified kernel routines across
-  translation units.
-- **`-g3 -gdwarf-4` in `AFLAGS`**: Preserves symbol bounds and emits `.debug_frame`
-  CFI for assembly handlers.
+Listed from highest to lowest importance:
+
+1. **`-g3 -gdwarf-4` in `AFLAGS`**: Preserves symbol bounds and emits
+   `.debug_frame` CFI for assembly handlers.
+2. **`-fno-lto`**: Keep LTO disabled; `-flto` can drop `.debug_macro`, rename
+   file-static kernel globals, and inline verified kernel routines across
+   translation units.
+3. **`-O0` or `-Og` (optimization level)**: `-O0` and `-Og` preserve the fullest
+   call chains; `-Os`, `-O2`, and `-O3` are supported alongside the mandatory
+   flags above (see [`boundary.md`](boundary.md#task-backtraces) for
+   optimization limits and [`testing.md`](testing.md) for verified `-Os`/`-O2`
+   QEMU lanes). `-fno-omit-frame-pointer` is optional because unwind tables
+   run before frame-pointer fallback.

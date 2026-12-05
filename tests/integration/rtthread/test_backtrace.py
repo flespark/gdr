@@ -89,7 +89,7 @@ def _irq_skip(*, fpu_only: bool = False):
         or invalid_an386
         or invalid_an505
         or (fpu_only and SPEC.config_variant not in {"fpu", "softfp"}),
-        reason="requires an RT-Thread Arm M-profile IRQ fixture",
+        reason="requires an RT-Thread ARM M-profile IRQ fixture",
     )
 
 
@@ -100,7 +100,7 @@ def _systick_skip():
             SPEC.target == "mps2-an386"
             and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         ),
-        reason="requires an RT-Thread SysTick-driven M-profile lane",
+        reason="requires an RT-Thread SysTick-driven ARM M-profile lane",
     )
 
 
@@ -112,7 +112,7 @@ def _sched_skip():
             SPEC.target == "mps2-an386"
             and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         ),
-        reason="requires an RT-Thread Arm M-profile scheduler fixture lane",
+        reason="requires an RT-Thread ARM M-profile scheduler fixture lane",
     )
 
 
@@ -129,7 +129,7 @@ def _fault_skip(*, memmanage: bool = False):
             and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         )
         or (SPEC.target == "mps2-an505" and SPEC.config_variant not in {"", "fpu"}),
-        reason="requires an RT-Thread M-profile synchronous-fault fixture",
+        reason="requires an RT-Thread ARM M-profile synchronous-fault fixture",
     )
 
 
@@ -437,7 +437,7 @@ def first_start_session():
             and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         )
     ):
-        pytest.skip("requires an RT-Thread Arm M-profile scheduler fixture lane")
+        pytest.skip("requires an RT-Thread ARM M-profile scheduler fixture lane")
     profile = replace(get_rtthread_qemu_profile(GDR_ROOT, SPEC), init_command=None)
     check_tools(profile, SPEC.gdb)
     if not has_embedded_python(SPEC.gdb):

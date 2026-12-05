@@ -40,8 +40,8 @@ Unwind flow, fallback precedence, cross-stack verification contracts, and
 firmware build requirements live in [`backtrace.md`](backtrace.md); cross-RTOS
 operational boundaries and exclusions apply across all adapters:
 
-- **Metadata and fallback limits**: Frame-pointer fallback is prohibited
-  whenever CFI or EHABI metadata fails to parse or evaluates with an error, and
+- **Unwind-table and fallback limits**: Frame-pointer fallback is prohibited
+  whenever CFI or EHABI tables fail to parse or evaluate with an error, and
   is disabled on Armv7-A. DWARF expressions are limited to bounded integer
   value evaluation (register-location expressions are rejected). DWARF CFI
   tolerates architectural FP/VFP callee-save rules during integer frame
@@ -71,7 +71,7 @@ operational boundaries and exclusions apply across all adapters:
   Armv6-M and Armv7-M have no VFP. Armv7-A scheduler switches, Armv8-M MPU,
   SMP, and TrustZone switches, and hardware fault suites are outside the
   current Unicorn fixture scope.
-- **Arm M-profile exclusions**: IRQ cross-stack unwinding enforces bounded
+- **ARM M-profile exclusions**: IRQ cross-stack unwinding enforces bounded
   external vector capacity and rejects `NMI`/`DebugMonitor`
   (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M vector
   tables are unverified. Imprecise, stacking, vector-fetch, and debug-event

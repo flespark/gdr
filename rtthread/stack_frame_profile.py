@@ -804,7 +804,7 @@ class HardFaultTrampolineProfile:
 
 
 def analyze_hardfault_trampoline(elf: ElfImage) -> HardFaultTrampolineProfile | None:
-    """Decode RT-Thread's M-profile ``HardFault_Handler`` assembly trampoline."""
+    """Decode RT-Thread's ARM M-profile ``HardFault_Handler`` assembly trampoline."""
     start = elf.symbol_address("HardFault_Handler")
     if start is None or elf.endian != "little" or not elf.is_code(start):
         return None

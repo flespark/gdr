@@ -117,7 +117,7 @@ entry/call site. Anything unproven renders `N/A`.
 **Problem**: Compiler optimization levels (`-O0` through `-Ofast`,
 shrink-wrapping, save/restore outlining, and LTO) reshape compiled C prologues,
 epilogues, and scheduler routines, breaking naive template matchers or masking
-valid unwind metadata.
+valid unwind tables.
 
 **Decision**: Backtrace verification separates three layers:
 
@@ -180,7 +180,7 @@ architectures fail closed.
   sites are not epilogues, and RISC-V uses per-PC DWARF CFI rather than
   `.ARM.exidx`.
 
-**Consequences**: Mid-epilogue stops across Arm M-profile and Armv7-A recover
+**Consequences**: Mid-epilogue stops across ARM M-profile and Armv7-A recover
 exact callers without requiring asynchronous unwind tables or a JSON schema
 bump. Any newly admitted Arm epilogue encoding stays localized to the built-in
 decoders and must carry differential decoder parity tests.

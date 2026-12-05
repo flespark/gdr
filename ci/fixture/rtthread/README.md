@@ -12,7 +12,7 @@ cleans an existing working tree.
 
 | Target | ISA | Releases | Variants | BSP source | Unwind coverage |
 | --- | --- | --- | --- | --- | --- |
-| `cortex-a9` | Armv7-A | `3.1.0–3.1.5, 4.0.0–4.1.1` | default | `bsp/qemu-vexpress-a9` | Saved integer context (`context_gcc.S`), live C EHABI/CFI, initial entry root, `rt_thread_exit` sentinel; no M-profile `sched`/`irq`/`fault` lanes |
+| `cortex-a9` | Armv7-A | `3.1.0–3.1.5, 4.0.0–4.1.1` | default | `bsp/qemu-vexpress-a9` | Saved integer context (`context_gcc.S`), live C EHABI/CFI, initial entry root, `rt_thread_exit` sentinel; no ARM M-profile `sched`/`irq`/`fault` lanes |
 | `microbit` | Armv6-M | `4.0.5` | default | `bsp/gdr-microbit` (patch) | `sched` (first-start & PendSV stages), `irq` (single, nested, 4B `STKALIGN`), saved/live Thumb-1, exit sentinel; no M0 fault fixture (`CFSR` and exception hook absent; FreeRTOS `microbit` covers `fault-frame-imprecise`) |
 | `mps2-an385` | Armv7-M | `4.0.5` | default | `bsp/gdr-mps2-an385` (patch) | `sched` (PendSV & `rt_hw_context_switch`), `irq` (single, nested, 4B `STKALIGN`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`, HardFault hook trampoline) |
 | `mps2-an386` | Armv7E-M | `4.0.5` | `fpu`, `softfp`, `soft` | `bsp/gdr-mps2-an386` (patch + `softfp`/`soft` overlays) | `sched` (CM3 integer on `soft`; CM4F integer+FPU stages on `fpu`/`softfp`), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`/`softfp`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`, 36B `soft` vs 40B `fpu`/`softfp` trampoline) |
@@ -72,7 +72,7 @@ Uses upstream `bsp/qemu-vexpress-a9` across `3.1.0–3.1.5` and `4.0.0–4.1.1`
 `rt_current_thread`). Patch sets pin `RT_NAME_MAX=16` so canonical IPC and
 worker thread names stay untruncated; RT-Thread 3.1.4 layers its messagequeue
 sender-wait fixture onto the 3.1.x baseline, whereas 3.1.0–3.1.3 omit the
-sender-wait API. The lane has no M-profile NVIC, PendSV, or fault handler
+sender-wait API. The lane has no ARM M-profile NVIC, PendSV, or fault handler
 overlays.
 
 ### Build option

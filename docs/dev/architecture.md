@@ -59,10 +59,10 @@ known limits in [`boundary.md`](boundary.md).
 | `insn_thumb.py` | Bounded Arm Thumb/Thumb-2 instruction and stream decoder for port evidence checks. |
 | `stack_frame_parser.py` | Immutable saved-frame profiles with buffer spans, explicit slot aliases, bounded slot readers, typed xPSR/CPSR decoding and synthetic/file-only/live validation tiers. |
 | `backtrace/unwind.py` | Pure bounded task unwind driver: seed validation, EHABI/CFI/instruction proof/frame-pointer selection, stack-segment/PC/progress validation, evidence-gated transitions, per-frame method and stop reason. |
-| `backtrace/unwind_gdb.py` | GDB-facing live-register seed readers, ELF unwind metadata cache, M-profile/RISC-V boot stack bounds, and task and standalone live backtrace assembly. |
+| `backtrace/unwind_gdb.py` | GDB-facing live-register seed readers, ELF unwind-table cache, ARM M-profile/RISC-V boot stack bounds, and task and standalone live backtrace assembly. |
 | `backtrace/scheduler_seed.py` | Scheduler-stage seed records, frame bounds and saved-register comparisons. |
 | `backtrace/unwind_segments.py` | RTOS-neutral stack-segment ownership, transition evidence and independent exception-depth/read budgets. |
-| `backtrace/unwind_arm.py` | Shared Arm M-profile exception frame recovery, Armv6-M/Armv7-M exception policies, system-control and vector-table readers, agnostic interrupt-stack and vector-capacity resolvers, and handler-mode unwind setup. |
+| `backtrace/unwind_arm.py` | Shared ARM M-profile exception frame recovery, Armv6-M/Armv7-M exception policies, system-control and vector-table readers, agnostic interrupt-stack and vector-capacity resolvers, and handler-mode unwind setup. |
 | `backtrace/unwind_riscv.py` | Shared RISC-V Machine-mode trap frame recovery, generic trap-block analysis, IRQ stack bounds resolution, and handler-mode unwind setup. |
 | `backtrace/unwind_leaf.py` | Architecture-neutral, bounded scalar instruction proofs for straight-line stack-neutral leaf returns. ELF function types and instruction state define the scan; unknown code, calls, branches, and stack-bank changes refuse the proof. |
 | `backtrace/unwind_epilogue.py` | Bounded Arm epilogue proof that recovers caller state from decoded instructions and bounds-checked stack reads. |
@@ -81,9 +81,9 @@ known limits in [`boundary.md`](boundary.md).
 | `stack_frame_profile.py` | Saved-context ISA selection and pure-assembly Arm/RISC-V save/restore evidence (supporting sized non-adjacent assembly spans and linker relaxation) without disassembling `rt_hw_stack_init`; unverified profiles remain gated. |
 | `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts for integer Arm M/A-profile and RV32/RV64, thread selection, and backtrace entry. See [RT-Thread boundaries](boundaries/rtthread.md#rt-thread-backtrace-matrix). |
 | `backtrace/unwind_context.py` | Bounded live and saved seeds, libcpu scheduler evidence, and Arm and RISC-V handler setup. |
-| `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`armv6-m`, `armv7-m`, `armv7e-m-fpu`, single-Secure-state `armv8m-integer`/`fpu`) scheduler transition profiles (`rt_hw_context_switch`, `PendSV_Handler`, `rt_hw_context_switch_to`) and stage classification. |
+| `backtrace/arm_scheduler_switch.py` | Pure compiled ARM M-profile (`armv6-m`, `armv7-m`, `armv7e-m-fpu`, single-Secure-state `armv8m-integer`/`fpu`) scheduler transition profiles (`rt_hw_context_switch`, `PendSV_Handler`, `rt_hw_context_switch_to`) and stage classification. |
 | `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V scheduler/trap transition profiles and stage classification (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt`; distinguishing `virt64` `stacked-epc` from `e310` `deferred-mepc`). |
-| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified Arm M-profile and RISC-V scheduler/trap stages. |
+| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified ARM M-profile and RISC-V scheduler/trap stages. |
 | `adapter.py` | Intermediate models, value conversion, task/object tables, detail dispatch, system summaries. |
 | `views.py` | Column contracts, object detail pairs, typed navigation cells, and heap views. |
 | `diagnostics.py` | Bounded raw-memory walks, IPC and heap verdicts, and `rtt check`. |
@@ -97,13 +97,13 @@ known limits in [`boundary.md`](boundary.md).
 | `navigation.py` | Scheduler-list traversal and five-channel object discovery (MPU pool, registry, active lists, waiter hosts, user addresses). |
 | `symbol_channel.py` | DWARF `info variables` declaration scan and symbol-channel resolution, including bounded array-element iteration for handle and static-buffer pools. |
 | `stackpc.py` | Last PC projection from the selected saved-context profile. |
-| `stack_frame_profile.py` | Saved-context ISA/ABI, symbol, configuration, and assembly/naked save-layout and trap-frame evidence (proving VFP stacking from `PendSV_Handler` without requiring static `prvSetupFPU`, plus RISC-V linker relaxation) for verified M-profile (`aapcs32`/`aapcs32-vfp`) and RISC-V (`10.3.x–11.3.1`) profile selection. |
+| `stack_frame_profile.py` | Saved-context ISA/ABI, symbol, configuration, and assembly/naked save-layout and trap-frame evidence (proving VFP stacking from `PendSV_Handler` without requiring static `prvSetupFPU`, plus RISC-V linker relaxation) for verified ARM M-profile (`aapcs32`/`aapcs32-vfp`) and RISC-V (`10.3.x–11.3.1`) profile selection. |
 | `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts, task selection, and backtrace entry. See [FreeRTOS boundaries](boundaries/freertos.md#freertos-backtrace-matrix). |
 | `backtrace/unwind_context.py` | Bounded live and saved seeds, port scheduler evidence, Arm/RISC-V handler setup, and runtime switch-stage dispatch. |
-| `backtrace/arm_scheduler_switch.py` | Pure compiled Arm M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ`) assembly transition profiles and stage classification, enriched with optional static `vTaskSwitchContext` offsets. |
+| `backtrace/arm_scheduler_switch.py` | Pure compiled ARM M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ`) assembly transition profiles and stage classification, enriched with optional static `vTaskSwitchContext` offsets. |
 | `backtrace/arm_switch_static.py` | Optional bounded static Thumb analysis extracting unique `vTaskSwitchContext` `pxCurrentTCB` store offsets when statically provable. |
 | `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V assembly transition profiles (`xPortStartFirstTask`, `freertos_risc_v_trap_handler`) and optional static `vTaskSwitchContext` store partitioning across `10.3.x–11.3.1` port variants. |
-| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified Arm M-profile (basic/FPU) and RISC-V scheduler/trap stages. |
+| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified ARM M-profile (basic/FPU) and RISC-V scheduler/trap stages. |
 | `backtrace/switch_runtime.py` | Runtime stage classification inside compiled FreeRTOS `vTaskSwitchContext` from Arm handler stack/TCB alignment or RISC-V Machine-mode trap state and interrupted frames. |
 | `objects.py` | Per-kind decode: software timers, event groups, stream/message buffers. |
 | `heap.py` | Heap-1..5 snapshot, canary decode, free-list/linear walks with cross-check verdicts. |
@@ -227,7 +227,7 @@ pages under `docs/dev/boundaries/<rtos>.md` ([RT-Thread](boundaries/rtthread.md)
 | **Versions and architectures** | `3.1.0–3.1.5`, `4.0.0–4.1.1` (Arm M/A-profile 32-bit, RISC-V 32/64-bit; verified version/port combinations in [boundaries](boundaries/rtthread.md)) | `10.3.0–11.3.x` (Armv6-M, Armv7-M, Armv8-M Mainline SMP and MPU 32-bit; RISC-V 32/64-bit; verified version/port combinations in [boundaries](boundaries/freertos.md)) |
 | **Object discovery** | Kernel global object registry plus the active timer lists | Six-channel evidence merge (MPU pool, registry, active lists, symbols, waiter hosts, user addresses) `Src` lists the channels and `Queue_t` identifies the queue kind (`?` when inferred) |
 | **Task basics** | TCB keeps `Entry`; `Stack`/`Used`/`HighWater` always derivable; `Error` and `RemainingTick`; SMP `CPU`/`Bind` | No retained `Entry`; `Stack`/`Used`/`HighWater` need `pxEndOfStack`; `Runtime`, `WakeTick`/`BlockedOn`, `Notify[n]`; SMP `CPU`/`Affinity` |
-| **Last PC (`stackpc.py`)** | Slot keyed by version and pointer width; entry/call/code proof | Slot keyed by port evidence (build attributes and port symbols); code symbol plus Arm M-profile Thumb-bit proof |
+| **Last PC (`stackpc.py`)** | Slot keyed by version and pointer width; entry/call/code proof | Slot keyed by port evidence (build attributes and port symbols); code symbol plus ARM M-profile Thumb-bit proof |
 | **Task backtrace (`backtrace`)** | Compiled port evidence selects integer saved contexts; EHABI/CFI and instruction-proven leaves recover bounded saved/current chains. Unstarted roots require the retained entry and initial fill; configuration and IRQ acceptance are listed in [boundaries](boundaries/rtthread.md#rt-thread-backtrace-matrix). | Armv6-M, Armv7-M/Armv7E-M (`CM4F` integer+FPU), Armv8-M Mainline (NTZ integer+FPU, SMP, MPU), RV32 and RV64; EHABI preferred, DWARF CFI and validated frame-pointer fallback; SMP task on another core reports `smp-no-context` ([boundaries](boundaries/freertos.md#freertos-backtrace-matrix)) |
 | **IPC and sync objects** | Semaphores, mutexes, events, mailboxes (with slot addresses), message queues, memory pools; unified `FIFO`/`PRIO` policy | Queue family (queues with FIFO item addresses and set membership, binary/counting semaphores, recursive mutexes), event groups with per-waiter conditions, stream/message/batch buffers |
 | **Software timers** | Hard/soft and one-shot/periodic modes; registry vs active-list `Src` evidence | Current/overflow epoch handling, symbolic IDs, daemon command-queue decode |

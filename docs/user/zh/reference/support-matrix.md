@@ -18,7 +18,7 @@
 
 - `3.1.x` 覆盖 Armv7-A（`cortex-a9`），已保存上下文仅验证了 `stackpc` 解码，未验证其栈回溯和 RV64 支持。`4.0.x–4.1.1` 覆盖 Armv6-M/v7-M/v7E-M/v8-M Mainline、Armv7-A、RV32（`4.0.5`）与 RV64（`4.0.4–4.1.1`）。
 - 支持的堆管理器：`small_mem`、`slab` 与 `memheap`（按符号探测分派，缺失计数器显示 `N/A`）。
-- Armv8-M Baseline（Cortex-M23）、非安全 TrustZone 返回、RT-Thread SMP/MPU M-profile 上下文以及 RISC-V FPU/厂商中断扩展均处于拒绝或未验证范围。
+- Armv8-M Baseline（Cortex-M23）、非安全 TrustZone 返回、RT-Thread SMP/MPU ARM M-profile 上下文以及 RISC-V FPU/厂商中断扩展均处于拒绝或未验证范围。
 
 ### FreeRTOS
 
@@ -46,8 +46,8 @@
 
 ### 栈回溯通用门限
 
-- **元数据失败不降级**：一旦 EHABI 或 DWARF CFI 元数据覆盖目标 PC 但解析或求值失败，严格禁止回退至帧指针；Armv7-A 始终禁用帧指针回退。
-- **Arm M-profile**：IRQ 跨栈回溯限制外部向量容量 `<= 47`，拒绝 `NMI` 与 `DebugMonitor`（`exception-number-unverified`）；非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
+- **栈展开表失败不降级**：一旦 EHABI 或 DWARF CFI 覆盖目标 PC 但解析或求值失败，严格禁止回退至帧指针；Armv7-A 始终禁用帧指针回退。
+- **ARM M-profile**：IRQ 跨栈回溯限制外部向量容量 `<= 47`，拒绝 `NMI` 与 `DebugMonitor`（`exception-number-unverified`）；非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
 - **RISC-V**：要求直接模式 `mtvec` 分发（`mstatus.MPP == M`）、已知 ISR 栈边界及已验证的调度器/陷阱指令序列；厂商中断扩展、RISC-V FPU 与非 `ecall` 同步故障不受支持。
 
 固件构建与链接配置步骤见 [栈回溯指南](../guides/backtrace.md#固件编译与配置要求)；完整逐靶机、逐变体边界与排除清单见 GitHub 仓库的 [docs/dev/boundary.md](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)。

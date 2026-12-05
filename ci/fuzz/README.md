@@ -20,7 +20,7 @@ group, which supplies Unicorn. Full `angr` seed synthesis and `AFL++` /
 `unicornafl`, `unicorn`, `angr`, and `capstone`).
 
 ```bash
-# Host-side corpus build and static ELF/unwind metadata validation
+# Host-side corpus build and static ELF/unwind-table validation
 uv run python ci/fuzz/run.py --mode corpus
 
 # Host-side parallel deterministic smoke check (optional fuzz-smoke group; --jobs defaults to auto)
@@ -43,7 +43,7 @@ python3 ci/test.py container run --profile fuzz --no-build -- \
 
 | Mode | Required dependencies | Outputs under `ci/.cache/fuzz/` | Contract |
 | --- | --- | --- | --- |
-| `--mode corpus` | Host Python + xPack GCC | `corpus/manifest.json`, `corpus/summary.json` | Compiles all selected cells atomically and verifies ELF loading, unwind metadata parsing, and control-flow pre-decoding. |
+| `--mode corpus` | Host Python + xPack GCC | `corpus/manifest.json`, `corpus/summary.json` | Compiles all selected cells atomically and verifies ELF loading, unwind-table parsing, and control-flow pre-decoding. |
 | `--mode smoke` | `unicorn` (`--group fuzz-smoke` or container) + optional `angr` | `seeds/<cell>/`, `telemetry.json`, `findings/` | Synthesizes or loads cached seeds and runs up to `--max-seeds` inputs per cell in Unicorn (parallelized via `--jobs`), exiting non-zero on any defect. |
 | `--mode campaign --duration N` | `afl-fuzz`, `unicornafl` (container) | `campaign/<cell>/`, `campaign_report.json`, `findings/` | Splits `--duration` wall-clock seconds across `--jobs` parallel worker batches, drives persistent `afl-fuzz -U` / `afl-worker` fork-server runs, minimizes crashes, exits non-zero if any cell aborts or reports a defect, and records findings. |
 | `--mode replay --finding PATH` | Host Python | Optional `--promote PATH` pytest file | Rebuilds the compact ELF, re-evaluates unwinding, and optionally exports a standalone regression test. |

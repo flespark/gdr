@@ -114,14 +114,14 @@ def _irq_skip(*, fpu_only: bool = False):
     return pytest.mark.skipif(
         not _HAS_FULL_BACKTRACE
         or (fpu_only and SPEC.config_variant not in {"fpu", "softfp"}),
-        reason="requires a FreeRTOS M-profile full/fpu IRQ fixture lane",
+        reason="requires a FreeRTOS ARM M-profile full/fpu IRQ fixture lane",
     )
 
 
 def _sched_skip():
     return pytest.mark.skipif(
         not _HAS_FULL_BACKTRACE,
-        reason="requires a FreeRTOS M-profile full/fpu scheduler fixture lane",
+        reason="requires a FreeRTOS ARM M-profile full/fpu scheduler fixture lane",
     )
 
 
@@ -137,7 +137,7 @@ def _fault_skip(*, precise: bool = False, mm: bool = False, m0: bool = False):
     )
     return pytest.mark.skipif(
         not _HAS_FULL_BACKTRACE or not isa_ok,
-        reason="requires a matching FreeRTOS M-profile full/fpu fault fixture lane",
+        reason="requires a matching FreeRTOS ARM M-profile full/fpu fault fixture lane",
     )
 
 
@@ -352,7 +352,7 @@ def _stop_at_fault(session, leaf: str) -> None:
 @pytest.fixture(scope="module")
 def first_start_session():
     if not _HAS_FULL_BACKTRACE:
-        pytest.skip("requires a FreeRTOS M-profile full/fpu scheduler fixture lane")
+        pytest.skip("requires a FreeRTOS ARM M-profile full/fpu scheduler fixture lane")
     profile = replace(get_freertos_qemu_profile(GDR_ROOT, SPEC), init_command=None)
     check_tools(profile, SPEC.gdb)
     if not has_embedded_python(SPEC.gdb):

@@ -68,7 +68,7 @@ SMP_ERA_FIELD = "xTaskRunState"
 SMP_ERA_SYMBOL = "pxCurrentTCBs"
 
 # The port the image was built for, read from its symbols (see freertos/stackpc.py).
-# RISC-V's port has xPortStartFirstTask; Arm M-profile ports have PendSV_Handler,
+# RISC-V's port has xPortStartFirstTask; ARM M-profile ports have PendSV_Handler,
 # which Armv6-M, Armv7-M, and Armv8-M Mainline share, so ELF build attributes
 # tell them apart.
 PORT_RISCV_SYMBOL = "xPortStartFirstTask"

@@ -5,11 +5,16 @@ ignorecase: true
 nonword: true
 swap:
   '(?<![A-Za-z0-9_./-])(?-i:VS-?[Cc]ode)(?![A-Za-z0-9_/-])': VS Code
+  '(?<![A-Za-z0-9_.-])(?-i:(?:Arm|arm)[ \t]+[Mm]-[Pp]rofile|ARM[ \t]+(?:M-Profile|m-[Pp]rofile))(?![A-Za-z0-9_-])': ARM M-profile
+  '(?<![A-Za-z0-9_.-])(?<!(?-i:ARM)[ \t])(?<!(?-i:Arm)[ \t])(?<!(?-i:arm)[ \t])(?-i:[Mm]-[Pp]rofile)(?![A-Za-z0-9_-])': ARM M-profile
   '\bDWARF-2\b': DWARF 2
   '\bDWARF-4\b': DWARF 4
   '\bDWARF-5\b': DWARF 5
   '\bDWARF (?:debug )?symbols\b': DWARF debugging information
+  '\bDWARF metadata\b': DWARF debugging information
   '\bCFI metadata\b': CFI
+  '\bEHABI metadata\b': EHABI tables
+  '\bunwind metadata\b': unwind tables
   '(?<![\w-])heap[- ]map\b': heap occupancy map
   '(?<![\w-])heap[- ]maps\b': heap occupancy maps
   '(?<![\w-])stack backtrace\b': backtrace

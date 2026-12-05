@@ -319,7 +319,7 @@ def _scheduler_decision(
     | tuple[str, str]
     | None
 ):
-    """Resolve active M-profile or RISC-V scheduler transitions or fail closed."""
+    """Resolve active ARM M-profile or RISC-V scheduler transitions or fail closed."""
     if architecture in ("riscv32", "riscv64"):
         return _riscv_scheduler_decision(
             architecture=architecture,
@@ -342,7 +342,7 @@ def _scheduler_decision(
     if profile is None and flag != 0:
         return (
             "scheduler-profile-unverified",
-            "compiled M-profile switch handlers do not match a verified profile",
+            "compiled ARM M-profile switch handlers do not match a verified profile",
         )
     snapshot, snapshot_reason = arm_snapshot()
     if snapshot is None:
@@ -358,7 +358,7 @@ def _scheduler_decision(
         if sym is not None and sym.name in ARM_SCHEDULER_SYMBOLS:
             return (
                 "scheduler-profile-unverified",
-                "compiled M-profile switch handlers do not match a verified profile",
+                "compiled ARM M-profile switch handlers do not match a verified profile",
             )
         return None
     stage = classify_scheduler_stage(profile, snapshot.pc)

@@ -142,7 +142,7 @@ def saved_pc_setup(adapter, gdb_available: bool) -> tuple[SavedPcLayout, int] | 
 
 
 def is_arm_pre_first_task(gdb_module: Any) -> bool:
-    """Return True when halted on M-profile Boot MSP before the first thread runs."""
+    """Return True when halted on ARM M-profile Boot MSP before the first thread runs."""
     selection = _backtrace_context()
     return (
         selection.family == "arm"
@@ -151,7 +151,7 @@ def is_arm_pre_first_task(gdb_module: Any) -> bool:
 
 
 def verified_thread_pc(sp: int, entry: int, *, endian) -> int | None:
-    """Decode one non-running thread's PC from its verified M-profile/RV32 profile."""
+    """Decode one non-running thread's PC from its verified ARM M-profile/RV32 profile."""
     selection = _backtrace_context()
     decoded = decode_verified_saved_pc(
         sp,
@@ -165,7 +165,7 @@ def verified_thread_pc(sp: int, entry: int, *, endian) -> int | None:
 
 
 def reset_adapter(adapter) -> None:
-    """Drop image-derived decisions and unwind metadata for one session."""
+    """Drop image-derived decisions and unwind tables for one session."""
     reset_context_cache()
     adapter._saved_pc = None
     adapter._saved_pc_resolved = False

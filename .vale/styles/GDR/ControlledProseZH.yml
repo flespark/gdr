@@ -1,0 +1,7 @@
+extends: existence
+message: "不精确或生硬的中文术语（'%s'）。请改用完全限定术语（如「栈展开表」「DWARF 调试信息」「ELF 符号」）或惯用表述（如「含大小信息的」「大小」「长度」）。"
+level: error
+nonword: true
+tokens:
+  - '元数据'
+  - '(?<!像素)尺寸'

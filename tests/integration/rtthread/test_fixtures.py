@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 _BASIC_ARM_ISA = "armv6-m" if SPEC.target == "microbit" else "armv7-m"
 _basic_arm_skip = pytest.mark.skipif(
     SPEC.target not in {"mps2-an385", "microbit"},
-    reason="requires an RT-Thread basic Arm M-profile BSP fixture",
+    reason="requires an RT-Thread basic ARM M-profile BSP fixture",
 )
 _an505_skip = pytest.mark.skipif(
     (SPEC.target, SPEC.version) != ("mps2-an505", "4.0.5"),

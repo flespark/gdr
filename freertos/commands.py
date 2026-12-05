@@ -109,7 +109,7 @@ def _tasks_list_help() -> CommandHelp:
             ("Affinity", "SMP core-affinity mask, when present."),
             (
                 "PC",
-                "Last PC as <symbol+offset>, proven from the saved context frame (Arm M-profile and RISC-V ports). N/A when no proof admits it.",
+                "Last PC as <symbol+offset>, proven from the saved context frame (ARM M-profile and RISC-V ports). N/A when no proof admits it.",
             ),
             ("Addr", "Task control block address; the row identity."),
         ),

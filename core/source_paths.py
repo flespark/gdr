@@ -1,6 +1,6 @@
 """Source path resolution for GDB's loaded ELF and working directory.
 
-ELF and DWARF metadata identify prefix-mapped builds. For other builds,
+ELF symbols and DWARF debugging information identify prefix-mapped builds. For other builds,
 matching local source paths under the GDB process working directories can
 identify an SDK root from the debug paths. Bounded local searches expand
 parent traversal. Unresolved traversal displays the tail after the last

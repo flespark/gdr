@@ -112,7 +112,7 @@ event-group and queue structural guards), so every earlier channel outranks it.
 
 Without a retained TCB entry pointer, `source=unstarted` is accepted only
 inside verified `first-start` or incoming scheduler selection with ELF entry
-evidence. On Arm M-profile and RISC-V ports where static `vTaskSwitchContext`
+evidence. On ARM M-profile and RISC-V ports where static `vTaskSwitchContext`
 control-flow partitioning succeeds, instructions reachable on both pre-update
 and post-update paths delegate to runtime ownership classification, while
 unreachable tail or literal-pool addresses remain refused

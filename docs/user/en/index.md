@@ -5,7 +5,7 @@ GDR is a GDB helper framework for debugging RTOS-based embedded firmware. It run
 ## Design Guarantees
 
 - **Non-intrusive inspection**: GDR inspects halted targets only. It never resumes or drives the target, invokes inferior functions, writes target memory, or scans raw stacks for candidate return addresses.
-- **Explicit adapter selection**: GDR does not auto-detect the RTOS during initialization. You choose the RTOS and version explicitly with `gdr init <rtos> <version>` (or inspect target evidence first with `gdr probe`), while kernel feature toggles (SMP, heap allocator, IPC components) are probed from ELF symbols and DWARF metadata.
+- **Explicit adapter selection**: GDR does not auto-detect the RTOS during initialization. You choose the RTOS and version explicitly with `gdr init <rtos> <version>` (or inspect target evidence first with `gdr probe`), while kernel feature toggles (SMP, heap allocator, IPC components) are probed from ELF symbols and DWARF debugging information.
 - **Single source of data**: Interactive GDB commands, `gdr api` JSON responses, and the VS Code extension share the same collectors, so every view reports the same stopped snapshot.
 
 ## Three Debugging Layers
