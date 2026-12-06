@@ -28,7 +28,7 @@ Apply these three granularity constraints across all repository documentation:
    or `ci/` READMEs) may list per-file module responsibilities or attribute runtime
    behaviors to individual source files. Name packages, architectural layers, or
    capabilities and link to `docs/dev/architecture.md` instead. Operational CLI
-   entrypoints (`gdr.py`, `ci/test.py`, `ci/fuzz/run.py`, `ci/checks/docs_gate.py`,
+   entrypoints (`src/gdr.py`, `ci/test.py`, `ci/fuzz/run.py`, `ci/checks/docs_gate.py`,
    `ci/scripts/gen_docs.py`) may appear only inside runnable commands or tooling
    references.
 2. **No instruction- or register-operation procedures in any document**:
@@ -71,7 +71,7 @@ Keep user-facing guides strictly separated from contributor/architecture referen
 
 ## Never hand-edit generated files
 
-- `docs/user/{en,zh}/reference/generated/*.md`: rendered by `python3 ci/scripts/gen_docs.py` from `core/help.py` `HelpTree` definitions (gated by `docs/generated.json`). Edit structured `HelpTree` / `CommandHelp` / `HelpField` definitions in `gdr.py`, `<rtos>/commands.py::build_help_tree()`, or `core/help.py` and regenerate. Both locales share the English body while the Chinese site prepends a Chinese notice.
+- `docs/user/{en,zh}/reference/generated/*.md`: rendered by `python3 ci/scripts/gen_docs.py` from `src/core/help.py` `HelpTree` definitions (gated by `docs/generated.json`). Edit structured `HelpTree` / `CommandHelp` / `HelpField` definitions in `src/gdr.py`, `src/<rtos>/commands.py::build_help_tree()`, or `src/core/help.py` and regenerate. Both locales share the English body while the Chinese site prepends a Chinese notice.
 - `vscode/resources/gdr/`: vendored GDR runtime; regenerate via `cd vscode && npm run vendor`.
 
 ## User-visible behavior gate
@@ -115,11 +115,11 @@ Use this checklist when adding a verification layer (such as a static-analysis s
 
 ## Checklist: adding an RTOS adapter
 
-Use this checklist when adding a new RTOS adapter package `<rtos>/`:
+Use this checklist when adding a new RTOS adapter package `src/<rtos>/`:
 
 - [ ] Open `openspec/changes/add-<rtos>/` for proposal, kernel ABI investigation, rejected layout choices, and bring-up logs; archive via `/opsx:archive` after shipping.
-- [ ] Implement `<rtos>/commands.py::build_help_tree()` using `core/help.py` (`HelpTree`, `CommandHelp`, `HelpField`) so GDB terminal help and `ci/scripts/gen_docs.py` Markdown references stay single-sourced, then run `python3 ci/scripts/gen_docs.py`.
-- [ ] Add `<rtos>` symbol/type isolation patterns and package-import checks in `tests/unit/core/test_boundary.py` so `<rtos>` identifiers never enter `core/`.
+- [ ] Implement `src/<rtos>/commands.py::build_help_tree()` using `src/core/help.py` (`HelpTree`, `CommandHelp`, `HelpField`) so GDB terminal help and `ci/scripts/gen_docs.py` Markdown references stay single-sourced, then run `python3 ci/scripts/gen_docs.py`.
+- [ ] Add `<rtos>` symbol/type isolation patterns and package-import checks in `tests/unit/core/test_boundary.py` so `<rtos>` identifiers never enter `src/core/`.
 - [ ] Create `docs/dev/boundaries/<rtos>.md` with the `<rtos>` version/ISA scope, version-verification rules, allocator/object discovery limits, and backtrace matrix, and add a row linking it from [`docs/dev/boundary.md`](../../../docs/dev/boundary.md).
 - [ ] Create `ci/fixture/<rtos>/README.md` with the required 4-section per-target template for every verified target:
   - `### RTOS config`

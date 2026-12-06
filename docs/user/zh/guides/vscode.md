@@ -52,7 +52,7 @@
 
 | 设置项 | 说明 |
 | --- | --- |
-| `gdr.runtimePath` | 包含 `gdr.py` 的目录路径。留空时使用扩展内置副本；本地调试 GDR 源码时可指向开发目录。 |
+| `gdr.runtimePath` | 包含 `gdr.py` 的目录路径。留空时使用扩展内置副本；本地调试 GDR 源码时可指向开发仓库的 `src` 目录。 |
 | `gdr.rtos` / `gdr.version` | 强制初始化指定的 RTOS 适配器与版本，跳过 `probe` 决策（以 `--allow-unverified` 注册并在提示栏展示说明）。 |
 | `gdr.autoInit` | 当 `probe` 返回唯一精确匹配时自动初始化（默认开启）。 |
 | `gdr.refreshOnStop` | 每次目标停机时自动刷新面板（默认开启）。 |

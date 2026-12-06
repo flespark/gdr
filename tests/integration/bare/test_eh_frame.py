@@ -16,7 +16,7 @@ from tests.support.qemu_harness import (
     check_tools,
 )
 
-ROOT = Path(__file__).resolve().parents[3]
+GDR_ROOT = Path(__file__).resolve().parents[3] / "src"
 SPEC = load_integration_spec()
 pytestmark = pytest.mark.skipif(
     SPEC.rtos != "bare" or SPEC.config_variant != "eh-frame",
@@ -88,7 +88,7 @@ def _start_qemu_gdb(image_dir: Path, stem: str, *, elf_name: str | None = None):
     )
     check_tools(profile, SPEC.gdb)
     qemu = QemuSession(profile)
-    session = GdbSession(SPEC.gdb, profile, qemu.gdb_port, ROOT)
+    session = GdbSession(SPEC.gdb, profile, qemu.gdb_port, GDR_ROOT)
     qemu.start(SPEC.boot_wait, paused=True)
     session.start()
     return qemu, session

@@ -53,7 +53,8 @@ import {
 	transportPlan
 } from '../../src/transport.ts';
 
-const GDR_ENTRY = path.join(REPO_ROOT, 'gdr.py');
+const GDR_SRC = path.join(REPO_ROOT, 'src');
+const GDR_ENTRY = path.join(GDR_SRC, 'gdr.py');
 const ADAPTER = process.env.GDR_STLINK_ADAPTER ?? '';
 const DEVICE = process.env.GDR_STLINK_DEVICE ?? '';
 const CORE = process.env.GDR_STLINK_CORE ?? 'Cortex-M3';
@@ -323,7 +324,7 @@ test('the ST adapter hosts GDR through initCommands and the file route', async (
 			// Reason: the extension's own two commands, through this adapter's
 			// launch key. `initCommands` runs after `target remote` and before the
 			// image load, which is where the gate can ask GDB about Python.
-			initCommands: setupCommands(REPO_ROOT, null, loader)
+			initCommands: setupCommands(GDR_SRC, null, loader)
 		});
 		await initialized;
 		const launchResponse = await launch;

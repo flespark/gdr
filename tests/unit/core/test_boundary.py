@@ -12,7 +12,8 @@ except ImportError:  # Python 3.10
     import tomli as tomllib  # type: ignore[import-not-found]  # pyright: ignore[reportMissingImports]
 
 _ROOT = Path(__file__).resolve().parents[3]
-_CORE_DIR = _ROOT / "core"
+_SRC_ROOT = _ROOT / "src"
+_CORE_DIR = _SRC_ROOT / "core"
 _RTTHREAD_TERMS = re.compile(
     r"\b_*(?:rt-?thread(?:_[a-z0-9_]*)?|rt_[a-z0-9_]+)\b", re.IGNORECASE
 )
@@ -118,8 +119,8 @@ def test_core_never_imports_an_rtos_adapter_package():
 # member traversal is layout-driven (read_field), never inline read_path.
 # ---------------------------------------------------------------------------
 
-_FREERTOS_DIR = Path(__file__).resolve().parents[3] / "freertos"
-_RTTHREAD_DIR = Path(__file__).resolve().parents[3] / "rtthread"
+_FREERTOS_DIR = _SRC_ROOT / "freertos"
+_RTTHREAD_DIR = _SRC_ROOT / "rtthread"
 # Domain modules that legitimately own their kernel subset's symbol/type
 # names (mirroring rtthread.layout's heap probes and freertos.layout's
 # object ABI): heap keeps the allocator ABI, timers/streams keep their own
@@ -275,9 +276,9 @@ def test_runtime_dependencies_stay_empty():
 def test_production_never_hardcodes_compiled_stream_fingerprints():
     """A fixed hash of a whole instruction stream rejects every other build."""
     pattern = re.compile(r'"[0-9a-f]{64}"')
-    roots = (_ROOT / "core", _ROOT / "freertos", _ROOT / "rtthread")
+    roots = (_SRC_ROOT / "core", _SRC_ROOT / "freertos", _SRC_ROOT / "rtthread")
     sources = [
-        _ROOT / "gdr.py",
+        _SRC_ROOT / "gdr.py",
         *(path for root in roots for path in root.rglob("*.py")),
     ]
     violations = [
@@ -290,9 +291,9 @@ def test_production_never_hardcodes_compiled_stream_fingerprints():
 
 
 def test_production_never_imports_oracle_packages():
-    roots = (_ROOT / "core", _ROOT / "freertos", _ROOT / "rtthread")
+    roots = (_SRC_ROOT / "core", _SRC_ROOT / "freertos", _SRC_ROOT / "rtthread")
     sources = [
-        _ROOT / "gdr.py",
+        _SRC_ROOT / "gdr.py",
         *(path for root in roots for path in root.rglob("*.py")),
     ]
     violations = []

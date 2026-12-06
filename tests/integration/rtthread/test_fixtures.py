@@ -600,7 +600,10 @@ print(json.dumps({'ipsr': int(gdb.newest_frame().read_register('xpsr')) & 0x1ff,
 def test_first_pendsv_returns_fd_and_enters_the_application(qemu_profile):
     target = QemuSession(qemu_profile)
     session = GdbSession(
-        SPEC.gdb, qemu_profile, target.gdb_port, Path(__file__).resolve().parents[3]
+        SPEC.gdb,
+        qemu_profile,
+        target.gdb_port,
+        Path(__file__).resolve().parents[3] / "src",
     )
     try:
         target.start(SPEC.boot_wait, paused=True)

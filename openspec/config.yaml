@@ -12,7 +12,7 @@ context: |
     runtime package).
   - No RTOS auto-detection: users pass the RTOS and version explicitly, and
     kernel features are probed from ELF section and DWARF symbol presence.
-  - Keep core/ free of RTOS-specific names or behavior; route RTOS behavior
+  - Keep src/core/ free of RTOS-specific names or behavior; route RTOS behavior
     through RtosAdapter and explicit adapter modules.
   - Use exact GDR terminology: GDR, GDB, RtosAdapter, ELF section, DWARF CFI,
     EHABI, QemuProfile, and JSON schema fields.

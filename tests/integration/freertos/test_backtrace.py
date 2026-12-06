@@ -49,7 +49,7 @@ PROFILE = (
     if SPEC.rtos == "freertos"
     else None
 )
-GDR_ROOT = Path(__file__).resolve().parents[3]
+GDR_ROOT = Path(__file__).resolve().parents[3] / "src"
 
 _ISA_BY_TARGET = {
     "microbit": "armv6-m",

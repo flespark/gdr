@@ -3,7 +3,7 @@
 
 # RT-Thread help
 
-> 说明：本页由 `ci/scripts/gen_docs.py` 直接从 GDR 的英文 `HelpTree`（`core/help.py`）生成，使在线参考与 GDB 终端帮助保持单一事实来源。命令名、输出字段、配置项与限制说明均保留英文原文。
+> 说明：本页由 `ci/scripts/gen_docs.py` 直接从 GDR 的英文 `HelpTree`（`src/core/help.py`）生成，使在线参考与 GDB 终端帮助保持单一事实来源。命令名、输出字段、配置项与限制说明均保留英文原文。
 
 Reference for RT-Thread commands, output fields and GDR inspection helpers.
 

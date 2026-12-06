@@ -26,7 +26,7 @@ from tests.support.qemu_harness import GdbSession, QemuSession, check_tools
 from tests.support.rtthread_qemu_profiles import get_rtthread_qemu_profile
 
 SPEC = load_integration_spec()
-GDR_ROOT = Path(__file__).resolve().parents[3]
+GDR_ROOT = Path(__file__).resolve().parents[3] / "src"
 
 _ISA_BY_TARGET = {
     "rv64": "riscv64",

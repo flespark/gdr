@@ -19,7 +19,7 @@ from tests.support.freertos_elf_harness import StaticElfSession
 from tests.support.loader import load_integration_spec
 
 SPEC = load_integration_spec()
-GDR_ROOT = Path(__file__).resolve().parents[3]
+GDR_ROOT = Path(__file__).resolve().parents[3] / "src"
 # Reason: the snapshot is an ordinary cache cell — the main ELF follows the
 # freertos.elf convention and the heap-only negative rides along as a second
 # artifact in the same directory.

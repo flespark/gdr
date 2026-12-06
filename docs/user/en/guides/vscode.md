@@ -53,7 +53,7 @@ Open the **GDR** panel container or run `GDR: Open RTOS Views` from the Command 
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `gdr.runtimePath` | `""` | Directory containing `gdr.py`. Leave empty to use the bundled runtime, or point to a local GDR checkout for development. |
+| `gdr.runtimePath` | `""` | Directory containing `gdr.py`. Leave empty to use the bundled runtime, or point to a local GDR checkout's `src` directory for development. |
 | `gdr.rtos` | `""` | Adapter to initialize (`""`, `"rtthread"`, or `"freertos"`), overriding `gdr probe` when set together with `gdr.version`. |
 | `gdr.version` | `""` | Exact RTOS version to initialize alongside `gdr.rtos` (registers with `--allow-unverified` if needed, showing any caveat as a hint). |
 | `gdr.autoInit` | `true` | Automatically initialize at the first stop when `gdr probe` returns an unambiguous `exact` result. |

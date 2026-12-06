@@ -52,7 +52,7 @@ tests/
 
 `uv run pytest tests/unit --cov` enforces branch coverage
 across the runtime modules listed in `[tool.coverage.run]` of `pyproject.toml`
-(hardware-independent `core/`, `rtthread/`, and `freertos/` modules, ELF and
+(hardware-independent `src/core/`, `src/rtthread/`, and `src/freertos/` modules, ELF and
 instruction decoders, stack parsers, and `backtrace/` subpackages). Focused
 unit tests and closed-loop QEMU suites verify layout and navigation modules
 where correctness depends on live target types and memory. Host coverage includes the GDB bridge and macro queries, source path
@@ -71,7 +71,7 @@ Locate existing unit tests and place new cases by following four conventions:
 - **Enforce architecture and hygiene invariants**: two static suites run on
   every unit invocation and own repository-wide rules:
   - `tests/unit/core/test_boundary.py` enforces zero RTOS identifiers or
-    adapter imports in `core/`; keeps kernel symbol and type literals inside
+    adapter imports in `src/core/`; keeps kernel symbol and type literals inside
     their owning adapter domain modules; requires adapters to use core bridge
     primitives rather than inline `read_path`, raw `gdb.lookup_type`, or raw
     DWARF `.sizeof` / `.fields()` access; and blocks third-party runtime
@@ -158,7 +158,7 @@ python3 ci/test.py (cache, sources, manifest, firmware build, tool preflight)
   -> env transport (GDR_RTOS, GDR_VERSION, GDR_QEMU_TARGET, GDR_FIXTURE_VARIANT)
   -> tests/integration/conftest.py + tests/support/loader.py
        |-> live lane: QemuSession (dynamic -gdb tcp::<port>, wait ready marker)
-       |     -> GdbSession (pexpect, source gdr.py once) -> pytest modules
+       |     -> GdbSession (pexpect, source src/gdr.py once) -> pytest modules
        |-> snapshot lane: StaticElfSession (GDB file only, no QEMU) -> test_snapshot.py
        |-> bare lane: QemuSession + GdbSession -> bare/test_eh_frame.py
 ```

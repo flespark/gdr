@@ -106,6 +106,7 @@ EXTERNAL_LINK_SCHEMES: tuple[str, ...] = (
 )
 
 KNOWN_REPO_PREFIXES: tuple[str, ...] = (
+    "src/",
     "core/",
     "rtthread/",
     "freertos/",
@@ -127,7 +128,6 @@ EXPLICIT_ROOT_FILES: frozenset[str] = frozenset(
         "CHANGELOG.md",
         "README.md",
         "README.zh-CN.md",
-        "gdr.py",
         "pyproject.toml",
         "zensical.toml",
         "zensical.zh.toml",
@@ -902,14 +902,14 @@ def _extract_dict_string_keys(node: ast.AST) -> set[str]:
 
 
 def discover_adapters(root: Path) -> tuple[tuple[str, ...], list[Violation]]:
-    """Discover registered RTOS adapter package names statically from ``gdr.py``."""
-    gdr_path = root.resolve() / "gdr.py"
+    """Discover registered RTOS adapter package names statically from ``src/gdr.py``."""
+    gdr_path = root.resolve() / "src" / "gdr.py"
     if not gdr_path.is_file():
-        return (), [_adapter_err("gdr.py", "entry point 'gdr.py' is missing")]
+        return (), [_adapter_err("src/gdr.py", "entry point 'src/gdr.py' is missing")]
     try:
         tree = ast.parse(gdr_path.read_text(encoding="utf-8"), filename=str(gdr_path))
     except (OSError, SyntaxError) as exc:
-        return (), [_adapter_err("gdr.py", f"unable to parse gdr.py: {exc}")]
+        return (), [_adapter_err("src/gdr.py", f"unable to parse src/gdr.py: {exc}")]
 
     found: set[str] = set()
     for stmt in tree.body:
@@ -979,7 +979,8 @@ def discover_adapters(root: Path) -> tuple[tuple[str, ...], list[Violation]]:
             (),
             [
                 _adapter_err(
-                    "gdr.py", "no registered RTOS adapters discovered in gdr.py via AST"
+                    "src/gdr.py",
+                    "no registered RTOS adapters discovered in src/gdr.py via AST",
                 )
             ],
         )

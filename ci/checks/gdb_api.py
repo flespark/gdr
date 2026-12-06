@@ -23,7 +23,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_ROOTS: tuple[str, ...] = ("gdr.py", "core", "rtthread", "freertos")
+DEFAULT_ROOTS: tuple[str, ...] = (
+    "src/gdr.py",
+    "src/core",
+    "src/rtthread",
+    "src/freertos",
+)
 MIN_EMBEDDED_PYTHON: tuple[int, int] = (3, 10)
 
 # Methods and descriptors GDR calls on objects returned by GDB APIs. Because
@@ -191,7 +196,7 @@ def collect_runtime_modules(
         for path in sorted(target.rglob("*.py")):
             if "__pycache__" in path.parts:
                 continue
-            rel = path.relative_to(repo_root).with_suffix("")
+            rel = path.relative_to(target.parent).with_suffix("")
             parts = list(rel.parts)
             if parts[-1] == "__init__":
                 parts = parts[:-1]
@@ -297,11 +302,11 @@ for chain in payload["class_chains"]:
 
 modules = payload["modules"]
 if modules:
-    repo_root = payload["repo_root"]
-    if repo_root not in sys.path:
-        sys.path.insert(0, repo_root)
+    src_root = os.path.join(payload["repo_root"], "src")
+    if src_root not in sys.path:
+        sys.path.insert(0, src_root)
     try:
-        gdb.execute(f"source {os.path.join(repo_root, 'gdr.py')}")
+        gdb.execute(f"source {os.path.join(src_root, 'gdr.py')}")
         help_text = gdb.execute("gdr help", to_string=True)
         if "gdr init" not in help_text:
             errors.append("`gdr help` did not advertise `gdr init` after sourcing gdr.py")
@@ -420,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[2],
-        help="Repository root containing gdr.py, core/, rtthread/, freertos/",
+        help="Repository root containing src/{gdr.py,core/,rtthread/,freertos/}",
     )
     parser.add_argument(
         "--expected-major",

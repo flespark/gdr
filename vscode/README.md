@@ -108,7 +108,7 @@ render in the theme's number colour.
 
 | Setting | Meaning |
 | --- | --- |
-| `gdr.runtimePath` | GDR entry directory holding `gdr.py`. Empty uses the bundled copy; set it to run a development checkout. |
+| `gdr.runtimePath` | GDR entry directory holding `gdr.py` (set to `src/` in a development checkout). Empty uses the bundled copy. |
 | `gdr.rtos` / `gdr.version` | Initialize exactly this adapter and version, overriding the probe (registered `--allow-unverified`, with the caveat shown as a hint). |
 | `gdr.autoInit` | Initialize automatically when the probe is unambiguous (default). |
 | `gdr.refreshOnStop` | Refresh the panel at each stop (default on). |

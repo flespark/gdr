@@ -7,17 +7,18 @@ import re
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[3]
-_FREERTOS_DIR = _ROOT / "freertos"
-_RTTHREAD_DIR = _ROOT / "rtthread"
-_PRODUCTION_ROOTS = (_ROOT / "core", _FREERTOS_DIR, _RTTHREAD_DIR)
+_SRC_ROOT = _ROOT / "src"
+_FREERTOS_DIR = _SRC_ROOT / "freertos"
+_RTTHREAD_DIR = _SRC_ROOT / "rtthread"
+_PRODUCTION_ROOTS = (_SRC_ROOT / "core", _FREERTOS_DIR, _RTTHREAD_DIR)
 
 # Module-level error tuples that keep a locally-narrowed definition on
 # purpose (all other _*_ERRORS must resolve to core.gdb_bridge.TARGET_ACCESS_ERRORS):
 #   freertos.layout._PROBE_ERRORS           config probing (gdb.error + attr errors)
 #   freertos.navigation._TRAVERSAL_ERRORS   list walks exclude AttributeError
 _KEEP_ERRORS_TUPLES = {
-    "freertos/layout.py",
-    "freertos/navigation.py",
+    "src/freertos/layout.py",
+    "src/freertos/navigation.py",
 }
 
 
@@ -78,7 +79,7 @@ def test_adapter_error_tuples_resolve_to_the_shared_set():
 def test_no_bare_except_exception_outside_completion():
     """Bare ``except Exception`` is reserved for the GDB-completion boundary."""
     pattern = re.compile(r"except Exception:")
-    completion_files = {"freertos/commands.py", "rtthread/commands.py"}
+    completion_files = {"src/freertos/commands.py", "src/rtthread/commands.py"}
     for directory in (_FREERTOS_DIR, _RTTHREAD_DIR):
         for source in directory.rglob("*.py"):
             rel = source.relative_to(_ROOT).as_posix()

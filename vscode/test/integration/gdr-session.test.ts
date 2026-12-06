@@ -4,7 +4,7 @@
  * The extension's data channel is `$gdr_json`, whose value is a *target* string:
  * GDB can only materialize it with an inferior present, so this test boots the
  * same QEMU profile the repository's Python lanes use, connects the same
- * Python-enabled GDB, sources the repository's `gdr.py`, and runs the exact
+ * Python-enabled GDB, sources the repository's `src/gdr.py`, and runs the exact
  * expressions the extension issues. The payload then goes through the *real*
  * transport and probe parsers, so a change on either side of the contract fails
  * here instead of inside a user's session.
@@ -37,7 +37,7 @@ import {
 const GDB = cachedTool(['gdb-multiarch', 'arm-none-eabi-gdb-py3', 'gdb']);
 const QEMU = cachedTool(['qemu-system-arm']);
 const ELF = path.join(CACHE, 'fixtures', 'rtthread', 'cortex-a9', '4.0.5', 'rtthread.elf');
-const GDR_ENTRY = path.join(REPO_ROOT, 'gdr.py');
+const GDR_ENTRY = path.join(REPO_ROOT, 'src', 'gdr.py');
 const MACHINE = 'vexpress-a9';
 
 function skipReason(): string | false {

@@ -18,24 +18,24 @@ known limits in [`boundary.md`](boundary.md).
 ## Layering
 
 ```text
-                     gdr.py  (entry: adapter selection and session lifecycle)
+                     src/gdr.py  (entry: adapter selection and session lifecycle)
                         |
         +---------------+----------------+
         |                                |
-      core/  (RTOS-agnostic core)      selected RTOS adapter
+   src/core/  (RTOS-agnostic core)  src/<rtos>/  (selected RTOS adapter)
          |                                |
   adapter.py / commands.py / api.py   layout.py / navigation.py
   version.py / gdb_bridge.py          adapter.py / diagnostics.py
   layout.py / heapmap.py / help.py    commands.py / views.py
   gdb_macros.py / source_paths.py
   printers.py                         backtrace/unwind_gdb.py
-  backtrace/unwind_gdb.py              backtrace/unwind_context.py
+  backtrace/unwind_gdb.py             backtrace/unwind_context.py
   backtrace/scheduler_seed.py
   backtrace/unwind_epilogue.py
   cli.py
 ```
 
-### `core/` — RTOS-agnostic core
+### `src/core/` — RTOS-agnostic core
 
 | Module | Responsibility |
 | -------- | --------------- |
@@ -71,7 +71,7 @@ known limits in [`boundary.md`](boundary.md).
 | `backtrace/unwind_ehabi.py` | Bounded ARM EHABI (`.ARM.exidx`/`.ARM.extab`) tables and virtual-register unwinding. |
 | `help.py` | Structured help schema (`HelpTree`, `CommandHelp`, `HelpField`) and terminal renderer; `ci/scripts/gen_docs.py` consumes the same structured definitions to render Markdown command references. |
 
-### `rtthread/` — RT-Thread adapter
+### `src/rtthread/` — RT-Thread adapter
 
 | Module | Responsibility |
 | -------- | --------------- |
@@ -89,7 +89,7 @@ known limits in [`boundary.md`](boundary.md).
 | `diagnostics.py` | Bounded raw-memory walks, IPC and heap verdicts, and `rtt check`. |
 | `commands.py` | The `rtthread` / `rtt` help tree, command configuration, and live name discovery. |
 
-### `freertos/` — FreeRTOS adapter
+### `src/freertos/` — FreeRTOS adapter
 
 | Module | Responsibility |
 | -------- | --------------- |
@@ -167,7 +167,7 @@ GDB p/bt/info -> registered printer -> active layout metadata -> GDB display
 ### Unified routing through the active adapter
 
 Every renderer resolves the target through `adapter.active()` and dispatches
-on the `RtosAdapter` protocol, so `core/` never branches on an RTOS name. A
+on the `RtosAdapter` protocol, so `src/core/` never branches on an RTOS name. A
 new RTOS only implements the protocol to obtain the command tree,
 pretty-printers and convenience functions. `gdr reset` (and `gdr init
 --force`) clears the session together with adapter caches and the
@@ -176,7 +176,7 @@ the previous adapter's layout.
 
 ### Typed presentation contract for machine clients
 
-[`core/api.py`](../../core/api.py) defines the JSON schema and chunk transport.
+[`src/core/api.py`](../../src/core/api.py) defines the JSON schema and chunk transport.
 Each response carries the schema version and any result in `data`.
 `$gdr_json` returns the JSON response inline or returns a chunk metadata
 frame when the response exceeds the inline limit. In that case,
@@ -185,7 +185,7 @@ frame when the response exceeds the inline limit. In that case,
 A row is built from `Cell(text, value, source)` objects, and
 `ObjectTable.from_specs` derives `rows`, `value_rows` and `source_rows` from
 the same cells, so a column cannot be typed into the wrong position. Each
-adapter declares its columns once in `<rtos>/views.py` (`ColumnSpec` kinds,
+adapter declares its columns once in `src/<rtos>/views.py` (`ColumnSpec` kinds,
 alignment, shrink priority), and the capability claim derives from the same
 declaration. Tables name their identity column (`id_key`, usually `Addr`) so
 clients keep selection state across refreshes. Detail blocks keep `pairs` as

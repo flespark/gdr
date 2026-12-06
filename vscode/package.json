@@ -92,7 +92,7 @@
         "gdr.runtimePath": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Directory holding `gdr.py` and the `core`/`rtthread`/`freertos` packages. Empty uses the copy bundled in this extension; set this to run the plugin against a development checkout."
+          "markdownDescription": "Directory holding `gdr.py` and the `core`/`rtthread`/`freertos` packages. Empty uses the copy bundled in this extension; set this to a development checkout's `src` directory to run against local edits."
         },
         "gdr.rtos": {
           "type": "string",

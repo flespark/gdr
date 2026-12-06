@@ -5,7 +5,7 @@ Guidance for AI agents (and humans) working in this repository.
 ## Project
 
 GDR is a GDB helper framework for debugging RTOS-based embedded firmware.
-It runs **inside the GDB Python interpreter** via `source gdr.py` and provides
+It runs **inside the GDB Python interpreter** via `source src/gdr.py` (or `source gdr/gdr.py` from a release archive) and provides
 pretty-printers, convenience functions and RTOS-specific command trees.
 
 ## Architecture (layered)
@@ -14,10 +14,11 @@ Per-file module responsibilities live exclusively in
 [`docs/dev/architecture.md`](docs/dev/architecture.md). Top-level layout:
 
 ```text
-gdr.py       entry point: parse args, select adapter, verify, and register
-core/        RTOS-agnostic core (GDB bridge, layout, CLI/API, ELF/decoders, backtrace)
-rtthread/    RT-Thread adapter (layouts, navigation, views, diagnostics, backtrace)
-freertos/    FreeRTOS adapter (layouts, navigation, objects/heap, views, diagnostics, backtrace)
+src/         GDB Python runtime
+  gdr.py     entry point: parse args, select adapter, verify, and register
+  core/      RTOS-agnostic core (GDB bridge, layout, CLI/API, ELF/decoders, backtrace)
+  rtthread/  RT-Thread adapter (layouts, navigation, views, diagnostics, backtrace)
+  freertos/  FreeRTOS adapter (layouts, navigation, objects/heap, views, diagnostics, backtrace)
 vscode/      VS Code extension client of GDR's JSON API
 docs/        documentation hub (see docs/AGENTS.md; dev/ contributor refs and user/ Zensical site)
 ci/          integration runner (ci/test.py), fixture lanes, fuzzing verifier, containers, and checks
@@ -30,7 +31,7 @@ Key design principles (see [`docs/dev/architecture.md`](docs/dev/architecture.md
 - **No RTOS auto-detection.** Users specify `gdr init <rtos> <version>`; kernel config features are probed from ELF symbols and DWARF debugging information.
 - **Never drive target.** Target RTOS stays halted during inspection. Inferior calls (`foo()`) are prohibited; identifier-only `gdb.parse_and_eval` is allowed only through the core GDB bridge.
 - **Layout is dataclass-driven, not YAML.** Adapters assemble active struct field sets from probed config toggles with minimal version conditionals.
-- **Coupling is explicit.** All RTOS-specific layouts, symbols, and traversal stay localized inside each adapter package; `core/` contains zero RTOS-specific names or behavior.
+- **Coupling is explicit.** All RTOS-specific layouts, symbols, and traversal stay localized inside each adapter package under `src/`; `src/core/` contains zero RTOS-specific names or behavior.
 
 ## Setup
 
@@ -105,7 +106,7 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 ## Documentation and comments contract
 
 - **HEAD state only**: Code comments, docstrings, and repository docs describe current HEAD behavior, contracts, and invariants. Never include change narration outside `CHANGELOG.md`; write regression guards as present-tense counterfactuals (`Without X, Y happens`), and omit reviewer justifications or control-flow restatements.
-- **Spillway and OpenSpec trigger**: Before implementing a new `core/` module, a cross-adapter CLI/API/protocol/unwind refactor, a new RTOS adapter, or any multi-option architectural choice, create a concise `openspec/changes/<name>/` (`proposal.md`, `design.md` capturing trade-offs and rejected alternatives, `specs/<cap>/spec.md` with testable `WHEN`/`THEN` behavioral scenarios, and `tasks.md`) and validate it with `openspec validate <name> --strict --no-interactive` before writing production code (archive via `/opsx:archive`). Localized single-file bugfixes and narrow edits skip OpenSpec. Never place exploratory research, proposals, experiment logs, or rejected alternatives in code comments or reference docs; promote durable shipped architectural decisions to [`docs/dev/decisions.md`](docs/dev/decisions.md).
+- **Spillway and OpenSpec trigger**: Before implementing a new `src/core/` module, a cross-adapter CLI/API/protocol/unwind refactor, a new RTOS adapter, or any multi-option architectural choice, create a concise `openspec/changes/<name>/` (`proposal.md`, `design.md` capturing trade-offs and rejected alternatives, `specs/<cap>/spec.md` with testable `WHEN`/`THEN` behavioral scenarios, and `tasks.md`) and validate it with `openspec validate <name> --strict --no-interactive` before writing production code (archive via `/opsx:archive`). Localized single-file bugfixes and narrow edits skip OpenSpec. Never place exploratory research, proposals, experiment logs, or rejected alternatives in code comments or reference docs; promote durable shipped architectural decisions to [`docs/dev/decisions.md`](docs/dev/decisions.md).
 - **Scoped instructions**: Load [`docs/AGENTS.md`](docs/AGENTS.md) before editing repository docs (`README*.md`, `docs/dev/`, `docs/user/`, `CHANGELOG.md`, `vscode/README.md`). Load [`ci/AGENTS.md`](ci/AGENTS.md) before editing CI or fixture docs (`ci/README.md`, `ci/fixture/`).
 - **Code comments**: No explanatory inline comments by default; bare code-restating comments (such as `# Positional argument.`) are prohibited. Use `# NOTE:` only for non-obvious contracts (GDB API traps, kernel ABI pitfalls, ordering invariants), `# TODO:` for deferred follow-ups, and `# FIXME:` for known defects. `# ---` section dividers are permitted to separate major logical blocks inside a module. Docstrings state contracts (inputs, outputs, side effects, failure modes).
 - **Skills and gates**: Use the `gdr-doc` skill when placing or restructuring docs and run `gdr-prose-audit` as a separate audit pass after drafting comments or docs (fresh context for new core docs or major rewrites). Run `uv run vale <files>` (after `uv run vale sync`, checking Markdown, C/TypeScript comments, and Python comments/docstrings; or `uv run pre-commit run vale --all-files`), `python3 ci/checks/docs_gate.py`, and `uv run pre-commit run markdownlint --files <changed-md-files>` before finishing; pre-commit and CI `validate` enforce them.
@@ -121,6 +122,6 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 ## Workflow
 
 1. Read this file and [`docs/dev/architecture.md`](docs/dev/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
-2. Run the `gdr-arch-audit` skill before finishing non-trivial code, test, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `core/` helper reuse, orphaned-symbol cleanup, test-to-module alignment, directory ownership and architecture-map sync, and end-to-end behavioral contracts asserting exact expected output rather than non-crash execution).
+2. Run the `gdr-arch-audit` skill before finishing non-trivial code, test, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `src/core/` helper reuse, orphaned-symbol cleanup, test-to-module alignment, directory ownership and architecture-map sync, and end-to-end behavioral contracts asserting exact expected output rather than non-crash execution).
 3. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>` (or `uv run pre-commit run vale --all-files`), `python3 ci/checks/docs_gate.py`, and `uv run pre-commit run markdownlint --files <changed-md-files>` before committing; pre-commit and CI enforce all six.
 4. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.

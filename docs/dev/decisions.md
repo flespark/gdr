@@ -58,7 +58,7 @@ fields cleanly through factory functions with minimal version conditionals.
 
 Each adapter owns concrete type names, field paths, display labels, state
 encodings, target symbols, and object-registry traversal. The core consumes
-generic layout metadata only, so adding an RTOS requires no changes in `core/`.
+generic layout metadata only, so adding an RTOS requires no changes in `src/core/`.
 
 ## Kernel object references accept name, symbol, or address
 
@@ -81,9 +81,9 @@ therefore follow a three-tier compatibility contract:
 
 All RTOS-specific ABI layouts, symbols, traversal, presentation models, and
 diagnostics stay localized inside the owning adapter package (see
-[`architecture.md`](architecture.md) for per-module ownership). `gdr.py` is the
-composition root; `core/` never imports or identifies an RTOS. An adapter
-depends only on `core/` contracts and its own package, never on another
+[`architecture.md`](architecture.md) for per-module ownership). `src/gdr.py` is the
+composition root; `src/core/` never imports or identifies an RTOS. An adapter
+depends only on `src/core/` contracts and its own package, never on another
 adapter. Presentation flows inward as
 `adapter -> ObjectTable/ObjectDetail -> core renderer`; the core does not
 inspect RTOS model fields.

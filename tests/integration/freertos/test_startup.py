@@ -28,9 +28,9 @@ def test_commands_before_task_creation_and_after_scheduler_start(qemu_profile):
     """
     check_tools(qemu_profile, SPEC.gdb)
     profile = replace(qemu_profile, extra_env={"GDR_RTOS": "", "GDR_VERSION": ""})
-    root = Path(__file__).resolve().parents[3]
+    gdr_root = Path(__file__).resolve().parents[3] / "src"
     target = QemuSession(profile)
-    session = GdbSession(SPEC.gdb, profile, target.gdb_port, root)
+    session = GdbSession(SPEC.gdb, profile, target.gdb_port, gdr_root)
     try:
         target.start(SPEC.boot_wait, paused=True)
         session.start()

@@ -19,7 +19,7 @@ from tests.support.qemu_harness import (
 )
 from tests.support.rtthread_qemu_profiles import get_rtthread_qemu_profile
 
-GDR_ROOT = Path(__file__).resolve().parents[2]
+GDR_ROOT = Path(__file__).resolve().parents[2] / "src"
 SPEC = load_integration_spec()
 
 

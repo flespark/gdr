@@ -14,8 +14,9 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+for _path in (str(REPO_ROOT / "src"), str(REPO_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import gdr  # noqa: E402
 from core.help import HelpTopic, HelpTree  # noqa: E402
@@ -33,7 +34,7 @@ _GENERATED_HEADER = (
 )
 
 _ZH_NOTICE = (
-    "> 说明：本页由 `ci/scripts/gen_docs.py` 直接从 GDR 的英文 `HelpTree`（`core/help.py`）"
+    "> 说明：本页由 `ci/scripts/gen_docs.py` 直接从 GDR 的英文 `HelpTree`（`src/core/help.py`）"
     "生成，使在线参考与 GDB 终端帮助保持单一事实来源。命令名、输出字段、配置项与限制说明均保留英文原文。"
 )
 

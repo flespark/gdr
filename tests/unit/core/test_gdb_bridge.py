@@ -261,12 +261,12 @@ def test_linker_symbol_address_uses_identifier_only_address_of(monkeypatch):
 def test_production_code_does_not_evaluate_gdb_expressions():
     """Only the checked bridge helpers may evaluate GDB expressions."""
 
-    root = Path(__file__).resolve().parents[3]
+    src_root = Path(__file__).resolve().parents[3] / "src"
     paths = [
-        root / "gdr.py",
-        *root.glob("core/*.py"),
-        *root.glob("rtthread/*.py"),
-        *root.glob("freertos/*.py"),
+        src_root / "gdr.py",
+        *src_root.glob("core/*.py"),
+        *src_root.glob("rtthread/*.py"),
+        *src_root.glob("freertos/*.py"),
     ]
     for path in paths:
         text = path.read_text(encoding="utf-8")

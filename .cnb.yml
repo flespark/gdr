@@ -458,10 +458,7 @@ main: # branch: main
     - <<: *extension
     - <<: *compat-gdb
       ifModify:
-        - "gdr.py"
-        - "core/**"
-        - "rtthread/**"
-        - "freertos/**"
+        - "src/**"
         - "ci/checks/gdb_api.py"
         - "ci/containers/Dockerfile.gdb12"
     - <<: *bare-eh-frame

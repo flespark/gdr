@@ -165,7 +165,7 @@ and stay separate from `ci/testing/`:
 
 | Path | Role and usage |
 | --- | --- |
-| `ci/checks/gdb_api.py` | Parses unguarded `gdb.*` attribute chains and imports from runtime packages via `ast`, pairs them with essential GDB built-in class member probes (`gdb.Value`, `gdb.Type`, `gdb.Frame`, etc.), resolves every attribute inside the target GDB's embedded Python interpreter, and verifies `source gdr.py` plus importing every runtime module. Accepts `--gdb`, `--expected-major`, and `--min-major`. |
+| `ci/checks/gdb_api.py` | Parses unguarded `gdb.*` attribute chains and imports from runtime packages via `ast`, pairs them with essential GDB built-in class member probes (`gdb.Value`, `gdb.Type`, `gdb.Frame`, etc.), resolves every attribute inside the target GDB's embedded Python interpreter, and verifies `source src/gdr.py` plus importing every runtime module. Accepts `--gdb`, `--expected-major`, and `--min-major`. |
 | `ci/checks/gdb-python.sh` | Preflight invoked by `doctor`: verifies embedded Python (`>= 3.10`), optional `--major` / `--python` pins, and optional `--architecture` support (e.g. `riscv:rv64`). |
 | `ci/scripts/gdb-api-apt.sh` | Container helper for minimal Debian/Ubuntu images: installs distro `gdb-multiarch` and `python3` (handling CNB's `/etc/localtime` bind-mount `tzdata.postinst` `EBUSY` on Ubuntu 24.04) and executes `ci/checks/gdb_api.py`. |
 | `ci/scripts/build_latest_gdb.py` | Queries GNU release mirrors (with retries) for the newest stable `gdb-X.Y(.Z).tar.xz` (excluding `.90+` prereleases), builds multi-arch GDB with host Python and `expat`, and installs a `gdb-multiarch` symlink under `<prefix>/bin`. |
@@ -204,7 +204,7 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 | --- | --- | --- |
 | `validate` | `main` push, PR | `ruff`, `pyright`, `pre-commit` hooks, and unit branch coverage on Python 3.14 and 3.10 in isolated virtual environments. |
 | `extension` | `main` push, PR | Node 24 vendor/schema check, `check-types`, `npm test`, and VSIX packaging; attaches `vscode/gdb-rtos-views.vsix` via `cnbcool/attachments` on `main` push. |
-| `compat-gdb` | `main` push; PR with `ifModify` (`gdr.py`, `core/**`, `rtthread/**`, `freertos/**`, `ci/checks/gdb_api.py`, `ci/containers/Dockerfile.gdb12`) | GDB Python API compatibility checks across GDB 12 (Ubuntu 22.04 / Py 3.10), 13 (Debian bookworm / Py 3.11), 15 (Ubuntu 24.04 / Py 3.12), 16 (Debian trixie / Py 3.13), and latest (Debian sid) via `ci/scripts/gdb-api-apt.sh`, plus `matrix gdb12` Cortex-A9 closed-loop. |
+| `compat-gdb` | `main` push; PR with `ifModify` (`src/**`, `ci/checks/gdb_api.py`, `ci/containers/Dockerfile.gdb12`) | GDB Python API compatibility checks across GDB 12 (Ubuntu 22.04 / Py 3.10), 13 (Debian bookworm / Py 3.11), 15 (Ubuntu 24.04 / Py 3.12), 16 (Debian trixie / Py 3.13), and latest (Debian sid) via `ci/scripts/gdb-api-apt.sh`, plus `matrix gdb12` Cortex-A9 closed-loop. |
 | `compat-gdb-latest` | Monthly cron (`0 3 1 * *`, 1st 03:00 Asia/Shanghai) | Builds latest stable upstream GNU GDB via `ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest`, checks `gdb_api.py --min-major 16`, and runs `matrix gdb-latest --gdb /opt/gdb-latest/bin/gdb-multiarch`. |
 | `bare-eh-frame` | `main` push, PR | `matrix bare` (RTOS-independent RV64 `.eh_frame`/`.eh_frame_hdr` CFI suite). |
 | `rtthread` | `main` push, PR | `matrix rtthread-arm-ports` → `matrix rtthread-a9` → `matrix rtthread-riscv` → `matrix rtthread-opt`. |

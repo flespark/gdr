@@ -17,9 +17,9 @@ Classify every modified file by its governing variation axis before sweeping sib
 
 | Modified area | Governing axes | Required sibling sweep |
 | --- | --- | --- |
-| **ISA-sensitive unwinding and profiles** (`<rtos>/stackpc.py`, `<rtos>/stack_frame_profile.py`, `<rtos>/backtrace/`, `core/backtrace/`, `core/insn_arm.py`, `core/insn_thumb.py`, `core/insn_riscv.py`, `core/elf.py`) | RTOS adapter × ISA × execution context | Sweep **both** sibling RTOS adapters (`freertos/` ↔ `rtthread/` across `stackpc.py`, `stack_frame_profile.py`, and `backtrace/{unwind,unwind_context,unwind_gdb,arm_scheduler_switch,riscv_scheduler_switch,scheduler_seed}.py`) **and** sibling ISAs (`core/backtrace/unwind_arm.py` ↔ `core/backtrace/unwind_riscv.py`, `core/insn_arm.py` / `core/insn_thumb.py` ↔ `core/insn_riscv.py`, `arm_scheduler_switch.py` ↔ `riscv_scheduler_switch.py`). Separate **ISA architectural limits** (such as Armv6-M lacking `VTOR`/`ICTR`/`CCR` or RISC-V `mepc` nesting constraints) from **board/fixture limits** (such as a QEMU machine lacking a fault register or live IRQ trigger). |
-| **Kernel-object and inspection logic** (`<rtos>/layout.py`, `<rtos>/navigation.py`, `<rtos>/adapter.py`, `<rtos>/views.py`, `<rtos>/diagnostics.py`, `<rtos>/commands.py`, `freertos/objects.py`, `freertos/heap.py`) | RTOS adapter × kernel version / config toggle | Sweep sibling RTOS adapters **and** kernel-version / compile-time config-toggle branches within each adapter (such as version eras, SMP, MPU, FPU, trace-off, static-only, and heap managers). Do not invent artificial ISA splits when the inspection logic is DWARF-, version-, or config-driven. |
-| **Shared `core/` modules** (`core/adapter.py`, `core/api.py`, `core/commands.py`, `core/formatting.py`, `core/gdb_bridge.py`, `core/heapmap.py`, `core/help.py`, `core/layout.py`, `core/object_ref.py`, `core/source_paths.py`, `core/version.py`) | Core contract × every consumer | Sweep every `RtosAdapter` (`freertos/`, `rtthread/`, and any additional adapter), `gdr.py`, and `vscode/` when JSON schema fields or command contracts change. |
+| **ISA-sensitive unwinding and profiles** (`src/<rtos>/stackpc.py`, `src/<rtos>/stack_frame_profile.py`, `src/<rtos>/backtrace/`, `src/core/backtrace/`, `src/core/insn_arm.py`, `src/core/insn_thumb.py`, `src/core/insn_riscv.py`, `src/core/elf.py`) | RTOS adapter × ISA × execution context | Sweep **both** sibling RTOS adapters (`src/freertos/` ↔ `src/rtthread/` across `stackpc.py`, `stack_frame_profile.py`, and `backtrace/{unwind,unwind_context,unwind_gdb,arm_scheduler_switch,riscv_scheduler_switch,scheduler_seed}.py`) **and** sibling ISAs (`src/core/backtrace/unwind_arm.py` ↔ `src/core/backtrace/unwind_riscv.py`, `src/core/insn_arm.py` / `src/core/insn_thumb.py` ↔ `src/core/insn_riscv.py`, `arm_scheduler_switch.py` ↔ `riscv_scheduler_switch.py`). Separate **ISA architectural limits** (such as Armv6-M lacking `VTOR`/`ICTR`/`CCR` or RISC-V `mepc` nesting constraints) from **board/fixture limits** (such as a QEMU machine lacking a fault register or live IRQ trigger). |
+| **Kernel-object and inspection logic** (`src/<rtos>/layout.py`, `src/<rtos>/navigation.py`, `src/<rtos>/adapter.py`, `src/<rtos>/views.py`, `src/<rtos>/diagnostics.py`, `src/<rtos>/commands.py`, `src/freertos/objects.py`, `src/freertos/heap.py`) | RTOS adapter × kernel version / config toggle | Sweep sibling RTOS adapters **and** kernel-version / compile-time config-toggle branches within each adapter (such as version eras, SMP, MPU, FPU, trace-off, static-only, and heap managers). Do not invent artificial ISA splits when the inspection logic is DWARF-, version-, or config-driven. |
+| **Shared `src/core/` modules** (`src/core/adapter.py`, `src/core/api.py`, `src/core/commands.py`, `src/core/formatting.py`, `src/core/gdb_bridge.py`, `src/core/heapmap.py`, `src/core/help.py`, `src/core/layout.py`, `src/core/object_ref.py`, `src/core/source_paths.py`, `src/core/version.py`) | Core contract × every consumer | Sweep every `RtosAdapter` (`src/freertos/`, `src/rtthread/`, and any additional adapter), `src/gdr.py`, and `vscode/` when JSON schema fields or command contracts change. |
 
 Record an explicit disposition for every sibling before finishing:
 
@@ -32,24 +32,24 @@ Never leave a sibling silently unchecked.
 
 Whenever a peer architecture, variant, or domain joins an existing module or package, qualify **all** peers symmetrically:
 
-- **Files**: prefix every peer by its distinguishing axis instead of leaving the original peer unprefixed while prefixing only the newcomer (for example, `arm_scheduler_switch.py` alongside `riscv_scheduler_switch.py`; `core/backtrace/unwind_arm.py` alongside `core/backtrace/unwind_riscv.py`).
+- **Files**: prefix every peer by its distinguishing axis instead of leaving the original peer unprefixed while prefixing only the newcomer (for example, `arm_scheduler_switch.py` alongside `riscv_scheduler_switch.py`; `src/core/backtrace/unwind_arm.py` alongside `src/core/backtrace/unwind_riscv.py`).
 - **In-file symbols**: apply the same symmetric qualification to peer classes, functions, helper names, and constants inside `backtrace/` modules and `stack_frame_profile.py` (for example, `arm_*` alongside `riscv_*` rather than an unprefixed default alongside `riscv_*`).
 
 If a single-peer module gains a second peer, rename the first peer symmetrically in the same change and update its imports, `pyproject.toml` `[tool.coverage.run]` entries, both the ASCII layering diagram and module responsibility table in [`docs/dev/architecture.md`](../../../docs/dev/architecture.md), and the [`AGENTS.md`](../../../AGENTS.md) file map.
 
-### Check 3: Shared `core/` helper reuse and orphaned-symbol cleanup
+### Check 3: Shared `src/core/` helper reuse and orphaned-symbol cleanup
 
-Before keeping a new helper function or data structure inside an adapter or subpackage, check whether a shared primitive already exists in `core/`:
+Before keeping a new helper function or data structure inside an adapter or subpackage, check whether a shared primitive already exists in `src/core/`:
 
-- [`core/gdb_bridge.py`](../../../core/gdb_bridge.py): symbol and type lookup, `arch_or_default`, `get_arch_info`, `loaded_object_path`, `loadable_ranges`, `list_variables`, `read_int`, `read_uint_at`, `safe_dereference`, `array_item`, `TARGET_ACCESS_ERRORS`, and command/function exception guards.
-- [`core/gdb_macros.py`](../../../core/gdb_macros.py): `macro_defined`, `read_macro_int`, `read_macro_int_in_source`, `read_macro_text`, and `read_macro_text_in_source`.
-- [`core/printers.py`](../../../core/printers.py) and [`core/help.py`](../../../core/help.py): terminal output and width detection, layout-driven pretty-printers, structured help, and help rendering.
-- [`core/source_paths.py`](../../../core/source_paths.py): GDB and ELF/DWARF source path resolution and session caching.
-- [`core/layout.py`](../../../core/layout.py): `StructField`, `StructLayout`, `member_offset`, `value_at`, `read_field`, `read_field_at`, `resolve_list_head`, and `iter_list`. Printer registration belongs to [`core/printers.py`](../../../core/printers.py).
-- [`core/adapter.py`](../../../core/adapter.py), [`core/commands.py`](../../../core/commands.py), and [`core/formatting.py`](../../../core/formatting.py): typed cell and detail builders, shared command parsers and renderers, address and source formatting, `fill_watermark`, and `format_waiters`.
-- [`core/object_ref.py`](../../../core/object_ref.py) and [`core/version.py`](../../../core/version.py): object reference resolution, version parsing and decoding, and target verdicts.
-- [`core/elf.py`](../../../core/elf.py), [`core/stack_frame_parser.py`](../../../core/stack_frame_parser.py), and the [Thumb](../../../core/insn_thumb.py) and [RISC-V](../../../core/insn_riscv.py) decoders: ELF evidence, bounded slot readers, ISA checks, and control-flow analysis.
-- [`core/backtrace/`](../../../core/backtrace/): live and saved seeds, scheduler-stage evidence, task and boot report assembly, unwind metadata, exception and trap adapters, stack segments, and the bounded unwind driver.
+- [`src/core/gdb_bridge.py`](../../../src/core/gdb_bridge.py): symbol and type lookup, `arch_or_default`, `get_arch_info`, `loaded_object_path`, `loadable_ranges`, `list_variables`, `read_int`, `read_uint_at`, `safe_dereference`, `array_item`, `TARGET_ACCESS_ERRORS`, and command/function exception guards.
+- [`src/core/gdb_macros.py`](../../../src/core/gdb_macros.py): `macro_defined`, `read_macro_int`, `read_macro_int_in_source`, `read_macro_text`, and `read_macro_text_in_source`.
+- [`src/core/printers.py`](../../../src/core/printers.py) and [`src/core/help.py`](../../../src/core/help.py): terminal output and width detection, layout-driven pretty-printers, structured help, and help rendering.
+- [`src/core/source_paths.py`](../../../src/core/source_paths.py): GDB and ELF/DWARF source path resolution and session caching.
+- [`src/core/layout.py`](../../../src/core/layout.py): `StructField`, `StructLayout`, `member_offset`, `value_at`, `read_field`, `read_field_at`, `resolve_list_head`, and `iter_list`. Printer registration belongs to [`src/core/printers.py`](../../../src/core/printers.py).
+- [`src/core/adapter.py`](../../../src/core/adapter.py), [`src/core/commands.py`](../../../src/core/commands.py), and [`src/core/formatting.py`](../../../src/core/formatting.py): typed cell and detail builders, shared command parsers and renderers, address and source formatting, `fill_watermark`, and `format_waiters`.
+- [`src/core/object_ref.py`](../../../src/core/object_ref.py) and [`src/core/version.py`](../../../src/core/version.py): object reference resolution, version parsing and decoding, and target verdicts.
+- [`src/core/elf.py`](../../../src/core/elf.py), [`src/core/stack_frame_parser.py`](../../../src/core/stack_frame_parser.py), and the [Thumb](../../../src/core/insn_thumb.py) and [RISC-V](../../../src/core/insn_riscv.py) decoders: ELF evidence, bounded slot readers, ISA checks, and control-flow analysis.
+- [`src/core/backtrace/`](../../../src/core/backtrace/): live and saved seeds, scheduler-stage evidence, task and boot report assembly, unwind metadata, exception and trap adapters, stack segments, and the bounded unwind driver.
 
 Apply three rules:
 
@@ -72,8 +72,8 @@ Verify that every added or moved file belongs to a directory whose declared role
 
 | Directory | Declared ownership | Must not contain |
 | --- | --- | --- |
-| `core/` | RTOS-agnostic runtime primitives, ELF/instruction decoders, pure unwinder | RTOS names, kernel struct/symbol literals, third-party runtime imports |
-| `<rtos>/` (`freertos/`, `rtthread/`) | RTOS-specific layouts, navigation, models, views, diagnostics, commands, backtrace adapters | Shared RTOS-neutral helpers duplicated across adapters |
+| `src/core/` | RTOS-agnostic runtime primitives, ELF/instruction decoders, pure unwinder | RTOS names, kernel struct/symbol literals, third-party runtime imports |
+| `src/<rtos>/` (`src/freertos/`, `src/rtthread/`) | RTOS-specific layouts, navigation, models, views, diagnostics, commands, backtrace adapters | Shared RTOS-neutral helpers duplicated across adapters |
 | `tests/unit/core/`, `tests/unit/<rtos>/`, `tests/unit/ci/` | Host-only unit tests mirroring `core/`, `<rtos>/`, and `ci/testing/` | Live QEMU/GDB suites, standalone `ci/checks/` or `ci/scripts/` tests |
 | `tests/support/` | Harnesses, GDB/QEMU session transport, `QemuProfile` definitions, independent expectation oracles | Production `layout.py` imports, test cases |
 | `tests/integration/<rtos>/`, `tests/integration/bare/` | Closed-loop QEMU/GDB and static-ELF suites (`bare/` for RTOS-independent ELF/CFI lanes) | Host-only unit tests |

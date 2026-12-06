@@ -56,7 +56,7 @@ else:
   on `README.zh-CN.md` and authored `docs/user/zh/` pages (scope in
   [`.vale.ini`](../.vale.ini)).
 - **OpenSpec spillway (`openspec/changes/`)**: Before implementing a new
-  `core/` module, cross-adapter CLI/API/protocol/unwind refactor, new RTOS
+  `src/core/` module, cross-adapter CLI/API/protocol/unwind refactor, new RTOS
   adapter, or multi-option architectural choice, author and validate
   `openspec/changes/<name>/` (`openspec validate <name> --strict --no-interactive`;
   archive via `/opsx:archive`). Localized single-file bugfixes skip OpenSpec.

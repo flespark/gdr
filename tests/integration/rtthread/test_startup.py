@@ -34,9 +34,9 @@ def test_snapshot_before_and_after_kernel_startup(qemu_profile, tmp_path):
         qemu_profile,
         extra_env={"GDR_RTOS": "", "GDR_VERSION": ""},
     )
-    root = Path(__file__).resolve().parents[3]
+    gdr_root = Path(__file__).resolve().parents[3] / "src"
     target = QemuSession(profile)
-    session = GdbSession(spec.gdb, profile, target.gdb_port, root)
+    session = GdbSession(spec.gdb, profile, target.gdb_port, gdr_root)
     try:
         target.start(spec.boot_wait, paused=True)
         session.start()

@@ -26,8 +26,8 @@ GDR 将导航与聚合留在辅助层，将结构体展开与表达式求值交�
 | [诊断与堆分析](guides/diagnostics.md) | `rtt check` / `frt check` 一致性检查、堆状态报告与 `heap dump` 堆占用图 |
 | [VS Code 扩展指南](guides/vscode.md) | `GDB RTOS Views` 支持的调试适配器、面板功能与配置项 |
 | [支持矩阵](reference/support-matrix.md) | 支持的 RTOS 版本、栈回溯 ISA 范围与通用运行边界 |
-| [命令参考：GDR 根命令](reference/generated/gdr.md) | 由 `core/help.py` 自动生成的 `gdr` 引导命令参考 |
-| [命令参考：RT-Thread (`rtt`)](reference/generated/rtthread.md) | 由 `core/help.py` 自动生成的 `rtt` 命令与 pretty-printer 字段参考 |
-| [命令参考：FreeRTOS (`frt`)](reference/generated/freertos.md) | 由 `core/help.py` 自动生成的 `frt` 命令与 pretty-printer 字段参考 |
+| [命令参考：GDR 根命令](reference/generated/gdr.md) | 由 `src/core/help.py` 自动生成的 `gdr` 引导命令参考 |
+| [命令参考：RT-Thread (`rtt`)](reference/generated/rtthread.md) | 由 `src/core/help.py` 自动生成的 `rtt` 命令与 pretty-printer 字段参考 |
+| [命令参考：FreeRTOS (`frt`)](reference/generated/freertos.md) | 由 `src/core/help.py` 自动生成的 `frt` 命令与 pretty-printer 字段参考 |
 
 如需了解内部架构、完整工程边界或参与开发，请参阅 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)、[工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md) 与 [贡献指南](https://github.com/flespark/gdr/blob/main/AGENTS.md)。
