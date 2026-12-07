@@ -184,3 +184,124 @@ def test_read_macro_int_in_source_restores_selection(
 
     assert macros.read_macro_int_in_source("PORT_BYTE", "pvPortMalloc") == expected
     assert (gdb.source, gdb.listsize) == ("main.c", 41)
+
+
+def test_macro_probes_degrade_when_gdb_rejects_the_query(monkeypatch):
+    def reject(_command: str) -> str:
+        raise ValueError("macro information unavailable")
+
+    monkeypatch.setattr(bridge, "gdb", _FakeGdb(""))
+    monkeypatch.setattr(macros, "_gdb_execute", reject)
+
+    assert macros.macro_defined("PORT_BYTE") is False
+    assert macros.read_macro_text("PORT_BYTE") is None
+
+
+def test_read_macro_int_in_source_reads_the_elf_macro_table(monkeypatch):
+    parsed_paths: list[str] = []
+
+    def macro_table(path: str) -> dict[str, str]:
+        parsed_paths.append(path)
+        return {"PORT_BYTE": "0x20UL", "PORT_TEXT": "not a number"}
+
+    monkeypatch.setattr(bridge, "gdb", _EvalGdb({}))
+    monkeypatch.setattr(macros, "loaded_object_path", lambda: "/fw/app.elf")
+    monkeypatch.setattr(macros, "macro_definitions_from_elf", macro_table)
+    monkeypatch.setattr(macros, "_read_in_source", lambda *_args: None)
+    macros.reset_macro_cache()
+
+    assert macros.read_macro_int_in_source("PORT_BYTE", "pvPortMalloc") == 32
+    assert macros.read_macro_int_in_source("PORT_TEXT", "pvPortMalloc") is None
+    assert macros.read_macro_int_in_source("ABSENT", "pvPortMalloc") is None
+    assert parsed_paths == ["/fw/app.elf"]
+
+    macros.reset_macro_cache()
+    assert macros.read_macro_int_in_source("PORT_BYTE", "pvPortMalloc") == 32
+    assert parsed_paths == ["/fw/app.elf", "/fw/app.elf"]
+
+
+def test_read_macro_int_in_source_without_a_loaded_object(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", _EvalGdb({}))
+    monkeypatch.setattr(macros, "loaded_object_path", lambda: None)
+
+    assert macros.read_macro_int_in_source("PORT_BYTE", "pvPortMalloc") is None
+
+
+def test_read_macro_text_in_source_rejects_a_non_identifier_source(monkeypatch):
+    def unexpected(_command: str) -> str:
+        raise AssertionError("no GDB command for a rejected identifier")
+
+    monkeypatch.setattr(bridge, "gdb", _MacroTextGdb("#define PORT_BYTE 1\n"))
+    monkeypatch.setattr(macros, "_gdb_execute", unexpected)
+
+    assert macros.read_macro_text_in_source("PORT_BYTE", "pvPortMalloc()") is None
+    assert macros.read_macro_text_in_source("PORT_BYTE()", "pvPortMalloc") is None
+
+
+def test_read_in_source_returns_none_when_the_source_probe_fails(monkeypatch):
+    def reject(_command: str) -> str:
+        raise ValueError("source information unavailable")
+
+    monkeypatch.setattr(bridge, "gdb", bridge.gdb or _MacroTextGdb(""))
+    monkeypatch.setattr(bridge, "gdb", _MacroTextGdb(""))
+    monkeypatch.setattr(macros, "_gdb_execute", reject)
+
+    assert macros.read_macro_text_in_source("PORT_BYTE", "pvPortMalloc") is None
+
+
+@pytest.mark.parametrize(
+    "listsize_output",
+    [
+        pytest.param("", id="listsize-unavailable"),
+        pytest.param(
+            "Number of source lines gdb will list by default is 41",
+            id="no-restore-match",
+        ),
+    ],
+)
+def test_read_in_source_keeps_the_lookup_when_listsize_cannot_be_restored(
+    monkeypatch, listsize_output
+):
+    commands: list[str] = []
+
+    def execute(command: str) -> str:
+        commands.append(command)
+        if command == "info source":
+            return "No current source file."
+        if command == "show listsize":
+            return listsize_output
+        return ""
+
+    monkeypatch.setattr(bridge, "gdb", _MacroTextGdb(""))
+    monkeypatch.setattr(macros, "_gdb_execute", execute)
+
+    assert macros.read_macro_text_in_source("PORT_BYTE", "pvPortMalloc") is None
+    assert commands == [
+        "info source",
+        "show listsize",
+        "set listsize 1",
+        "list pvPortMalloc",
+        "info macro PORT_BYTE",
+    ]
+
+
+def test_read_in_source_keeps_the_lookup_when_listsize_restore_fails(monkeypatch):
+    commands: list[str] = []
+
+    def execute(command: str) -> str:
+        commands.append(command)
+        if command == "info source":
+            return "Current source file is heap.c."
+        if command == "show listsize":
+            return "Number of source lines gdb will list by default is 41."
+        if command == "set listsize 41":
+            raise ValueError("listsize restore refused")
+        if command == "info macro PORT_BYTE":
+            return "#define PORT_BYTE 0x40UL"
+        return ""
+
+    monkeypatch.setattr(bridge, "gdb", _MacroTextGdb(""))
+    monkeypatch.setattr(macros, "_gdb_execute", execute)
+
+    assert macros.read_macro_text_in_source("PORT_BYTE", "pvPortMalloc") == "0x40UL"
+    assert commands[-1] == "list heap.c:1"

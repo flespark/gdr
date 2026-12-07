@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import replace
+import types
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import pytest
 
 import core.backtrace.unwind as driver
 import core.backtrace.unwind_cfi as cfi
+import core.backtrace.unwind_gdb as bt_gdb
 from core.backtrace.unwind import (
     SeedFrame,
     UnwindFrame,
     UnwindResult,
     unwind_chain,
 )
+from core.backtrace.unwind_arm import ArmHandlerSetup
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
 from core.backtrace.unwind_ehabi import EhabiTable, _ExidxEntry
 from core.backtrace.unwind_epilogue import EpilogueProof
@@ -27,6 +30,7 @@ from core.backtrace.unwind_segments import (
 )
 from core.elf import CodeSymbol, Reader
 from core.insn_thumb import ThumbInstruction
+from core.stack_frame_parser import StackContextSelection
 from tests.unit.core.test_unwind import _cfi_bytes, _cfi_metadata, _Memory
 
 
@@ -3548,3 +3552,874 @@ def test_metadata_from_elf_forwards_the_pointer_context(monkeypatch):
     monkeypatch.setattr(driver, "parse_cfi_section", parse)
     metadata = UnwindMetadata.from_elf(elf, pointer_context=context)
     assert metadata.cfi_tables and seen == [context]
+
+
+# ---------------------------------------------------------------------------
+# GDB-facing task, scheduler-stage, and boot diagnostics
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _TaskIdentity:
+    name: str
+    address: int
+
+
+def _stub_elf_lookup(monkeypatch, *, elf=None, metadata="default"):
+    parsed: list[str] = []
+    monkeypatch.setattr(
+        bt_gdb,
+        "ElfImage",
+        types.SimpleNamespace(from_path=lambda path: (parsed.append(path), elf)[1]),
+    )
+    resolved = object() if metadata == "default" else metadata
+    monkeypatch.setattr(
+        bt_gdb,
+        "UnwindMetadata",
+        types.SimpleNamespace(from_elf=lambda _elf: resolved),
+    )
+    return parsed, resolved
+
+
+def test_cached_unwind_metadata_parses_once_per_path(monkeypatch):
+    parsed, resolved = _stub_elf_lookup(monkeypatch, elf=object())
+    adapter = types.SimpleNamespace()
+
+    assert bt_gdb.cached_unwind_metadata(adapter, path_reader=lambda: None) is None
+    assert (
+        bt_gdb.cached_unwind_metadata(adapter, path_reader=lambda: "/fw/app.elf")
+        is resolved
+    )
+    assert (
+        bt_gdb.cached_unwind_metadata(adapter, path_reader=lambda: "/fw/app.elf")
+        is resolved
+    )
+    assert parsed == ["/fw/app.elf"]
+    assert adapter._unwind_cache == ("/fw/app.elf", resolved)
+
+    adapter._unwind_cache = ("/fw/app.elf", "sentinel")
+    assert (
+        bt_gdb.cached_unwind_metadata(adapter, path_reader=lambda: "/fw/app.elf")
+        == "sentinel"
+    )
+
+
+def test_cached_unwind_metadata_caches_a_missing_elf(monkeypatch):
+    parsed, _resolved = _stub_elf_lookup(monkeypatch, elf=None)
+    adapter = types.SimpleNamespace()
+
+    assert (
+        bt_gdb.cached_unwind_metadata(adapter, path_reader=lambda: "/fw/gone.elf")
+        is None
+    )
+    assert adapter._unwind_cache == ("/fw/gone.elf", None)
+    assert parsed == ["/fw/gone.elf"]
+
+
+def test_boot_image_info_reports_a_missing_elf_and_reuses_the_cache(monkeypatch):
+    parsed, resolved = _stub_elf_lookup(monkeypatch, elf=None)
+    bt_gdb.reset_boot_metadata_cache()
+
+    assert bt_gdb._boot_image_info(path_reader=lambda: "/fw/gone.elf") == (
+        "/fw/gone.elf",
+        None,
+        None,
+    )
+    assert parsed == ["/fw/gone.elf"] and resolved is not None
+
+    bt_gdb.reset_boot_metadata_cache()
+    elf = object()
+    parsed, resolved = _stub_elf_lookup(monkeypatch, elf=elf)
+    monkeypatch.setattr(bt_gdb, "cpu_of", lambda _elf: "cpu-sentinel")
+
+    first = bt_gdb._boot_image_info(path_reader=lambda: "/fw/app.elf")
+    second = bt_gdb._boot_image_info(path_reader=lambda: "/fw/app.elf")
+    assert first == ("/fw/app.elf", "cpu-sentinel", resolved)
+    assert second == first
+    assert parsed == ["/fw/app.elf"]
+    bt_gdb.reset_boot_metadata_cache()
+
+
+def test_live_seed_detail_dispatches_on_the_architecture_family():
+    seed, reason = bt_gdb.live_seed_detail("armv7-m")
+    assert seed is None and reason == "live-registers-unavailable"
+
+    seed, reason = bt_gdb.live_seed_detail("riscv32", "riscv32")
+    assert seed is None and reason == "live-registers-unavailable"
+
+
+def test_build_arm_scheduler_handler_captures_handler_state():
+    snapshot = types.SimpleNamespace(
+        pc=0x80001011,
+        sp=0x2000FFE0,
+        xpsr=0x01000007,
+        registers={14: 0xFFFFFFF9, 13: 0x2000FFE0},
+    )
+
+    handler = bt_gdb.build_arm_scheduler_handler(
+        snapshot,
+        stage_name="switch",
+        bounds=(0x2000F000, 0x20010000),
+        return_pc=0x80002,
+    )
+
+    assert handler.pc == 0x80001010
+    assert handler.sp == 0x2000FFE0
+    assert handler.exception_number == 7
+    assert handler.exception_bounds == (0x2000F000, 0x20010000)
+    assert handler.return_pc == 0x80002
+    assert handler.stage_name == "switch"
+    assert handler.transition_value == 0xFFFFFFF9
+    assert handler.registers == {14: 0xFFFFFFF9, 13: 0x2000FFE0}
+
+    plain = bt_gdb.build_arm_scheduler_handler(
+        types.SimpleNamespace(pc=0x80002000, sp=0x2000FFE0, xpsr=0, registers={}),
+        stage_name="switch",
+        bounds=(0x2000F000, 0x20010000),
+    )
+    assert plain.transition_value == 0xFFFFFFFD
+
+
+def _handler(**overrides) -> bt_gdb.SchedulerHandlerContext:
+    values = {
+        "pc": 0x80001010,
+        "sp": 0x2000FFF0,
+        "registers": {13: 0x2000FFF0, 14: 0xFFFFFFF9},
+        "exception_number": 11,
+        "exception_bounds": (0x2000F000, 0x20010000),
+        "return_pc": 0x80002000,
+        "stage_name": "switch",
+        "transition_value": 0xFFFFFFF9,
+    }
+    values.update(overrides)
+    return bt_gdb.SchedulerHandlerContext(**values)
+
+
+def _task_segment() -> StackSegment:
+    return StackSegment(
+        "task:0x20001000", "worker", 0x20001000, 0x20002000, "t", "process", "task"
+    )
+
+
+def _result(
+    frames=(),
+    *,
+    stop="task-entry",
+    complete=True,
+    truncated=False,
+    method="cfi",
+    transitions=(),
+):
+    return UnwindResult(
+        frames, stop, complete, truncated, "saved", method, transitions=transitions
+    )
+
+
+def test_unwind_scheduler_stage_requires_a_positive_depth():
+    result = bt_gdb.unwind_scheduler_stage(
+        _handler(),
+        task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+        task_segment=_task_segment(),
+        metadata=None,
+        read=lambda _a, _s: None,
+        max_depth=0,
+    )
+
+    assert result.frames == () and result.stop_reason == "max-depth"
+    assert result.truncated is True and result.seed_source == "saved"
+    assert [segment.ident for segment in result.segments] == [
+        "task:0x20001000",
+        "exception:11",
+    ]
+
+
+def test_unwind_scheduler_stage_rejects_unusable_handler_seeds():
+    def run(handler, metadata=None):
+        return bt_gdb.unwind_scheduler_stage(
+            handler,
+            task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+            task_segment=_task_segment(),
+            metadata=metadata,
+            read=lambda _a, _s: None,
+            max_depth=8,
+        )
+
+    assert run(_handler(return_pc=None, pc=0)).stop_reason == "seed-pc-outside-code"
+    outside_code = types.SimpleNamespace(
+        elf=types.SimpleNamespace(is_code=lambda _pc: False)
+    )
+    assert (
+        run(_handler(return_pc=None, pc=0x80001010), outside_code).stop_reason
+        == "seed-pc-outside-code"
+    )
+    assert (
+        run(_handler(return_pc=None, sp=0x10000000)).stop_reason
+        == "seed-stack-underflow"
+    )
+
+
+def test_unwind_scheduler_stage_seeds_the_handler_frame_directly():
+    result = bt_gdb.unwind_scheduler_stage(
+        _handler(return_pc=None),
+        task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+        task_segment=_task_segment(),
+        metadata=None,
+        read=lambda _a, _s: None,
+        max_depth=8,
+        unwinder=lambda *_args, **_kwargs: _result(
+            (UnwindFrame(0, 0x80002000, "cfi"),)
+        ),
+    )
+
+    assert [frame.pc for frame in result.frames] == [0x80001010, 0x80002000]
+    assert result.frames[0].method == "seed" and result.frames[1].method == "exception"
+    assert result.complete is True
+    transition = result.transitions[0]
+    assert transition.source == "scheduler-switch"
+    assert transition.from_segment == "exception:11"
+    assert transition.to_segment == "task:0x20001000"
+    assert result.method == "exception"
+
+
+def test_unwind_scheduler_stage_reports_an_incomplete_handler_unwind():
+    result = bt_gdb.unwind_scheduler_stage(
+        _handler(),
+        task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+        task_segment=_task_segment(),
+        metadata=None,
+        read=lambda _a, _s: None,
+        max_depth=8,
+        unwinder=lambda *_args, **_kwargs: _result(
+            (UnwindFrame(0, 0x80001010, "seed"),),
+            stop="cfi-no-fde",
+            complete=False,
+        ),
+    )
+
+    assert result.stop_reason == "cfi-no-fde"
+    assert result.complete is False
+    assert [frame.pc for frame in result.frames] == [0x80001010]
+    assert result.transitions == ()
+
+
+def test_unwind_scheduler_stage_derives_the_method_from_the_handler_result():
+    two_frames = _result(
+        (
+            UnwindFrame(0, 0x80001010, "seed"),
+            UnwindFrame(1, 0x80000FF0, "epilogue"),
+        )
+    )
+    derived = bt_gdb.unwind_scheduler_stage(
+        _handler(),
+        task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+        task_segment=_task_segment(),
+        metadata=None,
+        read=lambda _a, _s: None,
+        max_depth=2,
+        unwinder=lambda *_args, **_kwargs: two_frames,
+    )
+    assert derived.stop_reason == "max-depth"
+    assert derived.method == "epilogue"
+    assert [frame.pc for frame in derived.frames] == [0x80001010, 0x80000FF0]
+
+    single = bt_gdb.unwind_scheduler_stage(
+        _handler(),
+        task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+        task_segment=_task_segment(),
+        metadata=None,
+        read=lambda _a, _s: None,
+        max_depth=1,
+        unwinder=lambda *_args, **_kwargs: _result(
+            (UnwindFrame(0, 0x80001010, "seed"),), method="cfi"
+        ),
+    )
+    assert single.stop_reason == "max-depth"
+    assert single.method == "cfi"
+
+
+def test_unwind_scheduler_stage_stops_when_the_handler_consumes_the_budget():
+    result = bt_gdb.unwind_scheduler_stage(
+        _handler(return_pc=None),
+        task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+        task_segment=_task_segment(),
+        metadata=None,
+        read=lambda _a, _s: None,
+        max_depth=1,
+        unwinder=lambda *_args, **_kwargs: pytest.fail("task unwind must not run"),
+    )
+
+    assert result.stop_reason == "max-depth"
+    assert result.truncated is True
+    assert [frame.pc for frame in result.frames] == [0x80001010]
+
+
+def test_unwind_scheduler_stage_keeps_handler_frames_when_the_task_unwind_is_empty():
+    result = bt_gdb.unwind_scheduler_stage(
+        _handler(),
+        task_seed=SeedFrame(0x80002000, 0x20001000, {}),
+        task_segment=_task_segment(),
+        metadata=None,
+        read=lambda _a, _s: None,
+        max_depth=8,
+        unwinder=lambda seed, _metadata, **_kwargs: (
+            _result((UnwindFrame(0, 0x80001010, "seed"),))
+            if seed.root_reason == "scheduler-switch-return"
+            else _result((), stop="seed-pc-invalid", complete=False, truncated=True)
+        ),
+    )
+
+    assert result.stop_reason == "seed-pc-invalid"
+    assert result.truncated is True
+    assert result.complete is False
+    assert [frame.pc for frame in result.frames] == [0x80001010]
+
+
+def test_unwind_task_or_scheduler_stage_dispatches_and_passes_options():
+    recorded: list[dict[str, Any]] = []
+
+    def unwinder(seed, metadata, **kwargs):
+        recorded.append({"seed": seed, "metadata": metadata, **kwargs})
+        return _result((UnwindFrame(0, seed.pc, "seed"),))
+
+    bt_gdb.unwind_task_or_scheduler_stage(
+        SeedFrame(0x80002000, 0x20001000, {}),
+        None,
+        read=lambda _a, _s: None,
+        max_depth=4,
+        stack_low=0x20001000,
+        stack_high=0x20002000,
+        scheduler_handler=None,
+        segments=None,
+        current_segment=None,
+        stkalign=False,
+        unwinder=unwinder,
+    )
+    assert recorded[0]["stack_low"] == 0x20001000
+    assert recorded[0]["stkalign"] is False
+    assert recorded[0]["segments"] is None
+
+    bridged = bt_gdb.unwind_task_or_scheduler_stage(
+        SeedFrame(0x80002000, 0x20001000, {}),
+        None,
+        read=lambda _a, _s: None,
+        max_depth=4,
+        stack_low=0x20001000,
+        stack_high=0x20002000,
+        scheduler_handler=_handler(return_pc=None),
+        segments=(_task_segment(),),
+        current_segment=None,
+        unwinder=lambda *_args, **_kwargs: _result(
+            (UnwindFrame(0, 0x80002000, "cfi"),)
+        ),
+    )
+    assert bridged.stop_reason == "task-entry"
+    assert bridged.transitions[0].source == "scheduler-switch"
+
+
+@pytest.mark.parametrize(
+    "thread,expected",
+    [
+        (None, 0),
+        (types.SimpleNamespace(num=0), 0),
+        (types.SimpleNamespace(num=1), 0),
+        (types.SimpleNamespace(num=3), 2),
+    ],
+)
+def test_selected_core_maps_thread_numbers(thread, expected):
+    fake = types.SimpleNamespace(error=RuntimeError, selected_thread=lambda: thread)
+
+    assert bt_gdb.selected_core(fake) == expected
+
+
+def test_selected_core_degrades_without_a_thread():
+    assert bt_gdb.selected_core(None) == 0
+
+    def broken():
+        raise RuntimeError("thread list unavailable")
+
+    assert (
+        bt_gdb.selected_core(
+            types.SimpleNamespace(error=RuntimeError, selected_thread=broken)
+        )
+        == 0
+    )
+
+
+def test_read_armv8m_regs_reads_psplim_and_control():
+    frame = types.SimpleNamespace(
+        read_register=lambda name: {"psplim": 0x20001000, "control": 0x2}[name]
+    )
+    fake = types.SimpleNamespace(error=RuntimeError, newest_frame=lambda: frame)
+
+    assert bt_gdb.read_armv8m_regs(fake) == (0x20001000, 2)
+    assert bt_gdb.read_armv8m_regs(None) == (None, None)
+
+
+def test_read_armv8m_regs_degrades_when_a_register_is_missing():
+    frame = types.SimpleNamespace(
+        read_register=lambda name: (_ for _ in ()).throw(KeyError(name))
+    )
+    fake = types.SimpleNamespace(error=RuntimeError, newest_frame=lambda: frame)
+
+    assert bt_gdb.read_armv8m_regs(fake) == (None, None)
+
+
+def test_stop_report_uses_the_task_or_the_requested_target():
+    task = _TaskIdentity("worker", 0x20001000)
+
+    report = bt_gdb.stop_report(task, "armv7-m", "aapcs32", 8, "refused", "no stack")
+    assert (report.task, report.address) == ("worker", 0x20001000)
+    assert report.method == "none" and report.frames == []
+    assert report.messages == ["no stack"]
+    assert report.abi == "aapcs32"
+
+    named = bt_gdb.stop_report(
+        _TaskIdentity("", 0x20001000),
+        "armv7-m",
+        None,
+        8,
+        "refused",
+        "no stack",
+        target="0x1234",
+        address=0x1234,
+        source="saved",
+        bounds="unknown",
+    )
+    assert (named.task, named.address, named.source, named.bounds) == (
+        "0x1234",
+        0x1234,
+        "saved",
+        "unknown",
+    )
+
+    anonymous = bt_gdb.stop_report(None, "riscv32", None, 4, "refused", "no image")
+    assert anonymous.task == "" and anonymous.address == 0
+
+
+def _context(**overrides) -> bt_gdb.TaskUnwindContext:
+    values: dict[str, Any] = {
+        "task": _TaskIdentity("worker", 0x20001000),
+        "target": "worker",
+        "selection": StackContextSelection(
+            isa="armv7-m", family="arm", context=None, reason="ok", abi="aapcs32"
+        ),
+        "low": 0x20001000,
+        "high": 0x20002000,
+        "metadata": None,
+        "max_depth": 8,
+    }
+    values.update(overrides)
+    return bt_gdb.TaskUnwindContext(**values)
+
+
+def test_task_unwind_context_reports_identity_and_segments():
+    ctx = _context()
+
+    assert ctx.architecture == "armv7-m"
+    assert ctx.stop_source == "current"
+    stop = ctx.stop("refused", "no stack")
+    assert (stop.task, stop.architecture, stop.bounds) == (
+        "worker",
+        "armv7-m",
+        "recorded",
+    )
+    overridden = ctx.stop("refused", "no stack", source="saved")
+    assert overridden.source == "saved"
+
+    segment = ctx.task_segment()
+    assert segment.ident == "task:0x20001000" and segment.owner == "worker"
+    assert ctx.task_segment(owner="spin").owner == "spin"
+
+    unknown = _context(
+        selection=StackContextSelection(
+            isa=None, family="unknown", context=None, reason="ok"
+        )
+    )
+    assert unknown.architecture == "unknown"
+
+
+def test_handler_setup_factories_capture_transition_evidence():
+    segment = _task_segment()
+    seed = SeedFrame(0x80002000, 0x20001000, {})
+
+    setup = bt_gdb.HandlerSetup.process_stack(seed, None, segment, None, _handler())
+    assert setup.segments == (segment,)
+    assert setup.current_segment == segment.ident
+    assert setup.scheduler_handler is not None
+
+    exception_segment = StackSegment(
+        "exception:11", "exception:11", 0x2000F000, 0x20010000, "s", "main", "exception"
+    )
+
+    def hook(_ctx):
+        return None
+
+    def guard(_mcause, _pc):
+        return None
+
+    def detector(_pc):
+        return True
+
+    arm_setup = ArmHandlerSetup(
+        seed=seed,
+        exception_segment=exception_segment,
+        stkalign=True,
+        exception_detector=detector,
+        exception_hook=hook,
+        exception_guard=guard,
+    )
+
+    from_exception = bt_gdb.HandlerSetup.exception_stack(
+        arm_setup, segment, None, stkalign=False
+    )
+    assert from_exception.segments == (segment, exception_segment)
+    assert from_exception.current_segment == exception_segment.ident
+    assert from_exception.detector is detector
+    assert from_exception.hook is hook and from_exception.guard is guard
+    assert from_exception.stkalign is False
+
+
+def test_task_exit_root_only_applies_to_started_tasks():
+    started = SeedFrame(0x80002000, 0x20001000, {}, source="saved")
+    assert bt_gdb.task_exit_root(started, None) is started
+    assert bt_gdb.task_exit_root(
+        SeedFrame(0, 0, {}, source="unstarted"), 0x80003000
+    ) == SeedFrame(0, 0, {}, source="unstarted")
+
+    rooted = bt_gdb.task_exit_root(started, 0x80003000)
+    assert rooted.root_pc == 0x80003000 and rooted.root_reason == "task-exit"
+
+
+def test_unwind_task_report_bridges_the_context_and_handler():
+    ctx = _context(target="")
+    handler = bt_gdb.HandlerSetup.process_stack(
+        SeedFrame(0x80002000, 0x20001000, {}), None, _task_segment(), None
+    )
+
+    report = bt_gdb.unwind_task_report(
+        ctx,
+        handler,
+        read=lambda _a, _s: None,
+        symbol_lookup=lambda _pc: "worker",
+        source_lookup=lambda _pc: None,
+        unwinder=lambda *_args, **_kwargs: _result(
+            (UnwindFrame(0, 0x80002000, "seed"),)
+        ),
+        messages=("seed read from the saved context",),
+    )
+
+    assert report.task == "worker"
+    assert report.address == 0x20001000
+    assert report.architecture == "armv7-m"
+    assert "seed read from the saved context" in report.messages
+
+
+def test_arm_boot_state_classifies_only_m_profile_stops():
+    snapshot = types.SimpleNamespace(
+        pc=0x80001011, sp=0x2000FFE0, msp=0x2000FFE0, psp=0, xpsr=0
+    )
+    assert bt_gdb.arm_boot_state("armv7-a") == "other"
+    assert (
+        bt_gdb.arm_boot_state(
+            "armv7-m", snapshot_reader=lambda: (None, "live-registers-unavailable")
+        )
+        == "other"
+    )
+    assert (
+        bt_gdb.arm_boot_state("armv7-m", snapshot_reader=lambda: (snapshot, "ok"))
+        == "pre-first-task"
+    )
+
+    preemptive = types.SimpleNamespace(
+        pc=0x80001011, sp=0x2000FFF0, msp=0x2000FFE0, psp=0x20001000, xpsr=0
+    )
+    assert (
+        bt_gdb.arm_boot_state("armv7-m", snapshot_reader=lambda: (preemptive, "ok"))
+        == "other"
+    )
+    handling = types.SimpleNamespace(
+        pc=0x80001011, sp=0x2000FFF0, msp=0x2000FFE0, psp=0, xpsr=0x0B
+    )
+    assert (
+        bt_gdb.arm_boot_state("armv7-m", snapshot_reader=lambda: (handling, "ok"))
+        == "other"
+    )
+
+    metadata = cast(
+        Any,
+        types.SimpleNamespace(
+            elf=types.SimpleNamespace(
+                function_containing=lambda _pc: types.SimpleNamespace(
+                    name="vTaskSwitch"
+                )
+            )
+        ),
+    )
+    assert (
+        bt_gdb.arm_boot_state(
+            "armv7-m",
+            metadata=metadata,
+            scheduler_symbols=frozenset({"vTaskSwitch"}),
+            snapshot_reader=lambda: (handling, "ok"),
+        )
+        == "scheduler-symbol"
+    )
+    assert (
+        bt_gdb.arm_boot_state(
+            "armv7-m",
+            metadata=metadata,
+            scheduler_symbols=frozenset({"other"}),
+            snapshot_reader=lambda: (handling, "ok"),
+        )
+        == "other"
+    )
+    assert (
+        bt_gdb.arm_boot_state(
+            "armv7-m",
+            metadata=cast(
+                Any,
+                types.SimpleNamespace(
+                    elf=types.SimpleNamespace(function_containing=lambda _pc: None)
+                ),
+            ),
+            scheduler_symbols=frozenset({"vTaskSwitch"}),
+            snapshot_reader=lambda: (handling, "ok"),
+        )
+        == "other"
+    )
+
+
+def test_arm_boot_state_reads_the_live_snapshot_when_no_reader_is_given():
+    assert bt_gdb.arm_boot_state("armv7-m", gdb_module=None) == "other"
+
+
+def test_resolve_boot_riscv_bounds_prefers_verified_bounds(monkeypatch):
+    monkeypatch.setattr(
+        "core.backtrace.unwind_riscv.resolve_riscv_irq_stack_bounds_detail",
+        lambda **_kwargs: (0x2000F000, 0x20010000, "symbol:isr_stack"),
+    )
+    seed = SeedFrame(0x80001000, 0x2000FFE0, {})
+
+    assert bt_gdb._resolve_boot_riscv_bounds(
+        seed=seed,
+        elf=None,
+        hart_id=0,
+        symbol_lookup=lambda _name: None,
+        extra_irq_stack_top_symbols=(),
+    ) == (0x2000F000, 0x20010000, "symbol:isr_stack")
+
+
+def test_resolve_boot_riscv_bounds_infers_a_live_sp_top(monkeypatch):
+    monkeypatch.setattr(
+        "core.backtrace.unwind_riscv.resolve_riscv_irq_stack_bounds_detail",
+        lambda **_kwargs: None,
+    )
+    seed = SeedFrame(0x80001000, 0x2000FFE0, {})
+    symbols = {"_estack": 0x20010000}
+
+    assert bt_gdb._resolve_boot_riscv_bounds(
+        seed=seed,
+        elf=None,
+        hart_id=0,
+        symbol_lookup=symbols.get,
+        extra_irq_stack_top_symbols=(),
+    ) == (0x2000FFE0, 0x20010000, "sp:live.._estack")
+
+    too_far = {"_estack": 0x40000000}
+    assert (
+        bt_gdb._resolve_boot_riscv_bounds(
+            seed=seed,
+            elf=None,
+            hart_id=0,
+            symbol_lookup=too_far.get,
+            extra_irq_stack_top_symbols=(),
+        )
+        is None
+    )
+
+
+def _arm_snapshot_module(monkeypatch, snapshot, bounds=(0x2000F000, 0x20010000)):
+    import core.backtrace.unwind_arm as arm
+
+    monkeypatch.setattr(arm, "arm_snapshot", lambda **_kwargs: (snapshot, "ok"))
+    monkeypatch.setattr(
+        arm,
+        "resolve_arm_irq_stack_bounds_detail",
+        lambda **_kwargs: (bounds[0], bounds[1], "symbol:isr_stack"),
+    )
+    return arm
+
+
+def test_live_boot_unwind_validates_an_m_profile_snapshot(monkeypatch):
+    halted = types.SimpleNamespace(
+        pc=0x80001011, sp=0x2000FFE0, msp=0x2000FFE0, psp=0, xpsr=0, registers={}
+    )
+    _arm_snapshot_module(monkeypatch, halted)
+    monkeypatch.setattr(
+        bt_gdb, "unwind_chain", lambda *_a, **_k: _result(complete=True)
+    )
+    monkeypatch.setattr(
+        bt_gdb, "read_bytes", lambda _addr, _size: pytest.fail("unexpected read")
+    )
+
+    result, reason, message, bounds = bt_gdb.live_boot_unwind("arm", "armv7-m", None)
+
+    assert result is not None and reason == "task-entry"
+    assert message == "" and bounds == "recorded"
+
+
+def test_live_boot_unwind_refuses_unusable_m_profile_snapshots(monkeypatch):
+    def run(snapshot, **kwargs):
+        _arm_snapshot_module(monkeypatch, snapshot)
+        return bt_gdb.live_boot_unwind("arm", "armv7-m", None, **kwargs)
+
+    missing = run(None)
+    assert missing[0] is None and missing[1] == "ok"
+    assert "exception/stack registers" in missing[2]
+
+    handling = types.SimpleNamespace(
+        pc=0x80001011, sp=0x2000FFE0, msp=0x2000FFE0, psp=0, xpsr=0x0B, registers={}
+    )
+    not_running = run(handling)
+    assert not_running[1] == "scheduler-not-running"
+
+    wrong_stack = types.SimpleNamespace(
+        pc=0x80001011, sp=0x2000FFF0, msp=0x2000FFE0, psp=0, xpsr=0, registers={}
+    )
+    invalid = run(wrong_stack)
+    assert invalid[1] == "live-stack-selection-invalid"
+
+    no_bounds = types.SimpleNamespace(
+        pc=0x80001011, sp=0x2000FFE0, msp=0x2000FFE0, psp=0, xpsr=0, registers={}
+    )
+    import core.backtrace.unwind_arm as arm
+
+    _arm_snapshot_module(monkeypatch, no_bounds)
+    monkeypatch.setattr(arm, "resolve_arm_irq_stack_bounds_detail", lambda **_k: None)
+    unavailable = bt_gdb.live_boot_unwind("arm", "armv7-m", None)
+    assert unavailable[1] == "stack-bounds-unavailable"
+
+
+def test_live_boot_unwind_checks_the_armv7_a_cpsr_mode(monkeypatch):
+    import core.backtrace.unwind_arm as arm
+
+    monkeypatch.setattr(arm, "resolve_arm_irq_stack_bounds_detail", lambda **_k: None)
+    monkeypatch.setattr(bt_gdb, "live_seed_detail", lambda *_a, **_k: (None, "no-regs"))
+
+    seedless = bt_gdb.live_boot_unwind("arm", "armv7-a", None, gdb_module=None)
+    assert seedless[1] == "no-regs"
+
+    seed = SeedFrame(0x80001000, 0x2000FFE0, {}, source="current")
+    monkeypatch.setattr(bt_gdb, "live_seed_detail", lambda *_a, **_k: (seed, "ok"))
+
+    missing_cpsr = bt_gdb.live_boot_unwind("arm", "armv7-a", None, gdb_module=None)
+    assert missing_cpsr[1] == "live-registers-unavailable"
+
+    frame = types.SimpleNamespace(read_register=lambda _name: 0x1F)
+    active = types.SimpleNamespace(error=RuntimeError, newest_frame=lambda: frame)
+    success = bt_gdb.live_boot_unwind("arm", "armv7-a", None, gdb_module=active)
+    assert success[1] == "stack-bounds-unavailable"
+
+    def broken(_name):
+        raise RuntimeError("cpsr unavailable")
+
+    broken_frame = types.SimpleNamespace(read_register=broken)
+    broken_gdb = types.SimpleNamespace(
+        error=RuntimeError, newest_frame=lambda: broken_frame
+    )
+    unreadable = bt_gdb.live_boot_unwind("arm", "armv7-a", None, gdb_module=broken_gdb)
+    assert unreadable[1] == "live-registers-unavailable"
+
+    user_frame = types.SimpleNamespace(read_register=lambda _name: 0x10)
+    user_gdb = types.SimpleNamespace(
+        error=RuntimeError, newest_frame=lambda: user_frame
+    )
+    refused = bt_gdb.live_boot_unwind("arm", "armv7-a", None, gdb_module=user_gdb)
+    assert refused[1] == "unsupported-exception-model"
+
+    non_m_profile = bt_gdb.live_boot_unwind("arm", None, None, gdb_module=active)
+    assert non_m_profile[1] == "stack-bounds-unavailable"
+
+
+def test_live_boot_unwind_resolves_riscv_bounds_and_rejects_other_arches(monkeypatch):
+    seed = SeedFrame(0x80001000, 0x2000FFE0, {}, source="current")
+    monkeypatch.setattr(bt_gdb, "live_seed_detail", lambda *_a, **_k: (seed, "ok"))
+    monkeypatch.setattr(
+        bt_gdb,
+        "_resolve_boot_riscv_bounds",
+        lambda **_kwargs: (0x2000F000, 0x20010000, "symbol:isr_stack"),
+    )
+    monkeypatch.setattr(
+        bt_gdb, "unwind_chain", lambda *_a, **_k: _result(complete=True)
+    )
+
+    result, reason, _message, bounds = bt_gdb.live_boot_unwind("riscv", "riscv32", None)
+    assert result is not None and reason == "task-entry" and bounds == "recorded"
+
+    monkeypatch.setattr(bt_gdb, "live_seed_detail", lambda *_a, **_k: (None, "no-regs"))
+    assert bt_gdb.live_boot_unwind("riscv", "riscv32", None)[1] == "no-regs"
+
+    unsupported = bt_gdb.live_boot_unwind(cast(Any, "x86"), None, None)
+    assert unsupported[1] == "unsupported-architecture"
+    assert "x86" in unsupported[2]
+
+
+def test_live_boot_backtrace_report_wraps_refusals_and_results(monkeypatch):
+    unsupported = bt_gdb.live_boot_backtrace_report(
+        architecture="x86",
+        abi=None,
+        family="x86",
+        max_depth=4,
+        metadata=None,
+        symbol_lookup=lambda _pc: None,
+        source_lookup=lambda _pc: None,
+        linker_lookup=lambda _name: None,
+        read=lambda _a, _s: None,
+    )
+    assert unsupported.stop_reason == "unsupported-architecture"
+    assert unsupported.messages == ["unsupported architecture family 'x86'"]
+
+    monkeypatch.setattr(
+        bt_gdb,
+        "live_boot_unwind",
+        lambda *_a, **_k: (None, "no-regs", "no registers", "unknown"),
+    )
+    refused = bt_gdb.live_boot_backtrace_report(
+        architecture="armv7-m",
+        abi="aapcs32",
+        family="arm",
+        max_depth=4,
+        metadata=None,
+        symbol_lookup=lambda _pc: None,
+        source_lookup=lambda _pc: None,
+        linker_lookup=lambda _name: None,
+        read=lambda _a, _s: None,
+    )
+    assert refused.stop_reason == "no-regs"
+    assert refused.messages == ["no registers"]
+    assert refused.bounds == "unknown"
+
+    monkeypatch.setattr(
+        bt_gdb,
+        "live_boot_unwind",
+        lambda *_a, **_k: (
+            _result((UnwindFrame(0, 0x80001000, "seed"),)),
+            "seed-pc-invalid",
+            "",
+            "recorded",
+        ),
+    )
+    built = bt_gdb.live_boot_backtrace_report(
+        architecture="",
+        abi=None,
+        family="riscv",
+        max_depth=4,
+        metadata=None,
+        symbol_lookup=lambda _pc: None,
+        source_lookup=lambda _pc: None,
+        linker_lookup=lambda _name: None,
+        read=lambda _a, _s: None,
+    )
+    assert built.architecture == "unknown"
+    assert [frame.pc for frame in built.frames] == [0x80001000]
+    assert built.stop_reason == "task-entry"

@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+import core.backtrace.unwind_arm as arm_module
 from core.backtrace.unwind import SeedFrame, unwind_chain
 from core.backtrace.unwind_arm import (
     armv6m_exception_number_kind,
@@ -297,3 +298,190 @@ def test_driver_crosses_nested_m0_frames_with_independent_budgets(
         assert len(result.transitions) == 2
     else:
         assert len(result.transitions) == 1
+
+
+# ---------------------------------------------------------------------------
+# Armv6-M fixed-zero vector map
+# ---------------------------------------------------------------------------
+
+_CPUID = 0x410CC200
+
+
+class _VectorElf:
+    def __init__(self, *, sections=None, symbols=()):
+        self._sections = dict(sections or {})
+        self.symbols = tuple(symbols)
+
+    def section_bounds(self, name: str):
+        entry = self._sections.get(name)
+        return None if entry is None else (entry[0], entry[0] + entry[1])
+
+
+def _cpuid_read(value: int | None):
+    def read(_address: int, _size: int):
+        return None if value is None else struct.pack("<I", value)
+
+    return read
+
+
+def test_vector_limit_requires_a_recognized_cortex_m0_part():
+    assert (
+        arm_module.resolve_armv6m_vector_limit(read=_cpuid_read(None), elf=None) is None
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(read=_cpuid_read(0x410FC241), elf=None)
+        is None
+    )
+
+
+def test_vector_limit_honors_the_explicit_override():
+    symbols = {
+        "__gdr_vector_table_end": 0x80,
+        "__gdr_armv6m_irq_count": 16,
+        "g_pfnVectors": 0,
+    }
+
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=symbols.get, read=_cpuid_read(_CPUID), elf=None
+        )
+        == 31
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup={**symbols, "g_pfnVectors": 0x1000}.get,
+            read=_cpuid_read(_CPUID),
+            elf=None,
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup={**symbols, "__gdr_armv6m_irq_count": 0}.get,
+            read=_cpuid_read(_CPUID),
+            elf=None,
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup={**symbols, "__gdr_vector_table_end": 0x7C}.get,
+            read=_cpuid_read(_CPUID),
+            elf=None,
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup={"__gdr_armv6m_irq_count": 16}.get,
+            read=_cpuid_read(_CPUID),
+            elf=None,
+        )
+        is None
+    )
+
+
+def test_vector_limit_rejects_a_non_zero_vector_base_symbol():
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup={"g_pfnVectors": 0x1000}.get,
+            read=_cpuid_read(_CPUID),
+            elf=None,
+        )
+        is None
+    )
+
+
+def test_vector_limit_reads_the_vector_end_symbol():
+    lookup = {"__Vectors": 0, "__Vectors_End": 0x80}.get
+
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=lookup, read=_cpuid_read(_CPUID), elf=None
+        )
+        == 31
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup={"__Vectors": 0, "__Vectors_End": 0x82}.get,
+            read=_cpuid_read(_CPUID),
+            elf=None,
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup={"__Vectors": 0, "__Vectors_End": 0x200}.get,
+            read=_cpuid_read(_CPUID),
+            elf=None,
+        )
+        is None
+    )
+
+
+def test_vector_limit_uses_the_zero_based_vector_section_size():
+    elf = _VectorElf(sections={".isr_vector": (0, 0x80)})
+
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=lambda _name: None, read=_cpuid_read(_CPUID), elf=elf
+        )
+        == 31
+    )
+
+    shifted = _VectorElf(sections={".vectors": (0x40, 0x80)})
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=lambda _name: None, read=_cpuid_read(_CPUID), elf=shifted
+        )
+        is None
+    )
+
+
+def test_vector_limit_requires_an_anchored_vector_table():
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=lambda _name: None,
+            read=_cpuid_read(_CPUID),
+            elf=_VectorElf(),
+        )
+        is None
+    )
+
+
+def test_vector_limit_falls_back_to_the_first_code_symbol():
+    class _Symbol:
+        def __init__(self, start: int):
+            self.start = start
+
+    root = {"__Vectors": 0}.get
+    elf = _VectorElf(symbols=(_Symbol(0), _Symbol(0x80), _Symbol(0x2000)))
+
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=root, read=_cpuid_read(_CPUID), elf=elf
+        )
+        == 31
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=root,
+            read=_cpuid_read(_CPUID),
+            elf=_VectorElf(symbols=(_Symbol(0x82),)),
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=root,
+            read=_cpuid_read(_CPUID),
+            elf=_VectorElf(symbols=(_Symbol(0x1000),)),
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_armv6m_vector_limit(
+            symbol_lookup=root, read=_cpuid_read(_CPUID), elf=None
+        )
+        is None
+    )

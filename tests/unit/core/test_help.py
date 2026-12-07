@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
-from core.help import find_topic, render_terminal
+from types import SimpleNamespace
+from typing import Any, cast
+
+from core.help import (
+    CommandHelp,
+    HelpField,
+    HelpTopic,
+    HelpTree,
+    find_topic,
+    pretty_printer_topic,
+    render_terminal,
+)
 from freertos.commands import build_help_tree
 from freertos.heap import HeapGeometry, HeapSnapshot, heap_pairs
 from freertos.layout import FreeRtosConfig, build_layout
@@ -107,6 +118,83 @@ def test_high_water_help_and_panel_column_document_peak_used_bytes():
     )
     high = next(spec for spec in specs if spec.key == "HighWater")
     assert "historical maximum stack bytes used" in high.doc
+
+
+def test_overview_omits_the_alias_section_when_no_topic_declares_aliases():
+    tree = HelpTree(
+        "test",
+        "Test tools",
+        "Inspect data",
+        (
+            HelpTopic("heap", "Memory", "Inspect memory"),
+            CommandHelp("dump", "Save image", "Write fixture data"),
+        ),
+    )
+
+    overview = render_terminal(tree)
+
+    assert "GUIDE" in overview and "COMMAND" in overview
+    assert "    heap  Memory" in overview
+    assert "    test dump  Save image" in overview
+    assert "ALIASES" not in overview
+    assert overview.endswith("Run 'test help <topic>' for detailed help.")
+
+
+def test_category_descriptions_and_sectionless_topics_render():
+    tree = HelpTree(
+        "test",
+        "Test tools",
+        "Inspect data",
+        (HelpTopic("heap", "Memory", "Inspect memory"),),
+        category_descriptions=(("Guide", "Guides that read data"),),
+    )
+
+    overview = render_terminal(tree)
+    detail = render_terminal(tree, ("heap",))
+
+    assert "GUIDE\n    Guides that read data\n\n    heap  Memory" in overview
+    assert detail.startswith("NAME\n    test help heap - Memory")
+    assert detail.endswith("    Inspect memory")
+
+
+def test_unknown_topic_renders_an_empty_document():
+    tree = build_help_tree()
+
+    assert render_terminal(tree, ("missing",)) == ""
+    assert render_terminal(tree, ("tasks", "missing")) == ""
+
+
+def test_duplicate_display_names_keep_distinct_printer_slugs():
+    name_field = SimpleNamespace(
+        name="name", path=("name",), kind="string", summary=True
+    )
+    layout = SimpleNamespace(
+        structs={
+            "struct a_b": SimpleNamespace(
+                display_name="a b", fields={"name": name_field}
+            ),
+            "struct a.b": SimpleNamespace(display_name="a b", fields={}),
+        }
+    )
+
+    topic = pretty_printer_topic(cast(Any, layout))
+
+    assert [child.name for child in topic.children] == ["a-b", "struct-a-b"]
+    assert [child.summary for child in topic.children] == [
+        "a b fold for `struct a_b`",
+        "a b fold for `struct a.b`",
+    ]
+    assert topic.children[0].fields == (
+        HelpField("name", "Reads `name` and renders it as a quoted string."),
+    )
+    assert topic.children[1].fields[0].name == "(none)"
+
+
+def test_pretty_printer_topic_without_a_layout_documents_initialization():
+    topic = pretty_printer_topic(None)
+
+    assert topic.children == ()
+    assert "Initialise an RTOS adapter" in topic.description
 
 
 def test_command_completion_suggests_help_topics_without_target_walk(monkeypatch):

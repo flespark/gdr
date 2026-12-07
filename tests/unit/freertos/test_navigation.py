@@ -1221,3 +1221,1016 @@ def test_task_detail_falls_back_to_an_explicit_address(monkeypatch):
 
     assert detail is not None
     assert detail.pairs == [("Name", "worker")]
+
+
+# --- list and scheduler plumbing ---------------------------------------------
+
+
+def test_iter_list_without_a_head_yields_nothing():
+    """A missing list head is an empty walk, never a probe."""
+    assert list(navigation._iter_list(None, build_layout(FreeRtosConfig()))) == []
+
+
+def test_iter_list_contains_unreadable_list_data(monkeypatch):
+    """An expected read failure ends the walk with the documented warning."""
+    layout = build_layout(FreeRtosConfig())
+    warnings: list[str] = []
+    monkeypatch.setattr(navigation, "warn", warnings.append)
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda *_args: (_ for _ in ()).throw(TypeError("unreadable list")),
+    )
+
+    assert list(navigation._iter_list(object(), layout)) == []
+    assert warnings == [
+        "FreeRTOS list traversal stopped because list data is unreadable"
+    ]
+
+
+def test_iter_list_skips_items_without_an_owner(monkeypatch):
+    """A list item whose owner cannot be cast yields no object."""
+    layout, head, _task, _calls = _list_walk(monkeypatch, [_Pointer(1), _Pointer(0xFF)])
+    monkeypatch.setattr(navigation, "_owner_task", lambda *_args: None)
+
+    assert list(navigation._iter_list(head, layout)) == []
+
+
+def test_ready_heads_require_a_table_and_a_priority_count(monkeypatch):
+    """A missing symbol or an unknown priority count yields no ready heads."""
+    layout = build_layout(FreeRtosConfig(max_priorities=None), (11, 1, 0))
+    warnings: list[str] = []
+    monkeypatch.setattr(navigation, "warn", warnings.append)
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
+
+    assert list(navigation._ready_heads(layout)) == []
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: object())
+    assert list(navigation._ready_heads(layout)) == []
+    assert warnings == [
+        "FreeRTOS ready-queue priority count is unknown; skipping ready list"
+    ]
+
+
+def test_ready_heads_stop_at_an_unreadable_slot(monkeypatch):
+    """An undecodable array element ends the ready-table scan."""
+    layout = build_layout(FreeRtosConfig(max_priorities=4), (11, 1, 0))
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: object())
+    items = iter([object(), None])
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, _index: next(items))
+
+    assert len(list(navigation._ready_heads(layout))) == 1
+
+
+def test_head_dereferences_only_pointer_lists(monkeypatch):
+    """pxDelayedTaskList is a pointer; the other lists are List_t symbols."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    plain, pointer = object(), object()
+    values = {"xSuspendedTaskList": plain, "pxDelayedTaskList": pointer}
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda name: values.get(name))
+    monkeypatch.setattr(
+        navigation,
+        "safe_dereference",
+        lambda value: ("deref", value) if value is pointer else value,
+    )
+
+    assert navigation._head("suspended", layout) is plain
+    assert navigation._head("delayed_current", layout) == ("deref", pointer)
+
+
+def test_iter_tasks_dedups_and_classifies_each_tcb(monkeypatch):
+    """Every unique TCB is yielded once with the precise per-TCB state."""
+    layout = build_layout(FreeRtosConfig(max_priorities=2), (11, 1, 0))
+    ready_a, ready_b, suspended_only, unmapped = (
+        object(),
+        object(),
+        object(),
+        object(),
+    )
+    monkeypatch.setattr(
+        navigation, "_ready_heads", lambda _layout: iter(["ready-head"])
+    )
+    monkeypatch.setattr(
+        navigation,
+        "_head",
+        lambda name, _layout: "suspended-head" if name == "suspended" else None,
+    )
+
+    def fake_iter_list(head, _layout, **_kwargs):
+        if head == "ready-head":
+            return iter([ready_a, ready_b])
+        return iter([ready_a, suspended_only, unmapped])
+
+    monkeypatch.setattr(navigation, "_iter_list", fake_iter_list)
+    addresses = {
+        id(ready_a): 0x2000,
+        id(ready_b): 0x2008,
+        id(suspended_only): 0x2010,
+        id(unmapped): 0,
+    }
+    monkeypatch.setattr(navigation, "value_address", lambda value: addresses[id(value)])
+    monkeypatch.setattr(
+        navigation,
+        "task_state",
+        lambda value, _layout: (
+            ("Running", 0) if value in (ready_a, suspended_only) else ("Ready", None)
+        ),
+    )
+
+    found = list(navigation.iter_tasks(layout))
+
+    assert [task for task, _state, _core in found] == [
+        ready_a,
+        ready_b,
+        suspended_only,
+    ]
+    assert [state for _task, state, _core in found] == [
+        "Running",
+        "Ready",
+        "Running",
+    ]
+
+
+def test_next_global_without_a_dereference_target(monkeypatch):
+    """A delayed-list pointer that dereferences to nothing has no address."""
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: object())
+    monkeypatch.setattr(navigation, "safe_dereference", lambda _value: None)
+
+    assert navigation._next_global("pxDelayedTaskList", deref=True) is None
+
+
+def test_waiting_notification_handles_absent_and_unreadable_state(monkeypatch):
+    """No notification member and a broken array both answer "not waiting"."""
+    layout = build_layout(
+        FreeRtosConfig(
+            notifications=True, notification_array=True, notification_count=2
+        ),
+        (11, 1, 0),
+    )
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: None)
+    assert navigation._waiting_notification(object(), layout) is False
+
+    class _Broken:
+        def __getitem__(self, _index: int):
+            raise TypeError("not an array member")
+
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: _Broken())
+    assert navigation._waiting_notification(object(), layout) is False
+
+
+def test_core_of_handles_unreadable_and_valid_run_states(monkeypatch):
+    """An unknown run state has no core; a valid one is its own core index."""
+    layout = build_layout(
+        FreeRtosConfig(
+            smp=True,
+            number_of_cores=2,
+            tcb_fields=frozenset({"xTaskRunState"}),
+        ),
+        (11, 1, 0),
+    )
+    states = iter([None, 1])
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: next(states))
+
+    assert navigation.core_of(object(), layout) is None
+    assert navigation.core_of(object(), layout) == 1
+
+
+def test_is_idle_task_reads_attributes_and_both_handle_spellings(monkeypatch):
+    """Attributes, xIdleTaskHandles[0] and the V10 scalar all identify IDLE."""
+    layout = build_layout(FreeRtosConfig(task_attributes=True), (11, 1, 0))
+    tcb = object()
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    idle = object()
+    monkeypatch.setattr(
+        navigation,
+        "value_address",
+        lambda value: 0x2000 if value in (tcb, idle) else 0x3000,
+    )
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: 1)
+    assert navigation.is_idle_task(tcb, layout) is True
+
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: 0)
+    monkeypatch.setattr(
+        navigation,
+        "lookup_symbol",
+        lambda name: "handles" if name == "xIdleTaskHandles" else None,
+    )
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, _index: "handle0")
+    monkeypatch.setattr(
+        navigation,
+        "safe_dereference",
+        lambda value: idle if value == "handle0" else None,
+    )
+    assert navigation.is_idle_task(tcb, layout) is True
+
+    monkeypatch.setattr(navigation, "safe_dereference", lambda _value: object())
+    assert navigation.is_idle_task(tcb, layout) is False
+
+    monkeypatch.setattr(
+        navigation,
+        "lookup_symbol",
+        lambda name: "handle" if name == "xIdleTaskHandle" else None,
+    )
+    monkeypatch.setattr(navigation, "safe_dereference", lambda _value: idle)
+    assert navigation.is_idle_task(tcb, layout) is True
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
+    assert navigation.is_idle_task(tcb, layout) is False
+
+
+def test_current_tasks_reads_smp_and_single_core_pointers(monkeypatch):
+    """The SMP path skips empty cores; the single-core path follows pxCurrentTCB."""
+    smp = build_layout(FreeRtosConfig(smp=True, number_of_cores=2), (11, 1, 0))
+    pointers = iter(["p0", "p1"])
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: "tcbs")
+    monkeypatch.setattr(
+        navigation, "_array_item", lambda _table, _index: next(pointers)
+    )
+    monkeypatch.setattr(
+        navigation,
+        "safe_dereference",
+        lambda value: value if value == "p0" else None,
+    )
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    assert navigation.current_tasks(smp) == [(0, 0x2000)]
+
+    single = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: "current")
+    monkeypatch.setattr(navigation, "safe_dereference", lambda _value: "task")
+    assert navigation.current_tasks(single) == [(0, 0x2000)]
+
+    monkeypatch.setattr(navigation, "safe_dereference", lambda _value: None)
+    assert navigation.current_tasks(single) == []
+
+
+def test_system_value_reads_through_the_symbol_table(monkeypatch):
+    """A logical key resolves to its kernel symbol; unknown keys are None."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    assert navigation.system_value("no_such_key", layout) is None
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: 7)
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    assert navigation.system_value("tick", layout) == 7
+
+
+def test_list_count_degrades_when_a_head_or_count_is_unreadable(monkeypatch):
+    """Ready-list and plain-list counts report unknown instead of guessing."""
+    layout = build_layout(FreeRtosConfig(max_priorities=2), (11, 1, 0))
+    assert navigation._list_count_of(object(), FreeRtosLayout()) is None
+    monkeypatch.setattr(navigation, "_ready_heads", lambda _layout: iter([object()]))
+    monkeypatch.setattr(navigation, "_list_count_of", lambda _head, _l: None)
+    assert navigation.list_count("ready", layout) is None
+
+    monkeypatch.setattr(navigation, "_head", lambda _name, _layout: None)
+    assert navigation.list_count("suspended", layout) is None
+
+    assert navigation._list_count_of(object(), FreeRtosLayout()) is None
+
+
+# --- context bounds / queue classification -----------------------------------
+
+
+def test_owner_task_casts_through_the_layout(monkeypatch):
+    """List owners are cast to the TCB struct named by the layout."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    calls: list[tuple[object, str]] = []
+    monkeypatch.setattr(
+        navigation,
+        "_cast_owner",
+        lambda pointer, _layout, key: calls.append((pointer, key)) or "owner",
+    )
+
+    assert navigation._owner_task(0x2000, layout) == "owner"
+    assert calls == [(0x2000, "struct tskTaskControlBlock")]
+
+
+def test_saved_context_bounds_requires_an_address_and_a_size(monkeypatch):
+    """The MPU context span needs a readable value with a positive width."""
+    layout = build_layout(FreeRtosConfig(mpu_context=True), (11, 1, 0))
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: None)
+    assert navigation.saved_context_bounds(object(), layout) == (None, None)
+
+    context = types.SimpleNamespace(type=object())
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: context)
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(navigation, "type_size", lambda _type: 0)
+    assert navigation.saved_context_bounds(object(), layout) == (None, None)
+
+    monkeypatch.setattr(navigation, "type_size", lambda _type: 0x40)
+    assert navigation.saved_context_bounds(object(), layout) == (0x2000, 0x2040)
+
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0)
+    assert navigation.saved_context_bounds(object(), layout) == (None, None)
+
+
+def test_queue_value_requires_gdb_and_the_queue_layout(monkeypatch):
+    """Casting a Queue_t needs a GDB session and the DWARF struct layout."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    assert navigation._queue_value(0x2000, layout) is None
+
+    monkeypatch.setattr(navigation, "gdb", object())
+    assert navigation._queue_value(0x2000, FreeRtosLayout()) is None
+
+    monkeypatch.setattr(navigation, "value_at", lambda address, sl: (address, sl))
+    assert navigation._queue_value(0x2000, layout) == (
+        0x2000,
+        layout.structs["struct QueueDefinition"],
+    )
+
+
+def test_classify_queue_requires_a_readable_item_size(monkeypatch):
+    """A non-mutex queue whose item size is unreadable cannot be classified."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda _value, _sl, field: 0x2000 if field == "head" else None,
+    )
+
+    assert navigation.classify_queue(object(), layout) is None
+
+
+def test_refine_queue_object_keeps_non_queue_kinds():
+    """Timers and event groups never pass through the queue discriminator."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    timer = navigation.DiscoveredObject(
+        kind="timer", address=0x2000, name="t", source="symbol"
+    )
+
+    assert navigation._refine_queue_object(timer, layout) is timer
+
+
+def test_merge_source_ignores_empty_and_already_recorded_channels():
+    """Only a genuinely new channel is appended to extra_sources."""
+    obj = navigation.DiscoveredObject(kind="queue", address=0x2000, source="registry")
+    assert navigation._merge_source(obj, "") is obj
+    assert navigation._merge_source(obj, "registry") is obj
+
+    with_extra = navigation.DiscoveredObject(
+        kind="queue", address=0x2000, source="registry", extra_sources=("symbol",)
+    )
+    assert navigation._merge_source(with_extra, "symbol") is with_extra
+    assert navigation._merge_source(with_extra, "waiter").extra_sources == (
+        "symbol",
+        "waiter",
+    )
+
+
+def test_merge_corroboration_adopts_a_later_channel_name():
+    """A name found later fills the record-holder's missing display name."""
+    record = navigation.DiscoveredObject(
+        kind="queue", address=0x2000, source="mpu-pool"
+    )
+    later = navigation.DiscoveredObject(
+        kind="queue", address=0x2000, name="gdr_q", source="registry"
+    )
+
+    merged = navigation._merge_corroboration(record, later)
+
+    assert merged.name == "gdr_q"
+    assert merged.source == "mpu-pool"
+    assert merged.extra_sources == ("registry",)
+
+
+# --- registry / MPU channel guards -------------------------------------------
+
+
+def test_iter_registry_entries_guards(monkeypatch):
+    """Disabled, unbounded, unreadable and unnamed slots are all skipped."""
+    sized = build_layout(
+        FreeRtosConfig(queue_registry=True, queue_registry_size=2), (11, 1, 0)
+    )
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: object())
+    empty_size = build_layout(
+        FreeRtosConfig(queue_registry=True, queue_registry_size=0), (11, 1, 0)
+    )
+    assert list(navigation.iter_registry_entries(empty_size)) == []
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
+    assert list(navigation.iter_registry_entries(sized)) == []
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: "table")
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, _index: None)
+    assert list(navigation.iter_registry_entries(sized)) == []
+
+    without_item_type = FreeRtosLayout(config=sized.config, symbols=sized.symbols)
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, _index: object())
+    assert list(navigation.iter_registry_entries(without_item_type)) == []
+
+    slots = [_Slot("", 0x2000), _Slot(None, 0)]
+    assert (
+        list(navigation.iter_registry_entries(_registry_channel(monkeypatch, slots)))
+        == []
+    )
+
+
+def test_pointer_size_falls_back_to_32_bits(monkeypatch):
+    """An undecodable architecture assumes the 32-bit MPU pool width."""
+    monkeypatch.setattr(navigation, "get_arch_info", lambda: None)
+    warnings: list[str] = []
+    monkeypatch.setattr(navigation, "warn", warnings.append)
+
+    assert navigation._pointer_size() == 4
+    assert warnings == [
+        "target pointer width unknown; assuming 32-bit for MPU object pool"
+    ]
+
+    monkeypatch.setattr(
+        navigation, "get_arch_info", lambda: types.SimpleNamespace(ptrsize=8)
+    )
+    assert navigation._pointer_size() == 8
+
+
+def test_mpu_pool_count_guards(monkeypatch):
+    """A missing pool symbol or an undecodable bound hides the pool."""
+    without_pool = build_layout(FreeRtosConfig(mpu_object_pool=False), (11, 1, 0))
+    assert navigation._mpu_pool_count(without_pool) is None
+
+    layout = build_layout(FreeRtosConfig(mpu_object_pool=True), (11, 1, 0))
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
+    assert navigation._mpu_pool_count(layout) is None
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: "pool")
+    monkeypatch.setattr(navigation, "_value_array_bound", lambda _value: 0)
+    assert navigation._mpu_pool_count(layout) is None
+
+    monkeypatch.setattr(navigation, "_value_array_bound", lambda _value: 3)
+    assert navigation._mpu_pool_count(layout) == 3
+
+
+def test_opaque_mpu_symbol_address_guards(monkeypatch):
+    """An index with no pool slot or no slot layout cannot be translated."""
+    layout = build_layout(FreeRtosConfig(mpu_object_pool=True), (11, 1, 0))
+    assert navigation._opaque_mpu_symbol_address(0, layout) is None
+
+    monkeypatch.setattr(navigation, "_mpu_pool_count", lambda _layout: 4)
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
+    assert navigation._opaque_mpu_symbol_address(2, layout) is None
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: "pool")
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, _index: "item")
+    without_slot_layout = FreeRtosLayout(config=layout.config, symbols=layout.symbols)
+    assert navigation._opaque_mpu_symbol_address(2, without_slot_layout) is None
+
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: 0)
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    monkeypatch.setattr(navigation, "_pointer_size", lambda: 4)
+    assert navigation._opaque_mpu_symbol_address(2, layout) is None
+
+
+def test_iter_mpu_pool_objects_skips_unreadable_slots(monkeypatch):
+    """Empty slots, unreadable types and unknown type codes are all skipped."""
+    layout = build_layout(FreeRtosConfig(mpu_object_pool=True), (11, 1, 0))
+    monkeypatch.setattr(navigation, "_pointer_size", lambda: 4)
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
+    assert list(navigation.iter_mpu_pool_objects(layout)) == []
+
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: "pool")
+    monkeypatch.setattr(navigation, "_value_array_bound", lambda _value: None)
+    warnings: list[str] = []
+    monkeypatch.setattr(navigation, "warn", warnings.append)
+    assert list(navigation.iter_mpu_pool_objects(layout)) == []
+    assert warnings == [
+        "xKernelObjectPool has no decodable array bound; skipping MPU pool"
+    ]
+
+    without_slot_layout = FreeRtosLayout(config=layout.config, symbols=layout.symbols)
+    monkeypatch.setattr(navigation, "_value_array_bound", lambda _value: 1)
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, _index: "item")
+    assert list(navigation.iter_mpu_pool_objects(without_slot_layout)) == []
+
+    slots = [None, "slot1", "slot2", "slot3", "slot4"]
+    reads = {
+        ("slot1", "internal_handle"): 0x2000,
+        ("slot1", "type"): None,
+        ("slot2", "internal_handle"): 0,
+        ("slot3", "internal_handle"): 0x2008,
+        ("slot3", "type"): 99,
+        ("slot4", "internal_handle"): 0xFFFFFFFF,
+        ("slot4", "type"): 1,
+    }
+    monkeypatch.setattr(navigation, "_value_array_bound", lambda _value: len(slots))
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, index: slots[index])
+    monkeypatch.setattr(
+        navigation, "read_field", lambda item, _sl, field: reads[(item, field)]
+    )
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    assert list(navigation.iter_mpu_pool_objects(layout)) == []
+
+
+# --- owner casting / container_of --------------------------------------------
+
+
+def test_cast_owner_requires_a_pointer_gdb_and_layout(monkeypatch):
+    """Owners degrade to None without a pointer, GDB session or struct layout."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    assert navigation._cast_owner(None, layout, "struct tskTaskControlBlock") is None
+    assert navigation._cast_owner(0x2000, layout, "struct tskTaskControlBlock") is None
+
+    monkeypatch.setattr(navigation, "gdb", object())
+    assert navigation._cast_owner(0, layout, "struct tskTaskControlBlock") is None
+    assert navigation._cast_owner(0x2000, layout, "struct Missing") is None
+
+    monkeypatch.setattr(navigation, "value_at", lambda address, sl: (address, sl))
+    assert navigation._cast_owner(0x2000, layout, "struct tskTaskControlBlock") == (
+        0x2000,
+        layout.structs["struct tskTaskControlBlock"],
+    )
+
+    monkeypatch.setattr(
+        navigation,
+        "value_at",
+        lambda *_args: (_ for _ in ()).throw(TypeError("bad cast")),
+    )
+    assert navigation._cast_owner(0x2000, layout, "struct tskTaskControlBlock") is None
+
+
+def test_owner_timer_casts_through_the_timer_layout(monkeypatch):
+    """Timer-list owners are cast to struct tmrTimerControl."""
+    layout = build_layout(FreeRtosConfig(timers=True), (11, 1, 0))
+    monkeypatch.setattr(navigation, "gdb", object())
+    monkeypatch.setattr(navigation, "value_at", lambda address, sl: (address, sl))
+
+    assert navigation._owner_timer(0x2000, layout) == (
+        0x2000,
+        layout.structs["struct tmrTimerControl"],
+    )
+
+
+def test_host_from_container_guards(monkeypatch):
+    """A missing member, offset, host address or map entry rejects the host."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    assert (
+        navigation._host_from_container(
+            0x2000, "struct Missing", "send_waiters", layout
+        )
+        is None
+    )
+    assert (
+        navigation._host_from_container(
+            0x2000, "struct QueueDefinition", "bogus", layout
+        )
+        is None
+    )
+
+    monkeypatch.setattr(navigation, "member_offset", lambda *_args: None)
+    assert (
+        navigation._host_from_container(
+            0x2000, "struct QueueDefinition", "send_waiters", layout
+        )
+        is None
+    )
+
+    monkeypatch.setattr(navigation, "member_offset", lambda *_args: 0x100)
+    assert (
+        navigation._host_from_container(
+            0x100, "struct QueueDefinition", "send_waiters", layout
+        )
+        is None
+    )
+
+    monkeypatch.setattr(navigation, "gdb", object())
+    monkeypatch.setattr(navigation, "mapped_ranges", lambda: ((0x3000, 0x4000),))
+    assert (
+        navigation._host_from_container(
+            0x2000, "struct QueueDefinition", "send_waiters", layout
+        )
+        is None
+    )
+
+    monkeypatch.setattr(navigation, "mapped_ranges", lambda: ())
+    monkeypatch.setattr(navigation, "value_at", lambda address, sl: (address, sl))
+    assert navigation._host_from_container(
+        0x3100, "struct QueueDefinition", "send_waiters", layout
+    ) == (0x3000, layout.structs["struct QueueDefinition"])
+
+
+def test_tcb_field_at_reads_the_layout_field(monkeypatch):
+    """A castable TCB exposes the requested logical field."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(navigation, "gdb", object())
+    monkeypatch.setattr(navigation, "value_at", lambda address, _sl: address)
+    monkeypatch.setattr(
+        navigation, "read_field", lambda value, _sl, field: f"{value:#x}:{field}"
+    )
+
+    assert navigation.tcb_field_at(0x2000, layout, "name") == "0x2000:name"
+
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda *_args: (_ for _ in ()).throw(TypeError("unreadable field")),
+    )
+    assert navigation.tcb_field_at(0x2000, layout, "name") is None
+
+
+def test_list_contains_item_contains_unreadable_list_data(monkeypatch):
+    """An expected read failure answers "not contained" instead of raising."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda *_args: (_ for _ in ()).throw(TypeError("unreadable list")),
+    )
+
+    assert navigation._list_contains_item(object(), 0x2000, layout) is False
+
+
+def test_list_contains_item_reports_a_miss_after_the_bound(monkeypatch):
+    """A membership walk that never meets the item answers False at the bound."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    counter = {"node": 0}
+
+    def fake_read_field(_value, _sl, _field):
+        counter["node"] += 1
+        return counter["node"]
+
+    monkeypatch.setattr(navigation, "read_field", fake_read_field)
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0xFFFF)
+    monkeypatch.setattr(navigation, "safe_int", lambda value: value)
+
+    assert (
+        navigation._list_contains_item(object(), 0x9999, layout, max_count=2) is False
+    )
+
+
+def test_waiter_host_rejects_inconsistent_container_data(monkeypatch):
+    """Each plausibility guard rejects a container_of candidate on its own."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    host = object()
+    spec = navigation._WaiterSpec("struct QueueDefinition", "recv_waiters", "queue")
+
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: None)
+    assert (
+        navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is False
+    )
+
+    member = object()
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda _value, _sl, field: member if field == "recv_waiters" else None,
+    )
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x9999)
+    assert (
+        navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is False
+    )
+
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(navigation, "_list_contains_item", lambda *_args: False)
+    assert (
+        navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is False
+    )
+
+    monkeypatch.setattr(navigation, "_list_contains_item", lambda *_args: True)
+    assert (
+        navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is False
+    )
+
+    event_spec = navigation._WaiterSpec(
+        "struct EventGroupDef_t", "waiting", "eventgroup"
+    )
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda _value, _sl, field: member if field == "waiting" else None,
+    )
+    assert (
+        navigation._plausible_waiter_host(host, event_spec, 0x2000, 0x3000, layout)
+        is False
+    )
+
+
+def test_waiter_host_rejects_broken_list_sentinels(monkeypatch):
+    """A missing waiting list, list end or non-PORT_MAX_DELAY sentinel fails."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    host = object()
+    member = object()
+    spec = navigation._WaiterSpec("struct QueueDefinition", "recv_waiters", "queue")
+    base_paths = {
+        ("xTasksWaitingToReceive",): member,
+        ("uxLength",): 2,
+        ("uxMessagesWaiting",): 0,
+        ("uxItemSize",): 4,
+        ("pcHead",): 0x2000,
+    }
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(navigation, "_list_contains_item", lambda *_args: True)
+
+    _patch_host_reads(monkeypatch, base_paths)
+    assert (
+        navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is False
+    )
+
+    paths = dict(base_paths)
+    paths[("xTasksWaitingToSend",)] = member
+    _patch_host_reads(monkeypatch, paths)
+    assert (
+        navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is False
+    )
+
+    paths[("xListEnd",)] = object()
+    _patch_host_reads(monkeypatch, paths)
+    assert (
+        navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is False
+    )
+
+    paths[("xItemValue",)] = 0xFFFFFFFF
+    _patch_host_reads(monkeypatch, paths)
+    assert navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is True
+
+
+def test_waiter_host_tolerates_a_single_waiting_list(monkeypatch):
+    """A host struct with only one waiting list checks the list it has."""
+    from dataclasses import replace
+
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    queue_layout = layout.structs["struct QueueDefinition"]
+    layout.structs["struct QueueDefinition"] = replace(
+        queue_layout,
+        fields={
+            name: field
+            for name, field in queue_layout.fields.items()
+            if name != "send_waiters"
+        },
+    )
+    host = object()
+    member = object()
+    spec = navigation._WaiterSpec("struct QueueDefinition", "recv_waiters", "queue")
+    _patch_host_reads(
+        monkeypatch,
+        {
+            ("xTasksWaitingToReceive",): member,
+            ("uxLength",): 2,
+            ("uxMessagesWaiting",): 0,
+            ("uxItemSize",): 4,
+            ("pcHead",): 0x2000,
+            ("xListEnd",): object(),
+            ("xItemValue",): 0xFFFFFFFF,
+        },
+    )
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(navigation, "_list_contains_item", lambda *_args: True)
+
+    assert navigation._plausible_waiter_host(host, spec, 0x2000, 0x3000, layout) is True
+
+
+def test_iter_waiter_hosts_skips_tasks_without_an_event_item_or_host(monkeypatch):
+    """A task with no event item, and an implausible host, are both skipped."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    tcb = object()
+    monkeypatch.setattr(
+        navigation, "iter_tasks", lambda _layout: iter([(tcb, "Ready", None)])
+    )
+    monkeypatch.setattr(navigation, "_scheduler_list_addresses", lambda _layout: set())
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: None)
+
+    assert list(navigation.iter_waiter_hosts(layout)) == []
+
+    event_item = object()
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda _value, _sl, field: event_item if field == "event_list_item" else 0x2000,
+    )
+    monkeypatch.setattr(navigation, "safe_int", lambda value: value)
+    monkeypatch.setattr(navigation, "_host_from_container", lambda *_args: "host")
+    monkeypatch.setattr(navigation, "_plausible_waiter_host", lambda *_args: False)
+
+    assert list(navigation.iter_waiter_hosts(layout)) == []
+
+
+# --- discovery guards --------------------------------------------------------
+
+
+def test_discover_skips_addressless_objects_and_shares_waiter_hosts(monkeypatch):
+    """An addressless channel entry is dropped; shared waiter hosts are reused."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(
+        navigation,
+        "iter_mpu_pool_objects",
+        lambda _layout: iter([navigation.DiscoveredObject(kind="queue", address=0)]),
+    )
+    monkeypatch.setattr(navigation, "iter_registry_entries", lambda _layout: iter(()))
+    monkeypatch.setattr(navigation, "iter_active_timer_hosts", lambda _layout: iter(()))
+    monkeypatch.setattr(
+        symbol_channel, "iter_static_symbol_objects", lambda _layout: iter(())
+    )
+    called: list[bool] = []
+    monkeypatch.setattr(
+        navigation,
+        "iter_waiter_hosts",
+        lambda _layout: called.append(True) or iter(()),
+    )
+    shared = [
+        navigation.DiscoveredObject(
+            kind="queue", address=0x2000, name="q", source="waiter"
+        )
+    ]
+
+    found = navigation.discover("queue", layout, waiter_hosts=shared)
+
+    assert [obj.address for obj in found] == [0x2000]
+    assert called == []
+
+
+def test_discover_all_skips_addressless_objects(monkeypatch):
+    """One pass over every channel never registers a zero address."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(
+        navigation,
+        "iter_mpu_pool_objects",
+        lambda _layout: iter(
+            [
+                navigation.DiscoveredObject(kind="queue", address=0),
+                navigation.DiscoveredObject(kind="timer", address=0x2000),
+            ]
+        ),
+    )
+    monkeypatch.setattr(navigation, "iter_registry_entries", lambda _layout: iter(()))
+    monkeypatch.setattr(navigation, "iter_active_timer_hosts", lambda _layout: iter(()))
+    monkeypatch.setattr(
+        symbol_channel, "iter_static_symbol_objects", lambda _layout: iter(())
+    )
+    monkeypatch.setattr(navigation, "iter_waiter_hosts", lambda _layout: iter(()))
+
+    groups = navigation.discover_all(layout)
+
+    assert list(groups) == ["timer"]
+    assert [obj.address for obj in groups["timer"]] == [0x2000]
+
+
+def test_kind_compatible_accepts_the_queue_family():
+    """Queue/semaphore/mutex are interchangeable; other kinds are not."""
+    assert navigation._kind_compatible(None, "timer") is True
+    assert navigation._kind_compatible("semaphore", "mutex") is True
+    assert navigation._kind_compatible("queue", "timer") is False
+
+
+# --- static symbol address classification ------------------------------------
+
+
+class _FakeGdbTypes:
+    TYPE_CODE_STRUCT = 1
+    TYPE_CODE_PTR = 2
+
+
+class _GdbType:
+    """Minimal gdb.Type stand-in with a code, tag and pointer target."""
+
+    name = None
+
+    def __init__(self, code: int, tag: str | None = None, target_type=None):
+        self.code = code
+        self.tag = tag
+        self._target = target_type
+
+    def unqualified(self):
+        return self
+
+    def strip_typedefs(self):
+        return self
+
+    def target(self):
+        return self._target
+
+
+class _StructValue:
+    """A symbol value whose type carries a struct tag or a pointer target."""
+
+    def __init__(self, gdb_type, address: int = 0x2000):
+        self.type = gdb_type
+        self.address = address
+
+    def __int__(self) -> int:
+        return self.address
+
+
+def test_address_from_symbol_rejects_kind_mismatches():
+    """Static structs and handles must match the kind being resolved."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    assert (
+        navigation._address_from_symbol(
+            _FakeValue("StaticTask_t", 0x2000, 0x2000), layout, expected_kind="timer"
+        )
+        is None
+    )
+    assert (
+        navigation._address_from_symbol(
+            _FakeValue("TaskHandle_t", 0x2000, 0x2000), layout, expected_kind="queue"
+        )
+        is None
+    )
+
+
+def test_address_from_symbol_translates_mpu_handles(monkeypatch):
+    """A handle on an MPU build is an opaque index, resolved through the pool."""
+    layout = build_layout(FreeRtosConfig(mpu_object_pool=True), (11, 1, 0))
+    monkeypatch.setattr(
+        navigation,
+        "_opaque_mpu_symbol_address",
+        lambda handle, _layout: ("slot", handle),
+    )
+
+    assert navigation._address_from_symbol(
+        _FakeValue("QueueHandle_t", 3, 3), layout
+    ) == ("slot", 3)
+
+
+def test_address_from_symbol_recognises_struct_and_pointer_tags(monkeypatch):
+    """Untyped struct/pointer symbols identify their kind through the DWARF tag."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(navigation, "gdb", _FakeGdbTypes)
+    monkeypatch.setattr(navigation, "value_address", lambda value: value.address)
+
+    struct_value = _StructValue(
+        _GdbType(_FakeGdbTypes.TYPE_CODE_STRUCT, "QueueDefinition")
+    )
+    assert navigation._address_from_symbol(struct_value, layout) == 0x2000
+    assert (
+        navigation._address_from_symbol(struct_value, layout, expected_kind="timer")
+        is None
+    )
+
+    unknown_struct = _StructValue(_GdbType(_FakeGdbTypes.TYPE_CODE_STRUCT, "Other"))
+    assert navigation._address_from_symbol(unknown_struct, layout) is None
+
+    pointer_value = _StructValue(
+        _GdbType(
+            _FakeGdbTypes.TYPE_CODE_PTR,
+            target_type=_GdbType(_FakeGdbTypes.TYPE_CODE_STRUCT, "EventGroupDef_t"),
+        )
+    )
+    assert navigation._address_from_symbol(pointer_value, layout) == 0x2000
+
+    unknown_pointer = _StructValue(
+        _GdbType(
+            _FakeGdbTypes.TYPE_CODE_PTR,
+            target_type=_GdbType(_FakeGdbTypes.TYPE_CODE_STRUCT, "Other"),
+        )
+    )
+    assert navigation._address_from_symbol(unknown_pointer, layout) is None
+
+    class _BrokenType:
+        name = None
+
+        def strip_typedefs(self):
+            raise TypeError("unreadable type")
+
+    assert navigation._address_from_symbol(_StructValue(_BrokenType()), layout) is None
+
+    mpu_layout = build_layout(FreeRtosConfig(mpu_object_pool=True), (11, 1, 0))
+    monkeypatch.setattr(
+        navigation,
+        "_opaque_mpu_symbol_address",
+        lambda address, _layout: ("slot", address),
+    )
+    assert navigation._address_from_symbol(pointer_value, mpu_layout) == (
+        "slot",
+        0x2000,
+    )
+
+    untyped = types.SimpleNamespace(type=types.SimpleNamespace(name="weird"))
+    assert navigation._address_from_symbol(untyped, layout) is None
+
+    unrelated_code = _StructValue(_GdbType(3))
+    assert navigation._address_from_symbol(unrelated_code, layout) is None
+
+    class _BrokenTarget:
+        name = None
+        code = _FakeGdbTypes.TYPE_CODE_PTR
+
+        def strip_typedefs(self):
+            return self
+
+        def unqualified(self):
+            return self
+
+        def target(self):
+            raise TypeError("unreadable pointer target")
+
+    assert (
+        navigation._address_from_symbol(_StructValue(_BrokenTarget()), layout) is None
+    )
+
+
+def test_iter_queue_items_rejects_zero_sizes_and_degenerate_spans(monkeypatch):
+    """An empty queue and a non-positive span yield no items."""
+    layout = build_layout(FreeRtosConfig(queue_support=True), (11, 1, 0))
+    values = {
+        "head": 0x2000,
+        "tail": 0x2010,
+        "read_from": 0x2000,
+        "length": 1,
+        "count": 1,
+        "item_size": 0,
+    }
+    monkeypatch.setattr(
+        navigation, "read_field", lambda _value, _sl, field: values.get(field)
+    )
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    assert list(navigation.iter_queue_items(object(), layout)) == []
+
+    values.update(item_size=4, tail=0x2000)
+    assert list(navigation.iter_queue_items(object(), layout)) == []

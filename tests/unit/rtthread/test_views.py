@@ -6,6 +6,7 @@ import pytest
 
 import rtthread.adapter as adapter_module
 from core import gdb_bridge
+from core.formatting import SourceLoc
 from core.layout import (
     KernelLayout,
     StructField,
@@ -14,10 +15,13 @@ from core.layout import (
 from rtthread import diagnostics
 from rtthread import views as detail
 from rtthread.adapter import (
+    Event,
     Mailbox,
     MemoryPool,
     MessageQueue,
+    Mutex,
     RtThreadAdapter,
+    Semaphore,
     Thread,
     Timer,
 )
@@ -709,3 +713,249 @@ def test_memorypool_detail_flags_alignment_and_count(monkeypatch):
 
     assert "not 4-aligned" in pairs["AlignmentCheck"]
     assert pairs["FreeCountCheck"].startswith("listed 1 != cached 5")
+
+
+def test_detail_cells_records_each_waiter_with_its_thread_source(monkeypatch):
+    """A waiter cell carries the thread entry address and its source line."""
+    layout = KernelLayout(
+        structs={"struct rt_thread": StructLayout("struct rt_thread")}
+    )
+    thread = Thread(name="worker", address=0x2000)
+    monkeypatch.setattr(detail, "find_thread", lambda _name, _layout: thread)
+    monkeypatch.setattr(detail, "read_field", lambda _value, _sl, _field: 0x4000)
+    monkeypatch.setattr(detail, "read_int", lambda field: field)
+    monkeypatch.setattr(
+        detail,
+        "source_location_at",
+        lambda address: (
+            SourceLoc("/src/thread.c", 42, "thread.c") if address == 0x4000 else None
+        ),
+    )
+
+    cells = detail.detail_cells(
+        "semaphore",
+        object(),
+        layout,
+        [("Name", "sem"), ("Waiters", "2 @worker,idle"), ("Slot[0]", "0x8000")],
+    )
+
+    assert cells["Waiters"].value == [
+        {
+            "name": "worker",
+            "address": 0x4000,
+            "source": {"file": "/src/thread.c", "name": "thread.c", "line": 42},
+        },
+        {
+            "name": "idle",
+            "address": 0x4000,
+            "source": {"file": "/src/thread.c", "name": "thread.c", "line": 42},
+        },
+    ]
+    assert cells["Slot"].value == [{"text": "Slot[0]: 0x8000", "address": 0x8000}]
+    assert "Callback" not in cells
+
+
+def test_detail_cells_keeps_a_waiter_whose_thread_cannot_be_found(monkeypatch):
+    """An unresolvable waiter name is reported without a fabricated address."""
+    monkeypatch.setattr(detail, "find_thread", lambda _name, _layout: None)
+
+    cells = detail.detail_cells(
+        "mutex", object(), KernelLayout(), [("RecvWait", "1 @worker")]
+    )
+
+    assert cells["RecvWait"].value == [
+        {"name": "worker", "address": None, "source": None}
+    ]
+
+
+def test_detail_cells_keeps_na_waiters_distinct_from_an_empty_list():
+    """A missing wait list stays ``None`` instead of an empty record list."""
+    cells = detail.detail_cells(
+        "mempool", object(), KernelLayout(), [("Waiters", "N/A")]
+    )
+
+    assert cells["Waiters"].text == "N/A"
+    assert cells["Waiters"].value is None
+
+
+def test_detail_cells_keeps_an_unparsable_slot_address():
+    """A slot whose value is not an address keeps its text and a ``None`` value."""
+    cells = detail.detail_cells(
+        "mailbox", object(), KernelLayout(), [("Slot[1]", "<invalid>")]
+    )
+
+    assert cells["Slot"].text == "Slot[1]: <invalid>"
+    assert cells["Slot"].value == [{"text": "Slot[1]: <invalid>", "address": None}]
+
+
+def test_detail_cells_resolves_the_timer_callback_and_parameter(monkeypatch):
+    """Timer navigation cells resolve both pointers through the symbol table."""
+    timer = Timer(name="heartbeat", callback=0x1000, parameter=0x2000)
+    monkeypatch.setattr(adapter_module, "value_to_timer", lambda _value, _layout: timer)
+    monkeypatch.setattr(
+        detail,
+        "lookup_symbol_at",
+        lambda address: {0x1000: "heartbeat_cb", 0x2000: "g_tick"}[address],
+    )
+    monkeypatch.setattr(
+        detail, "source_location_at", lambda _address: SourceLoc("/s/t.c", 7, "t.c")
+    )
+    monkeypatch.setattr(
+        detail, "source_definition_at", lambda _address: SourceLoc("/s/t.c", 3, "t.c")
+    )
+
+    cells = detail.detail_cells("timer", object(), KernelLayout(), [("Name", "hb")])
+
+    assert cells["Callback"].text == "<heartbeat_cb>"
+    assert cells["Callback"].value == 0x1000
+    assert cells["Callback"].source == SourceLoc("/s/t.c", 7, "t.c")
+    assert cells["Parameter"].text == "<g_tick>"
+    assert cells["Parameter"].value == 0x2000
+    assert cells["Parameter"].source == SourceLoc("/s/t.c", 3, "t.c")
+
+
+def test_detail_cells_leaves_a_timer_without_pointers_unresolved(monkeypatch):
+    """A timer with no callback or parameter never reaches the symbol table."""
+    timer = Timer(name="idle_timer")
+    monkeypatch.setattr(adapter_module, "value_to_timer", lambda _value, _layout: timer)
+    looked_up: list[int] = []
+    monkeypatch.setattr(detail, "lookup_symbol_at", looked_up.append)
+
+    cells = detail.detail_cells("timer", object(), KernelLayout(), [("Name", "t")])
+
+    assert cells["Callback"].text == "N/A"
+    assert cells["Callback"].source is None
+    assert looked_up == []
+
+
+def test_thread_detail_names_an_unknown_state_and_the_smp_placement():
+    """An out-of-range stat byte is reported as Unknown, never as a real state."""
+    thread = Thread(name="worker", address=0x1000, state=99, bind_cpu=1, oncpu=2)
+
+    pairs = dict(detail.thread_detail(thread))
+
+    assert pairs["State"] == "Unknown"
+    assert pairs["BindCPU"] == "1"
+    assert pairs["OnCPU"] == "2"
+
+
+def test_semaphore_mutex_and_event_detail_share_the_common_pairs():
+    """Each object detail starts from name/address/type and adds its own fields."""
+    semaphore = Semaphore(name="sem", address=0x1000, value=2)
+    mutex = Mutex(
+        name="mtx",
+        address=0x2000,
+        value=1,
+        hold=1,
+        owner="",
+        original_priority=8,
+    )
+    event = Event(name="evt", address=0x3000, set=0x10)
+
+    semaphore_pairs = dict(detail.semaphore_detail(semaphore))
+    mutex_pairs = dict(detail.mutex_detail(mutex))
+    event_pairs = dict(detail.event_detail(event))
+
+    assert semaphore_pairs["Type"] == "Semaphore"
+    assert semaphore_pairs["Value"] == "2"
+    assert mutex_pairs["Owner"] == "N/A"
+    assert mutex_pairs["Hold"] == "1"
+    assert mutex_pairs["OriginalPriority"] == "8"
+    assert event_pairs["Set"] == "0x10"
+
+
+def test_mailbox_detail_flags_a_zero_capacity_ring(monkeypatch):
+    """A zero-size ring is reported rather than read as an empty slot list."""
+    mailbox = Mailbox(name="input", entry=0, size=0, address=0x1000)
+    layout = KernelLayout(
+        structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
+    )
+    monkeypatch.setattr(detail, "read_field", lambda _v, _sl, _f: 0x8000)
+    monkeypatch.setattr(detail, "read_int", lambda field: field)
+    monkeypatch.setattr(detail, "arch_or_default", lambda: (4, "little"))
+
+    pairs = dict(detail.mailbox_detail(mailbox, object(), layout))
+
+    assert "size 0 must be positive" in pairs["OffsetCheck"]
+    assert "in_offset 0 >= size 0" in pairs["OffsetCheck"]
+    assert "out_offset 0 >= size 0" in pairs["OffsetCheck"]
+    assert "Slot[0]" not in pairs
+
+
+def test_mailbox_detail_without_the_struct_layout_reports_no_pool(monkeypatch):
+    """A layout without the mailbox struct cannot resolve the slot pool."""
+    mailbox = Mailbox(name="input", entry=1, size=4, address=0x1000)
+    monkeypatch.setattr(detail, "arch_or_default", lambda: (4, "little"))
+
+    pairs = dict(detail.mailbox_detail(mailbox, object(), KernelLayout()))
+
+    assert pairs["MsgPool"] == "N/A"
+    assert pairs["SlotCheck"] == "N/A"
+
+
+def test_messagequeue_detail_without_raw_value_omits_the_node_walk():
+    """The active/free node walk only runs when the raw value and layout exist."""
+    msgqueue = MessageQueue(name="work", entry=0, msg_size=16, max_msgs=8)
+
+    pairs = dict(detail.messagequeue_detail(msgqueue))
+
+    assert pairs["Entry"] == "0"
+    assert "Consistency" not in pairs
+
+
+def test_memorypool_detail_without_raw_value_omits_the_block_walk():
+    """The pool range and free-list checks need the raw mempool value."""
+    pool = MemoryPool(name="blocks", block_size=32, block_total_count=4)
+
+    pairs = dict(detail.memorypool_detail(pool))
+
+    assert pairs["Total"] == "4"
+    assert "AlignmentCheck" not in pairs
+
+
+def test_memorypool_detail_flags_a_negative_pool_size(monkeypatch):
+    """A pool whose size field reads back negative is an overflow, not a range."""
+    pool = MemoryPool(
+        name="blocks", block_size=32, block_total_count=1, block_free_count=0
+    )
+    layout = KernelLayout(
+        structs={"struct rt_mempool": StructLayout("struct rt_mempool")}
+    )
+    monkeypatch.setattr(
+        detail,
+        "read_field",
+        lambda _v, _sl, field: {
+            "start_address": 0x9F00,
+            "size": -1,
+            "block_list": None,
+        }.get(field),
+    )
+    monkeypatch.setattr(detail, "read_int", lambda field: field)
+    monkeypatch.setattr(detail, "arch_or_default", lambda: (4, "little"))
+
+    pairs = dict(detail.memorypool_detail(pool, object(), layout))
+
+    assert pairs["AlignmentCheck"] == "pool size overflow"
+    assert pairs["FreeCountCheck"] == "ok (0)"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "suffix"),
+    [
+        ({}, ""),
+        ({"corrupt": True}, " (corrupt)"),
+        ({"truncated": True}, " (truncated)"),
+    ],
+)
+def test_heap_detail_from_walk_summarises_the_block_count(overrides, suffix):
+    """The Blocks line counts used, free and total blocks and names the cut."""
+    blocks = detail.heap_detail_from_walk(_walk(**overrides))
+
+    assert blocks is not None
+    assert dict(blocks.pairs)["Blocks"] == f"2 used, 1 free, 3 total{suffix}"
+    assert blocks.status == ("corrupt" if overrides.get("corrupt") else "good")
+
+
+def test_heap_detail_from_walk_is_none_without_a_walk():
+    """No walk means no Blocks line rather than a zeroed one."""
+    assert detail.heap_detail_from_walk(None) is None

@@ -16,19 +16,27 @@ import pytest
 import freertos.adapter as adapter_module
 import freertos.diagnostics as diagnostics
 import freertos.navigation as navigation
+import freertos.objects as objects_module
 import freertos.symbol_channel as symbol_channel
 import freertos.views as details_module
+from core.adapter import Cell
+from core.formatting import SourceLoc
 from core.gdb_bridge import TARGET_ACCESS_ERRORS
 from freertos.adapter import (
     FreeRtosAdapter,
     FreeRtosQueueObject,
     FreeRtosTask,
+    FreeRtosTimerObject,
 )
 from freertos.layout import (
     FreeRtosConfig,
     build_layout,
 )
-from freertos.objects import FreeRtosStreamBufferObject
+from freertos.objects import (
+    EventWaiter,
+    FreeRtosEventGroupObject,
+    FreeRtosStreamBufferObject,
+)
 
 
 class _FakeValue:
@@ -1216,6 +1224,58 @@ def test_runtime_percent_sums_v11_array_total(monkeypatch):
     assert percent == "25.0%"
 
 
+def _runtime_array_total(values):
+    """V11 ulTotalRunTime stand-in: an array type over *values*."""
+    array_code = object()
+
+    class _FakeType:
+        code = array_code
+
+        def strip_typedefs(self):
+            return self
+
+    class _Array:
+        def __init__(self, items):
+            self._items = items
+            self.type = _FakeType()
+
+        def __getitem__(self, index):
+            return self._items[index]
+
+    gdb_stub = type("G", (), {"TYPE_CODE_ARRAY": array_code})
+    return gdb_stub, _Array(values)
+
+
+def test_runtime_percent_skips_unreadable_array_elements(monkeypatch):
+    """A core whose counter is unreadable contributes nothing, not a zero."""
+    gdb_stub, total = _runtime_array_total([None, 1200])
+    monkeypatch.setattr(details_module, "gdb", gdb_stub)
+    monkeypatch.setattr(details_module, "lookup_symbol", lambda _name: total)
+    monkeypatch.setattr(details_module, "read_int", lambda value: value)
+
+    assert details_module._runtime_percent(_full_task(), _full_layout()) == "41.7%"
+
+
+def test_runtime_percent_is_none_when_no_array_element_is_readable(monkeypatch):
+    """Without one readable core counter the share stays unavailable."""
+    gdb_stub, total = _runtime_array_total([None, None])
+    monkeypatch.setattr(details_module, "gdb", gdb_stub)
+    monkeypatch.setattr(details_module, "lookup_symbol", lambda _name: total)
+    monkeypatch.setattr(details_module, "read_int", lambda value: value)
+
+    assert details_module._runtime_percent(_full_task(), _full_layout()) is None
+
+
+def test_runtime_percent_reads_a_scalar_total_without_gdb(monkeypatch):
+    """Outside GDB the array branch is unreachable and the scalar read decides."""
+    _gdb_stub, total = _runtime_array_total([400, 1600])
+    monkeypatch.setattr(details_module, "gdb", None)
+    monkeypatch.setattr(details_module, "lookup_symbol", lambda _name: total)
+    monkeypatch.setattr(details_module, "read_int", lambda _value: 2000)
+
+    assert details_module._runtime_percent(_full_task(), _full_layout()) == "25.0%"
+
+
 def test_task_detail_omits_absent_members_and_never_shows_entry():
     """A minimal V10.3 config yields only unconditional keys."""
     layout = build_layout(FreeRtosConfig(notifications=False), (10, 3, 0))
@@ -1402,3 +1462,976 @@ def test_diagnostics_report_degrades_to_one_skipped_finding(monkeypatch):
     assert findings[0].name == "SystemChecks"
     assert findings[0].verdict == "skipped"
     assert findings[0].detail
+
+
+# ---------------------------------------------------------------------------
+# Task column contract and runtime share
+# ---------------------------------------------------------------------------
+
+
+def test_task_specs_adds_each_optional_column_in_documented_order():
+    """Every optional column appears when its capability and config allow it."""
+    specs = details_module.task_specs(
+        base_priority=True,
+        stack=True,
+        high_water=True,
+        runtime=True,
+        smp=True,
+        affinity=True,
+    )
+
+    assert [spec.key for spec in specs] == [
+        "Name",
+        "State",
+        "Prio",
+        "BasePrio",
+        "PC",
+        "SP",
+        "Stack",
+        "Used",
+        "HighWater",
+        "Runtime",
+        "CPU",
+        "Affinity",
+        "Addr",
+    ]
+    assert {spec.key: spec for spec in specs}["Affinity"].kind == "hex"
+
+
+def test_task_specs_omits_disabled_optional_columns():
+    """A minimal build keeps only the unconditional columns."""
+    specs = details_module.task_specs(
+        base_priority=False,
+        stack=False,
+        high_water=False,
+        runtime=False,
+        smp=False,
+        affinity=False,
+    )
+
+    assert [spec.key for spec in specs] == ["Name", "State", "Prio", "PC", "SP", "Addr"]
+
+
+def test_runtime_percent_is_none_without_a_runtime_counter():
+    """A task whose runtime was never read has no share to report."""
+    task = _full_task()
+    task.runtime_counter = None
+
+    assert details_module._runtime_percent(task, _full_layout()) is None
+
+
+def test_runtime_percent_is_none_when_the_total_is_unreadable(monkeypatch):
+    """Without a readable ulTotalRunTime the cell stays N/A, never 0.0%."""
+    monkeypatch.setattr(details_module, "lookup_symbol", lambda _name: object())
+    monkeypatch.setattr(details_module, "read_int", lambda _value: None)
+
+    assert details_module._runtime_percent(_full_task(), _full_layout()) is None
+
+
+def test_runtime_percent_is_none_when_the_total_is_zero(monkeypatch):
+    """A zero total precedes the first tick: dividing by it would be undefined."""
+    monkeypatch.setattr(details_module, "lookup_symbol", lambda _name: object())
+    monkeypatch.setattr(details_module, "read_int", lambda _value: 0)
+
+    assert details_module._runtime_percent(_full_task(), _full_layout()) is None
+
+
+def test_task_detail_appends_consistency_checks_for_a_raw_tcb(monkeypatch):
+    """With the native TCB the checks section lands after every optional row."""
+    monkeypatch.setattr(details_module, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(
+        diagnostics,
+        "task_checks",
+        lambda _value, _address, _layout: [("StateListSync", "fail: waiting list")],
+    )
+
+    pairs = details_module.task_detail(_full_task(), _full_layout(), tcb_value=object())
+
+    assert pairs[-1] == ("Check[StateListSync]", "fail: waiting list")
+    assert [key for key, _value in pairs[:-1]] == _FULL_ORDER
+
+
+# ---------------------------------------------------------------------------
+# queue/mutex/timer/event/stream detail builders
+# ---------------------------------------------------------------------------
+
+
+def _queue_object(**overrides) -> FreeRtosQueueObject:
+    fields = {
+        "name": "gdr_queue",
+        "address": 0x2000,
+        "kind": "queue",
+        "type_code": 0,
+        "source": "registry",
+        "length": 4,
+        "item_size": 4,
+        "count": 1,
+        "free": 3,
+        "send_waiters": None,
+        "recv_waiters": None,
+        "rx_lock": -1,
+        "tx_lock": -1,
+    }
+    fields.update(overrides)
+    return FreeRtosQueueObject(**fields)
+
+
+def _patch_checks(monkeypatch, checks: list[tuple[str, str]]):
+    """Route every diagnostics ``*_checks`` entry point to one verdict list."""
+    for name in ("queue_checks", "task_checks", "timer_checks", "event_checks"):
+        monkeypatch.setattr(
+            diagnostics, name, lambda *_args, _checks=checks, **_kwargs: list(_checks)
+        )
+
+
+def test_queue_detail_shows_the_queue_set_container_when_gated(monkeypatch):
+    """The Set row exists only on a queue-sets build, and never invents 0."""
+    monkeypatch.setattr(
+        details_module, "iter_queue_items", lambda *_args, **_kwargs: ()
+    )
+    _patch_checks(monkeypatch, [("Length", "ok")])
+    layout = build_layout(FreeRtosConfig(queue_sets=True), (10, 3, 1))
+
+    attached = dict(
+        details_module.queue_detail(
+            _queue_object(set_container=0x4000), object(), layout
+        )
+    )
+    detached = dict(
+        details_module.queue_detail(_queue_object(set_container=None), object(), layout)
+    )
+
+    assert attached["Set"] == "0x4000"
+    assert detached["Set"] == "-"
+    assert "Set" not in dict(
+        details_module.queue_detail(
+            _queue_object(), object(), build_layout(FreeRtosConfig(), (10, 3, 1))
+        )
+    )
+
+
+def test_mutex_detail_renders_holder_priorities_and_recursion(monkeypatch):
+    """A held mutex names its holder, its priorities and the nest count."""
+    layout = build_layout(
+        FreeRtosConfig(tcb_fields=frozenset({"uxBasePriority"})), (10, 3, 1)
+    )
+    priorities = {"current_priority": 7, "base_priority": 5}
+    queried: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        details_module,
+        "task_priority_at",
+        lambda address, _layout, field: (
+            queried.append((address, field)) or priorities[field]
+        ),
+    )
+    _patch_checks(monkeypatch, [("LockCount", "ok")])
+    obj = _queue_object(
+        kind="mutex",
+        type_code=1,
+        count=0,
+        holder="gdr_owner",
+        holder_address=0x3000,
+        recursive_count=2,
+        recv_waiters=["gdr_waiter"],
+    )
+
+    pairs = details_module.mutex_detail(obj, object(), layout)
+    cells = dict(pairs)
+
+    assert [key for key, _value in pairs] == [
+        "Name",
+        "Address",
+        "Type",
+        "Held",
+        "Owner",
+        "OwnerPriority",
+        "OwnerBasePriority",
+        "RecursiveCallCount",
+        "Waiters",
+        "Locks",
+        "Src",
+    ]
+    assert cells["Type"] == "mutex"
+    assert cells["Held"] == "yes"
+    assert cells["Owner"] == "gdr_owner"
+    assert cells["OwnerPriority"] == "7"
+    assert cells["OwnerBasePriority"] == "5"
+    assert cells["RecursiveCallCount"] == "2"
+    assert cells["Waiters"] == "1@gdr_waiter"
+    assert cells["Locks"] == "-"
+    assert queried == [(0x3000, "current_priority"), (0x3000, "base_priority")]
+
+
+def test_mutex_detail_omits_the_base_priority_row_without_trace_facility(monkeypatch):
+    """A TCB without uxBasePriority cannot report the holder's base priority."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    monkeypatch.setattr(
+        details_module, "task_priority_at", lambda _address, _layout, _field: None
+    )
+    _patch_checks(monkeypatch, [("LockCount", "fail: one stale lock")])
+    obj = _queue_object(kind="mutex", type_code=None, inferred_kind=True, count=1)
+
+    pairs = details_module.mutex_detail(obj, object(), layout)
+    cells = dict(pairs)
+
+    assert "OwnerBasePriority" not in cells
+    assert cells["Type"] == "mutex?"
+    assert cells["Held"] == "no"
+    assert cells["Owner"] == "-"
+    assert cells["OwnerPriority"] == "N/A"
+    assert cells["RecursiveCallCount"] == "N/A"
+    assert cells["Waiters"] == "N/A"
+    assert cells["Check[LockCount]"] == "fail: one stale lock"
+
+
+def _timer_layout():
+    return build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+
+
+def _patch_timer_reads(monkeypatch, *, epoch, tick, messages, daemon_current):
+    """Wire the timer detail's GDB-facing seams to fixed values."""
+    monkeypatch.setattr(details_module, "system_value", lambda _key, _layout: tick)
+    monkeypatch.setattr(objects_module, "timer_epoch", lambda _container: epoch)
+    monkeypatch.setattr(
+        objects_module, "iter_timer_commands", lambda _layout: (messages, [])
+    )
+    monkeypatch.setattr(
+        objects_module, "daemon_is_current", lambda _layout: daemon_current
+    )
+    monkeypatch.setattr(objects_module, "lookup_symbol_at", lambda _addr: "gdr_cb")
+    monkeypatch.setattr(objects_module, "lookup_symbol", lambda _name: None)
+    _patch_checks(monkeypatch, [("StatusListSync", "ok")])
+
+
+def test_timer_detail_renders_a_dormant_timer_without_stale_cells(monkeypatch):
+    """A dormant timer renders N/A expiry cells instead of a stale deadline."""
+    _patch_timer_reads(
+        monkeypatch,
+        epoch=None,
+        tick=1000,
+        messages=["no pending timer commands"],
+        daemon_current=True,
+    )
+    obj = FreeRtosTimerObject(
+        name="gdr_timer",
+        address=0x2000,
+        source="symbol",
+        period=100,
+        status=0x00,
+        expiry=0x1111,
+        callback=0x80001000,
+        id=0x80002000,
+        owner=None,
+        container=None,
+    )
+
+    pairs = details_module.timer_detail(obj, object(), _timer_layout())
+    cells = dict(pairs)
+
+    assert [key for key, _value in pairs][:12] == [
+        "Name",
+        "Address",
+        "State",
+        "Mode",
+        "Period",
+        "Expiry",
+        "ExpiresIn",
+        "Callback",
+        "ID",
+        "List",
+        "OwnerCheck",
+        "Src",
+    ]
+    assert cells["State"] == "dormant"
+    assert cells["Mode"] == "one-shot"
+    assert cells["Period"] == "100"
+    assert cells["Expiry"] == "N/A"
+    assert cells["ExpiresIn"] == "N/A"
+    assert cells["Callback"] == "<gdr_cb>"
+    assert cells["ID"] == "0x80002000"
+    assert cells["List"] == "none"
+    assert cells["OwnerCheck"] == "uninitialised"
+    assert cells["Commands"].startswith("the timer daemon task is the current task")
+    assert "no pending timer commands" in cells["Commands"]
+    assert "Check[StatusListSync]" not in cells
+
+
+def test_timer_detail_computes_the_wrap_safe_overdue_epoch(monkeypatch):
+    """An overflow-list item expires in the next tick epoch."""
+    _patch_timer_reads(
+        monkeypatch,
+        epoch="overflow",
+        tick=(1 << 32) - 10,
+        messages=[],
+        daemon_current=False,
+    )
+    obj = FreeRtosTimerObject(
+        name="gdr_timer",
+        address=0x2000,
+        source="active",
+        period=100,
+        status=0x05,
+        expiry=50,
+        callback=0,
+        id=0,
+        owner=0x2000,
+        container=0x4000,
+    )
+
+    cells = dict(details_module.timer_detail(obj, object(), _timer_layout()))
+
+    assert cells["State"] == "active"
+    assert cells["Mode"] == "auto"
+    assert cells["Expiry"] == "50"
+    assert cells["ExpiresIn"] == str(10 + 50)
+    assert cells["Callback"] == "-"
+    assert cells["ID"] == "-"
+    assert cells["List"] == "overflow"
+    assert cells["OwnerCheck"] == "ok"
+    assert cells["Commands"] == "no pending timer commands"
+
+
+def test_event_group_detail_names_each_waiter_and_static_origin(monkeypatch):
+    """Each waiter renders its own row; static-ness only when the build reads it."""
+    _patch_checks(monkeypatch, [("EventWaiterSatisfied", "ok")])
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    waiters = [
+        EventWaiter(
+            task="gdr_evw",
+            raw=0x80000003,
+            wants=0x3,
+            wait_all=True,
+            clear_on_exit=True,
+            satisfied=True,
+            missing=0x0,
+            in_use=True,
+        ),
+        EventWaiter(task="-", raw=0x1, wants=0x1, in_use=True),
+    ]
+    obj = FreeRtosEventGroupObject(
+        name="gdr_eg",
+        address=0x10,
+        bits=0x3,
+        waiters=waiters,
+        source="symbol",
+        statically_allocated=False,
+    )
+
+    pairs = details_module.event_group_detail(obj, object(), layout)
+    cells = dict(pairs)
+
+    assert [key for key, _value in pairs] == [
+        "Name",
+        "Address",
+        "Bits",
+        "Waiters",
+        "StaticallyAllocated",
+        "Waiter[0]",
+        "Waiter[1]",
+        "Src",
+    ]
+    assert cells["Bits"] == "0x3"
+    assert cells["Waiters"] == "2"
+    assert cells["StaticallyAllocated"] == "no"
+    assert cells["Waiter[0]"].startswith("gdr_evw wants=0x3 mode=ALL")
+    assert cells["Waiter[1]"].startswith("wants=0x1 mode=ANY")
+
+
+def test_event_group_detail_hides_static_origin_when_unprobed(monkeypatch):
+    """A build that cannot read ucStaticallyAllocated shows no such row."""
+    _patch_checks(monkeypatch, [])
+    obj = FreeRtosEventGroupObject(name="gdr_eg", address=0x10, bits=None)
+
+    pairs = details_module.event_group_detail(
+        obj, object(), build_layout(FreeRtosConfig(), (10, 3, 1))
+    )
+
+    assert [key for key, _value in pairs] == [
+        "Name",
+        "Address",
+        "Bits",
+        "Waiters",
+        "Src",
+    ]
+    assert dict(pairs)["Bits"] == "-"
+
+
+def _stream_object(**overrides) -> FreeRtosStreamBufferObject:
+    fields = {
+        "name": "gdr_sb",
+        "address": 0x2000,
+        "kind": "stream",
+        "flags": 0,
+        "length": 32,
+        "capacity": 32,
+        "bytes_used": 0,
+        "space": 32,
+        "trigger": 1,
+        "trigger_met": False,
+        "recv_waiter": "gdr_recv",
+        "send_waiter": None,
+        "source": "symbol",
+        "message_length_bytes": 4,
+        "message_length_assumed": False,
+    }
+    fields.update(overrides)
+    return FreeRtosStreamBufferObject(**fields)
+
+
+def test_stream_buffer_detail_explains_a_deleted_buffer(monkeypatch):
+    """A deleted buffer short-circuits before any geometry is computed."""
+    monkeypatch.setattr(
+        objects_module,
+        "bounds_check",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("must not check")),
+    )
+    obj = _stream_object(deleted=True, length=0)
+
+    pairs = details_module.stream_buffer_detail(
+        obj, object(), build_layout(FreeRtosConfig(), (10, 3, 1))
+    )
+    cells = dict(pairs)
+
+    assert [key for key, _value in pairs] == ["Name", "Address", "Type", "Note", "Src"]
+    assert cells["Type"] == "deleted"
+    assert "vStreamBufferDeleteStatic" in cells["Note"]
+
+
+def test_stream_buffer_detail_renders_stream_geometry(monkeypatch):
+    """A plain stream buffer reports its ring and no message length prefix."""
+    monkeypatch.setattr(objects_module, "bounds_check", lambda *_args: "ok")
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    obj = _stream_object(trigger_met=None, send_waiter="-")
+
+    pairs = details_module.stream_buffer_detail(obj, object(), layout)
+    cells = dict(pairs)
+
+    assert [key for key, _value in pairs] == [
+        "Name",
+        "Address",
+        "Type",
+        "Capacity",
+        "Bytes",
+        "Space",
+        "Trigger",
+        "TriggerMet",
+        "NextMsg",
+        "MsgLenBytes",
+        "RecvWait",
+        "SendWait",
+        "NotificationIndex",
+        "BoundsCheck",
+        "Src",
+    ]
+    assert cells["Type"] == "stream"
+    assert cells["TriggerMet"] == "N/A"
+    assert cells["NextMsg"] == "N/A"
+    assert cells["MsgLenBytes"] == "4"
+    assert cells["RecvWait"] == "gdr_recv"
+    assert cells["SendWait"] == "-"
+    assert cells["NotificationIndex"] == "N/A (kernel < 11.1.0)"
+    assert cells["BoundsCheck"] == "ok"
+
+
+def test_stream_buffer_detail_renders_message_prefix_and_assumed_width(monkeypatch):
+    """A message buffer shows the stored prefix and flags an assumed width."""
+    monkeypatch.setattr(objects_module, "bounds_check", lambda *_args: "ok")
+    layout = build_layout(
+        FreeRtosConfig(stream_buffer_notification_index=True), (11, 1, 0)
+    )
+    obj = _stream_object(
+        kind="message",
+        flags=0b011,
+        trigger_met=True,
+        next_message=0x2000,
+        notification_index=None,
+        message_length_assumed=True,
+    )
+
+    cells = dict(details_module.stream_buffer_detail(obj, object(), layout))
+    expected_type = dict(details_module.stream_buffer_detail(obj, object(), layout))[
+        "Type"
+    ]
+
+    assert expected_type == "message+static"
+    assert cells["TriggerMet"] == "yes"
+    assert cells["NextMsg"] == "0x2000"
+    assert cells["MsgLenBytes"] == "4 (assumed size_t)"
+    assert cells["NotificationIndex"] == "-"
+
+    empty = dict(
+        details_module.stream_buffer_detail(
+            _stream_object(
+                kind="message", flags=1, next_message=None, trigger_met=False
+            ),
+            object(),
+            layout,
+        )
+    )
+    assert empty["NextMsg"] == "-"
+    assert empty["Type"] == "message"
+
+
+# ---------------------------------------------------------------------------
+# Typed waiter navigation and the merged detail table
+# ---------------------------------------------------------------------------
+
+
+def _waiter_adapter(pc_cells: dict[str, Cell]):
+    return types.SimpleNamespace(
+        layout=build_layout(FreeRtosConfig(), (10, 3, 1)),
+        _pc_cell=lambda task: pc_cells.get(task.name, Cell("N/A")),
+    )
+
+
+def test_waiter_records_carry_proven_pc_sources(monkeypatch):
+    """A single name match contributes its own address and code source."""
+    monkeypatch.setattr(
+        adapter_module,
+        "iter_converted_tasks",
+        lambda _layout: (_ for _ in ()).throw(AssertionError("cache is warm")),
+    )
+    source = SourceLoc("/src/tasks.c", 27, "tasks.c")
+    adapter = _waiter_adapter({"gdr_send": Cell("<send>", 0x1100, source)})
+    cache = {"gdr_send": [FreeRtosTask(name="gdr_send", address=0x2000)]}
+
+    assert details_module.waiter_records(["gdr_send"], adapter, cache) == [
+        {
+            "name": "gdr_send",
+            "address": 0x1100,
+            "source": {"file": "/src/tasks.c", "name": "tasks.c", "line": 27},
+        }
+    ]
+
+
+def test_waiter_records_fall_back_to_the_tcb_address(monkeypatch):
+    """An unproven PC keeps the TCB address so the row stays navigable."""
+    monkeypatch.setattr(
+        adapter_module,
+        "iter_converted_tasks",
+        lambda _layout: iter([FreeRtosTask(name="gdr_recv", address=0x3000)]),
+    )
+    adapter = _waiter_adapter({})
+    cache: dict[str, list[FreeRtosTask]] = {}
+
+    records = details_module.waiter_records(["gdr_recv", "gdr_gone"], adapter, cache)
+
+    assert records == [
+        {"name": "gdr_recv", "address": 0x3000, "source": None},
+        {"name": "gdr_gone", "address": None, "source": None},
+    ]
+    assert list(cache) == ["gdr_recv"]
+
+
+def test_waiter_records_leave_duplicate_names_unnavigable():
+    """Two tasks sharing a name must never select one of them."""
+    adapter = _waiter_adapter({})
+    cache = {
+        "dup": [
+            FreeRtosTask(name="dup", address=0x2000),
+            FreeRtosTask(name="dup", address=0x3000),
+        ]
+    }
+
+    assert details_module.waiter_records(["dup"], adapter, cache) == [
+        {"name": "dup", "address": None, "source": None}
+    ]
+
+
+def test_waiter_records_ignore_empty_name_lists():
+    adapter = _waiter_adapter({})
+
+    assert details_module.waiter_records(None, adapter, {}) is None
+    assert details_module.waiter_records([], adapter, {}) == []
+
+
+def test_detail_table_rejects_an_unknown_kind():
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+
+    assert details_module.detail_table(adapter, "task") is None
+
+
+def _wire_detail_discovery(monkeypatch, kind: str, obj):
+    """One discovered object per kind, decoded into *obj* without a target."""
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda _kind, _layout: [
+            navigation.DiscoveredObject(
+                kind=kind, address=0x2000, name=obj.name, source="symbol"
+            )
+        ],
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(
+        adapter_module, "value_to_queue_object", lambda *_args: _queue_object()
+    )
+    monkeypatch.setattr(adapter_module, "value_to_timer_object", lambda *_args: obj)
+
+
+def _queue_detail_pairs() -> list[tuple[str, str]]:
+    """The row contract ``queue_detail`` renders, without any target reads."""
+    return [
+        ("Name", "gdr_queue"),
+        ("Address", "0x2000"),
+        ("Type", "queue"),
+        ("Head", "placeholder"),
+        ("Tail", "placeholder"),
+        ("WriteTo", "placeholder"),
+        ("ReadFrom", "placeholder"),
+        ("Set", "placeholder"),
+        ("Item[0]", "0x2030"),
+        ("Item[1]", "unreadable"),
+    ]
+
+
+def test_detail_table_turns_queue_pairs_into_typed_cells(monkeypatch):
+    """Queue pointer columns keep their machine address next to the text."""
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+    _wire_detail_discovery(monkeypatch, "queue", _queue_object())
+    monkeypatch.setattr(
+        details_module, "queue_detail", lambda *_args: _queue_detail_pairs()
+    )
+    field_values = {"head": 0x2010, "tail": 0x2020}
+    monkeypatch.setattr(
+        details_module,
+        "read_field",
+        lambda _value, _sl, field: field_values.get(field),
+    )
+    monkeypatch.setattr(details_module, "read_int", lambda value: value)
+    monkeypatch.setattr(details_module, "lookup_symbol_at", lambda addr: f"sym{addr}")
+
+    table = details_module.detail_table(adapter, "queue")
+
+    assert table is not None
+    values = dict(zip(table.headers, table.value_rows[0], strict=True))
+    text = dict(zip(table.headers, table.rows[0], strict=True))
+    assert values["Head"] == 0x2010
+    assert values["Tail"] == 0x2020
+    assert text["Head"] == "<sym8208>"
+    assert values["WriteTo"] is None
+    assert values["ReadFrom"] is None
+    assert text["WriteTo"] == "N/A"
+    assert text["Set"] == "placeholder"
+    assert values["Set"] == "placeholder"
+    assert values["Item"] == [
+        {"text": "Item[0]: 0x2030", "address": 0x2030},
+        {"text": "Item[1]: unreadable", "address": None},
+    ]
+    assert text["Subtype"] == "queue"
+
+
+def test_detail_table_marks_unlinked_queue_pointers(monkeypatch):
+    """A zero pointer renders '-' and a failed read N/A, both without a value."""
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+    _wire_detail_discovery(monkeypatch, "queue", _queue_object())
+    monkeypatch.setattr(
+        details_module, "queue_detail", lambda *_args: _queue_detail_pairs()
+    )
+    monkeypatch.setattr(
+        details_module,
+        "read_field",
+        lambda _value, _sl, field: 0 if field == "head" else None,
+    )
+    monkeypatch.setattr(details_module, "read_int", lambda value: value)
+
+    table = details_module.detail_table(adapter, "queue")
+
+    assert table is not None
+    values = dict(zip(table.headers, table.value_rows[0], strict=True))
+    text = dict(zip(table.headers, table.rows[0], strict=True))
+    assert text["Head"] == "-"
+    assert text["Tail"] == "N/A"
+    assert values["Head"] is None
+    assert values["Tail"] is None
+
+
+def test_detail_table_resolves_a_mutex_holder(monkeypatch):
+    """A held mutex carries the holder address on its Owner cell."""
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+    held = _queue_object(
+        kind="mutex", type_code=1, count=0, holder="gdr_owner", holder_address=0x3000
+    )
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda _kind, _layout: [
+            navigation.DiscoveredObject(
+                kind="mutex", address=0x2000, name="gdr_mutex", source="symbol"
+            )
+        ],
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(adapter_module, "value_to_queue_object", lambda *_args: held)
+    monkeypatch.setattr(
+        details_module,
+        "mutex_detail",
+        lambda *_args: [
+            ("Name", "gdr_mutex"),
+            ("Address", "0x2000"),
+            ("Owner", "gdr_owner"),
+        ],
+    )
+
+    table = details_module.detail_table(adapter, "mutex")
+
+    assert table is not None
+    assert table.headers == ["Name", "Address", "Owner"]
+    assert table.value_rows[0][2] == 0x3000
+
+
+def test_detail_table_resolves_timer_callback_and_id_symbols(monkeypatch):
+    """A timer's Callback opens its line while its ID uses the definition."""
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+    timer = FreeRtosTimerObject(
+        name="gdr_timer", address=0x2000, callback=0x2010, id=0x2020
+    )
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda _kind, _layout: [
+            navigation.DiscoveredObject(
+                kind="timer", address=0x2000, name="gdr_timer", source="symbol"
+            )
+        ],
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(adapter_module, "value_to_timer_object", lambda *_args: timer)
+    monkeypatch.setattr(
+        details_module,
+        "timer_detail",
+        lambda *_args: [
+            ("Name", "gdr_timer"),
+            ("Address", "0x2000"),
+            ("Callback", "0x2010"),
+            ("ID", "0x2020"),
+        ],
+    )
+    location = SourceLoc("/src/timers.c", 42, "timers.c")
+    monkeypatch.setattr(details_module, "lookup_symbol_at", lambda addr: f"sym{addr}")
+    monkeypatch.setattr(details_module, "source_location_at", lambda _addr: location)
+    monkeypatch.setattr(details_module, "source_definition_at", lambda _addr: location)
+
+    table = details_module.detail_table(adapter, "timer")
+
+    assert table is not None
+    assert dict(zip(table.headers, table.value_rows[0], strict=True)) == {
+        "Name": "gdr_timer",
+        "Address": "0x2000",
+        "Callback": 0x2010,
+        "ID": 0x2020,
+    }
+    assert table.source_rows is not None
+    assert table.source_rows[0][2] == location
+    assert table.source_rows[0][3] == location
+
+
+def test_detail_table_skips_null_timer_symbols(monkeypatch):
+    """A NULL callback or ID contributes no typed cell at all."""
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+    timer = FreeRtosTimerObject(name="gdr_timer", address=0x2000, callback=0, id=None)
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda _kind, _layout: [
+            navigation.DiscoveredObject(
+                kind="timer", address=0x2000, name="gdr_timer", source="symbol"
+            )
+        ],
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(adapter_module, "value_to_timer_object", lambda *_args: timer)
+    monkeypatch.setattr(
+        details_module,
+        "timer_detail",
+        lambda *_args: [
+            ("Name", "gdr_timer"),
+            ("Address", "0x2000"),
+            ("Callback", "-"),
+            ("ID", "-"),
+        ],
+    )
+
+    table = details_module.detail_table(adapter, "timer")
+
+    assert table is not None
+    text = dict(zip(table.headers, table.rows[0], strict=True))
+    assert text["Callback"] == "-"
+    assert text["ID"] == "-"
+    assert table.value_rows[0][2:] == ["-", "-"]
+    assert table.source_rows is None
+
+
+def test_detail_table_links_event_group_waiters(monkeypatch):
+    """The Waiters cell carries one navigable record per waiting task."""
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+    group = FreeRtosEventGroupObject(name="gdr_eg", address=0x2000)
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda _kind, _layout: [
+            navigation.DiscoveredObject(
+                kind="eventgroup", address=0x2000, name="gdr_eg", source="symbol"
+            )
+        ],
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(
+        objects_module, "value_to_event_group_object", lambda *_args: group
+    )
+    monkeypatch.setattr(
+        details_module,
+        "event_group_detail",
+        lambda *_args: [("Name", "gdr_eg"), ("Address", "0x2000"), ("Waiters", "1")],
+    )
+    monkeypatch.setattr(
+        adapter_module, "iter_converted_tasks", lambda _layout: iter([])
+    )
+    waiters = [EventWaiter(task="gdr_evw", raw=0x1, wants=0x1)]
+    monkeypatch.setattr(
+        details_module,
+        "event_group_detail",
+        lambda obj, *_args: [
+            ("Name", obj.name),
+            ("Address", "0x2000"),
+            ("Waiters", str(len(waiters))),
+        ],
+    )
+    group.waiters = waiters
+
+    table = details_module.detail_table(adapter, "eventgroup")
+
+    assert table is not None
+    assert table.value_rows[0][2] == [
+        {"name": "gdr_evw", "address": None, "source": None}
+    ]
+
+
+def test_detail_table_links_stream_buffer_waiters(monkeypatch):
+    """Single-task stream waiters become navigable records; '-' stays empty."""
+    adapter = FreeRtosAdapter(build_layout(FreeRtosConfig(), (10, 3, 1)))
+    buffer = FreeRtosStreamBufferObject(name="gdr_sb", address=0x2000)
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda _kind, _layout: [
+            navigation.DiscoveredObject(
+                kind="streambuffer", address=0x2000, name="gdr_sb", source="symbol"
+            )
+        ],
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(
+        objects_module, "value_to_stream_buffer_object", lambda *_args: buffer
+    )
+    monkeypatch.setattr(
+        adapter_module, "iter_converted_tasks", lambda _layout: iter([])
+    )
+    buffers = [
+        FreeRtosStreamBufferObject(
+            name="gdr_sb", address=0x2000, recv_waiter="gdr_recv", send_waiter="-"
+        ),
+        FreeRtosStreamBufferObject(name="gdr_idle", address=0x3000),
+    ]
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda _kind, _layout: [
+            navigation.DiscoveredObject(
+                kind="streambuffer",
+                address=obj.address,
+                name=obj.name,
+                source="symbol",
+            )
+            for obj in buffers
+        ],
+    )
+    queue = iter(buffers)
+    monkeypatch.setattr(
+        objects_module, "value_to_stream_buffer_object", lambda *_args: next(queue)
+    )
+    monkeypatch.setattr(
+        details_module,
+        "stream_buffer_detail",
+        lambda obj, *_args: [
+            ("Name", obj.name),
+            ("Address", hex(obj.address)),
+            ("RecvWait", obj.recv_waiter or "-"),
+            ("SendWait", obj.send_waiter or "-"),
+        ],
+    )
+
+    table = details_module.detail_table(adapter, "streambuffer")
+
+    assert table is not None
+    assert table.value_rows[0][2] == [
+        {"name": "gdr_recv", "address": None, "source": None}
+    ]
+    assert table.value_rows[0][3] == []
+
+
+def test_detail_table_summarises_queue_waiter_channels(monkeypatch):
+    """A queue summarises both waiter channels, a semaphore only one."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    adapter = FreeRtosAdapter(layout)
+    queued = _queue_object(send_waiters=["gdr_a"], recv_waiters=["gdr_b", "gdr_c"])
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(adapter_module, "value_to_queue_object", lambda *_args: queued)
+    monkeypatch.setattr(
+        adapter_module, "iter_converted_tasks", lambda _layout: iter([])
+    )
+    monkeypatch.setattr(
+        details_module,
+        "queue_detail",
+        lambda *_args: [
+            ("Name", "gdr_queue"),
+            ("Address", "0x2000"),
+            ("Type", "queue"),
+            ("SendWait", "1@gdr_a"),
+            ("RecvWait", "2@gdr_b,gdr_c"),
+        ],
+    )
+    monkeypatch.setattr(
+        navigation,
+        "discover",
+        lambda kind, _layout: [
+            navigation.DiscoveredObject(
+                kind=kind, address=0x2000, name="gdr_queue", source="symbol"
+            )
+        ],
+    )
+
+    table = details_module.detail_table(adapter, "queue")
+
+    assert table is not None
+    text = dict(zip(table.headers, table.rows[0], strict=True))
+    values = dict(zip(table.headers, table.value_rows[0], strict=True))
+    assert text["SendWait"] == "1@gdr_a"
+    assert text["RecvWait"] == "2@gdr_b,gdr_c"
+    assert values["SendWait"] == [{"name": "gdr_a", "address": None, "source": None}]
+    assert text["Subtype"] == "queue"
+
+    counting = _queue_object(
+        kind="semaphore", type_code=2, recv_waiters=["gdr_b", "gdr_c"]
+    )
+    monkeypatch.setattr(
+        adapter_module, "value_to_queue_object", lambda *_args: counting
+    )
+    monkeypatch.setattr(
+        details_module,
+        "semaphore_detail",
+        lambda *_args: [
+            ("Name", "gdr_sem"),
+            ("Address", "0x2000"),
+            ("Type", "counting-sem"),
+            ("Waiters", "2@gdr_b,gdr_c"),
+        ],
+    )
+
+    table = details_module.detail_table(adapter, "semaphore")
+
+    assert table is not None
+    text = dict(zip(table.headers, table.rows[0], strict=True))
+    assert text["Subtype"] == "counting-sem"
+    assert text["Waiters"] == "2@gdr_b,gdr_c"
+    assert "SendWait" not in text

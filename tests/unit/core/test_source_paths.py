@@ -423,3 +423,450 @@ def test_loaded_elf_infers_remote_root_and_skips_when_prefix_mapped(
         )
         == "portable/CM33/port.c:99"
     )
+
+
+def test_segment_split_covers_drive_unc_and_collapsed_parents():
+    assert sources.split_segments("D:foo/bar.c") == ("D:", ("foo", "bar.c"))
+    assert sources.split_segments("//host/share/a.c") == ("/", ("host", "share", "a.c"))
+    assert sources.split_segments(r"\\host\share\a.c") == (
+        "/",
+        ("host", "share", "a.c"),
+    )
+    assert sources.split_segments("/a/./b/../c.c") == ("/", ("a", "b", "..", "c.c"))
+    assert sources.normalize_path("") == ""
+    assert sources.normalize_path("/../a.c") == "/a.c"
+    assert sources.normalize_path("a/../../b.c") == "../b.c"
+    assert sources.normalize_path("./a/./b.c") == "a/b.c"
+
+
+def test_relative_under_root_falls_back_to_realpath_or_reports_none(monkeypatch):
+    assert sources.relative_under_root("/a/b.c", "D:/a") is None
+    assert sources.relative_under_root("/a/b.c", r"D:\a") is None
+    assert sources.relative_under_root("a/b.c", "a") == "b.c"
+
+    def _broken_relpath(*_args, **_kwargs):
+        raise ValueError("different drives")
+
+    monkeypatch.setattr(sources.os.path, "relpath", _broken_relpath)
+
+    assert sources.relative_under_root("/ws/b.c", "/a") is None
+
+
+def test_segment_equality_and_path_shape_predicates():
+    assert sources._segs_equal(("a",), ("a", "b")) is False
+    assert sources._segs_equal(("A", "b"), ("a", "B"), case_fold=True) is True
+    assert sources._is_prefix_mapped_rel(".") is False
+    assert sources._is_prefix_mapped_rel("./src/main.c") is True
+
+    assert sources._looks_like_source_path("") is False
+    assert sources._looks_like_source_path("a/" + "b" * 512 + ".c") is False
+    assert sources._looks_like_source_path("src/main.c\n") is False
+    assert sources._looks_like_source_path("__init.c") is False
+    assert sources._looks_like_source_path("#define SRC main.c") is False
+    assert sources._looks_like_source_path("GNU C11 15.2 -g -O2") is False
+    assert sources._looks_like_source_path("src/main.c") is True
+    assert sources._join_anchor_segments("", ()) == "."
+    assert sources._join_anchor_segments("/", ()) == "/"
+    assert sources._shared_suffix_len(("a",), (), case_fold=False) == 0
+    assert sources._dir_token_overlap(("A", "b"), ("a", "c")) == 1
+
+
+def test_prefix_map_seam_and_prefix_tail_helpers():
+    assert sources._strip_prefix_map_seam("/ws/build/./src/main.c") == "src/main.c"
+    assert sources._strip_prefix_map_seam("/ws/build/./../x.c") == "/ws/build/./../x.c"
+    assert sources._strip_prefix_map_seam("/ws/build/src/main.c") == (
+        "/ws/build/src/main.c"
+    )
+    assert sources._tail_after_prefix("/a/b.c", "/a/b.c") == ""
+    assert sources._tail_after_prefix("/a/bc.c", "/a/b") is None
+    assert sources._tail_after_prefix("D:/ws/a.c", "d:/ws") == "a.c"
+
+
+def test_elf_scan_rejects_malformed_headers_and_payload_free_images(monkeypatch):
+    malformed = bytearray(64)
+    malformed[0:4] = b"\x7fELF"
+    malformed[4] = 1
+    malformed[5] = 1
+
+    assert sources.scan_elf_source_info(bytes(malformed)) == sources.ElfSourceInfo()
+    assert sources.scan_elf_source_info(b"not an elf") == sources.ElfSourceInfo()
+    assert (
+        sources.scan_elf_source_info(_build_synthetic_elf({".text": b"\x00"}))
+        == sources.ElfSourceInfo()
+    )
+
+    monkeypatch.setattr(sources, "MAX_ELF_BYTES", 4)
+    oversized = tmp_path_file = None
+    del oversized, tmp_path_file
+    assert sources.inspect_elf_sources("/definitely/missing/app.elf") == (
+        sources.ElfSourceInfo()
+    )
+
+
+def test_inspect_elf_sources_skips_an_oversized_file(monkeypatch, tmp_path):
+    oversized = tmp_path / "app.elf"
+    oversized.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    monkeypatch.setattr(sources, "MAX_ELF_BYTES", 8)
+
+    assert sources.inspect_elf_sources(oversized) == sources.ElfSourceInfo()
+
+
+def test_debug_str_paths_without_prefix_map_seams_do_not_flag_the_build():
+    info = sources.scan_elf_source_info(
+        _build_synthetic_elf({".debug_str": b"/remote/sdk/src/main.c\x00"})
+    )
+
+    assert info.paths == ("/remote/sdk/src/main.c",)
+    assert info.file_prefix_map is False
+
+
+def test_local_file_collection_honours_bounds_and_name_filters(tmp_path):
+    root = tmp_path / "sdk"
+    (root / "kernel").mkdir(parents=True)
+    (root / "kernel" / "tasks.c").write_text("", encoding="utf-8")
+    (root / "kernel" / "notes.txt").write_text("", encoding="utf-8")
+    (root / ".cache").mkdir()
+    (root / ".cache" / "tasks.c").write_text("", encoding="utf-8")
+
+    assert sources.collect_local_source_files(["", str(tmp_path / "missing")]) == []
+    assert sources.collect_local_source_files([str(root)], max_entries=0) == []
+    assert sources.collect_local_source_files(
+        [str(root)], target_basenames=frozenset({"TASKS.C"})
+    ) == [str(root / "kernel" / "tasks.c")]
+    assert sources.collect_local_source_files([str(root)]) == [
+        str(root / "kernel" / "tasks.c")
+    ]
+    assert sources.collect_local_source_files([str(root), str(root)]) == [
+        str(root / "kernel" / "tasks.c")
+    ]
+
+
+def test_prefix_mapping_inference_requires_two_segments_and_a_local_match(tmp_path):
+    sdk = tmp_path / "sdk"
+    (sdk / "kernel").mkdir(parents=True)
+    tasks = sdk / "kernel" / "tasks.c"
+    tasks.write_text("", encoding="utf-8")
+    local_files = [str(tasks)]
+
+    assert sources.infer_elf_prefix_mappings([], []) == ()
+    assert sources.infer_elf_prefix_mappings(["kernel/tasks.c"], local_files) == ()
+    assert sources.infer_elf_prefix_mappings(["/tasks.c"], local_files) == ()
+    assert sources.infer_elf_prefix_mappings(["/remote/other.c"], local_files) == ()
+    assert sources.infer_elf_prefix_mappings([str(tasks)], local_files) == ()
+    assert sources.infer_elf_prefix_mappings(
+        ["/remote/sdk/kernel/tasks.c", "/remote/sdk/kernel/tasks.c"],
+        local_files,
+        [str(sdk)],
+    ) == (("/remote", str(tmp_path)),)
+
+
+def test_prefix_mapping_inference_dedupes_equally_ranked_local_roots(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    for base in (first, second):
+        (base / "kernel").mkdir(parents=True)
+        (base / "kernel" / "tasks.c").write_text("", encoding="utf-8")
+    local_files = [
+        str(first / "kernel" / "tasks.c"),
+        str(second / "kernel" / "tasks.c"),
+    ]
+
+    mappings = sources.infer_elf_prefix_mappings(
+        ["/remote/x/kernel/tasks.c"], local_files
+    )
+
+    assert len(mappings) == 1
+    assert mappings[0][0] == "/remote/x"
+    assert mappings[0][1] in {str(first), str(second)}
+
+
+def test_resolver_skips_blank_roots_and_replays_mapped_parent_traversal(tmp_path):
+    sdk = tmp_path / "sdk"
+    (sdk / "kernel").mkdir(parents=True)
+    (sdk / "kernel" / "tasks.c").write_text("", encoding="utf-8")
+    resolver = SourcePathResolver(
+        local_roots=("",),
+        prefix_mappings=(("/remote/project", str(sdk)),),
+        search_dirs=("",),
+    )
+
+    assert resolver.search_dirs == (normalize_path(str(sdk)),)
+    assert resolver.resolve_path(
+        "/remote/project/build/../kernel/tasks.c"
+    ) == normalize_path(str(sdk / "kernel" / "tasks.c"))
+    assert resolver.resolve_path("") == ""
+
+
+def test_resolver_with_two_remote_roots_sharing_one_local_root(tmp_path):
+    sdk = tmp_path / "sdk"
+    (sdk / "src").mkdir(parents=True)
+    (sdk / "src" / "main.c").write_text("", encoding="utf-8")
+    resolver = SourcePathResolver(
+        prefix_mappings=(
+            ("/remote/one", str(sdk)),
+            ("/remote/two", str(sdk)),
+        )
+    )
+
+    assert resolver.resolve_path("/remote/one/build/../src/main.c") == normalize_path(
+        str(sdk / "src" / "main.c")
+    )
+
+
+def test_resolver_unwraps_a_prefix_map_seam_and_source_location_none():
+    resolver = SourcePathResolver(file_prefix_map=True)
+
+    assert resolver.resolve_path("/ws/build/./src/main.c") == "src/main.c"
+    assert resolver.resolve_source_location(None) == ""
+    assert format_source_location(None) == ""
+
+
+def test_resolver_falls_back_to_the_short_name_when_the_full_path_is_missing():
+    resolver = SourcePathResolver()
+
+    assert (
+        resolver.resolve_source_location(
+            SourceLoc("/missing/sdk/src/main.c", 12, "main.c")
+        )
+        == "main.c:12"
+    )
+
+
+def test_current_cwd_and_search_dirs_tolerate_unreadable_directories(
+    monkeypatch, tmp_path
+):
+    def _broken_getcwd():
+        raise OSError("no working directory")
+
+    monkeypatch.setattr(sources.os, "getcwd", _broken_getcwd)
+
+    assert sources._current_cwd() == sources._STARTUP_CWD
+    assert sources._source_roots("") == (normalize_path(sources._STARTUP_CWD),)
+
+    root = tmp_path / "sdk"
+    root.mkdir()
+    assert sources._build_search_dirs(("", str(tmp_path / "missing")), None) == ()
+    assert sources._build_search_dirs((str(root),), "/images/app.elf") == (
+        "/images",
+        normalize_path(str(root)),
+    )
+
+    def _broken_scandir(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(sources.os, "scandir", _broken_scandir)
+
+    assert sources._build_search_dirs((str(root),), None) == (
+        normalize_path(str(root)),
+    )
+
+
+def _line_unit_material(version: int, tail: bytes, *, opcode_base: int = 13) -> bytes:
+    """Assemble one ``.debug_line`` unit with the parser's positional prologue."""
+    fixed = [2]
+    if version >= 4:
+        fixed.append(1)
+    fixed.extend([1, 0xFB, 0x0E, opcode_base])
+    body = bytes(fixed) + bytes(opcode_base - 1) + tail
+    unit = struct.pack("<H", version) + struct.pack("<I", len(body)) + body
+    return struct.pack("<I", len(unit)) + unit
+
+
+def test_debug_line_parser_rejects_truncated_and_unknown_units():
+    assert sources._scan_debug_line_v2_v4(
+        struct.pack("<I", 0) + b"\x00" * 10, "little"
+    ) == (
+        [],
+        False,
+    )
+    assert sources._scan_debug_line_v2_v4(
+        struct.pack("<I", 0xFFFFFFFF) + b"\x00" * 10, "little"
+    ) == ([], False)
+    assert sources._scan_debug_line_v2_v4(
+        struct.pack("<I", 1000) + b"\x00" * 8, "little"
+    ) == ([], False)
+    assert sources._scan_debug_line_v2_v4(
+        struct.pack("<I", 20) + struct.pack("<H", 5) + b"\x00" * 18, "little"
+    ) == ([], False)
+    assert sources._scan_debug_line_v2_v4(
+        struct.pack("<I", 8) + struct.pack("<H", 4) + b"\x00" * 6, "little"
+    ) == ([], False)
+    assert sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, bytes(12)), "little"
+    ) == ([], False)
+    assert sources._scan_debug_line_v2_v4(_line_unit_material(3, bytes(8)), "big") == (
+        [],
+        False,
+    )
+
+
+def test_debug_line_parser_handles_empty_include_dirs_and_all_dir_indexes():
+    no_terminator = sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, b"\x00main.c"), "little"
+    )
+    unterminated_dir = sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, b"AAAA"), "little"
+    )
+    cut_dir_index = sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, b"\x00main.c\x00\x80"), "little"
+    )
+    zero_index = sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, b"\x00main.c\x00\x00\x00\x00"), "little"
+    )
+    missing_dir = sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, b"\x00main.c\x00\x05\x00\x00"), "little"
+    )
+    dir_ends_the_unit = sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, b"a\x00"), "little"
+    )
+
+    assert no_terminator == ([], False)
+    assert unterminated_dir == ([], False)
+    assert cut_dir_index == ([], False)
+    assert zero_index == (["main.c"], False)
+    assert missing_dir == (["main.c"], False)
+    assert dir_ends_the_unit == ([], False)
+
+
+def test_debug_line_parser_stops_at_the_path_cap():
+    entries = b"".join(b"main.c\x00\x00\x00\x00" for _ in range(8192))
+
+    paths, _has_dot_dir = sources._scan_debug_line_v2_v4(
+        _line_unit_material(4, b"\x00" + entries), "little"
+    )
+
+    assert len(paths) == 8192
+
+
+def test_prefix_mapping_inference_skips_anchor_only_local_files(tmp_path):
+    tasks = tmp_path / "kernel" / "tasks.c"
+    tasks.parent.mkdir(parents=True)
+    tasks.write_text("", encoding="utf-8")
+
+    assert sources.infer_elf_prefix_mappings(["/remote/a/tasks.c"], ["/"]) == ()
+    assert sources.infer_elf_prefix_mappings(["/remote/a/tasks.c"], [str(tasks)]) == ()
+
+
+def test_prefix_mapping_inference_keeps_the_deeper_candidate(tmp_path):
+    deep = tmp_path / "deep"
+    shallow = tmp_path / "shallow"
+    for base in (deep, shallow):
+        base.mkdir()
+    (deep / "tasks.c").write_text("", encoding="utf-8")
+    (shallow / "other").mkdir()
+    (shallow / "other" / "tasks.c").write_text("", encoding="utf-8")
+
+    assert sources.infer_elf_prefix_mappings(
+        ["/remote/a/tasks.c"],
+        [str(deep / "tasks.c"), str(shallow / "other" / "tasks.c")],
+        [str(deep)],
+    ) == (("/remote/a", str(deep)),)
+
+
+def test_resolver_iterates_every_mapping_with_a_different_local_root(tmp_path):
+    sdk = tmp_path / "sdk"
+    other = tmp_path / "other"
+    for base in (sdk, other):
+        (base / "src").mkdir(parents=True)
+    (sdk / "src" / "main.c").write_text("", encoding="utf-8")
+    resolver = SourcePathResolver(
+        prefix_mappings=(
+            ("/remote/longer/prefix", str(other)),
+            ("/remote/one", str(sdk)),
+        )
+    )
+
+    assert resolver.resolve_path("/remote/one/build/../src/main.c") == normalize_path(
+        str(sdk / "src" / "main.c")
+    )
+
+
+def test_resolver_expands_search_dirs_with_the_collapsed_relative_path(tmp_path):
+    sdk = tmp_path / "sdk"
+    (sdk / "kernel").mkdir(parents=True)
+    (sdk / "kernel" / "tasks.c").write_text("", encoding="utf-8")
+    resolver = SourcePathResolver(search_dirs=(str(sdk),))
+
+    assert resolver.resolve_path("missing/../kernel/tasks.c") == normalize_path(
+        str(sdk / "kernel" / "tasks.c")
+    )
+
+
+def test_resolver_skips_a_repeated_candidate_before_the_plus_fallback(tmp_path):
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    resolver = SourcePathResolver(
+        prefix_mappings=(("/remote/project", str(sdk)),),
+        exists_fn=lambda _path: False,
+    )
+
+    assert resolver.resolve_path("/remote/project/x/../vendor/hal.c") == (
+        "+vendor/hal.c"
+    )
+
+
+def test_module_import_survives_a_missing_working_directory(monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    def _broken_getcwd():
+        raise OSError("no working directory")
+
+    monkeypatch.setattr(sources.os, "getcwd", _broken_getcwd)
+    path = Path(sources.__file__)
+    spec = importlib.util.spec_from_file_location("source_paths_probe", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "source_paths_probe", module)
+
+    spec.loader.exec_module(module)
+
+    assert module._STARTUP_CWD == ""
+
+
+def test_debug_line_parser_skips_a_unit_whose_prologue_overruns():
+    """An opcode_base that eats the unit body is skipped, not parsed."""
+    assert sources._scan_debug_line_v2_v4(_line_unit_material(4, b""), "little") == (
+        [],
+        False,
+    )
+
+
+def test_prefix_mapping_inference_folds_case_for_a_mismatched_basename(tmp_path):
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "MAIN.C").write_text("", encoding="utf-8")
+
+    assert sources.infer_elf_prefix_mappings(
+        ["/remote/a/main.c"], [str(sdk / "MAIN.C")], [str(sdk)]
+    ) == (("/remote/a", str(sdk)),)
+
+
+def test_resolver_keeps_the_raw_tail_when_only_parents_remain():
+    resolver = SourcePathResolver()
+
+    assert resolver.resolve_path("../../..") == "../../.."
+    assert resolver.resolve_path("/../../..") == "/"
+
+
+def test_loaded_elf_with_only_local_paths_needs_no_prefix_inference(
+    monkeypatch, tmp_path
+):
+    source = tmp_path / "src"
+    source.mkdir()
+    elf = tmp_path / "app.elf"
+    elf.write_bytes(
+        _build_synthetic_elf({".debug_str": f"{source}/main.c\x00".encode()})
+    )
+    monkeypatch.setattr(sources, "loaded_object_path", lambda: str(elf))
+    monkeypatch.setattr(sources, "_current_cwd", lambda: str(tmp_path))
+    monkeypatch.setattr(sources, "_STARTUP_CWD", str(tmp_path))
+    sources.reset_source_caches()
+    try:
+        resolver = sources.source_path_resolver()
+    finally:
+        sources.reset_source_caches()
+
+    assert resolver.prefix_mappings == ()
+    assert resolver.resolve_path(f"{source}/main.c") == "src/main.c"

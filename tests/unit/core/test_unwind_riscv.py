@@ -30,7 +30,11 @@ from core.backtrace.unwind_riscv import (
     riscv_trap_transition_factory,
     u_xlen_mask,
 )
-from core.backtrace.unwind_segments import ExceptionTransitionContext, StackSegment
+from core.backtrace.unwind_segments import (
+    MAX_EXCEPTION_READ_BYTES,
+    ExceptionTransitionContext,
+    StackSegment,
+)
 from core.elf import CodeSymbol, ElfImage, ElfSection
 
 
@@ -915,3 +919,288 @@ def test_riscv_live_seed_unwinds_t0_return_column_and_caller_saved_cfi(monkeypat
     )
     assert result.complete is True and result.stop_reason == "task-entry"
     assert [f.pc for f in result.frames] == [0x1010, 0x1040]
+
+
+def _exception_segment() -> StackSegment:
+    return StackSegment(
+        ident="exception:0x80000007",
+        owner="exception:0x80000007",
+        low=0x8001F000,
+        high=0x80020000,
+        source="symbol:isr_stack",
+        stack="main",
+        kind="exception",
+    )
+
+
+def _task_segment() -> StackSegment:
+    return StackSegment(
+        ident="task:0x80010000",
+        owner="task:0x80010000",
+        low=0x80011000,
+        high=0x80012000,
+        source="task-stack",
+        stack="process",
+        kind="task",
+    )
+
+
+def _trap_frame(stored_epc: int, *, mstatus: int = MSTATUS_MPP_MACHINE) -> _Memory:
+    words = [0] * 32
+    words[0] = stored_epc
+    words[30] = mstatus
+    return _Memory(_pack_words(0x80011E00, words))
+
+
+def _transition_context(
+    *,
+    value: int = 0x80001044,
+    read: Any = None,
+    guard: Any = None,
+    remaining_exception_bytes: int = MAX_EXCEPTION_READ_BYTES,
+) -> ExceptionTransitionContext:
+    exc_seg = _exception_segment()
+    task_seg = _task_segment()
+    return ExceptionTransitionContext(
+        value=value,
+        registers={8: 0x80011E00},
+        frame_sp=0x80011E00,
+        current_segment=exc_seg,
+        segments={exc_seg.ident: exc_seg, task_seg.ident: task_seg},
+        process_sp=None,
+        read=read if read is not None else _Memory({}),
+        stkalign=True,
+        remaining_exception_bytes=remaining_exception_bytes,
+        guard=guard,
+    )
+
+
+def test_riscv_mtvec_rejects_unknown_vector_mode():
+    assert riscv_mtvec_targets_entry(0x80000802, 0x80000007, 32, 0x80001000) is False
+
+
+def test_riscv_fault_precision_without_optional_csrs_reports_mcause_only():
+    fault = riscv_fault_precision(0, 32)
+    assert fault is not None
+    assert fault.fault == "Exception:InstAddrMisaligned"
+    assert fault.evidence == "mcause=0x0"
+
+
+def test_riscv_snapshot_requires_a_live_gdb_and_every_live_gpr():
+    assert riscv_snapshot(xlen=32) == (None, "live-registers-unavailable")
+    _, reason = riscv_snapshot(
+        xlen=32, gdb_module=_fake_gdb(_base_rv32_regs(), fail_on={"t0"})
+    )
+    assert reason == "live-registers-unavailable"
+
+
+def test_riscv_live_seed_detail_reports_snapshot_and_gpr_failures():
+    assert riscv_live_seed_detail(
+        "riscv32", snapshot_reader=lambda: (None, "snapshot-unavailable")
+    ) == (None, "snapshot-unavailable")
+    regs = _base_rv32_regs()
+    assert riscv_live_seed_detail(
+        "riscv32", gdb_module=_fake_gdb(regs, fail_on={"pc"})
+    ) == (None, "live-registers-unavailable")
+    assert riscv_live_seed_detail(
+        "riscv32", gdb_module=_fake_gdb(regs, fail_on={"t1"})
+    ) == (None, "live-registers-unavailable")
+
+
+def test_transition_factory_consults_guard_before_the_refused_span():
+    span = _span_with_layout()
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    ctx = _transition_context()
+    guarded = replace(ctx, guard=lambda _mcause, _pc: "exception-number-unverified")
+    assert hook(guarded) == "exception-number-unverified"
+    assert hook(replace(ctx, value=0x80001004)) == "exception-frame-incomplete"
+
+
+def test_transition_factory_raw_entry_requires_a_usable_mepc():
+    span = _span_with_layout()
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=None,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    assert hook(_transition_context(value=span.entry)) == "exception-context-unproven"
+
+
+@pytest.mark.parametrize(
+    "stored_epc,expected_pc,expected_reason",
+    [
+        pytest.param(0x80005000, 0x80004FFC, None, id="stored-epc-wins"),
+        pytest.param(4, None, "exception-context-unproven", id="stored-epc-at-addend"),
+    ],
+)
+def test_transition_factory_sync_addend_disambiguation(
+    stored_epc, expected_pc, expected_reason
+):
+    span = _span_with_layout(epc_offset=0, sync_addend=4)
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=MCAUSE_EXC_ECALL_M,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    ctx = _transition_context(read=_trap_frame(stored_epc))
+    result = hook(ctx)
+    if expected_reason is not None:
+        assert result == expected_reason
+        return
+    assert not isinstance(result, str)
+    assert result is not None
+    assert result.pc == expected_pc
+
+
+def test_transition_factory_refuses_deferred_epc_without_a_csr_or_single_level_trap():
+    span = _span_with_layout(epc_offset=None)
+    nested = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=2,
+        span=span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    assert nested(_transition_context(read=_trap_frame(0x80003010))) == (
+        "nested-trap-epc-unproven"
+    )
+    unproven = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    assert unproven(_transition_context(read=_trap_frame(0x80003010))) == (
+        "exception-context-unproven"
+    )
+
+
+@pytest.mark.parametrize("stored_epc", [0, 0x80003011])
+def test_transition_factory_refuses_an_invalid_interrupted_pc(stored_epc):
+    span = _span_with_layout(epc_offset=0, sync_addend=0)
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    ctx = _transition_context(read=_trap_frame(stored_epc))
+    assert hook(ctx) == "exception-frame-pc-invalid"
+
+
+def test_prepare_riscv_handler_unwind_requires_irq_stack_bounds():
+    span = _span_with_layout()
+    refused = prepare_riscv_handler_unwind(
+        RiscvSnapshot(
+            xlen=32,
+            pc=span.call_start,
+            sp=0x8001FFE0,
+            mstatus=MSTATUS_MPP_MACHINE,
+            mcause=0x80000007,
+            mepc=0x80003010,
+            mtvec=span.entry,
+            registers={2: 0x8001FFE0, 8: 0x80011E00},
+        ),
+        root_pc=0x80004000,
+        span=span,
+        task_segment=_task_segment(),
+        irq_stack_bounds=lambda: None,
+        nest_count=1,
+        endian="little",
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    assert isinstance(refused, tuple)
+    assert refused[0] == "exception-stack-bounds-unavailable"
+
+
+def test_prepare_riscv_handler_unwind_reports_an_unproven_saved_transition(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from core.backtrace import unwind_riscv
+
+    span = _span_with_layout()
+    monkeypatch.setattr(
+        unwind_riscv, "riscv_trap_transition_factory", lambda **_kwargs: lambda _c: None
+    )
+    refused = prepare_riscv_handler_unwind(
+        RiscvSnapshot(
+            xlen=32,
+            pc=span.call_start,
+            sp=0x8001FFE0,
+            mstatus=0,
+            mcause=0x80000007,
+            mepc=0x80003010,
+            mtvec=span.entry,
+            registers={2: 0x8001FFE0, 8: 0x80011E00},
+        ),
+        root_pc=0x80004000,
+        span=span,
+        task_segment=_task_segment(),
+        irq_stack_bounds=lambda: (0x8001F000, 0x80020000, "symbol:isr_stack"),
+        nest_count=1,
+        endian="little",
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+        read=_Memory({}),
+    )
+    assert isinstance(refused, tuple)
+    assert refused[0] == "exception-context-unproven"
+
+
+def test_resolve_irq_stack_bounds_skips_unusable_evidence():
+    elf = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=243,
+        sections=(ElfSection(".text", 0x80000000, b"\x00" * 0x100, 0x4, 1),),
+        nobits_sections=((".timer_heap", 0x80020000, 0x1000),),
+    )
+    assert (
+        resolve_riscv_irq_stack_bounds_detail(
+            stack_object_bounds=lambda: (0x80030000, 0x80020000), elf=elf
+        )
+        is None
+    )
+
+
+def test_transition_factory_accepts_a_layout_without_a_saved_mstatus_slot():
+    span = replace(
+        _span_with_layout(epc_offset=0, sync_addend=0),
+        layout=replace(_span_with_layout().layout, mstatus_offset=None),
+    )
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    result = hook(_transition_context(read=_trap_frame(0x80003010)))
+    assert not isinstance(result, str)
+    assert result is not None
+    assert result.pc == 0x80003010

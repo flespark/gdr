@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -814,3 +815,427 @@ def test_api_transport_keeps_operation_argument_order(monkeypatch, capsys):
     _invoke(entrypoint, "api backtrace --json=operation --out=untouched --other")
     assert calls[-1] == ("backtrace", "--json=operation", "--out=untouched", "--other")
     assert capsys.readouterr().out.startswith('{\n  "ok": false')
+
+
+def test_entrypoint_prepends_its_own_directory_to_sys_path(monkeypatch):
+    """GDB does not add the script directory, so the entry point adds it first."""
+    import sys
+
+    root = str(Path(__file__).resolve().parents[3] / "src")
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if entry != root])
+
+    _load_entrypoint()
+
+    assert sys.path[0] == root
+
+
+def test_init_refusal_reports_an_active_session_in_text_and_json(monkeypatch, capsys):
+    """A second init explains itself instead of replacing the live adapter."""
+    from core.constants import GDR_API_SCHEMA_VERSION
+
+    entrypoint = _load_entrypoint()
+    warnings: list[str] = []
+    setups: list[str] = []
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: True)
+    monkeypatch.setattr(
+        entrypoint, "_setup_rtos", lambda *_args, **_kwargs: setups.append("setup")
+    )
+    monkeypatch.setattr(entrypoint, "warn", warnings.append)
+
+    _invoke(entrypoint, "init rtthread 4.0.5")
+
+    message = "an RTOS adapter is already initialized; add --force to replace it"
+    assert warnings == [message]
+    assert setups == []
+
+    _invoke(entrypoint, "init rtthread 4.0.5 --json")
+
+    assert json.loads(capsys.readouterr().out) == {
+        "schema_version": GDR_API_SCHEMA_VERSION,
+        "ok": False,
+        "rtos": "rtthread",
+        "version": "4.0.5",
+        "error": {"code": "already_initialized", "message": message},
+    }
+    assert setups == []
+
+
+def test_write_json_prefers_gdb_write_inside_a_session(monkeypatch, capsys):
+    """GDB's own stream renders the document; stdout is only the fallback."""
+    from types import SimpleNamespace
+
+    entrypoint = _load_entrypoint()
+    written: list[str] = []
+
+    monkeypatch.setattr(entrypoint, "gdb", SimpleNamespace(write=written.append))
+    entrypoint._write_json({"ok": True, "rtos": "rtthread"})
+
+    assert written == ['{"ok":true,"rtos":"rtthread"}\n']
+    assert capsys.readouterr().out == ""
+
+
+def test_probe_command_reports_warnings_and_unresolved_evidence(monkeypatch):
+    """Warnings ride above the table and an ambiguous probe says so."""
+    from types import SimpleNamespace
+
+    entrypoint = _load_entrypoint()
+    notes: list[str] = []
+    tables: list[list[list[str]]] = []
+    monkeypatch.setattr(entrypoint, "info", notes.append)
+    monkeypatch.setattr(entrypoint, "warn", notes.append)
+    monkeypatch.setattr(
+        entrypoint,
+        "print_table",
+        lambda rows, _headers, **_kwargs: tables.append(rows),
+    )
+    monkeypatch.setattr(
+        "core.api.api_call",
+        lambda _operation, *_args: {
+            "ok": True,
+            "warnings": ["adapter probing was skipped"],
+            "data": {
+                "candidates": [
+                    {
+                        "rtos": "rtthread",
+                        "version": None,
+                        "confidence": "range",
+                        "evidence": ["symbol: rt_thread_self"],
+                        "detail": "two versions share this symbol",
+                    }
+                ]
+            },
+        },
+    )
+
+    _invoke(entrypoint, "probe")
+
+    assert tables == [[["rtthread", "N/A", "range", "symbol: rt_thread_self"]]]
+    assert notes == [
+        "adapter probing was skipped",
+        "no unambiguous version; choose the RTOS and version manually",
+        "rtthread: two versions share this symbol",
+    ]
+    assert SimpleNamespace is not None
+
+    tables.clear()
+    notes.clear()
+    monkeypatch.setattr(
+        "core.api.api_call", lambda _operation, *_args: {"ok": True, "data": {}}
+    )
+
+    _invoke(entrypoint, "probe")
+
+    assert tables == [] and notes == []
+
+
+def test_registration_helpers_register_probes_and_transport_functions(monkeypatch):
+    """``gdr probe`` works before init because its channels register on load."""
+    entrypoint = _load_entrypoint()
+    probes: list[Any] = []
+    registrations: list[str] = []
+    monkeypatch.setattr("core.version.register_probe", probes.append)
+    monkeypatch.setattr(
+        "core.api.register_api_functions", lambda: registrations.append("api")
+    )
+
+    entrypoint._register_probes()
+    entrypoint._register_transport_functions()
+
+    assert [(probe.__module__, probe.__name__) for probe in probes] == [
+        ("rtthread.layout", "probe"),
+        ("freertos.layout", "probe"),
+    ]
+    assert registrations == ["api"]
+
+
+def test_reset_without_a_session_only_warns(monkeypatch):
+    """``gdr reset`` is idempotent: no session means nothing to drop."""
+    entrypoint = _load_entrypoint()
+    warnings: list[str] = []
+    notes: list[str] = []
+    monkeypatch.setattr(entrypoint, "warn", warnings.append)
+    monkeypatch.setattr(entrypoint, "info", notes.append)
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: False)
+    monkeypatch.setattr(
+        "core.backtrace.unwind_gdb.reset_boot_metadata_cache", lambda: None
+    )
+
+    entrypoint._reset_command()
+
+    assert warnings == ["no active RTOS adapter to reset"]
+    assert notes == []
+
+
+def test_reset_tolerates_an_adapter_without_a_cache_hook(monkeypatch):
+    """An adapter that keeps no caches still resets the session."""
+    from types import SimpleNamespace
+
+    entrypoint = _load_entrypoint()
+    notes: list[str] = []
+    steps: list[str] = []
+    monkeypatch.setattr(entrypoint, "info", notes.append)
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: True)
+    monkeypatch.setattr("core.adapter.active", lambda: SimpleNamespace())
+    monkeypatch.setattr("core.adapter.reset", lambda: steps.append("session"))
+    monkeypatch.setattr("core.adapter.next_generation", lambda: 1)
+    monkeypatch.setattr("core.printers.unregister_printers", lambda: None)
+    monkeypatch.setattr("core.commands.clear", lambda: None)
+    monkeypatch.setattr(
+        "core.backtrace.unwind_gdb.reset_boot_metadata_cache", lambda: None
+    )
+    monkeypatch.setattr("core.gdb_bridge.reset_target_caches", lambda: None)
+    monkeypatch.setattr("core.gdb_macros.reset_macro_cache", lambda: None)
+    monkeypatch.setattr("core.source_paths.reset_source_caches", lambda: None)
+
+    entrypoint._reset_command()
+
+    assert steps == ["session"]
+    assert notes == [
+        "GDR session reset; run `gdr init <rtos> <version>` to re-initialize"
+    ]
+
+
+def test_session_event_hooks_clear_caches_and_bump_the_generation(monkeypatch):
+    """Stop and objfile events invalidate caches without touching the target."""
+    from types import SimpleNamespace
+
+    entrypoint = _load_entrypoint()
+    connected: dict[str, object] = {}
+    steps: list[str] = []
+    resets: list[str] = []
+
+    class _Adapter:
+        def reset(self) -> None:
+            resets.append("adapter")
+
+    active_adapters: list[object | None] = [_Adapter()]
+
+    def connect(name: str):
+        return lambda handler: connected.setdefault(name, handler)
+
+    events = SimpleNamespace(
+        stop=SimpleNamespace(connect=connect("stop")),
+        new_objfile=SimpleNamespace(connect=connect("new_objfile")),
+    )
+    monkeypatch.setattr(entrypoint, "gdb", SimpleNamespace(events=events))
+    monkeypatch.setattr(entrypoint, "_EVENTS_REGISTERED", False)
+    monkeypatch.setattr(
+        entrypoint, "_reset_session_caches", lambda: steps.append("caches")
+    )
+    monkeypatch.setattr(
+        "core.adapter.next_generation", lambda: steps.append("generation")
+    )
+    monkeypatch.setattr("core.commands.render_watches", lambda: steps.append("watches"))
+    monkeypatch.setattr(
+        "core.backtrace.unwind_gdb.reset_boot_metadata_cache",
+        lambda: steps.append("boot"),
+    )
+    monkeypatch.setattr("core.adapter.active", lambda: active_adapters[0])
+
+    entrypoint._register_session_events()
+
+    assert entrypoint._EVENTS_REGISTERED is True
+    assert sorted(connected) == ["new_objfile", "stop"]
+
+    stop = connected["stop"]
+    new_objfile = connected["new_objfile"]
+    assert callable(stop) and callable(new_objfile)
+
+    stop()
+    new_objfile()
+    assert steps == ["generation", "watches", "generation", "caches", "boot"]
+    assert resets == ["adapter"]
+
+    active_adapters[0] = None
+    new_objfile()
+    assert resets == ["adapter"]
+    assert steps[-3:] == ["generation", "caches", "boot"]
+
+    entrypoint._register_session_events()
+    assert steps[-3:] == ["generation", "caches", "boot"]
+
+
+def test_initialize_requires_a_gdb_interpreter(monkeypatch, capsys):
+    """Sourcing the file outside GDB fails loudly instead of half-registering."""
+    entrypoint = _load_entrypoint()
+    monkeypatch.setattr(entrypoint, "gdb", None)
+
+    with pytest.raises(SystemExit) as excinfo:
+        entrypoint.initialize()
+
+    assert excinfo.value.code == 1
+    assert capsys.readouterr().err == "GDR must be sourced inside GDB.\n"
+
+
+def test_initialize_registers_the_tree_and_never_guesses_an_adapter(
+    monkeypatch, capsys
+):
+    """The bootstrap tree, probes and transport functions register before init."""
+    from types import SimpleNamespace
+
+    entrypoint = _load_entrypoint()
+    steps: list[str] = []
+    notes: list[str] = []
+    monkeypatch.setattr(entrypoint, "info", notes.append)
+    monkeypatch.setattr(entrypoint, "warn", notes.append)
+    monkeypatch.setattr(entrypoint, "gdb", SimpleNamespace())
+    monkeypatch.setattr(
+        entrypoint,
+        "_cli",
+        lambda: SimpleNamespace(
+            invoke=lambda *_args, **_kwargs: None,
+            complete=lambda *_args: [],
+        ),
+    )
+    monkeypatch.setattr(
+        entrypoint, "configure_non_tty_width", lambda: steps.append("width")
+    )
+    monkeypatch.setattr(
+        entrypoint, "register_gdb_command", lambda *_args: steps.append("command")
+    )
+    monkeypatch.setattr(entrypoint, "_register_probes", lambda: steps.append("probes"))
+    monkeypatch.setattr(
+        entrypoint, "_register_transport_functions", lambda: steps.append("transport")
+    )
+    monkeypatch.setattr(
+        entrypoint, "_register_session_events", lambda: steps.append("events")
+    )
+    monkeypatch.setattr(
+        entrypoint,
+        "_setup_rtos",
+        lambda rtos, version: steps.append(f"setup:{rtos}:{version}"),
+    )
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: False)
+    monkeypatch.setattr(entrypoint, "_environment_options", dict)
+
+    entrypoint.initialize()
+
+    assert steps == ["width", "command", "probes", "transport", "events"]
+    assert notes == [
+        "GDR loaded. Run `gdr init <rtos> <version>` to initialise support."
+    ]
+
+    monkeypatch.setattr(entrypoint, "_environment_options", lambda: {"rtos": "rtt"})
+    entrypoint.initialize()
+
+    assert notes[-1] == (
+        "GDR_RTOS and GDR_VERSION are both required for automatic initialisation"
+    )
+    assert "gdr init" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        entrypoint,
+        "_environment_options",
+        lambda: {"rtos": "rtt", "version": "4.0.5"},
+    )
+    entrypoint.initialize()
+
+    assert steps[-1] == "setup:rtt:4.0.5"
+    assert notes[-1] == (
+        "GDR loaded without an active adapter; run `gdr init <rtos> <version>`."
+    )
+
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: True)
+    notes.clear()
+    entrypoint.initialize()
+
+    assert notes == []
+
+
+def test_environment_options_accept_a_partial_configuration(monkeypatch):
+    """Each variable stands alone; a missing one simply contributes nothing."""
+    entrypoint = _load_entrypoint()
+    monkeypatch.delenv("GDR_RTOS", raising=False)
+    monkeypatch.delenv("GDR_VERSION", raising=False)
+
+    assert entrypoint._environment_options() == {}
+
+    monkeypatch.setenv("GDR_RTOS", "rtthread")
+
+    assert entrypoint._environment_options() == {"rtos": "rtthread"}
+
+    monkeypatch.delenv("GDR_RTOS")
+    monkeypatch.setenv("GDR_VERSION", "4.0.5")
+
+    assert entrypoint._environment_options() == {"version": "4.0.5"}
+
+
+def test_init_auto_json_mode_stays_silent_about_the_resolution(monkeypatch, capsys):
+    """``--json`` emits one document, not a log line about the resolution."""
+    entrypoint = _load_entrypoint()
+    setups: list[tuple[str, str]] = []
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: False)
+    monkeypatch.setattr(entrypoint, "_resolve_auto", lambda _rtos: "4.0.5")
+    monkeypatch.setattr(
+        entrypoint,
+        "_setup_rtos",
+        lambda rtos, version, **_kwargs: (
+            setups.append((rtos, version)) or TargetVerdict(version=(4, 0, 5))
+        ),
+    )
+
+    _invoke(entrypoint, "init rtthread auto --json")
+
+    assert setups == [("rtthread", "4.0.5")]
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+
+def test_setup_reports_an_unsupported_rtos_name(monkeypatch):
+    """An unknown adapter name names the supported pair instead of importing."""
+    entrypoint = _load_entrypoint()
+    warnings: list[str] = []
+    monkeypatch.setattr(entrypoint, "warn", warnings.append)
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: False)
+
+    verdict = entrypoint._setup_rtos("zephyr", "3.5.0")
+
+    assert warnings == [
+        "unsupported RTOS: 'zephyr'",
+        "currently supported: rtthread, freertos",
+    ]
+    assert verdict.code == "unsupported_rtos"
+    assert verdict.message == (
+        "unsupported RTOS: 'zephyr'; currently supported: rtthread, freertos"
+    )
+
+
+def test_setup_stops_when_the_target_check_finds_no_version(monkeypatch):
+    """A verdict without a version is the refusal: nothing is registered."""
+    entrypoint = _load_entrypoint()
+    infos: list[str] = []
+    monkeypatch.setattr(entrypoint, "info", infos.append)
+    monkeypatch.setattr("core.adapter.is_initialized", lambda: False)
+    monkeypatch.setattr(
+        "rtthread.layout.check_target",
+        lambda _value, **_kwargs: TargetVerdict(
+            code="no_target_evidence", message="no RT-Thread symbol matched"
+        ),
+    )
+
+    verdict = entrypoint._setup_rtos("rtthread", "4.0.5")
+
+    assert verdict.code == "no_target_evidence"
+    assert infos == []
+
+
+def test_rtthread_banner_names_smp_without_a_core_count():
+    """A single-core SMP build has no placement count to report."""
+    entrypoint = _load_entrypoint()
+
+    banner = entrypoint._format_rtthread_config(RtConfig(smp=True, cpu_count=0))
+
+    assert banner.startswith("config: smp: enable, heap: ")
+    assert "cores" not in banner
+
+
+def test_freertos_banner_omits_zero_cores_and_a_plain_heap():
+    """Placement counts only appear when the kernel exposes them."""
+    entrypoint = _load_entrypoint()
+
+    banner = entrypoint._format_freertos_config(
+        FreeRtosConfig(smp=True, number_of_cores=0, heap_kind=4)
+    )
+
+    assert banner.startswith("config: smp: enable, heap: heap_4, timers: ")
+    assert "cores" not in banner
+    assert "protector" not in banner

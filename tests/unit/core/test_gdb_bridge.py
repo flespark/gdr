@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import types
+from collections import namedtuple
 from pathlib import Path
 
 import pytest
@@ -1043,3 +1044,498 @@ def test_format_exception_returns_a_one_line_diagnostic():
     error = ValueError("boom")
     assert bridge.format_exception(error) == "ValueError: boom"
     assert "\n" not in bridge.format_exception(error)
+
+
+# ---------------------------------------------------------------------------
+# Session guards, allowlist, arch probe degradation
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_gdb_and_execute_degrade_outside_a_session(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", None)
+
+    assert bridge._gdb_execute("info symbol 0x1000") == ""
+    with pytest.raises(RuntimeError, match="not running inside GDB"):
+        bridge._ensure_gdb()
+
+
+def test_gdb_execute_refuses_commands_outside_the_allowlist(monkeypatch):
+    executed: list[str] = []
+    messages: list[str] = []
+
+    class _CommandGdb:
+        error = RuntimeError
+
+        def execute(self, command: str, *, to_string: bool):  # noqa: ARG002
+            executed.append(command)
+            return ""
+
+    monkeypatch.setattr(bridge, "gdb", _CommandGdb())
+    monkeypatch.setattr(printers, "err", messages.append)
+
+    assert bridge._gdb_execute("shell rm -rf /") == ""
+    assert executed == []
+    assert messages == ["refusing a GDB command outside the allowlist: 'shell'"]
+
+    assert bridge._gdb_execute("info symbol 0x1000") == ""
+    assert executed == ["info symbol 0x1000"]
+
+
+class _BrokenDeref:
+    def __int__(self) -> int:
+        return 1
+
+    def dereference(self):
+        raise RuntimeError("invalid memory")
+
+
+def test_safe_dereference_contains_a_failing_dereference():
+    assert bridge.safe_dereference(_BrokenDeref()) is None
+
+
+class _BrokenArchGdb:
+    class error(Exception):
+        pass
+
+    class MemoryError(Exception):
+        pass
+
+    def selected_inferior(self):
+        raise AttributeError("no inferior")
+
+    def lookup_type(self, _name: str):
+        raise AttributeError("no void")
+
+
+def test_get_arch_info_returns_none_when_both_width_probes_fail(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", _BrokenArchGdb())
+
+    assert bridge.get_arch_info() is None
+
+
+def test_get_arch_info_rejects_a_non_positive_pointer_width(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", _FakeArchGdb(0, "little endian"))
+
+    assert bridge.get_arch_info() is None
+
+
+def test_get_arch_info_returns_none_when_the_endian_probe_fails(monkeypatch):
+    fake = _FakeArchGdb(4, "little endian")
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    def boom(_command: str) -> str:
+        raise fake.error("cannot query endianness")
+
+    monkeypatch.setattr(bridge, "_gdb_execute", boom)
+
+    assert bridge.get_arch_info() is None
+
+
+# ---------------------------------------------------------------------------
+# Symbol table lookups
+# ---------------------------------------------------------------------------
+
+
+def test_global_symbol_lookup_is_cached_and_contains_lookup_errors(monkeypatch):
+    symbol = _Symbol(0x20001000)
+    fake = _LookupGdb(static={"cached": symbol})
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge._lookup_global_or_static_symbol("cached") is symbol
+    assert bridge._lookup_global_or_static_symbol("cached") is symbol
+    assert fake.lookups == [("global", "cached"), ("static", "cached")]
+
+
+class _ExplodingSymbolGdb:
+    error = RuntimeError
+
+    def lookup_global_symbol(self, _name: str):
+        raise RuntimeError("global table unreadable")
+
+    def lookup_static_symbol(self, _name: str):
+        raise RuntimeError("static table unreadable")
+
+
+def test_global_symbol_lookup_degrades_when_both_tables_raise(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", _ExplodingSymbolGdb())
+
+    assert bridge._lookup_global_or_static_symbol("missing") is None
+
+
+def test_lookup_symbols_honors_a_custom_single_lookup(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", None)
+
+    def single_lookup(name: str):
+        return f"value:{name}" if name == "found" else None
+
+    found = bridge.lookup_symbols("found", single_lookup=single_lookup)
+    assert found == ["value:found"]
+    assert bridge.lookup_symbols("absent", single_lookup=single_lookup) == []
+
+
+def test_lookup_symbols_degrades_when_the_global_table_raises(monkeypatch):
+    class _GlobalRaises(_LookupGdb):
+        def lookup_global_symbol(self, name: str):
+            self.lookups.append(("global", name))
+            raise self.error("global table unreadable")
+
+    monkeypatch.setattr(bridge, "gdb", _GlobalRaises())
+
+    assert bridge.lookup_symbols("g_var") == []
+
+
+def test_lookup_symbols_degrades_when_the_static_table_raises(monkeypatch):
+    class _StaticAllRaises(_LookupGdb):
+        def lookup_static_symbols(self, name: str):
+            self.lookups.append(("static_all", name))
+            raise self.error("static table unreadable")
+
+    monkeypatch.setattr(bridge, "gdb", _StaticAllRaises())
+
+    assert bridge.lookup_symbols("s_var") == []
+
+
+def test_lookup_symbols_ignores_a_non_iterable_static_result(monkeypatch):
+    class _StaticAllScalar(_LookupGdb):
+        def lookup_static_symbols(self, name: str):
+            self.lookups.append(("static_all", name))
+            return 7
+
+    monkeypatch.setattr(bridge, "gdb", _StaticAllScalar())
+
+    assert bridge.lookup_symbols("s_var") == []
+
+
+def test_lookup_symbols_falls_back_to_the_frame_aware_lookup(monkeypatch):
+    symbol = _Symbol(0x20001000)
+    fake = _LookupGdb(block={"frame_sym": symbol})
+    monkeypatch.setattr(bridge, "gdb", fake)
+    bridge._sync_symbol_cache_owner()
+    bridge._symbols_cache["frame_sym"] = ()
+
+    assert bridge.lookup_symbols("frame_sym") == [0x20001000]
+
+
+def test_lookup_symbol_at_returns_none_when_the_query_fails(monkeypatch):
+    class _InfoGdb:
+        error = RuntimeError
+
+    monkeypatch.setattr(bridge, "gdb", _InfoGdb())
+    monkeypatch.setattr(bridge, "_symbol_at_cache", {})
+
+    def boom(_command: str) -> str:
+        raise _InfoGdb.error("symbol table unavailable")
+
+    monkeypatch.setattr(bridge, "_gdb_execute", boom)
+
+    assert bridge.lookup_symbol_at(0x1000) is None
+
+
+# ---------------------------------------------------------------------------
+# Source lookups
+# ---------------------------------------------------------------------------
+
+
+def test_source_location_at_returns_none_on_a_line_table_error(monkeypatch):
+    class _LineGdb:
+        error = RuntimeError
+
+        def find_pc_line(self, _addr: int):
+            raise RuntimeError("no line table")
+
+    monkeypatch.setattr(bridge, "gdb", _LineGdb())
+
+    assert bridge.source_location_at(0x1000) is None
+
+
+def test_source_definition_at_falls_back_when_no_symbol_matches(monkeypatch):
+    fake = _DefinitionGdb("No symbol matches 0x1000.\n", None)
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.source_definition_at(0x1000) is None
+    assert fake.resolved == []
+
+
+def test_source_definition_at_skips_names_that_are_not_identifiers(monkeypatch):
+    fake = _DefinitionGdb("odd name+4 in section .text\n", None)
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.source_definition_at(0x1000) is None
+    assert fake.resolved == []
+
+
+def test_source_definition_at_falls_back_when_the_symbol_is_unresolved(monkeypatch):
+    fake = _DefinitionGdb("ghost_var in section .bss\n", None)
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.source_definition_at(0x2000) is None
+
+
+def test_source_definition_at_falls_back_for_a_descriptor_without_a_line(monkeypatch):
+    descriptor = types.SimpleNamespace(symtab=None, line=0, needs_frame=False)
+    fake = _DefinitionGdb("g_var in section .data\n", descriptor)
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.source_definition_at(0x20001000) is None
+
+
+class _RaisingSymtab:
+    @property
+    def symtab(self):
+        raise ValueError("no symtab")
+
+    @property
+    def line(self) -> int:
+        return 42
+
+    needs_frame = False
+
+
+def test_source_definition_at_ignores_an_unreadable_descriptor(monkeypatch):
+    fake = _DefinitionGdb("g_var in section .data\n", _RaisingSymtab())
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.source_definition_at(0x20001000) is None
+
+
+# ---------------------------------------------------------------------------
+# Loaded image, type, and memo helpers
+# ---------------------------------------------------------------------------
+
+
+def test_loaded_object_path_requires_gdb(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", None)
+
+    assert bridge.loaded_object_path() is None
+
+
+def test_loaded_object_path_reads_the_current_progspace(monkeypatch):
+    fake = types.SimpleNamespace(
+        current_progspace=lambda: types.SimpleNamespace(filename="/fw/app.elf")
+    )
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.loaded_object_path() == "/fw/app.elf"
+
+
+def test_loaded_object_path_degrades_without_a_usable_filename(monkeypatch):
+    class _ProgspaceRaises:
+        error = RuntimeError
+
+        def current_progspace(self):
+            raise RuntimeError("no progspace")
+
+    monkeypatch.setattr(bridge, "gdb", _ProgspaceRaises())
+    assert bridge.loaded_object_path() is None
+
+    for filename in (None, "", 42):
+        monkeypatch.setattr(
+            bridge,
+            "gdb",
+            types.SimpleNamespace(
+                current_progspace=lambda name=filename: types.SimpleNamespace(
+                    filename=name
+                )
+            ),
+        )
+        assert bridge.loaded_object_path() is None
+
+
+def test_type_size_and_field_names_degrade_for_unknown_type_names(monkeypatch):
+    monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
+    assert bridge.type_size("struct gone") is None
+    assert bridge.type_field_names("struct gone") == frozenset()
+
+    monkeypatch.setattr(
+        bridge, "lookup_type", lambda _name: _FakeDwarfType(fields=("node",))
+    )
+    assert bridge.type_field_names("struct item") == frozenset({"node"})
+
+
+def test_linker_symbol_address_degrades_when_gdb_rejects_the_label(monkeypatch):
+    class _AddressGdb:
+        error = RuntimeError
+
+        def parse_and_eval(self, _expr: str):
+            raise RuntimeError("no such symbol")
+
+    monkeypatch.setattr(bridge, "gdb", _AddressGdb())
+
+    assert bridge.linker_symbol_address("_estack") is None
+
+
+def test_list_variables_forwards_info_variables(monkeypatch):
+    monkeypatch.setattr(bridge, "_gdb_execute", lambda command: f"out:{command}")
+
+    assert bridge.list_variables() == "out:info variables"
+
+
+def test_loadable_ranges_requires_gdb(monkeypatch):
+    monkeypatch.setattr(bridge, "_loadable_ranges_cache", None)
+    monkeypatch.setattr(bridge, "gdb", None)
+
+    assert bridge.loadable_ranges() == ()
+
+
+def test_loadable_ranges_degrades_when_the_section_map_is_unreadable(monkeypatch):
+    class _NoFilesGdb:
+        error = RuntimeError
+
+    monkeypatch.setattr(bridge, "_loadable_ranges_cache", None)
+    monkeypatch.setattr(bridge, "gdb", _NoFilesGdb())
+
+    def boom(_command: str) -> str:
+        raise AttributeError("no info files")
+
+    monkeypatch.setattr(bridge, "_gdb_execute", boom)
+
+    assert bridge.loadable_ranges() == ()
+
+
+def test_loadable_ranges_skips_reversed_section_bounds(monkeypatch):
+    monkeypatch.setattr(bridge, "_loadable_ranges_cache", None)
+    monkeypatch.setattr(bridge, "gdb", _FilesGdb("0x2000 - 0x1000 is .data\n"))
+
+    assert bridge.loadable_ranges() == ()
+
+
+def test_read_bytes_degrades_when_memory_is_unreadable(monkeypatch):
+    class _MemoryFails(_FakeArchGdb):
+        def read_memory(self, _addr: int, _size: int) -> bytes:
+            raise self.MemoryError("unmapped")
+
+    monkeypatch.setattr(bridge, "gdb", _MemoryFails(4, "little endian"))
+
+    assert bridge.read_bytes(0x1000, 4) is None
+
+
+def test_source_line_reads_existing_lines_and_degrades(tmp_path):
+    source = tmp_path / "app.c"
+    source.write_text("int main() {\n    return 0;\n}\n", encoding="utf-8")
+
+    assert bridge._source_line(str(source), 2) == "return 0;"
+    assert bridge._source_line(str(source), 0) == ""
+    assert bridge._source_line(str(source), 99) == ""
+    assert bridge._source_line(str(tmp_path / "missing.c"), 1) == ""
+
+
+def test_show_last_exception_outside_a_handler_reports_the_misuse(monkeypatch):
+    messages: list[str] = []
+    monkeypatch.setattr(
+        bridge, "gdb", types.SimpleNamespace(write=lambda *_a, **_k: None)
+    )
+    monkeypatch.setattr(printers, "err", messages.append)
+
+    bridge.show_last_exception()
+
+    assert messages == ["show_last_exception() called outside of an exception handler"]
+
+
+_Frame = namedtuple("_Frame", "filename lineno method code")
+
+
+def test_show_last_exception_omits_unavailable_source_lines(monkeypatch):
+    writes: list[str] = []
+    shared = types.SimpleNamespace(write=writes.append, VERSION="13.2")
+    monkeypatch.setattr(bridge, "gdb", shared)
+    monkeypatch.setattr(printers, "gdb", shared)
+    monkeypatch.setattr(
+        bridge,
+        "_traceback",
+        types.SimpleNamespace(
+            extract_tb=lambda _tb: [_Frame("/fw/app.c", 12, "run", None)]
+        ),
+    )
+    monkeypatch.setattr(bridge, "_source_line", lambda _file, _line: "")
+
+    try:
+        raise ValueError("bad value")
+    except ValueError:
+        bridge.show_last_exception()
+
+    output = "".join(writes)
+    assert '  File "/fw/app.c", line 12, in run()' in output
+    assert "    " not in output
+    assert "GDB: 13.2" in output
+
+
+def test_gdb_function_guard_debug_reports_and_converts_unexpected_errors(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", _FunctionGdb())
+    monkeypatch.setattr(bridge, "is_debug", lambda: True)
+    shown: list[bool] = []
+    monkeypatch.setattr(bridge, "show_last_exception", lambda: shown.append(True))
+    monkeypatch.setattr(bridge, "propagate_exception", lambda: False)
+
+    @bridge.gdb_function_guard
+    def function():
+        raise ValueError("boom")
+
+    with pytest.raises(_FunctionGdb.GdbError, match="function: ValueError: boom"):
+        function()
+    assert shown == [True]
+
+    monkeypatch.setattr(bridge, "propagate_exception", lambda: True)
+
+    @bridge.gdb_function_guard
+    def propagating():
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        propagating()
+
+
+def test_gdb_function_guard_without_gdb_passes_the_exception_through(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", None)
+
+    @bridge.gdb_function_guard
+    def function():
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        function()
+
+
+def test_lookup_symbols_rejects_call_syntax_before_querying_gdb(monkeypatch):
+    fake = _LookupGdb()
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.lookup_symbols("bad()") == []
+    assert fake.lookups == []
+
+
+def test_lookup_type_returns_the_type_or_none(monkeypatch):
+    marker = object()
+    monkeypatch.setattr(
+        bridge, "gdb", types.SimpleNamespace(error=RuntimeError, lookup_type={}.get)
+    )
+    assert bridge.lookup_type("void") is None
+
+    monkeypatch.setattr(
+        bridge,
+        "gdb",
+        types.SimpleNamespace(
+            error=RuntimeError,
+            lookup_type=lambda name: marker if name == "void" else None,
+        ),
+    )
+    assert bridge.lookup_type("void") is marker
+    assert bridge.lookup_type("missing") is None
+
+    class _Raises:
+        error = RuntimeError
+
+        def lookup_type(self, _name: str):
+            raise RuntimeError("type table unreadable")
+
+    monkeypatch.setattr(bridge, "gdb", _Raises())
+    assert bridge.lookup_type("void") is None
+
+
+def test_eval_identifier_evaluates_only_plain_identifiers(monkeypatch):
+    fake = _EvalGdb({"RT_VER_NUM": 40005})
+    monkeypatch.setattr(bridge, "gdb", fake)
+
+    assert bridge.eval_identifier("RT_VER_NUM") == 40005
+    assert bridge.eval_identifier("missing") is None
+    assert bridge.eval_identifier("foo()") is None
+    assert fake.parsed == ["RT_VER_NUM", "missing"]

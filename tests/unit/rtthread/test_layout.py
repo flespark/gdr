@@ -753,3 +753,291 @@ def test_rv64_profile_uses_global_current_thread():
     assert profile.mutex_name == "test_mutex"
     assert profile.timer_name == "test_timer"
     assert profile.current_thread_expression == "rt_current_thread"
+
+
+class _ArrayGdb:
+    """GDB constants needed by the CPU-count probe."""
+
+    TYPE_CODE_ARRAY = 7
+
+    class error(Exception):
+        pass
+
+
+class _ArrayType:
+    """``_cpus[RT_CPUS_NR]`` type stand-in with a GDB range tuple."""
+
+    def __init__(self, low: int, high: int, code: int = _ArrayGdb.TYPE_CODE_ARRAY):
+        self.code = code
+        self._range = (low, high)
+
+    def range(self) -> tuple[int, int]:
+        return self._range
+
+    def strip_typedefs(self):
+        return self
+
+
+class _ArraySymbol:
+    def __init__(self, type_obj) -> None:
+        self.type = type_obj
+
+
+def test_probe_cpu_count_reads_the_cpu_table_length(monkeypatch):
+    """The array length is the configured CPU count, not a platform default."""
+    monkeypatch.setattr(layout_module, "gdb", _ArrayGdb)
+    symbols = {"_cpus": _ArraySymbol(_ArrayType(0, 3))}
+
+    assert layout_module._probe_cpu_count(symbols.get) == 4
+
+
+def test_probe_cpu_count_skips_a_table_that_is_not_an_array(monkeypatch):
+    """A scalar CPU handle is not a count, so the macro probe answers."""
+    monkeypatch.setattr(layout_module, "gdb", _ArrayGdb)
+    monkeypatch.setattr(layout_module, "read_macro_int", lambda _name: 2)
+    symbols = {"_cpus": _ArraySymbol(_ArrayType(0, 3, code=0))}
+
+    assert layout_module._probe_cpu_count(symbols.get) == 2
+
+
+def test_probe_cpu_count_is_unknown_without_an_inspectable_table(monkeypatch):
+    """An unreadable table and an absent macro leave the count unknown."""
+    monkeypatch.setattr(layout_module, "gdb", _ArrayGdb)
+    monkeypatch.setattr(layout_module, "read_macro_int", lambda _name: 0)
+
+    class _UnreadableSymbol:
+        @property
+        def type(self):
+            raise TypeError("no type")
+
+    assert layout_module._probe_cpu_count(lambda _name: _UnreadableSymbol()) is None
+
+
+def test_messagequeue_sender_list_gates_on_the_version_window():
+    """The sender wait list exists only on 3.1.4-3.1.5 and 4.0.2 and later."""
+    assert layout_module._messagequeue_has_sender_list((3, 1, 4)) is True
+    assert layout_module._messagequeue_has_sender_list((3, 1, 5)) is True
+    assert layout_module._messagequeue_has_sender_list((3, 1, 3)) is False
+    assert layout_module._messagequeue_has_sender_list((4, 0, 1)) is False
+    assert layout_module._messagequeue_has_sender_list((4, 0, 2)) is True
+
+
+def test_messagequeue_layout_omits_the_sender_list_on_400_and_401():
+    """4.0.0-4.0.1 dropped ``suspend_sender_thread``; the field is not described."""
+    fields = (
+        build_layouts(RtConfig(using_messagequeue=True), (4, 0, 1))
+        .structs["struct rt_messagequeue"]
+        .fields
+    )
+
+    assert "suspend_sender_thread" not in fields
+    assert "suspend_thread" in fields
+
+
+def test_resolve_object_type_code_rejects_an_unnamed_type():
+    """A blank type name cannot resolve to an object code."""
+    from rtthread.layout import resolve_object_type_code
+
+    assert resolve_object_type_code("   ", build_layouts(RtConfig())) is None
+
+
+def test_resolve_object_type_code_falls_back_to_the_registry_names():
+    """A layout without semantic codes still resolves through the type names."""
+    from core.layout import KernelLayout, ObjectTypeInfo
+    from rtthread.layout import resolve_object_type_code
+
+    layout = KernelLayout(
+        object_types={
+            7: ObjectTypeInfo(
+                7,
+                "struct rt_event",
+                ("parent", "list"),
+                ("next",),
+                name="Event",
+            )
+        }
+    )
+
+    assert resolve_object_type_code("event", layout) == 7
+    assert resolve_object_type_code("missing", layout) is None
+
+
+def test_system_heap_allocator_falls_back_to_the_smem_init_symbol(monkeypatch):
+    """An unnamed handle is small_mem only when ``rt_smem_init`` is exported."""
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+    handle = _Handle(_StructType("rt_unknown"))
+
+    assert (
+        layout_module._system_heap_allocator(
+            handle, lambda name: name == "rt_smem_init"
+        )
+        == "small_mem"
+    )
+    assert layout_module._system_heap_allocator(handle, lambda _name: False) is None
+
+
+def test_system_heap_allocator_degrades_on_an_uninspectable_handle(monkeypatch):
+    """A handle whose type cannot be read is not classified."""
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    class _UnreadableHandle:
+        @property
+        def type(self):
+            raise TypeError("no type")
+
+    assert (
+        layout_module._system_heap_allocator(_UnreadableHandle(), lambda _name: False)
+        is None
+    )
+
+
+def test_probe_using_memtrace_continues_past_a_header_without_an_owner_field():
+    """A block header without an owner member is not memtrace evidence."""
+
+    class _Field:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _TypeWithFields:
+        def __init__(self, *names: str) -> None:
+            self._names = names
+
+        def strip_typedefs(self):
+            return self
+
+        def fields(self):
+            return tuple(_Field(name) for name in self._names)
+
+    def lookup_type(name: str):
+        return _TypeWithFields("magic", "used") if name == "struct heap_mem" else None
+
+    assert (
+        layout_module._probe_using_memtrace(
+            lookup_type, lambda name: name == "memcheck"
+        )
+        is True
+    )
+    assert layout_module._probe_using_memtrace(
+        lambda _name: None, lambda _n: False
+    ) is (False)
+
+
+@pytest.mark.parametrize(
+    ("present", "expected"),
+    [({"memusage"}, "slab"), ({"_heap"}, "memheap")],
+)
+def test_detect_config_classifies_the_40_heap_globals(present, expected, monkeypatch):
+    """4.0 kernels name the allocator through their static heap globals."""
+    import core.gdb_bridge as bridge
+
+    monkeypatch.setattr(bridge, "symbol_exists", lambda name: name in present)
+    monkeypatch.setattr(
+        bridge, "lookup_symbol", lambda name: object() if name in present else None
+    )
+    monkeypatch.setattr(bridge, "lookup_type", lambda _name: None)
+    monkeypatch.setattr(gdb_macros, "macro_defined", lambda _name: False)
+    monkeypatch.setattr(layout_module, "read_macro_int", lambda _name: None)
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    assert layout_module.detect_config().heap_type == expected
+
+
+def test_thread_layout_adds_smp_and_optional_config_fields():
+    """SMP and the optional thread members are described only when compiled in."""
+    cfg = RtConfig(
+        smp=True,
+        using_event=True,
+        using_cpu_usage=True,
+        thread_has_pthread_data=True,
+    )
+    thread = build_layouts(cfg, (4, 1, 1)).structs["struct rt_thread"].fields
+
+    assert thread["bind_cpu"].path == ("bind_cpu",)
+    assert thread["oncpu"].summary is True
+    assert thread["scheduler_lock_nest"].path == ("scheduler_lock_nest",)
+    assert thread["cpus_lock_nest"].path == ("cpus_lock_nest",)
+    assert thread["critical_lock_nest"].path == ("critical_lock_nest",)
+    assert thread["event_set"].path == ("event_set",)
+    assert thread["event_info"].path == ("event_info",)
+    assert thread["duration_tick"].path == ("duration_tick",)
+    assert thread["pthread_data"].kind == "ptr"
+
+
+def test_thread_layout_omits_fields_the_kernel_did_not_compile():
+    """A kernel without init_priority or SMP gets neither field."""
+    thread = (
+        build_layouts(RtConfig(thread_has_init_priority=False), (4, 1, 1))
+        .structs["struct rt_thread"]
+        .fields
+    )
+
+    assert "init_priority" not in thread
+    assert "bind_cpu" not in thread
+    assert "event_set" not in thread
+    assert "duration_tick" not in thread
+    assert "pthread_data" not in thread
+
+
+def test_build_layouts_describes_event_mailbox_and_memheap_structs():
+    """Each enabled IPC struct is described with its field kinds and summaries."""
+    layout = build_layouts(
+        RtConfig(using_event=True, using_mailbox=True, using_memheap=True), (4, 1, 1)
+    )
+    event = layout.structs["struct rt_event"].fields
+    mailbox = layout.structs["struct rt_mailbox"].fields
+    memheap = layout.structs["struct rt_memheap"].fields
+
+    assert event["set"].kind == "hex"
+    assert event["set"].summary is True
+    assert mailbox["msg_pool"].kind == "ptr"
+    assert mailbox["size"].summary is True
+    assert mailbox["in_offset"].summary is True
+    assert mailbox["out_offset"].summary is True
+    assert mailbox["suspend_sender_thread"].kind == "list"
+    assert memheap["start_addr"].kind == "ptr"
+    assert memheap["pool_size"].summary is True
+    assert memheap["available_size"].summary is True
+    assert memheap["max_used_size"].path == ("max_used_size",)
+
+
+def test_heap_block_headers_omit_memtrace_owner_fields():
+    """Without MEMTRACE the block headers carry no owner member."""
+    small_40 = build_layouts(RtConfig(heap_type="small_mem"))
+    small_41 = build_layouts(RtConfig(heap_type="small_mem", using_memory_object=True))
+    memheap = build_layouts(RtConfig(heap_type="memheap"))
+
+    assert "thread" not in small_40.structs["struct heap_mem"].fields
+    assert "thread" not in small_41.structs["struct rt_small_mem_item"].fields
+    assert "owner_thread_name" not in memheap.structs["struct rt_memheap_item"].fields
+
+
+def test_detect_target_version_prefers_the_ordinal_triplet(monkeypatch):
+    """The 3.1.x ordinals are readable where no packed version exists."""
+    monkeypatch.setattr(version, "_version_triplet", lambda: (3, 1, 3))
+
+    assert version.detect_target_version() == (3, 1, 3)
+
+
+def test_detect_target_version_is_none_without_any_exported_constant(monkeypatch):
+    """No packed constant and no readable macro leaves the version unknown."""
+    monkeypatch.setattr(version, "_version_triplet", lambda: None)
+    monkeypatch.setattr(version, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(
+        version, "read_macro_int_in_source", lambda _name, _source: None
+    )
+    monkeypatch.setattr(version, "read_int", lambda value: value)
+
+    assert version.detect_target_version() is None
+
+
+def test_object_information_layout_is_read_from_the_kernel_layout():
+    """Registry traversal borrows the struct layout instead of rebuilding it."""
+    from core.layout import KernelLayout
+
+    layout = build_layouts(RtConfig())
+
+    assert (
+        layout_module.object_information_layout(layout)
+        is layout.structs["struct rt_object_information"]
+    )
+    assert layout_module.object_information_layout(KernelLayout()) is None

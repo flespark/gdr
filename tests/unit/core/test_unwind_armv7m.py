@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import struct
+import types
 from dataclasses import replace
 from typing import Any
 
 import pytest
 
+import core.backtrace.unwind_arm as arm_module
 from core.backtrace.unwind import SeedFrame, unwind_chain
 from core.backtrace.unwind_arm import (
     armv7m_exception_number_kind,
@@ -832,3 +834,825 @@ def test_elf_vector_table_fallback_when_scb_unreadable():
         return None
 
     assert armv7m_vector_entry(25, read=_corrupt_entry_read, elf=elf) is None
+
+
+# ---------------------------------------------------------------------------
+# Live register snapshots and seeds
+# ---------------------------------------------------------------------------
+
+
+class _ArmGdbError(Exception):
+    pass
+
+
+def _arm_gdb(registers: dict[str, int], *, fail_on: frozenset[str] = frozenset()):
+    class _Frame:
+        def pc(self) -> int:
+            if "pc" in fail_on:
+                raise _ArmGdbError("pc unavailable")
+            return registers["pc"]
+
+        def read_register(self, name: str) -> int:
+            if name in fail_on or name not in registers:
+                raise _ArmGdbError(f"{name} unavailable")
+            return registers[name]
+
+    return types.SimpleNamespace(error=_ArmGdbError, newest_frame=lambda: _Frame())
+
+
+def _arm_regs(**overrides: int) -> dict[str, int]:
+    values = {f"r{index}": 0x1000 + index for index in range(13)}
+    values.update(
+        pc=0x08000101,
+        sp=0x2000FFE0,
+        msp=0x2000FFE0,
+        psp=0x20001000,
+        lr=0x08000005,
+        xpsr=0x01000000,
+    )
+    values.update(overrides)
+    return values
+
+
+def test_arm_snapshot_reads_raw_registers_without_masking_the_pc():
+    snapshot, reason = arm_module.arm_snapshot(gdb_module=_arm_gdb(_arm_regs()))
+
+    assert reason == "ok" and snapshot is not None
+    assert (snapshot.pc, snapshot.sp, snapshot.msp, snapshot.psp) == (
+        0x08000101,
+        0x2000FFE0,
+        0x2000FFE0,
+        0x20001000,
+    )
+    assert snapshot.registers[0] == 0x1000
+    assert snapshot.registers[13] == 0x2000FFE0
+    assert snapshot.registers[14] == 0x08000005
+    assert snapshot.registers[15] == 0x08000101
+
+
+def test_arm_snapshot_requires_gdb_and_every_register():
+    assert arm_module.arm_snapshot() == (None, "live-registers-unavailable")
+
+    for fail_on in (frozenset({"pc"}), frozenset({"r5"})):
+        assert arm_module.arm_snapshot(
+            gdb_module=_arm_gdb(_arm_regs(), fail_on=fail_on)
+        ) == (
+            None,
+            "live-registers-unavailable",
+        )
+    assert arm_module.arm_snapshot(
+        gdb_module=_arm_gdb(_arm_regs(), fail_on=frozenset({"xpsr"}))
+    ) == (None, "exception-registers-unavailable")
+
+
+def _arm_snapshot_value(**overrides: int) -> arm_module.ArmSnapshot:
+    values: dict[str, int] = {
+        "pc": 0x08000101,
+        "sp": 0x2000FFE0,
+        "msp": 0x2000FFE0,
+        "psp": 0x20001000,
+        "xpsr": 0x01000019,
+    }
+    values.update(overrides)
+    registers = {index: 0x1000 + index for index in range(13)}
+    registers.update({13: values["sp"], 14: 0x08000005, 15: values["pc"]})
+    return arm_module.ArmSnapshot(
+        values["pc"],
+        values["sp"],
+        values["msp"],
+        values["psp"],
+        values["xpsr"],
+        registers,
+    )
+
+
+def test_arm_live_seed_requires_a_snapshot():
+    assert arm_module.arm_live_seed_detail(
+        "armv7-m", snapshot_reader=lambda: (None, "snapshot-unavailable")
+    ) == (None, "snapshot-unavailable")
+
+
+@pytest.mark.parametrize(
+    "overrides,isa,reason",
+    [
+        ({"msp": 0}, "armv7-m", "live-registers-unavailable"),
+        ({"psp": 0}, "armv7-m", "live-registers-unavailable"),
+        ({"xpsr": 0x01000019 & ~0x01000000}, "armv7-m", "exception-frame-not-thumb"),
+        ({"xpsr": 0x01000019}, None, "unsupported-exception-model"),
+        ({"xpsr": 0x01000007}, "armv7-m", "exception-number-invalid"),
+        ({"sp": 0x2000F000}, "armv7-m", "live-stack-selection-invalid"),
+    ],
+)
+def test_arm_live_seed_refuses_unproven_handler_state(overrides, isa, reason):
+    snapshot = _arm_snapshot_value(**overrides)
+
+    assert arm_module.arm_live_seed_detail(
+        isa, snapshot_reader=lambda: (snapshot, "ok")
+    ) == (None, reason)
+
+
+def test_arm_live_seed_reports_an_exception_context():
+    snapshot = _arm_snapshot_value()
+
+    seed, reason = arm_module.arm_live_seed_detail(
+        "armv7-m", root_pc=0x1000, snapshot_reader=lambda: (snapshot, "ok")
+    )
+
+    assert reason == "ok" and seed is not None
+    assert (seed.pc, seed.sp, seed.root_pc) == (0x08000100, 0x2000FFE0, 0x1000)
+    assert seed.exception_number == 25
+    assert seed.process_sp == 0x20001000
+
+
+def test_arm_live_seed_reads_a_thread_seed_without_csrs():
+    seed, reason = arm_module.arm_live_seed_detail(
+        "armv7-m", require_exception_registers=False, gdb_module=_arm_gdb(_arm_regs())
+    )
+    assert reason == "ok" and seed is not None
+    assert (seed.pc, seed.sp) == (0x08000100, 0x2000FFE0)
+    assert seed.regs[13] == 0x2000FFE0 and seed.regs[14] == 0x08000005
+    assert seed.exception_number is None
+
+
+def test_arm_live_seed_thread_path_requires_gdb_and_every_register():
+    assert arm_module.arm_live_seed_detail(
+        "armv7-m", require_exception_registers=False
+    ) == (None, "live-registers-unavailable")
+
+    regs = _arm_regs()
+    for fail_on in (frozenset({"pc"}), frozenset({"r3"}), frozenset({"lr"})):
+        assert arm_module.arm_live_seed_detail(
+            "armv7-m",
+            require_exception_registers=False,
+            gdb_module=_arm_gdb(regs, fail_on=fail_on),
+        ) == (None, "live-registers-unavailable")
+
+
+# ---------------------------------------------------------------------------
+# SCB, vector table and ELF fallbacks
+# ---------------------------------------------------------------------------
+
+
+class _VectorElf:
+    """ELF stand-in carrying vector sections without raw-reader accessors."""
+
+    def __init__(self, sections: dict[str, tuple[int, bytes]], *, symbols=()):
+        self._sections = dict(sections)
+        self.symbols = tuple(symbols)
+
+    def section_bounds(self, name: str):
+        entry = self._sections.get(name)
+        return None if entry is None else (entry[0], entry[0] + len(entry[1]))
+
+
+class _ReadableVectorElf(_VectorElf):
+    """ELF stand-in with ``read_at`` and ``section_data`` accessors."""
+
+    def read_at(self, address: int, size: int):
+        for base, blob in self._sections.values():
+            if base <= address and address + size <= base + len(blob):
+                return blob[address - base : address - base + size]
+        return None
+
+    def section_data(self, name: str):
+        entry = self._sections.get(name)
+        return None if entry is None else entry[1]
+
+
+class _SectionDataVectorElf(_VectorElf):
+    """ELF stand-in whose only vector bytes come from ``section_data``."""
+
+    def section_data(self, name: str):
+        entry = self._sections.get(name)
+        return None if entry is None else entry[1]
+
+
+def _vector_sections(*, count: int = 32, base: int = 0x00000000):
+    words = [0] * count
+    words[0] = 0x20004000
+    if count > 24:
+        words[24] = 0x08000301
+    return {".isr_vector": (base, struct.pack(f"<{count}I", *words))}
+
+
+def test_safe_mem_read_contains_a_runtime_error():
+    def broken(_address: int, _size: int) -> bytes:
+        raise RuntimeError("unmapped")
+
+    assert arm_module._safe_mem_read(broken, 0x1000, 4) is None
+    assert arm_module._safe_mem_read(lambda _a, _s: b"ab", 0x1000, 2) == b"ab"
+
+
+def test_elf_vector_section_bounds_prefers_a_valid_section():
+    elf = _VectorElf(_vector_sections())
+
+    assert arm_module._elf_vector_section_bounds(None) is None
+    assert arm_module._elf_vector_section_bounds(elf) == (0, 128)
+    assert arm_module._elf_vector_section_bounds(
+        _VectorElf({".vectors": (0x1000, bytes(12))})
+    ) == (0x1000, 0x100C)
+
+
+def test_elf_vector_section_bounds_falls_back_to_symbol_pairs():
+    elf = _VectorElf({})
+    symbols = {"g_pfnVectors": 0x0, "__Vectors_End": 0x80}
+
+    assert arm_module._elf_vector_section_bounds(elf, symbols.get) == (0x0, 0x80)
+    assert (
+        arm_module._elf_vector_section_bounds(elf, {"g_pfnVectors": 0x40}.get) is None
+    )
+    assert (
+        arm_module._elf_vector_section_bounds(
+            elf, {"g_pfnVectors": 0x0, "__Vectors_End": 0x7E}.get
+        )
+        is None
+    )
+    assert (
+        arm_module._elf_vector_section_bounds(_VectorElf({}), lambda _name: None)
+        is None
+    )
+
+
+def test_elf_vector_word_reads_raw_words_and_rejects_out_of_range_indexes():
+    elf = _VectorElf(_vector_sections())
+
+    assert arm_module._elf_vector_word(None, 0) is None
+    assert arm_module._elf_vector_word(elf, -1) is None
+    assert arm_module._elf_vector_word(_VectorElf({}), 0) is None
+    assert arm_module._elf_vector_word(elf, 32) is None
+    assert arm_module._elf_vector_word(elf, 0) is None
+
+
+def test_elf_vector_word_reads_section_data_when_no_raw_reader_exists():
+    elf = _SectionDataVectorElf(_vector_sections())
+
+    assert arm_module._elf_vector_word(elf, 24) == 0x08000301
+    assert arm_module._elf_vector_word(elf, 0) == 0x20004000
+
+
+def test_elf_vector_word_reads_raw_words_from_a_readable_elf():
+    elf = _ReadableVectorElf(_vector_sections())
+
+    assert arm_module._elf_vector_word(elf, 24) == 0x08000301
+    assert arm_module._elf_vector_word(elf, 31) == 0
+
+
+def test_read_le32_requires_a_complete_word():
+    assert arm_module._read_le32(lambda _a, _s: None, 0x1000) is None
+    assert arm_module._read_le32(lambda _a, _s: b"\x01\x02", 0x1000) is None
+    assert (
+        arm_module._read_le32(lambda _a, _s: b"\x01\x02\x03\x04", 0x1000) == 0x04030201
+    )
+
+
+def test_arm_ccr_stkalign_reads_the_alignment_bit():
+    def read(value: int | None):
+        return lambda _address, _size: (
+            None if value is None else struct.pack("<I", value)
+        )
+
+    assert arm_module.arm_ccr_stkalign(read=read((1 << 9) | 0x4)) is True
+    assert arm_module.arm_ccr_stkalign(read=read(0x4)) is False
+    assert arm_module.arm_ccr_stkalign(read=read(None)) is None
+
+
+def test_arm_cpuid_reads_the_part_number():
+    assert (
+        arm_module.arm_cpuid(read=lambda _a, _s: struct.pack("<I", 0x410CC200))
+        == 0x410CC200
+    )
+    assert arm_module.arm_cpuid(read=lambda _a, _s: None) is None
+
+
+@pytest.mark.parametrize(
+    "ictr,expected",
+    [(None, 31), (0x0, 47), (0xF, 511)],
+)
+def test_arm_external_exception_limit_prefers_ictr(ictr, expected):
+    def read(_address: int, _size: int):
+        return None if ictr is None else struct.pack("<I", ictr)
+
+    assert (
+        arm_module.arm_external_exception_limit(
+            read=read, elf=_VectorElf(_vector_sections())
+        )
+        == expected
+    )
+
+
+def test_arm_external_exception_limit_validates_the_elf_vector_size():
+    def no_scb(_address: int, _size: int):
+        return None
+
+    assert (
+        arm_module.arm_external_exception_limit(
+            read=no_scb, elf=_VectorElf({".isr_vector": (0, bytes(16))})
+        )
+        is None
+    )
+    assert (
+        arm_module.arm_external_exception_limit(
+            read=no_scb, elf=_VectorElf({".isr_vector": (0, bytes(80))})
+        )
+        == 19
+    )
+    assert arm_module.arm_external_exception_limit(read=no_scb, elf=None) is None
+
+
+def test_armv6m_vector_entry_requires_a_valid_number_and_odd_target():
+    odd = lambda _a, _s: struct.pack("<I", 0x08000301)  # noqa: E731
+    even = lambda _a, _s: struct.pack("<I", 0x08000300)  # noqa: E731
+
+    assert arm_module.armv6m_vector_entry(0, read=odd) is None
+    assert arm_module.armv6m_vector_entry(48, read=odd) is None
+    assert arm_module.armv6m_vector_entry(1, read=odd) is None
+    assert arm_module.armv6m_vector_entry(24, read=odd) == 0x08000300
+    assert arm_module.armv6m_vector_entry(24, read=even) is None
+
+
+def test_armv6m_vector_entry_falls_back_to_the_elf_vector_section():
+    elf = _SectionDataVectorElf(_vector_sections())
+
+    assert (
+        arm_module.armv6m_vector_entry(24, read=lambda _a, _s: None, elf=elf)
+        == 0x08000300
+    )
+    assert arm_module.armv6m_vector_entry(25, read=lambda _a, _s: None, elf=elf) is None
+
+
+def test_armv7m_vector_entry_requires_a_positive_number():
+    assert arm_module.armv7m_vector_entry(0) is None
+    assert arm_module.armv7m_vector_entry(-1) is None
+
+
+def test_armv7m_vector_entry_reads_vtor_and_falls_back_to_elf():
+    def vtor_read(_address: int, _size: int):
+        if _address == 0xE000ED08:
+            return struct.pack("<I", 0x20000000)
+        if _address == 0x20000000 + 25 * 4:
+            return struct.pack("<I", 0x08000401)
+        return None
+
+    assert arm_module.armv7m_vector_entry(25, read=vtor_read) == 0x08000400
+
+    def zero_entry(_address: int, _size: int):
+        if _address == 0xE000ED08:
+            return struct.pack("<I", 0x20000000)
+        return struct.pack("<I", 0)
+
+    assert (
+        arm_module.armv7m_vector_entry(
+            25, read=zero_entry, elf=_ReadableVectorElf(_vector_sections())
+        )
+        is None
+    )
+
+    def no_vtor(_address: int, _size: int):
+        return None
+
+    assert (
+        arm_module.armv7m_vector_entry(
+            24, read=no_vtor, elf=_SectionDataVectorElf(_vector_sections())
+        )
+        == 0x08000300
+    )
+    assert arm_module.armv7m_vector_entry(24, read=no_vtor, elf=None) is None
+
+
+@pytest.mark.parametrize(
+    "isa,read_value,expected",
+    [
+        ("armv6-m", 0x20004000, 0x20004000),
+        ("armv7-m", 0x20004000, 0x20004000),
+        ("armv7e-m", 0x20004000, 0x20004000),
+        ("armv8-m.mainline", 0x20004000, 0x20004000),
+        ("armv8-m.baseline", 0x20004000, None),
+        (None, 0x20004000, None),
+    ],
+)
+def test_arm_vector_initial_msp_reads_the_active_table(isa, read_value, expected):
+    def read(_address: int, _size: int):
+        return struct.pack("<I", read_value)
+
+    assert arm_module.arm_vector_initial_msp(isa, read=read, elf=None) == expected
+
+
+def test_arm_vector_initial_msp_rejects_a_misaligned_vtor():
+    def read(_address: int, _size: int):
+        return struct.pack("<I", 0x20000040)
+
+    assert arm_module.arm_vector_initial_msp("armv7-m", read=read) is None
+
+
+def test_arm_vector_initial_msp_falls_back_to_the_elf_vector_word():
+    elf = _SectionDataVectorElf(_vector_sections())
+
+    assert (
+        arm_module.arm_vector_initial_msp("armv7-m", read=lambda _a, _s: None, elf=elf)
+        == 0x20004000
+    )
+    assert (
+        arm_module.arm_vector_initial_msp(
+            "armv7-m",
+            read=lambda _a, _s: struct.pack("<I", 0x20004002),
+            elf=elf,
+        )
+        is None
+    )
+    assert (
+        arm_module.arm_vector_initial_msp("armv7-m", read=lambda _a, _s: None) is None
+    )
+
+
+# ---------------------------------------------------------------------------
+# Interrupt stack bounds resolution
+# ---------------------------------------------------------------------------
+
+
+def _symbols(**values: int):
+    return values.get
+
+
+def test_irq_stack_bounds_honors_the_explicit_override():
+    assert (
+        arm_module.resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=_symbols(__gdr_irq_stack_low=0x3000), elf=None
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=_symbols(
+                __gdr_irq_stack_low=0x3000, __gdr_irq_stack_top=0x3000
+            ),
+            elf=None,
+        )
+        is None
+    )
+    assert arm_module.resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=_symbols(__gdr_irq_stack_low=0x3000, __gdr_irq_stack_top=0x4000),
+        elf=None,
+    ) == (0x3000, 0x4000, "linker:__gdr_irq_stack_low..__gdr_irq_stack_top")
+
+
+def test_irq_stack_bounds_uses_standard_linker_pairs():
+    assert arm_module.resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=_symbols(__StackLimit=0x3000, __StackTop=0x4000), elf=None
+    ) == (0x3000, 0x4000, "linker:__StackLimit..__StackTop")
+
+
+def test_irq_stack_bounds_uses_a_dedicated_elf_section():
+    elf = _VectorElf({".irq_stack": (0x3000, bytes(0x100))})
+
+    assert arm_module.resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=_symbols(__StackTop=0x3100), elf=elf
+    ) == (0x3000, 0x3100, "section:.irq_stack")
+
+
+def test_irq_stack_bounds_pair_the_initial_msp_with_a_live_sp():
+    def no_scb(_address: int, _size: int):
+        raise RuntimeError("no target")
+
+    assert arm_module.resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=_symbols(__StackTop=0x4000),
+        read=no_scb,
+        elf=None,
+        live_msp=0x3FC0,
+    ) == (0x3FC0, 0x4000, "msp:live..__StackTop")
+
+    assert (
+        arm_module.resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=_symbols(__StackTop=0x4000),
+            read=no_scb,
+            elf=None,
+            live_msp=0x3FC0,
+            task_bounds=(0x3000, 0x3FF0),
+        )
+        is None
+    )
+
+
+def test_irq_stack_bounds_needs_a_usable_high_address():
+    def no_scb(_address: int, _size: int):
+        return None
+
+    assert (
+        arm_module.resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=_symbols(), read=no_scb, elf=None
+        )
+        is None
+    )
+    assert (
+        arm_module.resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=_symbols(__StackTop=0x20004002), read=no_scb, elf=None
+        )
+        is None
+    )
+
+
+def test_irq_stack_bounds_wrapper_returns_the_span_only():
+    assert arm_module.resolve_arm_irq_stack_bounds(
+        symbol_lookup=_symbols(__StackLimit=0x3000, __StackTop=0x4000), elf=None
+    ) == (0x3000, 0x4000)
+    assert (
+        arm_module.resolve_arm_irq_stack_bounds(
+            symbol_lookup=_symbols(), read=lambda _a, _s: None, elf=None
+        )
+        is None
+    )
+
+
+# ---------------------------------------------------------------------------
+# Handler setup validation order
+# ---------------------------------------------------------------------------
+
+
+def _handler_seed(number: int | None = 25, *, pc: int = 0x1008, sp: int = 0x3010):
+    seed = SeedFrame(pc, sp, {13: sp}, source="current")
+    return replace(seed, exception_number=number)
+
+
+def _prepare(**overrides: Any):
+    options: dict[str, Any] = {
+        "scheduler_running": lambda: True,
+        "irq_stack_bounds": lambda: (0x3000, 0x4000),
+        "capacity_reader": lambda: 47,
+        "stkalign_reader": lambda: True,
+        "vector_entry_reader": lambda _number: None,
+    }
+    options.update(overrides)
+    return options
+
+
+@pytest.mark.parametrize(
+    "overrides,isa,reason",
+    [
+        ({"seed": _handler_seed(None)}, "armv7-m", "unsupported-exception-model"),
+        (
+            {"seed": _handler_seed(7)},
+            "armv8-m.mainline",
+            "unsupported-exception-model",
+        ),
+        ({"scheduler_running": lambda: None}, "armv7-m", "scheduler-state-unavailable"),
+        ({"scheduler_running": lambda: False}, "armv7-m", "scheduler-not-running"),
+        (
+            {"irq_stack_bounds": lambda: None},
+            "armv7-m",
+            "exception-stack-bounds-unavailable",
+        ),
+        (
+            {"irq_stack_bounds": lambda: (0x4000, 0x5000)},
+            "armv7-m",
+            "exception-stack-outside-bounds",
+        ),
+        (
+            {"capacity_reader": lambda: None},
+            "armv7-m",
+            "exception-capacity-unavailable",
+        ),
+        (
+            {"capacity_reader": lambda: 4, "seed": _handler_seed(25)},
+            "armv7-m",
+            "exception-number-unimplemented",
+        ),
+        (
+            {"stkalign_reader": lambda: None},
+            "armv7-m",
+            "exception-alignment-unavailable",
+        ),
+    ],
+)
+def test_prepare_arm_handler_unwind_refusals(overrides, isa, reason):
+    options = _prepare(**overrides)
+
+    result = arm_module.prepare_arm_handler_unwind(
+        options.pop("seed", _handler_seed()), isa, **options
+    )
+
+    assert isinstance(result, tuple)
+    assert result[0] == reason
+
+
+@pytest.mark.parametrize(
+    "guard_reason,message_fragment",
+    [
+        (
+            "unsupported-exception-model",
+            "handler-mode seeds require a verified Armv6-M/Armv7-M/Armv7E-M model",
+        ),
+        ("scheduler-transition-unproven", "SVC/PendSV"),
+        ("exception-frame-type-unproven", "synchronous fault frame"),
+        ("exception-number-unverified", "verified external-IRQ proof scope"),
+        ("exception-number-invalid", "no architecturally valid exception"),
+    ],
+)
+def test_prepare_arm_handler_unwind_maps_every_guard_reason(
+    guard_reason, message_fragment
+):
+    result = arm_module.prepare_arm_handler_unwind(
+        _handler_seed(25),
+        "armv7-m",
+        guard_fn=lambda _number, _pc, _isa: guard_reason,
+        **_prepare(),
+    )
+
+    assert isinstance(result, tuple)
+    assert result[0] == guard_reason
+    assert message_fragment in result[1]
+
+
+def test_prepare_arm_handler_unwind_keeps_the_resolved_bounds_source():
+    three = arm_module.prepare_arm_handler_unwind(
+        _handler_seed(25),
+        "armv7-m",
+        **_prepare(irq_stack_bounds=lambda: (0x3000, 0x4000, "section:.irq_stack")),
+    )
+    assert not isinstance(three, tuple)
+    assert three.exception_segment.source == "section:.irq_stack"
+    assert three.exception_segment.ident == "exception:25"
+
+    two = arm_module.prepare_arm_handler_unwind(
+        _handler_seed(25), "armv7-m", **_prepare()
+    )
+    assert not isinstance(two, tuple)
+    assert two.exception_segment.source == (
+        "linker:__gdr_irq_stack_low..__gdr_irq_stack_top"
+    )
+
+
+def test_prepare_arm_handler_unwind_marks_a_vector_entry_stop():
+    setup = arm_module.prepare_arm_handler_unwind(
+        _handler_seed(25),
+        "armv7-m",
+        **_prepare(vector_entry_reader=lambda number: 0x1008 if number == 25 else None),
+    )
+
+    assert not isinstance(setup, tuple)
+    assert setup.seed.at_exception_entry is True
+    assert setup.exception_detector is arm_module.armv7m_exception_return_candidate
+    assert setup.exception_hook is arm_module.armv7m_exception_transition
+
+
+def test_prepare_arm_handler_unwind_selects_the_isa_hooks():
+    v6m = arm_module.prepare_arm_handler_unwind(
+        _handler_seed(25), "armv6-m", **_prepare(stkalign_reader=lambda: None)
+    )
+    assert not isinstance(v6m, tuple)
+    assert v6m.stkalign is True
+    assert v6m.exception_detector is arm_module.armv6m_exception_return_candidate
+    assert v6m.exception_hook is arm_module.armv6m_exception_transition
+
+    mainline = arm_module.prepare_arm_handler_unwind(
+        _handler_seed(25), "armv8-m.mainline", **_prepare()
+    )
+    assert not isinstance(mainline, tuple)
+    assert mainline.exception_hook is arm_module.armv8m_mainline_exception_transition
+
+
+def test_prepare_arm_handler_unwind_admits_a_fault_without_a_guard_call():
+    calls: list[int] = []
+
+    def guard(number: int, _pc: int, _isa: str) -> str | None:
+        calls.append(number)
+        return None
+
+    read = _Memory(
+        {
+            0xE000ED28: struct.pack("<I", 1 << 16),
+            0xE000ED2C: struct.pack("<I", 0),
+        }
+    )
+    setup = arm_module.prepare_arm_handler_unwind(
+        _handler_seed(6),
+        "armv7-m",
+        guard_fn=guard,
+        **_prepare(read=read),
+    )
+
+    assert not isinstance(setup, tuple)
+    assert calls == []
+    assert setup.fault is not None and setup.fault.precise is True
+
+
+def test_transition_guard_reason_short_circuits_the_frame_restore():
+    memory = _Memory({0x3010: _frame(pc=0x1010, lr=FD, xpsr=0x01000019)})
+    result = armv7m_exception_transition(
+        _context(
+            value=F1,
+            frame_sp=0x3010,
+            registers={13: 0x3010, 14: F1},
+            read=memory,
+            guard=lambda _ipsr, _pc: "exception-number-unverified",
+        )
+    )
+
+    assert result == "exception-number-unverified"
+
+
+def test_elf_vector_section_bounds_falls_back_without_a_section_accessor():
+    class _SymbolOnlyElf:
+        pass
+
+    elf = _SymbolOnlyElf()
+    symbols = {"g_pfnVectors": 0x0, "__Vectors_End": 0x80}
+
+    assert arm_module._elf_vector_section_bounds(elf, symbols.get) == (0x0, 0x80)
+
+
+class _SymbolVectorElf:
+    """ELF stand-in whose vector bounds come from symbols, not sections."""
+
+    def section_bounds(self, _name: str):
+        return None
+
+    def section_data(self, _name: str):
+        return bytes(0x80)
+
+
+class _ShortSectionElf(_SymbolVectorElf):
+    """ELF stand-in whose vector section bytes are shorter than its bounds."""
+
+    def section_bounds(self, _name: str):
+        return (0x0, 0x80)
+
+    def section_data(self, _name: str):
+        return bytes(0x8)
+
+
+def test_elf_vector_word_exhausts_sections_that_do_not_match_the_bounds():
+    symbols = {"g_pfnVectors": 0x0, "__Vectors_End": 0x80}
+
+    assert arm_module._elf_vector_word(_SymbolVectorElf(), 24, symbols.get) is None
+    assert arm_module._elf_vector_word(_ShortSectionElf(), 24, symbols.get) is None
+
+
+@pytest.mark.parametrize(
+    "symbols,expected",
+    [
+        ({"__StackLimit": 0x3000}, (0x3000, 0x4000, "linker:__StackLimit..vector[0]")),
+        ({"__StackTop": 0x4000}, None),
+    ],
+)
+def test_irq_stack_bounds_mixes_linker_lows_with_the_vector_msp(symbols, expected):
+    def read(address: int, _size: int):
+        if address in (0xE000ED08, 0x0):
+            return struct.pack("<I", 0x4000 if address == 0 else 0)
+        return None
+
+    assert (
+        arm_module.resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=symbols.get, read=read, elf=None
+        )
+        == expected
+    )
+
+
+def test_irq_stack_bounds_accepts_a_disjoint_task_stack():
+    def read(_address: int, _size: int):
+        return None
+
+    assert arm_module.resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=_symbols(__StackTop=0x4000),
+        read=read,
+        elf=None,
+        live_msp=0x3FC0,
+        task_bounds=(0x2000, 0x3000),
+    ) == (0x3FC0, 0x4000, "msp:live..__StackTop")
+
+
+def test_irq_stack_bounds_skips_unusable_sections():
+    elf = _VectorElf(
+        {
+            ".irq_stack": (0x3001, bytes(0x100)),
+            ".isr_stack": (0x3000, bytes(0x100)),
+        }
+    )
+
+    assert arm_module.resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=_symbols(), read=lambda _a, _s: None, elf=elf
+    ) == (0x3000, 0x3100, "section:.isr_stack")
+
+
+def test_arm_live_seed_returns_a_thread_context_from_the_exception_path():
+    snapshot = _arm_snapshot_value(xpsr=0x01000000)
+
+    seed, reason = arm_module.arm_live_seed_detail(
+        "armv7-m", snapshot_reader=lambda: (snapshot, "ok")
+    )
+
+    assert reason == "ok" and seed is not None
+    assert seed.exception_number == 0
+
+
+def test_armv7m_vector_entry_falls_back_when_the_entry_word_is_unreadable():
+    def read(address: int, _size: int):
+        if address == 0xE000ED08:
+            return struct.pack("<I", 0x20000000)
+        return None
+
+    assert (
+        arm_module.armv7m_vector_entry(
+            24, read=read, elf=_SectionDataVectorElf(_vector_sections())
+        )
+        == 0x08000300
+    )

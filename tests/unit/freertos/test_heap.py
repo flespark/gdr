@@ -337,6 +337,62 @@ def test_heap2_struct_size_symbol_names_follow_version(monkeypatch):
     assert new.struct_size == 8
 
 
+def test_struct_size_heap2_unknown_version_accepts_both_symbol_names(monkeypatch):
+    """An unknown heap_2 release may spell the header size either way."""
+    monkeypatch.setattr(heap, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(
+        heap, "type_size", lambda name: 8 if name == "BlockLink_t" else None
+    )
+    assert heap._struct_size(2, None, None) == 8
+
+
+def test_heap_array_size_falls_back_when_the_array_type_is_unreadable(monkeypatch):
+    """An undecodable ucHeap type leaves configTOTAL_HEAP_SIZE as the source."""
+    monkeypatch.setattr(heap, "lookup_symbol", lambda _name: _FakeValue(sizeof=0x1000))
+    monkeypatch.setattr(heap, "type_size", lambda _value: None)
+    monkeypatch.setattr(heap, "read_macro_int_in_source", lambda *_args: 49152)
+    assert heap._heap_array_size() == 49152
+
+
+def test_adjusted_heap_size_prefers_the_macro(monkeypatch):
+    """A readable configADJUSTED_HEAP_SIZE wins over the size derivation."""
+    monkeypatch.setattr(heap, "read_macro_int_in_source", lambda *_args: 49144)
+    assert heap._adjusted_heap_size(None) == 49144
+
+
+def test_pointer_bits_falls_back_to_the_target_pointer_width(monkeypatch):
+    """Without DWARF for size_t the architecture's pointer width decides."""
+    monkeypatch.setattr(heap, "type_size", lambda _name: None)
+    monkeypatch.setattr(
+        heap, "get_arch_info", lambda: SimpleNamespace(ptrsize=8, endian="little")
+    )
+    assert heap._pointer_bits() == 64
+    monkeypatch.setattr(heap, "get_arch_info", lambda: None)
+    assert heap._pointer_bits() == 32
+
+
+def test_target_endian_follows_arch_info(monkeypatch):
+    """No decoded architecture is read as little-endian."""
+    monkeypatch.setattr(heap, "get_arch_info", lambda: None)
+    assert heap._target_endian() == "little"
+    monkeypatch.setattr(
+        heap, "get_arch_info", lambda: SimpleNamespace(ptrsize=4, endian="big")
+    )
+    assert heap._target_endian() == "big"
+
+
+def test_block_values_rejects_unsupported_pointer_widths():
+    """Only 4- and 8-byte pointer members can be decoded."""
+    assert heap._block_values(0x2000, _heap4_geom(pointer_bits=24), None) is None
+
+
+def test_block_values_reports_unreadable_members(monkeypatch):
+    """A header whose members cannot be read yields no values."""
+    monkeypatch.setattr(heap, "read_field_at", lambda *_args: None)
+    monkeypatch.setattr(heap, "get_arch_info", lambda: _ARCH)
+    assert heap._block_values(0x2000, _heap4_geom(), None) is None
+
+
 # ---------------------------------------------------------------------------
 # canary deobfuscation
 # ---------------------------------------------------------------------------
@@ -377,6 +433,58 @@ def test_canary_deobfuscates_every_pointer(monkeypatch):
     assert walk.blocks[1].next_free == end
     assert walk.free_bytes == 80
     assert walk.free_blocks == 2
+
+
+class _RaisingValue:
+    """A gdb.Value stand-in whose members cannot be read at all."""
+
+    def __getitem__(self, _name):
+        raise TypeError("member is not readable")
+
+
+def test_free_list_head_unreadable_member_is_none(monkeypatch):
+    """A head whose pxNextFreeBlock cannot be read has no address."""
+    monkeypatch.setattr(heap, "lookup_symbol", lambda _name: _RaisingValue())
+    assert heap._free_list_head(0) is None
+
+
+def test_read_x_end_block_size_unreadable_member_is_none(monkeypatch):
+    """An xEnd whose xBlockSize cannot be read reports no size."""
+    monkeypatch.setattr(heap, "lookup_symbol", lambda _name: _RaisingValue())
+    assert heap._read_x_end_block_size() is None
+
+
+def test_heap_bases_refuse_a_symbol_without_an_address(monkeypatch):
+    """A symbol that resolves to no address cannot anchor a linear walk."""
+    monkeypatch.setattr(heap, "lookup_symbol", lambda _name: _FakeValue())
+    monkeypatch.setattr(heap, "value_address", lambda _value: 0)
+    assert heap._aligned_heap_base(8) is None
+    assert heap._heap2_aligned_base(8, (10, 3, 1)) is None
+
+
+def test_heap5_protector_extent_reads_the_region_bounds(monkeypatch):
+    """The protector's extreme region addresses bound the linear walk."""
+    monkeypatch.setattr(heap, "lookup_symbol", lambda name: name)
+    monkeypatch.setattr(
+        heap,
+        "read_int",
+        lambda value: 0x1000 if value == "pucHeapLowAddress" else 0x2000,
+    )
+    assert heap._heap5_protector_extent(True) == (0x1000, 0x2000)
+    monkeypatch.setattr(heap, "read_int", lambda _value: 0)
+    assert heap._heap5_protector_extent(True) == (None, None)
+
+
+def test_heap2_init_falls_back_to_the_free_list_head(monkeypatch):
+    """Without xEnd's size the head decides whether prvHeapInit ran."""
+    monkeypatch.setattr(heap, "lookup_symbol", lambda _name: None)
+    assert (
+        heap._heap_initialised(
+            HeapGeometry(kind=2, algorithm="heap_2", heap_low=0x3000)
+        )
+        is True
+    )
+    assert heap._heap_initialised(HeapGeometry(kind=2, algorithm="heap_2")) is False
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +571,50 @@ def test_free_list_terminated_at_null_is_corrupt(monkeypatch):
     walk = heap.walk_free_list(_heap4_geom())
     assert walk.corrupt is True
     assert "NULL" in (walk.corrupt_reason or "")
+
+
+def test_free_list_refuses_kinds_without_a_list():
+    """Only heap_2/4/5 maintain a free list."""
+    walk = heap.walk_free_list(HeapGeometry(kind=1, algorithm="heap_1"))
+    assert walk.blocks == []
+    assert walk.incomplete_reason == "no free list for this heap kind"
+
+
+def test_free_list_traversal_bound_truncates(monkeypatch):
+    """A chain longer than the traversal bound stops truncated, not hung."""
+    mem = {
+        0x2000: struct.pack("<II", 0x2008, 8),
+        0x2008: struct.pack("<II", 0x2040, 8),
+    }
+    _patch_read_bytes(monkeypatch, mem)
+    monkeypatch.setattr(heap, "GDR_MAX_TRAVERSAL_COUNT", 1)
+    walk = heap.walk_free_list(_heap4_geom())
+    assert walk.truncated is True
+    assert walk.free_blocks == 1
+
+
+def test_free_list_unreadable_header_is_corrupt(monkeypatch):
+    """A header outside readable memory ends the walk as corruption."""
+    _patch_read_bytes(monkeypatch, {})
+    walk = heap.walk_free_list(_heap4_geom())
+    assert walk.corrupt is True
+    assert walk.corrupt_reason == "unreadable block header at 0x2000"
+
+
+def test_free_list_misaligned_block_is_corrupt(monkeypatch):
+    """Every block header sits on a portBYTE_ALIGNMENT boundary."""
+    _patch_read_bytes(monkeypatch, {0x2004: struct.pack("<II", 0x2040, 8)})
+    walk = heap.walk_free_list(_heap4_geom(heap_low=0x2004))
+    assert walk.corrupt is True
+    assert walk.corrupt_reason == "misaligned free-list block at 0x2004"
+
+
+def test_free_list_block_outside_the_extent_is_corrupt(monkeypatch):
+    """A head below the linear base cannot belong to this heap."""
+    _patch_read_bytes(monkeypatch, {0x1000: struct.pack("<II", 0x2000, 8)})
+    walk = heap.walk_free_list(_heap4_geom(heap_low=0x1000))
+    assert walk.corrupt is True
+    assert walk.corrupt_reason == "free-list block 0x1000 outside the heap extent"
 
 
 # ---------------------------------------------------------------------------
@@ -610,6 +762,82 @@ def test_heap5_complete_walk_makes_extremes_a_total(monkeypatch):
     assert "partial" in snap.cross_check
 
 
+def test_linear_free_addresses_without_a_free_list():
+    """No free-list walk means no membership signal either."""
+    assert heap._linear_free_addresses(None) is None
+
+
+def test_linear_refuses_kinds_without_blocks():
+    """heap_1/3 have no block headers to tile."""
+    walk = heap.walk_linear(HeapGeometry(kind=1, algorithm="heap_1"))
+    assert walk.blocks == []
+    assert walk.incomplete_reason == "heap_1 has no block heap"
+
+
+def test_linear_traversal_bound_truncates(monkeypatch):
+    """A walk longer than the traversal bound stops truncated, not hung."""
+    mem = {
+        0x2000: struct.pack("<II", 0x2008, 8),
+        0x2008: struct.pack("<II", 0x2010, 8),
+    }
+    _patch_read_bytes(monkeypatch, mem)
+    monkeypatch.setattr(heap, "GDR_MAX_TRAVERSAL_COUNT", 1)
+    walk = heap.walk_linear(
+        _heap4_geom(heap_limit=0x2010, free_end=0x2010), free_list=HeapWalk()
+    )
+    assert walk.truncated is True
+    assert [block.address for block in walk.blocks] == [0x2000]
+
+
+def test_linear_misaligned_block_is_corrupt(monkeypatch):
+    """Every linear block starts on a portBYTE_ALIGNMENT boundary."""
+    _patch_read_bytes(monkeypatch, {0x2001: struct.pack("<II", 0, 8)})
+    walk = heap.walk_linear(_heap4_geom(linear_low=0x2001), free_list=HeapWalk())
+    assert walk.corrupt is True
+    assert walk.corrupt_reason == "misaligned block at 0x2001"
+
+
+def test_linear_unreadable_header_is_corrupt(monkeypatch):
+    """A linear header outside readable memory ends the walk as corruption."""
+    _patch_read_bytes(monkeypatch, {})
+    walk = heap.walk_linear(_heap4_geom(), free_list=HeapWalk())
+    assert walk.corrupt is True
+    assert walk.corrupt_reason == "unreadable block header at 0x2000"
+
+
+def test_linear_block_past_the_limit_is_corrupt(monkeypatch):
+    """A block whose size crosses the heap limit cannot be tiled."""
+    _patch_read_bytes(monkeypatch, {0x2000: struct.pack("<II", 0, 0x20)})
+    walk = heap.walk_linear(_heap4_geom(heap_limit=0x2010), free_list=HeapWalk())
+    assert walk.corrupt is True
+    assert walk.corrupt_reason == "block at 0x2000 extends past the heap limit"
+
+
+def test_heap5_linear_walk_stops_at_a_region_marker(monkeypatch):
+    """A zero-size marker below pxEnd leaves the walk explicitly partial."""
+    mem = {
+        0x1000: struct.pack("<II", 0x1010, 8),
+        0x1008: struct.pack("<II", 0x0, 0),
+    }
+    _patch_read_bytes(monkeypatch, mem)
+    geom = _heap5_geom(
+        linear_low=0x1000, heap_limit=0x1030, free_end=0x1040, canary_present=True
+    )
+    walk = heap.walk_linear(geom, free_list=HeapWalk())
+    assert [block.address for block in walk.blocks] == [0x1000]
+    assert (
+        walk.incomplete_reason == "heap_5: stopped at a region-end marker before pxEnd"
+    )
+
+    complete = heap.walk_linear(
+        _heap5_geom(
+            linear_low=0x1000, heap_limit=0x1008, free_end=0x1008, canary_present=True
+        ),
+        free_list=HeapWalk(),
+    )
+    assert complete.incomplete_reason is None
+
+
 # ---------------------------------------------------------------------------
 # cross-validate
 # ---------------------------------------------------------------------------
@@ -668,6 +896,35 @@ def test_cross_validate_ok_and_mismatch():
     )
     snap.cross_check = verdict
     assert heap.heap_status(snap) == "corrupt"
+
+
+def test_cross_validate_reports_unavailable_inputs_and_truncation():
+    """A missing counter or a bounded walk has no honest verdict."""
+    geom = _heap4_geom()
+    free_list, linear = _consistent_walks()
+    assert heap.cross_validate(free_list, linear, None, geom) == (
+        "unavailable: free list, linear walk or counter unavailable"
+    )
+    free_list.truncated = True
+    assert heap.cross_validate(free_list, linear, 100, geom) == (
+        "unavailable: truncated walk; traversal bound reached"
+    )
+
+
+def test_cross_validate_reports_free_block_count_mismatch():
+    """Equal bytes and addresses still disagree on the block count."""
+    free_list = HeapWalk(
+        free_bytes=100,
+        free_blocks=2,
+        blocks=[HeapBlock(address=0x2000, size=100, allocated=False)],
+    )
+    linear = HeapWalk(
+        free_bytes=100,
+        free_blocks=1,
+        blocks=[HeapBlock(address=0x2000, size=100, allocated=False)],
+    )
+    verdict = heap.cross_validate(free_list, linear, 100, _heap4_geom())
+    assert verdict == "mismatch: free-block count free-list 2 vs linear 1"
 
 
 # ---------------------------------------------------------------------------
@@ -847,6 +1104,39 @@ def test_heap1_reports_bump_pointer(monkeypatch):
     assert heap.heap_status(snap) == "good"
 
 
+def test_heap1_bump_pointer_past_the_array_leaves_free_unknown(monkeypatch):
+    """A bump pointer above the usable extent cannot yield a free size."""
+    monkeypatch.setattr(
+        heap,
+        "lookup_symbol",
+        lambda name: (
+            _FakeValue(scalar=50000)
+            if name == "xNextFreeByte"
+            else _FakeValue(sizeof=49152)
+            if name == "ucHeap"
+            else None
+        ),
+    )
+    _minimal_geometry_probes(monkeypatch)
+
+    snap = heap.heap_snapshot(build_layout(FreeRtosConfig(heap_kind=1), (10, 3, 1)))
+    assert snap.total == 49144
+    assert snap.free is None
+    assert dict(heap.heap_pairs(snap))["FreeSize"] == "N/A"
+
+
+def test_uninitialised_kind_without_a_counter_leaves_free_unset(monkeypatch):
+    """A kind with no xFreeBytesRemaining keeps FreeSize unavailable."""
+    geom = HeapGeometry(kind=1, algorithm="heap_1")
+    monkeypatch.setattr(heap, "heap_geometry", lambda _layout: geom)
+    monkeypatch.setattr(heap, "_heap_initialised", lambda _geom: False)
+
+    snap = heap.heap_snapshot(build_layout(FreeRtosConfig(heap_kind=1), (10, 3, 1)))
+    assert snap.initialised is False
+    assert snap.free is None
+    assert snap.cross_check == "unavailable: heap not initialised"
+
+
 def test_heap3_reports_opaque(monkeypatch):
     """heap_3 wraps malloc and exports no kernel heap: every counter is
     unavailable and the snapshot explains why."""
@@ -947,6 +1237,43 @@ def test_heap_block_table_shapes():
 
     snap = HeapSnapshot(geometry=_heap4_geom())
     assert heap.heap_block_table(snap) is None
+
+
+def test_heap_pairs_reports_walk_suffixes():
+    """Blocks/Holes carry the walk state so a partial count never looks exact."""
+    snap = HeapSnapshot(
+        geometry=_heap4_geom(),
+        free_list=HeapWalk(free_blocks=3, corrupt=True),
+        linear=HeapWalk(holes=2, truncated=True),
+        cross_check="ok",
+    )
+    pairs = dict(heap.heap_pairs(snap))
+    assert pairs["Blocks"] == "3 (corrupt)"
+    assert pairs["Holes"] == "2 (truncated)"
+
+
+def test_heap_block_table_reports_incomplete_and_corrupt_walks():
+    """The table states why a walk stopped instead of truncating silently."""
+    linear = HeapWalk(
+        free_blocks=1,
+        holes=1,
+        blocks=[HeapBlock(address=0x1000, size=8, allocated=False)],
+        incomplete_reason="heap_5: only the first region is walked",
+    )
+    table = heap.heap_block_table(HeapSnapshot(geometry=_heap5_geom(), linear=linear))
+    assert table.messages[1] == "heap_5: only the first region is walked"
+
+    free_list = HeapWalk(
+        free_bytes=8,
+        free_blocks=1,
+        blocks=[HeapBlock(address=0x1000, size=8, allocated=False)],
+        corrupt=True,
+        corrupt_reason="free-list cycle at 0x1000",
+    )
+    table = heap.heap_block_table(
+        HeapSnapshot(geometry=_heap4_geom(), free_list=free_list)
+    )
+    assert table.messages[1] == "free-list cycle at 0x1000"
 
 
 # ---------------------------------------------------------------------------
@@ -1153,3 +1480,65 @@ def test_heap_map_flags_a_truncated_walk(monkeypatch):
     assert heap is not None
     assert heap.truncated is True
     assert "bound" in heap.messages[0]
+
+
+def test_heap_map_reports_a_corrupt_walk(monkeypatch):
+    """A corrupt linear walk keeps its blocks and states why it stopped."""
+    walk = HeapWalk(
+        blocks=[HeapBlock(address=0x2000, size=64, allocated=True)],
+        corrupt=True,
+        corrupt_reason="linear walk ended before the heap limit",
+        incomplete_reason="heap_5: only the first region is walked",
+    )
+    monkeypatch.setattr(
+        adapter_module.heap_module, "heap_snapshot", lambda _layout: _snapshot(walk)
+    )
+
+    heap_map = _adapter().heap_map()
+
+    assert heap_map is not None
+    assert heap_map.truncated is True
+    assert heap_map.messages == [
+        "linear walk ended before the heap limit",
+        "heap_5: only the first region is walked",
+    ]
+
+
+def test_heap_report_explains_heap3_and_missing_allocators(monkeypatch):
+    """The report states why heap_3 and an allocator-free build have no heap."""
+    for algorithm, expected in (
+        ("heap_3", "libc heap is not inspectable"),
+        ("none", "no FreeRTOS heap allocator is linked"),
+    ):
+        snap = HeapSnapshot(geometry=HeapGeometry(kind=None, algorithm=algorithm))
+        monkeypatch.setattr(heap, "heap_snapshot", lambda _layout, _snap=snap: _snap)
+        report = _adapter().heap_report()
+
+        assert len(report.messages) == 1
+        assert expected in report.messages[0]
+        assert report.table_title == "Free list"
+
+
+def test_system_summary_degrades_when_the_checks_raise(monkeypatch):
+    """A failing checks probe keeps the summary rows and drops the section."""
+    layout = build_layout(FreeRtosConfig(heap_kind=4), (10, 3, 1))
+    adapter = _summary_adapter(monkeypatch, layout)
+    snap = HeapSnapshot(
+        geometry=HeapGeometry(kind=4, algorithm="heap_4"),
+        total=49152,
+        free=1000,
+        initialised=True,
+        cross_check="ok",
+    )
+    monkeypatch.setattr(heap, "heap_snapshot", lambda _l: snap)
+    monkeypatch.setattr(
+        adapter_module,
+        "system_checks",
+        lambda _layout: (_ for _ in ()).throw(TypeError("unreadable target")),
+    )
+
+    summary = adapter.system_summary()
+
+    assert summary.extra_pairs == []
+    assert summary.heap_allocator == "heap_4"
+    assert summary.heap_used == 49152 - 1000

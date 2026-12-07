@@ -892,3 +892,746 @@ def test_render_object_table_shortens_file_columns_and_passes_modes(monkeypatch)
             },
         )
     ]
+
+
+def test_renderers_warn_before_initialization(monkeypatch):
+    """Every renderer refuses to guess an adapter before ``gdr init``."""
+    warnings: list[str] = []
+    monkeypatch.setattr(commands, "active", lambda: None)
+    monkeypatch.setattr(commands, "warn", warnings.append)
+
+    commands.render_backtrace()
+    commands.render_system()
+    commands.render_objects()
+    commands.render_heap_dump("rtt")
+    commands.render_heap()
+
+    assert warnings == ["run `gdr init <rtos> <version>` first"] * 5
+
+
+@dataclass
+class _OverviewAdapter:
+    summary_table: ObjectTable | None = None
+    counts: dict[str, int] = field(default_factory=lambda: {"task": 1})
+    tables: dict[str, ObjectTable] = field(default_factory=dict)
+    task_output: ObjectTable = field(
+        default_factory=lambda: ObjectTable(headers=["Name"], rows=[["worker"]])
+    )
+
+    def object_summary_table(self) -> ObjectTable | None:
+        return self.summary_table
+
+    def object_counts(self) -> dict[str, int]:
+        return dict(self.counts)
+
+    def object_table(self, kind: str) -> ObjectTable | None:
+        return self.tables.get(kind)
+
+    def task_table(self) -> ObjectTable:
+        return self.task_output
+
+
+def test_objects_renderer_dispatches_tasks_listing_and_overview(monkeypatch):
+    """One renderer serves ``tasks``, a kind listing and the provenance overview."""
+    adapter = _OverviewAdapter()
+    tables: list[tuple[list[list[str]], list[str]]] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(commands, "active", lambda: adapter)
+    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(commands, "info", lambda _message: None)
+    monkeypatch.setattr(
+        commands,
+        "print_table",
+        lambda rows, headers, **_kwargs: tables.append((rows, headers)),
+    )
+
+    commands.render_objects("task")
+    commands.render_objects("mutex")
+    commands.render_objects("")
+    adapter.summary_table = ObjectTable(
+        headers=["Kind", "Source"], rows=[["task", "registry"]]
+    )
+    commands.render_objects("  ")
+
+    assert tables == [
+        ([["worker"]], ["Name"]),
+        ([["task", "1"]], ["Kind", "Count"]),
+        ([["task", "registry"]], ["Kind", "Source"]),
+    ]
+    assert warnings == ["object kind 'mutex' is not reliably enumerable"]
+
+
+def test_render_backtrace_warns_for_an_empty_target_and_missing_report(monkeypatch):
+    """Unwind requests fail closed with an actionable line, never a traceback."""
+    from types import SimpleNamespace
+
+    from core.adapter import BacktraceReport
+
+    warnings: list[str] = []
+    reports: list[BacktraceReport] = []
+    calls: list[tuple[str | None, int]] = []
+    report = BacktraceReport(
+        task="<current>",
+        address=0,
+        architecture="armv7m",
+        abi="eabi",
+        method="seed",
+        source="current",
+        complete=True,
+        stop_reason="task-exit",
+        truncated=False,
+        max_depth=8,
+        bounds="recorded",
+        frames=[],
+    )
+    state: dict[str, object] = {"report": report}
+
+    def _backtrace(target: str | None = None, max_depth: int = 32):
+        calls.append((target, max_depth))
+        return state["report"]
+
+    adapter = SimpleNamespace(backtrace=_backtrace)
+    monkeypatch.setattr(commands, "active", lambda: adapter)
+    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(commands, "render_backtrace_report", reports.append)
+
+    commands.render_backtrace()
+    commands.render_backtrace("  worker  ", 8)
+    commands.render_backtrace("   ")
+    state["report"] = None
+    commands.render_backtrace("worker")
+
+    assert calls == [(None, 32), ("worker", 8), ("worker", 32)]
+    assert reports == [report, report]
+    assert warnings == [
+        "task name or address must not be empty",
+        "this adapter cannot unwind task stacks",
+    ]
+
+
+def test_render_backtrace_report_prints_only_an_ambiguous_target_reason(monkeypatch):
+    """An ambiguous target has no frames to table, so its reason is the output."""
+    from core.adapter import BacktraceReport
+
+    report = BacktraceReport(
+        task="worker",
+        address=0x1000,
+        architecture="armv7m",
+        abi="eabi",
+        method="none",
+        source="task",
+        complete=False,
+        stop_reason="ambiguous-target",
+        truncated=False,
+        max_depth=8,
+        bounds="recorded",
+        frames=[],
+        messages=["task 'worker': matches 2 objects"],
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(
+        commands,
+        "print_table",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("no table for an ambiguous target")
+        ),
+    )
+
+    commands.render_backtrace_report(report)
+
+    assert warnings == ["task 'worker': matches 2 objects"]
+
+
+def test_render_heap_prints_pairs_messages_and_the_block_table(monkeypatch):
+    """The neutral heap renderer owns the detail/messages/table order."""
+    from core.adapter import HeapReport
+
+    report = HeapReport(
+        pairs=[("Algorithm", "small_mem")],
+        messages=["no allocator on this build"],
+        table=ObjectTable(headers=["Name"], rows=[["free"]]),
+    )
+    details: list[list[tuple[str, str]]] = []
+    infos: list[str] = []
+    tables: list[ObjectTable] = []
+    monkeypatch.setattr(commands, "active", lambda: _OverviewAdapter())
+    monkeypatch.setattr(commands, "collect_heap_report", lambda _adapter: report)
+    monkeypatch.setattr(commands, "print_detail", details.append)
+    monkeypatch.setattr(commands, "info", infos.append)
+    monkeypatch.setattr(
+        commands, "_render_object_table", lambda table: tables.append(table)
+    )
+
+    commands.render_heap()
+
+    assert details == [[("Algorithm", "small_mem")]]
+    assert infos == ["no allocator on this build"]
+    assert tables == [report.table]
+
+    monkeypatch.setattr(
+        commands,
+        "collect_heap_report",
+        lambda _adapter: HeapReport(pairs=[("Algorithm", "heap_4")]),
+    )
+    commands.render_heap()
+
+    assert details[-1] == [("Algorithm", "heap_4")]
+
+    monkeypatch.setattr(commands, "collect_heap_report", lambda _adapter: None)
+    commands.render_heap()
+
+    assert len(details) == 2
+
+
+def test_heap_dump_reports_a_missing_chain_and_a_render_failure(monkeypatch):
+    """A heap the adapter cannot walk, or a bitmap it cannot draw, ends in a warning."""
+    from types import SimpleNamespace
+
+    from core.adapter import HeapMap
+
+    warnings: list[str] = []
+    infos: list[str] = []
+    state: dict[str, object] = {"heap": None}
+    monkeypatch.setattr(
+        commands, "active", lambda: SimpleNamespace(heap_map=lambda: state["heap"])
+    )
+    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(commands, "info", infos.append)
+
+    commands.render_heap_dump("rtt")
+
+    assert warnings == [
+        "no heap block chain to draw (no heap, or the chain is not resolvable)"
+    ]
+
+    state["heap"] = HeapMap(
+        algorithm="heap_4", base=0x1000, end=0x1100, messages=["walk truncated"]
+    )
+
+    def _too_narrow(*_args, **_kwargs):
+        raise ValueError("bitmap width 8 is narrower than one 16-pixel cell")
+
+    monkeypatch.setattr(commands.heapmap, "render_png", _too_narrow)
+
+    commands.render_heap_dump("rtt", max_px=8, cell_px=16)
+
+    assert infos == ["walk truncated"]
+    assert warnings[-1] == "bitmap width 8 is narrower than one 16-pixel cell"
+
+
+def test_default_heap_image_path_names_the_generation(monkeypatch):
+    """Successive dumps must not overwrite each other's bitmap."""
+    import os
+
+    monkeypatch.setattr(commands, "current_generation", lambda: 7)
+
+    assert commands._default_heap_image("rtt") == os.path.join(
+        os.getcwd(), "gdr-heap-rtt-gen7.png"
+    )
+
+
+def test_argument_validators_reject_empty_and_out_of_range_values():
+    """Converters bound the values the GDB command line can pass through."""
+    from argparse import ArgumentTypeError
+
+    assert commands._object_target("worker") == "worker"
+    assert commands._positive_dimension("4") == 4
+    assert commands._cell_dimension("64") == 64
+
+    with pytest.raises(ArgumentTypeError, match="object selector must not be empty"):
+        commands._object_target("  ")
+    with pytest.raises(ArgumentTypeError, match="must be a positive integer"):
+        commands._positive_dimension("0")
+    with pytest.raises(ArgumentTypeError, match="must be between 1 and 64"):
+        commands._cell_dimension("65")
+    with pytest.raises(ArgumentTypeError, match="must be between 1 and 64"):
+        commands._cell_dimension("0")
+
+
+class _RuntimeAdapter:
+    """Adapter stand-in behind a registered command tree."""
+
+    def __init__(self) -> None:
+        self.counts = {"task": 1, "semaphore": 1}
+        self.resolution: object | None = None
+
+    def object_counts(self) -> dict[str, int]:
+        return dict(self.counts)
+
+    def task_table(self) -> ObjectTable:
+        return ObjectTable(headers=["Name"], rows=[["worker"]])
+
+    def object_table(self, kind: str) -> ObjectTable | None:
+        return (
+            ObjectTable(headers=["Name"], rows=[["work_sem"]])
+            if kind == "semaphore"
+            else None
+        )
+
+    def object_summary_table(self) -> ObjectTable | None:
+        return None
+
+    def object_detail(self, kind: str, target: str) -> ObjectDetail | None:  # noqa: ARG002
+        return ObjectDetail(pairs=[("Name", target)])
+
+    def system_summary(self):
+        from core.adapter import SystemSummary
+
+        return SystemSummary(current_task="worker")
+
+    def heap_report(self):
+        from core.adapter import HeapReport
+
+        return HeapReport(pairs=[("Algorithm", "small_mem")])
+
+    def heap_map(self):
+        return None
+
+    def backtrace(self, target: str | None = None, max_depth: int = 32):  # noqa: ARG002
+        return None
+
+    def find_task(self, target: str):  # noqa: ARG002
+        return object()
+
+    def find_object(self, kind: str, target: str):  # noqa: ARG002
+        return object()
+
+    def resolve_target(self, kind: str, target: str):  # noqa: ARG002
+        return self.resolution
+
+
+def _runtime(monkeypatch) -> tuple[commands.RtosCommandRuntime, _RuntimeAdapter, list]:
+    from rtthread.commands import build_help_tree
+
+    adapter = _RuntimeAdapter()
+    checks: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(commands, "active", lambda: adapter)
+    monkeypatch.setattr(commands, "info", lambda _message: None)
+    monkeypatch.setattr(commands, "warn", lambda _message: None)
+    monkeypatch.setattr(commands, "print_table", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(commands, "print_detail", lambda _pairs: None)
+    monkeypatch.setattr(commands, "collect_heap_report", lambda _adapter: None)
+    monkeypatch.setattr(commands, "render_heap_dump", lambda *_args, **_kwargs: None)
+    runtime = commands.RtosCommandRuntime(
+        "rtthread",
+        "rtt",
+        build_help_tree(),
+        gdb_help="RT-Thread command tree. Run `rtt help` for available commands.",
+        help_tree=build_help_tree,
+        object_names=lambda _kind: ["worker"],
+        render_check=lambda scope, target: checks.append((scope, target)),
+        usage="usage: rtthread <command>",
+        watch_usage="usage: rtthread watch <kind>",
+        unwatch_usage="usage: rtthread unwatch <kind>",
+        backtrace_usage="usage: rtthread backtrace [<task>] [--max-depth N]",
+    )
+    commands.clear()
+    return runtime, adapter, checks
+
+
+def test_runtime_dispatches_each_topic_action(monkeypatch):
+    """Listings, details, backtraces, checks and the heap dump route by action."""
+
+    runtime, adapter, checks = _runtime(monkeypatch)
+    rendered: list[tuple] = []
+    monkeypatch.setattr(
+        commands, "render_objects", lambda kind: rendered.append(("objects", kind))
+    )
+    monkeypatch.setattr(commands, "render_tasks", lambda: rendered.append(("tasks",)))
+    monkeypatch.setattr(commands, "render_system", lambda: rendered.append(("system",)))
+    monkeypatch.setattr(
+        commands,
+        "render_object_detail",
+        lambda kind, target: rendered.append(("detail", kind, target)),
+    )
+    monkeypatch.setattr(
+        commands,
+        "render_backtrace",
+        lambda target, depth: rendered.append(("backtrace", target, depth)),
+    )
+    monkeypatch.setattr(commands, "render_heap", lambda: rendered.append(("heap",)))
+    heap_dumps: list[tuple] = []
+    monkeypatch.setattr(
+        commands,
+        "render_heap_dump",
+        lambda *args, **kwargs: heap_dumps.append((args, kwargs)),
+    )
+
+    runtime.invoke("threads")
+    runtime.invoke("semaphore work_sem")
+    runtime.invoke("backtrace worker --max-depth 6")
+    runtime.invoke("backtrace")
+    runtime.invoke("heap")
+    runtime.invoke("heap dump")
+    runtime.invoke("heap dump --cell-pixel 4 --width 8")
+    runtime.invoke("check")
+    runtime.invoke("check thread worker")
+    runtime.invoke("system")
+    runtime.invoke("objects")
+
+    assert [entry[0] for entry in rendered] == [
+        "tasks",
+        "detail",
+        "backtrace",
+        "backtrace",
+        "heap",
+        "system",
+        "objects",
+    ]
+    assert rendered[1] == ("detail", "semaphore", "work_sem")
+    assert rendered[2] == ("backtrace", "worker", 6)
+    assert rendered[3] == ("backtrace", None, 32)
+    assert checks == [("system", None), ("thread", "worker")]
+    assert [dump[0] for dump in heap_dumps] == [
+        ("rtthread", ""),
+        ("rtthread", ""),
+    ]
+    assert adapter.counts["semaphore"] == 1
+
+
+def test_runtime_rejects_a_heap_bitmap_narrower_than_its_cells(monkeypatch):
+    """``--width`` below ``--cell-pixel`` is an argument error, not a crash."""
+    warnings: list[str] = []
+    runtime, _adapter, _checks = _runtime(monkeypatch)
+    monkeypatch.setattr(commands, "warn", warnings.append)
+
+    runtime.invoke("heap dump --cell-pixel 16 --width 8")
+
+    assert warnings == [
+        "usage: rtt heap dump [path] [--cell-pixel N] [--width W] [--row-bytes N]: "
+        "heap bitmap width 8 is narrower than one 16-pixel cell"
+    ]
+
+
+def test_runtime_watch_and_unwatch_round_trip(monkeypatch):
+    """Watch labels come from the typed command line and unwatch removes them."""
+    infos: list[str] = []
+    warnings: list[str] = []
+    runtime, _adapter, _checks = _runtime(monkeypatch)
+    monkeypatch.setattr(commands, "info", infos.append)
+    monkeypatch.setattr(commands, "warn", warnings.append)
+
+    runtime.invoke("watch semaphore work_sem")
+    runtime.invoke("watch backtrace --max-depth 6")
+
+    assert [entry.label for entry in commands.list_watches()] == [
+        "rtt semaphore work_sem",
+        "rtt backtrace --max-depth 6",
+    ]
+    assert infos == [
+        "watching semaphore work_sem",
+        "watching backtrace --max-depth 6",
+    ]
+
+    runtime.invoke("unwatch semaphore work_sem")
+    runtime.invoke("unwatch backtrace")
+
+    assert commands.list_watches() == []
+    assert infos[-2:] == [
+        "unwatched semaphore work_sem",
+        "unwatched backtrace",
+    ]
+
+    runtime.invoke("unwatch semaphore absent")
+
+    assert warnings == ["no such watch: semaphore absent"]
+
+
+def test_runtime_reports_a_refused_watch(monkeypatch):
+    """A refused watch is a warning naming the reason, and the set stays unchanged."""
+    warnings: list[str] = []
+    runtime, _adapter, _checks = _runtime(monkeypatch)
+    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(
+        commands, "add_watch", lambda *_args, **_kwargs: "this adapter cannot unwind"
+    )
+
+    runtime.invoke("watch tasks")
+    runtime.invoke("watch semaphore work_sem")
+
+    assert warnings == [
+        "this adapter cannot unwind",
+        "this adapter cannot unwind",
+    ]
+    assert commands.list_watches() == []
+
+
+def test_runtime_clear_watches_requires_the_all_flag(monkeypatch):
+    """Bare ``unwatch`` cannot silently drop the whole set."""
+    warnings: list[str] = []
+    runtime, _adapter, _checks = _runtime(monkeypatch)
+    monkeypatch.setattr(commands, "warn", warnings.append)
+    monkeypatch.setattr(commands, "info", lambda _message: None)
+    commands.add_watch("rtt tasks", "task", None)
+
+    runtime.invoke("unwatch")
+    assert len(commands.list_watches()) == 1
+
+    runtime.invoke("unwatch --all")
+
+    assert commands.list_watches() == []
+    assert warnings == [
+        "usage: rtthread unwatch <kind>: provide a watch target or --all"
+    ]
+
+
+def test_watch_refusals_use_the_structured_resolution(monkeypatch):
+    """An adapter-owned resolver decides ambiguity and absence, not string parsing."""
+    from core.object_ref import ObjectResolution
+
+    runtime_adapter = _RuntimeAdapter()
+    monkeypatch.setattr(commands, "active", lambda: runtime_adapter)
+    commands.clear()
+
+    runtime_adapter.resolution = ObjectResolution(
+        status="ambiguous", message="semaphore 'x': matches 2 objects"
+    )
+    assert commands.add_watch("rtt sem", "semaphore", "x") == (
+        "semaphore 'x': matches 2 objects"
+    )
+
+    runtime_adapter.resolution = ObjectResolution(status="ambiguous")
+    assert commands.add_watch("rtt sem", "semaphore", "x") == (
+        "semaphore 'x': ambiguous reference; specify a unique symbol or address"
+    )
+
+    runtime_adapter.resolution = ObjectResolution(status="not_found")
+    assert commands.add_watch("rtt sem", "semaphore", "x") == (
+        "semaphore 'x': not found or type not enabled"
+    )
+
+    runtime_adapter.resolution = ObjectResolution(status="found", value=object())
+    assert commands.add_watch("rtt sem", "semaphore", "x") is None
+    assert [entry.target for entry in commands.list_watches()] == ["x"]
+    commands.clear()
+
+
+def test_render_watches_is_silent_when_the_watch_outlives_its_adapter(monkeypatch):
+    """A stop after ``gdr reset`` must not print stale snapshots."""
+    commands.clear()
+    monkeypatch.setattr(commands, "active", lambda: _WatchAdapter())
+    commands.add_watch("rtt tasks", "task", None)
+    infos: list[str] = []
+    monkeypatch.setattr(commands, "info", infos.append)
+    monkeypatch.setattr(commands, "active", lambda: None)
+
+    commands.render_watches()
+
+    assert infos == []
+    assert len(commands.list_watches()) == 1
+    commands.clear()
+
+
+def test_render_entry_skips_an_adapter_that_lost_a_capability(monkeypatch):
+    """A watch stays registered; a capability that disappeared renders as skipped."""
+    from types import SimpleNamespace
+
+    infos: list[str] = []
+    monkeypatch.setattr(commands, "info", infos.append)
+    adapter = _RuntimeAdapter()
+    entry = commands.Watch(kind="backtrace", target=None, label="rtt backtrace")
+
+    commands._render_entry(SimpleNamespace(object_counts=adapter.object_counts), entry)
+    commands._render_entry(
+        adapter, commands.Watch(kind="mutex", target=None, label="rtt mutex")
+    )
+
+    adapter.counts = {"task": 1, "semaphore": 1, "mutex": 1}
+    monkeypatch.setattr(commands, "collect_object_listing", lambda _a, _k: None)
+    commands._render_entry(
+        adapter, commands.Watch(kind="mutex", target=None, label="rtt mutex")
+    )
+
+    monkeypatch.setattr(commands, "collect_object_detail", lambda _a, _k, _t: None)
+    commands._render_entry(
+        adapter, commands.Watch(kind="mutex", target="m1", label="rtt mutex m1")
+    )
+
+    assert infos == [
+        "[gdr watch: rtt backtrace] skipped: this adapter cannot unwind task stacks",
+        "[gdr watch: rtt mutex] skipped: kind not enumerable now",
+        "[gdr watch: rtt mutex] skipped: kind not enumerable now",
+        "[gdr watch: rtt mutex m1] skipped: kind not enumerable now",
+    ]
+
+
+def test_runtime_register_types_once_and_requires_gdb(monkeypatch):
+    """Registration resumes after a partial failure and never double-registers."""
+    from types import SimpleNamespace
+
+    runtime, _adapter, _checks = _runtime(monkeypatch)
+    registered: list[str] = []
+    executed: list[str] = []
+    infos: list[str] = []
+    monkeypatch.setattr(
+        commands,
+        "gdb",
+        SimpleNamespace(execute=executed.append),
+    )
+    monkeypatch.setattr(
+        commands,
+        "register_gdb_command",
+        lambda _gdb, name, *_rest: registered.append(name),
+    )
+    monkeypatch.setattr(commands, "info", infos.append)
+
+    runtime.register()
+    runtime.register()
+
+    assert registered == ["rtthread"]
+    assert executed == ["alias rtt = rtthread"]
+    assert infos == ["rtthread commands registered (alias: rtt)"]
+
+    resumed, _adapter, _checks = _runtime(monkeypatch)
+    resumed._command_registered = True
+    monkeypatch.setattr(commands, "info", lambda _message: None)
+    resumed.register()
+
+    assert executed == ["alias rtt = rtthread", "alias rtt = rtthread"]
+    assert registered == ["rtthread"]
+
+    monkeypatch.setattr(commands, "gdb", None)
+    without_gdb, _adapter, _checks = _runtime(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="not running inside GDB"):
+        without_gdb.register()
+
+
+def test_register_functions_requires_gdb():
+    """Outside GDB the function registration refuses instead of half-registering."""
+    commands._registered_functions.clear()
+
+    with pytest.raises(RuntimeError, match="not running inside GDB"):
+        commands.register_functions()
+
+
+def _load_commands_module_with_gdb(monkeypatch, fake_gdb):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setitem(sys.modules, "gdb", fake_gdb)
+    path = Path(commands.__file__)
+    spec = importlib.util.spec_from_file_location("core.commands_probe", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "core.commands_probe", module)
+    spec.loader.exec_module(module)
+    module._registered_functions.clear()
+    return module
+
+
+def test_make_pointer_array_packs_target_pointers(monkeypatch):
+    """``$gdr_tasks()`` must return a typed host value, never a target write."""
+    from types import ModuleType, SimpleNamespace
+
+    packed: list[tuple] = []
+
+    class _Value:
+        def __init__(self, value, type_=None) -> None:
+            self.value = value
+            self.type = type_
+
+        def __int__(self) -> int:
+            return int(self.value)
+
+    class _Type:
+        def __init__(self, code: int = 0) -> None:
+            self.code = code
+
+        def strip_typedefs(self) -> _Type:
+            return self
+
+        def pointer(self) -> _Type:
+            return _Type(3)
+
+        def array(self, upper: int) -> tuple[str, int]:
+            return ("array", upper)
+
+    class _Pointer:
+        def __init__(self, address: int) -> None:
+            self.type = _Type(3)
+            self.address = _Value(0)
+            self._address = address
+
+        def __int__(self) -> int:
+            return self._address
+
+    class _UnreadablePointer:
+        type = _Type(3)
+
+        def __int__(self) -> int:
+            raise TypeError("unreadable")
+
+    class _Struct:
+        def __init__(self, address: int | None) -> None:
+            self.type = _Type(4)
+            self.address = None if address is None else _Value(address)
+
+    fake_gdb = ModuleType("gdb")
+    fake_gdb.Value = _Value  # type: ignore[attr-defined]
+    fake_gdb.Function = type("_Function", (), {"__init__": lambda _self, _name: None})  # type: ignore[attr-defined]
+    fake_gdb.TYPE_CODE_PTR = 3  # type: ignore[attr-defined]
+    fake_gdb.error = RuntimeError  # type: ignore[attr-defined]
+    module = _load_commands_module_with_gdb(monkeypatch, fake_gdb)
+    module.gdb.Value = lambda *args: packed.append(args) or _Value(*args)  # type: ignore[assignment]
+    monkeypatch.setattr(
+        module,
+        "get_arch_info",
+        lambda: SimpleNamespace(endian="little", ptrsize=4),
+    )
+
+    assert module._make_pointer_array([]).value == 0
+    assert module._make_pointer_array([_Struct(None)]).value == 0
+
+    monkeypatch.setattr(module, "get_arch_info", lambda: None)
+    assert module._make_pointer_array([_Pointer(0x1000)]).value == 0
+
+    monkeypatch.setattr(
+        module, "get_arch_info", lambda: SimpleNamespace(endian="big", ptrsize=3)
+    )
+    assert module._make_pointer_array([_Pointer(0x1000)]).value == 0
+
+    monkeypatch.setattr(
+        module, "get_arch_info", lambda: SimpleNamespace(endian="little", ptrsize=4)
+    )
+    packed.clear()
+
+    pointer_buffer = module._make_pointer_array(
+        [_Pointer(0x20000000), _UnreadablePointer(), _Pointer(0x20003000)]
+    )
+    struct_buffer = module._make_pointer_array(
+        [_Struct(None), _Struct(0x20001000), _Struct(0x20002000)]
+    )
+
+    assert packed == [
+        (b"\x00\x00\x00\x20\x00\x30\x00\x20", ("array", 1)),
+        (b"\x00\x10\x00\x20\x00\x20\x00\x20", ("array", 1)),
+    ]
+    assert pointer_buffer.value == b"\x00\x00\x00\x20\x00\x30\x00\x20"
+    assert struct_buffer.value == b"\x00\x10\x00\x20\x00\x20\x00\x20"
+
+
+def test_register_functions_registers_the_three_names_once(monkeypatch):
+    """``gdr init`` re-registers nothing, matching the API transport contract."""
+    from types import ModuleType
+
+    created: list[str] = []
+
+    class _GdbFunction:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            created.append(name)
+
+    fake_gdb = ModuleType("gdb")
+    fake_gdb.Function = _GdbFunction  # type: ignore[attr-defined]
+    fake_gdb.Value = lambda value, *_rest: value  # type: ignore[attr-defined]
+    fake_gdb.TYPE_CODE_PTR = 3  # type: ignore[attr-defined]
+    fake_gdb.error = RuntimeError  # type: ignore[attr-defined]
+    module = _load_commands_module_with_gdb(monkeypatch, fake_gdb)
+
+    module.register_functions()
+    module.register_functions()
+
+    assert created == ["gdr_task", "gdr_tasks", "gdr_object"]

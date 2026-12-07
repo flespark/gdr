@@ -16,6 +16,7 @@ from typing import (
 
 import pytest
 
+import core.adapter as adapter_api
 from core.adapter import (
     Cell,
     CheckFinding,
@@ -23,6 +24,7 @@ from core.adapter import (
     ObjectDetail,
     ObjectTable,
     address_cell,
+    build_backtrace_report,
     check_findings,
     count_cell,
     merged_detail_table,
@@ -722,3 +724,185 @@ def test_parse_user_address_rejects_names_zero_and_garbage():
     assert parse_user_address("0") is None
     assert parse_user_address("0xZZ") is None
     assert parse_user_address("12px") is None
+
+
+def _unwind_frame(
+    index: int, pc: int, method: str, evidence: tuple[str, ...] = ()
+) -> Any:
+    return SimpleNamespace(
+        index=index,
+        pc=pc,
+        method=method,
+        address_in_block=pc,
+        segment=None,
+        evidence=list(evidence),
+    )
+
+
+def _unwind_result(
+    *,
+    stop_reason: str = "seed",
+    complete: bool = True,
+    frames: tuple[Any, ...] = (),
+    transitions: tuple[Any, ...] = (),
+    truncated: bool = False,
+) -> Any:
+    return SimpleNamespace(
+        frames=list(frames),
+        stop_reason=stop_reason,
+        complete=complete,
+        transitions=list(transitions),
+        truncated=truncated,
+        segments=[],
+    )
+
+
+def _report(result: Any, **overrides: Any):
+    kwargs: dict[str, Any] = {
+        "task": "worker",
+        "address": 0x2000_1000,
+        "architecture": "cortex-m",
+        "abi": "eabi",
+        "source": "tasks.c",
+        "bounds": "task",
+        "max_depth": 8,
+        "result": result,
+        "metadata": None,
+        "symbol_lookup": lambda *_: None,
+        "source_lookup": lambda *_: None,
+    }
+    kwargs.update(overrides)
+    return build_backtrace_report(**kwargs)
+
+
+def test_backtrace_report_notes_missing_metadata_and_the_seed_method():
+    """A report without ELF metadata says so instead of implying a clean unwind."""
+    report = _report(_unwind_result(stop_reason="no-unwind-info"))
+
+    assert report.method == "seed"
+    assert report.frames == []
+    assert report.messages == ["no ELF unwind metadata could be read"]
+    assert report.stop_reason == "no-unwind-info"
+    assert report.bounds == "task" and report.max_depth == 8
+    assert report.abi == "eabi"
+
+
+def test_backtrace_report_labels_a_precise_fault_and_keeps_frame_evidence():
+    """A synchronous fault renames the stop reason and every evidence line survives."""
+    fault = SimpleNamespace(precise=True, fault="HardFault", evidence="CFSR=0x2")
+    result = _unwind_result(
+        stop_reason="no-unwind-info",
+        complete=True,
+        frames=(
+            _unwind_frame(0, 0x1000, "seed"),
+            _unwind_frame(1, 0x1004, "cfi", ("CFI CFA=sp+16",)),
+        ),
+        transitions=(
+            SimpleNamespace(
+                from_segment="handler",
+                to_segment="thread",
+                pc=0x1008,
+                evidence="EXC_RETURN",
+            ),
+        ),
+    )
+
+    report = _report(result, metadata=object(), fault=fault, initial_messages=("note",))
+
+    assert report.method == "cfi"
+    assert report.stop_reason == "synchronous-fault"
+    assert report.messages == [
+        "note",
+        "synchronous fault HardFault: CFSR=0x2",
+        "no EHABI/CFI entry covers the stop PC and the frame-pointer chain did not validate",
+        "exception transition handler -> thread at 0x1008 (EXC_RETURN)",
+        "frame 1: CFI CFA=sp+16",
+    ]
+    assert [(frame.index, frame.pc, frame.method) for frame in report.frames] == [
+        (0, 0x1000, "seed"),
+        (1, 0x1004, "cfi"),
+    ]
+
+
+def test_backtrace_report_keeps_an_incomplete_fault_stop_reason():
+    """An incomplete unwind keeps its own stop reason even when a fault is precise."""
+    fault = SimpleNamespace(precise=True, fault="HardFault", evidence="CFSR=0x2")
+    imprecise = SimpleNamespace(precise=False, fault="MemManage", evidence="MMFAR")
+
+    incomplete = _report(
+        _unwind_result(stop_reason="depth-limit", complete=False),
+        metadata=object(),
+        fault=fault,
+    )
+    imprecise = _report(
+        _unwind_result(stop_reason="depth-limit"), metadata=object(), fault=imprecise
+    )
+
+    assert incomplete.stop_reason == "depth-limit"
+    assert incomplete.messages == ["synchronous fault HardFault: CFSR=0x2"]
+    assert imprecise.messages == []
+
+
+def test_object_table_rejects_ragged_typed_and_source_rows():
+    """A short typed or located row is a construction defect, not display data."""
+    with pytest.raises(RuntimeError, match="row width"):
+        ObjectTable(
+            headers=["Name", "Addr"], rows=[["w", "0x1000"]], value_rows=[["w"]]
+        )
+
+    with pytest.raises(RuntimeError, match="source_rows must mirror rows"):
+        ObjectTable(headers=["Name"], rows=[["w"]], value_rows=[["w"]], source_rows=[])
+
+
+def test_detail_from_pairs_derives_sections_and_keeps_the_flat_block():
+    """Flat pairs stay printable while the grouped view carries verdict severity."""
+    detail = ObjectDetail.from_pairs([("Name", "worker"), ("SlotCheck", "fail: gap")])
+
+    assert detail.pairs == [("Name", "worker"), ("SlotCheck", "fail: gap")]
+    assert detail.found is True and detail.message is None
+    assert [row.key for row in detail.sections[0].rows] == ["SlotCheck"]
+    assert ObjectDetail.from_pairs([], found=False).sections == []
+
+
+def test_register_keeps_the_first_adapter_and_rejects_a_replacement():
+    """One session owns one adapter; a second adapter cannot take over silently."""
+    first = cast(Any, SimpleNamespace())
+    second = cast(Any, SimpleNamespace())
+    adapter_api.reset()
+    try:
+        adapter_api.register(
+            first, rtos="freertos", version="11.1.0", verification_note="probe-limited"
+        )
+        assert adapter_api.active() is first
+        assert adapter_api.session_meta() == ("freertos", "11.1.0")
+        assert adapter_api.verification_note() == "probe-limited"
+        assert adapter_api.is_initialized() is True
+
+        adapter_api.register(first)
+        assert adapter_api.session_meta() == ("freertos", "11.1.0")
+
+        with pytest.raises(RuntimeError, match="already initialized"):
+            adapter_api.register(second)
+    finally:
+        adapter_api.reset()
+
+    assert adapter_api.active() is None
+    assert adapter_api.session_meta() == (None, None)
+    assert adapter_api.verification_note() is None
+    assert adapter_api.is_initialized() is False
+
+
+def test_rtos_adapter_protocol_defaults_stay_neutral():
+    """Optional adapter capabilities default to absent, never to fabricated data."""
+    stub = cast(Any, object())
+    protocol = adapter_api.RtosAdapter
+
+    assert protocol.object_summary_table(stub) is None
+    assert protocol.heap_report(stub) is None
+    assert protocol.capabilities(stub) is None
+    assert protocol.detail_table(stub, "task") is None
+    assert protocol.heap_map(stub) is None
+    assert protocol.reset(stub) is None
+    assert protocol.diagnostics_report(stub) is None
+    assert protocol.backtrace(stub, "worker", 8) is None
+    assert protocol.backtrace(stub) is None

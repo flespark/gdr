@@ -26,7 +26,9 @@ from core.adapter import (
     ObjectTable,
     SystemSummary,
     next_generation,
+    sections_from_pairs,
     system_summary_pairs,
+    text_cell,
 )
 from core.api import (
     backtrace_to_dict,
@@ -909,3 +911,270 @@ def test_backtrace_argument_failures_preserve_response_diagnostics(
         "code": code,
         "message": message,
     }
+
+
+def test_heap_report_serializes_its_table_and_verdict_sections():
+    """The heap response carries the block table and the grouped checks."""
+    report = HeapReport(
+        pairs=[("Algorithm", "heap_4")],
+        table=ObjectTable.from_specs(
+            (ColumnSpec("Name"),), [[text_cell("free-0x2000")]]
+        ),
+        table_title="Free blocks",
+        sections=sections_from_pairs([("HeapCheck", "ok")]),
+    )
+
+    data = api.heap_report_to_dict(report)
+
+    assert data["pairs"] == [["Algorithm", "heap_4"]]
+    assert data["table_title"] == "Free blocks"
+    table = data["table"]
+    assert isinstance(table, dict)
+    assert table["rows"] == [["free-0x2000"]]
+    assert data["sections"] == [
+        {
+            "title": "Checks",
+            "rows": [{"key": "HeapCheck", "value": "ok", "severity": "ok"}],
+        }
+    ]
+
+
+def test_operations_reject_surplus_arguments_with_coded_errors(session):  # noqa: ARG001
+    """Each operation declares its own arity; surplus words are ``bad_args``."""
+    cases = {
+        ("objects", "task", "extra"): "objects takes at most one kind argument",
+        ("heap-dump", "x"): "heap-dump takes no arguments",
+        ("system", "x"): "system takes no arguments",
+        ("heap", "x"): "heap takes no arguments",
+        ("capabilities", "x"): "capabilities takes no arguments",
+        ("check", "x"): "check takes no arguments",
+        ("probe", "x"): "probe takes no arguments",
+    }
+
+    for arguments, message in cases.items():
+        response = api.api_call(*arguments)
+        assert _error(response)["code"] == "bad_args", arguments
+        assert _error(response)["message"] == message, arguments
+
+
+def test_backtrace_reports_an_adapter_without_unwinding(session):
+    """``None`` from the adapter is a coded capability gap, not an empty report."""
+    session.backtrace_value = None
+
+    response = api.api_call("backtrace")
+
+    assert _error(response)["code"] == "backtrace_unavailable"
+
+
+def test_snapshot_skips_the_task_detail_table(session):
+    """Tasks have their own ``tasks`` table, so the detail map never repeats it."""
+    session.counts = {"task": 2, "queue": 1}
+
+    data = _data(api.api_call("snapshot"))
+
+    assert data["tables"] == {}
+
+
+def test_probe_answers_from_an_initialized_session(session):  # noqa: ARG001
+    """``probe`` is served by the same payload before and after ``gdr init``."""
+    response = api.api_call("probe")
+
+    assert response["ok"] is True
+    assert _data(response)["candidates"] == []
+
+
+def test_live_backtrace_degrades_to_coded_errors(monkeypatch):
+    """A bare-metal unwind never escapes as a traceback or a false success."""
+    adapter_api.reset()
+    monkeypatch.setattr(api, "active", lambda: None)
+    monkeypatch.setattr(api, "session_meta", lambda: (None, None))
+
+    def _target_failure(_max_depth=32):
+        raise ValueError("cannot access memory at 0x0")
+
+    monkeypatch.setattr("core.backtrace.unwind_gdb.live_backtrace", _target_failure)
+    response = api.live_backtrace_response()
+    assert _error(response)["code"] == "target_unavailable"
+    message = _error(response)["message"]
+    assert isinstance(message, str)
+    assert "cannot access memory" in message
+
+    def _defect(_max_depth=32):
+        raise RuntimeError("unwinder exploded")
+
+    diagnostics: list[str] = []
+    monkeypatch.setattr("core.backtrace.unwind_gdb.live_backtrace", _defect)
+    monkeypatch.setattr(api, "show_last_exception", lambda: diagnostics.append("full"))
+
+    assert _error(api.live_backtrace_response())["code"] == "internal"
+    assert diagnostics == []
+
+    monkeypatch.setattr(api, "is_debug", lambda: True)
+    assert _error(api.live_backtrace_response())["code"] == "internal"
+    assert diagnostics == ["full"]
+
+    monkeypatch.setattr(api, "propagate_exception", lambda: True)
+    with pytest.raises(RuntimeError, match="unwinder exploded"):
+        api.live_backtrace_response()
+
+
+def test_live_backtrace_carries_the_session_verification_note(monkeypatch):
+    """An unverified adapter still answers a bare-metal backtrace, with the note."""
+    adapter_api.reset()
+    note = "target version not exported; the requested version is unverified"
+    report = BacktraceReport(
+        task="<current>",
+        address=0,
+        architecture="cortex-m",
+        abi="eabi",
+        method="cfi",
+        source="current",
+        complete=True,
+        stop_reason="task-exit",
+        truncated=False,
+        max_depth=4,
+        bounds="recorded",
+        frames=[BacktraceFrame(0, 0x1000, "seed", "main+0")],
+        messages=["frame 0 resumed"],
+    )
+    monkeypatch.setattr(api, "active", lambda: None)
+    monkeypatch.setattr(api, "session_meta", lambda: ("rtthread", "4.0.5"))
+    monkeypatch.setattr(api, "verification_note", lambda: note)
+    monkeypatch.setattr(
+        "core.backtrace.unwind_gdb.live_backtrace", lambda _max_depth=32: report
+    )
+
+    response = api.live_backtrace_response(4)
+
+    assert response["ok"] is True
+    assert _strings(response["warnings"]) == [note, "frame 0 resumed"]
+
+
+def test_debug_build_without_propagation_still_returns_the_response(
+    session, monkeypatch
+):
+    """GDR_DEBUG alone prints the diagnostic; only propagation may re-raise."""
+    session.boom = True
+    diagnostics: list[str] = []
+    monkeypatch.setattr(api, "is_debug", lambda: True)
+    monkeypatch.setattr(api, "propagate_exception", lambda: False)
+    monkeypatch.setattr(api, "show_last_exception", lambda: diagnostics.append("full"))
+
+    response = api.api_call("tasks")
+
+    assert _error(response)["code"] == "internal"
+    assert diagnostics == ["full"]
+
+
+def test_snapshot_tolerates_a_non_dict_payload(session, monkeypatch):  # noqa: ARG001
+    """Build hints are collected from dict payloads only."""
+    monkeypatch.setattr(api, "_tasks_operation", lambda _adapter, _args: ([], []))
+    monkeypatch.setattr(
+        api, "_capabilities_operation", lambda _adapter, _args: ("absent", [])
+    )
+
+    data = _data(api.api_call("snapshot"))
+
+    assert data["tasks"] == []
+    assert data["capabilities"] == "absent"
+    assert data["build_hints"] == []
+
+
+def test_chunk_snapshot_cache_rolls_over_at_its_limit(session):  # noqa: ARG001
+    """The frame cache stays bounded, so a long session cannot grow it forever."""
+    api._CHUNK_SNAPSHOTS.clear()
+    try:
+        for index in range(api._CHUNK_SNAPSHOT_LIMIT):
+            api._remember_chunk_snapshot("probe", (str(index),), "{}")
+        assert len(api._CHUNK_SNAPSHOTS) == api._CHUNK_SNAPSHOT_LIMIT
+
+        api._remember_chunk_snapshot("probe", ("overflow",), "{}")
+
+        assert set(api._CHUNK_SNAPSHOTS) == {("probe", ("overflow",))}
+
+        api._CHUNK_SNAPSHOTS.clear()
+        payload = api._chunk_snapshot("probe", ())
+        assert json.loads(payload)["ok"] is True
+        assert api._chunk_snapshot("probe", ()) == payload
+    finally:
+        api._CHUNK_SNAPSHOTS.clear()
+
+
+def test_gdb_transport_functions_register_and_answer(monkeypatch, tmp_path):
+    """The three ``$gdr_*`` functions are the plugin's read-only data channel."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from types import ModuleType
+
+    created: list[Any] = []
+
+    class _Value:
+        def __init__(self, value: Any) -> None:
+            self.value = value
+
+    class _Function:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            created.append(self)
+
+    fake_gdb = ModuleType("gdb")
+    fake_gdb.Function = _Function  # type: ignore[attr-defined]
+    fake_gdb.Value = _Value  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "gdb", fake_gdb)
+
+    path = Path(api.__file__)
+    spec = importlib.util.spec_from_file_location("core.api_probe", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "core.api_probe", module)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "read_cstring", lambda value: value)
+    module._registered_api_functions.clear()
+
+    module.register_api_functions()
+    module.register_api_functions()
+
+    assert [function.name for function in created] == [
+        "gdr_json",
+        "gdr_json_chunk",
+        "gdr_dump",
+    ]
+    json_function, chunk_function, dump_function = created
+
+    inline = json_function.invoke("probe")
+    assert isinstance(inline, _Value)
+    assert json.loads(inline.value)["ok"] is True
+
+    meta = json.loads(chunk_function.invoke(0, "probe").value)
+    assert meta["total"] >= 0
+    out_of_range = json.loads(chunk_function.invoke("one", "probe").value)
+    assert out_of_range["error"] == "chunk_out_of_range"
+    assert out_of_range["index"] == -1
+    assert out_of_range["total"] == meta["total"]
+
+    written = dump_function.invoke(str(tmp_path / "probe.json"), "probe")
+    assert isinstance(written, _Value)
+    assert written.value > 0
+    assert json.loads((tmp_path / "probe.json").read_text(encoding="utf-8"))["ok"]
+
+
+def test_register_api_functions_requires_gdb():
+    """Outside GDB the registration refuses instead of silently doing nothing."""
+    api._registered_api_functions.clear()
+
+    with pytest.raises(RuntimeError, match="not running inside GDB"):
+        api.register_api_functions()
+
+
+def test_probe_with_a_symbol_file_omits_the_file_hint(monkeypatch):
+    """The ``file <elf>`` hint only appears when GDB really has no symbol file."""
+    adapter_api.reset()
+    monkeypatch.setattr(api, "collect_candidates", list)
+    monkeypatch.setattr(api, "loaded_object_path", lambda: "/images/app.elf")
+
+    response = api.api_call("probe")
+
+    assert _strings(response["warnings"]) == [
+        "no supported RTOS was detected on this target"
+    ]

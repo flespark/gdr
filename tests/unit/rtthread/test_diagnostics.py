@@ -5,6 +5,7 @@ from __future__ import annotations
 import rtthread.commands as commands
 import rtthread.diagnostics as checks_module
 import rtthread.diagnostics as detail
+import rtthread.layout as layout_module
 from core import gdb_bridge
 from core.adapter import CheckFinding
 from core.layout import (
@@ -12,9 +13,11 @@ from core.layout import (
     StructField,
     StructLayout,
 )
+from core.object_ref import ObjectResolution
 from rtthread import diagnostics
 from rtthread.adapter import (
     RtThreadAdapter,
+    Timer,
 )
 
 
@@ -1181,3 +1184,801 @@ def test_render_check_thread_accepts_symbol_and_warns_on_duplicate_name(monkeypa
 
     checks_module.render_check("thread", "g_worker2")
     assert captured[0][0][0][:3] == ["worker@0x2000", "SpBounds", "ok"]
+
+
+def test_walk_linked_addresses_stops_on_a_cycle(monkeypatch):
+    """A closed pointer loop is reported once per node, never spun on."""
+    links = {0x1000: 0x2000, 0x2000: 0x1000}
+    monkeypatch.setattr(
+        diagnostics,
+        "read_uint_at",
+        lambda address, _size, endian=None: (
+            links.get(address) if endian == "little" else None
+        ),
+    )
+
+    assert diagnostics.walk_linked_addresses(0x1000, 4, "little", 8) == [0x1000, 0x2000]
+
+
+class _FakeGdb:
+    """GDB exception types used by the guarded transcript reads."""
+
+    class error(Exception):
+        pass
+
+    class MemoryError(Exception):
+        pass
+
+
+def test_walk_small_mem_41_requires_both_small_mem_layouts(monkeypatch):
+    """The 4.1 route needs the pool object and its item header described."""
+    monkeypatch.setattr(diagnostics, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(
+        diagnostics,
+        "lookup_symbol",
+        lambda name: _AddrHandle(0x5000) if name == "system_heap" else None,
+    )
+
+    assert diagnostics._walk_small_mem(KernelLayout()) is None
+
+    object_only = KernelLayout(
+        structs={"struct rt_small_mem": StructLayout("struct rt_small_mem")}
+    )
+    assert diagnostics._walk_small_mem(object_only) is None
+
+
+def test_walk_small_mem_41_degrades_on_an_unreadable_handle(monkeypatch):
+    monkeypatch.setattr(diagnostics, "gdb", _FakeGdb)
+    """A ``system_heap`` whose address cannot be read bounds no arena."""
+
+    class _UnreadableHandle:
+        def __int__(self):
+            raise TypeError("no address")
+
+    monkeypatch.setattr(diagnostics, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(
+        diagnostics,
+        "lookup_symbol",
+        lambda name: _UnreadableHandle() if name == "system_heap" else None,
+    )
+    layout = KernelLayout(
+        structs={
+            "struct rt_small_mem": StructLayout("struct rt_small_mem"),
+            "struct rt_small_mem_item": StructLayout("struct rt_small_mem_item"),
+        }
+    )
+
+    assert diagnostics._walk_small_mem(layout) is None
+
+
+def test_walk_memheap_requires_the_heap_and_item_layouts(monkeypatch):
+    """A heap object without its struct descriptions has no block list."""
+    heap = object()
+    monkeypatch.setattr(
+        diagnostics, "lookup_symbol", lambda name: heap if name == "_heap" else None
+    )
+
+    assert diagnostics._walk_memheap(KernelLayout()) is None
+
+    heap_only = KernelLayout(
+        structs={
+            "struct rt_memheap": StructLayout(
+                "struct rt_memheap",
+                fields={"block_list": StructField("block_list", ("block_list",))},
+            )
+        }
+    )
+    monkeypatch.setattr(diagnostics, "read_int", lambda _value: 0x9000)
+
+    assert diagnostics._walk_memheap(heap_only) is None
+
+
+def test_walk_memheap_requires_a_known_item_header_size(monkeypatch):
+    """An unmeasurable item header leaves the block sizes unknown."""
+    heap = object()
+    layout = KernelLayout(
+        structs={
+            "struct rt_memheap": StructLayout(
+                "struct rt_memheap",
+                fields={"block_list": StructField("block_list", ("block_list",))},
+            ),
+            "struct rt_memheap_item": StructLayout("struct rt_memheap_item"),
+        }
+    )
+    monkeypatch.setattr(
+        diagnostics, "lookup_symbol", lambda name: heap if name == "_heap" else None
+    )
+    monkeypatch.setattr(diagnostics, "read_int", lambda _value: 0x9000)
+    monkeypatch.setattr(diagnostics, "_header_size", lambda _name: None)
+
+    assert diagnostics._walk_memheap(layout) is None
+
+
+def test_walk_memheap_truncates_at_the_traversal_bound(monkeypatch):
+    """A chain longer than the bound stops early and reports truncation."""
+    heap = object()
+    layout = KernelLayout(
+        structs={
+            "struct rt_memheap": StructLayout(
+                "struct rt_memheap",
+                fields={"block_list": StructField("block_list", ("block_list",))},
+            ),
+            "struct rt_memheap_item": StructLayout("struct rt_memheap_item"),
+        }
+    )
+    monkeypatch.setattr(
+        diagnostics, "lookup_symbol", lambda name: heap if name == "_heap" else None
+    )
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: 0x9000)
+    monkeypatch.setattr(diagnostics, "read_int", lambda _value: 0x9000)
+    monkeypatch.setattr(diagnostics, "_header_size", lambda _name: 16)
+    monkeypatch.setattr(diagnostics, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(diagnostics, "GDR_MAX_TRAVERSAL_COUNT", 1)
+    monkeypatch.setattr(
+        diagnostics,
+        "read_field_at",
+        lambda addr, _layout, field, _width, _endian: (
+            {
+                "magic": diagnostics.MEMHEAP_MAGIC | 0x1,
+                "next": 0x9100,
+            }.get(field)
+            if addr == 0x9000
+            else None
+        ),
+    )
+
+    walk = diagnostics._walk_memheap(layout)
+
+    assert walk is not None
+    assert walk.truncated is True
+    assert walk.used_blocks == 1
+
+
+def test_walk_slab_pages_41_requires_the_slab_layout(monkeypatch):
+    """The 4.1 slab route needs ``struct rt_slab`` to locate its page table."""
+    monkeypatch.setattr(diagnostics, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(
+        diagnostics,
+        "lookup_symbol",
+        lambda name: _AddrHandle(0x5000) if name == "system_heap" else None,
+    )
+
+    assert diagnostics._walk_slab_pages(KernelLayout()) is None
+
+
+def test_walk_slab_pages_41_degrades_on_an_unreadable_handle(monkeypatch):
+    monkeypatch.setattr(diagnostics, "gdb", _FakeGdb)
+    """A ``system_heap`` whose address cannot be read bounds no slab."""
+
+    class _UnreadableHandle:
+        def __int__(self):
+            raise TypeError("no address")
+
+    monkeypatch.setattr(diagnostics, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(
+        diagnostics,
+        "lookup_symbol",
+        lambda name: _UnreadableHandle() if name == "system_heap" else None,
+    )
+    layout = KernelLayout(structs={"struct rt_slab": StructLayout("struct rt_slab")})
+
+    assert diagnostics._walk_slab_pages(layout) is None
+
+
+def test_walk_slab_pages_needs_at_least_one_page(monkeypatch):
+    """An arena smaller than one page has no page table to summarise."""
+    monkeypatch.setattr(
+        diagnostics,
+        "lookup_symbol",
+        lambda name: {
+            "heap_start": 0x1000,
+            "heap_end": 0x1001,
+            "memusage": 0x6000,
+        }.get(name),
+    )
+    monkeypatch.setattr(diagnostics, "read_int", lambda value: value)
+    monkeypatch.setattr(diagnostics, "read_macro_int", lambda _name: 4096)
+    monkeypatch.setattr(diagnostics, "arch_or_default", lambda: (4, "little"))
+
+    assert diagnostics._walk_slab_pages(KernelLayout()) is None
+
+
+def test_walk_slab_pages_reports_none_when_no_page_is_classified(monkeypatch):
+    """An unreadable first descriptor leaves nothing to count."""
+    monkeypatch.setattr(
+        diagnostics,
+        "lookup_symbol",
+        lambda name: {
+            "heap_start": 0x1000,
+            "heap_end": 0x2000,
+            "memusage": 0x6000,
+        }.get(name),
+    )
+    monkeypatch.setattr(diagnostics, "read_int", lambda value: value)
+    monkeypatch.setattr(diagnostics, "read_macro_int", lambda _name: 4096)
+    monkeypatch.setattr(diagnostics, "read_uint_at", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(diagnostics, "arch_or_default", lambda: (4, "little"))
+
+    assert diagnostics._walk_slab_pages(KernelLayout()) is None
+
+
+def test_object_identity_checks_skip_an_unknown_expected_code(monkeypatch):
+    """Without a probed class code the type byte cannot be checked."""
+    layout = _thread_layout()
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: 0x01)
+
+    assert diagnostics.object_identity_checks(
+        object(), layout, "struct rt_thread", None
+    ) == [("ObjectType", "skipped: object type code unknown")]
+
+
+def test_object_identity_checks_skip_an_unreadable_type_byte(monkeypatch):
+    """An unreadable type byte is skipped, not reported as a mismatch."""
+    layout = _thread_layout()
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: None)
+    monkeypatch.setattr(diagnostics, "read_int", lambda _value: None)
+
+    assert diagnostics.object_identity_checks(
+        object(), layout, "struct rt_thread", 1
+    ) == [("ObjectType", "skipped: type byte unreadable")]
+
+
+def test_thread_checks_skip_without_the_thread_layout():
+    """A layout without ``struct rt_thread`` yields a skipped row."""
+    assert diagnostics.thread_checks(object(), KernelLayout()) == [
+        ("ThreadFields", "skipped: struct rt_thread not in debug info")
+    ]
+
+
+def test_thread_checks_skip_unreadable_stack_geometry(monkeypatch):
+    """Unreadable sp or stack bounds skip the bounds verdict."""
+    geometry = {"sp": 0x1500, "stack_addr": 0x1000, "current_priority": 5}
+    monkeypatch.setattr(
+        diagnostics, "read_field", lambda _v, _l, name: geometry.get(name)
+    )
+    monkeypatch.setattr(diagnostics, "read_int", lambda value: value)
+    monkeypatch.setattr(diagnostics, "read_macro_int", lambda _name: 32)
+
+    assert diagnostics.thread_checks(object(), _thread_layout()) == [
+        ("SpBounds", "skipped: sp/stack geometry unreadable"),
+        ("PriorityRange", "ok"),
+    ]
+
+
+def test_thread_checks_skip_an_unreadable_priority(monkeypatch):
+    """An unreadable priority skips the range verdict instead of guessing."""
+    monkeypatch.setattr(
+        diagnostics,
+        "read_field",
+        lambda _v, _l, name: None if name == "current_priority" else 0x1500,
+    )
+    monkeypatch.setattr(diagnostics, "read_int", lambda value: value)
+    monkeypatch.setattr(diagnostics, "read_macro_int", lambda _name: 32)
+
+    assert diagnostics.thread_checks(object(), _thread_layout()) == [
+        ("SpBounds", "ok"),
+        ("PriorityRange", "skipped: priority unreadable"),
+    ]
+
+
+def test_timer_checks_skip_without_the_timer_layout():
+    """A layout without ``struct rt_timer`` yields a skipped row."""
+    assert diagnostics.timer_checks(object(), KernelLayout(), True) == [
+        ("TimerFields", "skipped: struct rt_timer not in debug info")
+    ]
+
+
+def test_timer_checks_skip_an_unreadable_flag(monkeypatch):
+    """An unreadable flag cannot prove list membership either way."""
+    layout = KernelLayout(structs={"struct rt_timer": StructLayout("struct rt_timer")})
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: None)
+    monkeypatch.setattr(diagnostics, "read_int", lambda _value: None)
+
+    assert diagnostics.timer_checks(object(), layout, True) == [
+        ("ListMembership", "skipped: timer flag unreadable")
+    ]
+
+
+def test_system_checks_report_a_missing_current_thread(monkeypatch):
+    """A pre-scheduler halt reports no current thread, not a fake pass."""
+    monkeypatch.setattr(diagnostics, "get_current_thread", lambda: None)
+    monkeypatch.setattr(diagnostics, "get_tick", lambda: 0)
+    monkeypatch.setattr(diagnostics, "iter_objects", lambda *_args: iter(()))
+
+    results = dict(diagnostics.system_checks(KernelLayout()))
+
+    assert results["CurrentThread"].startswith("fail: no current thread")
+    assert results["Tick"] == "ok: 0"
+    assert results["RegistryTypes"].startswith("skipped:")
+
+
+def test_system_checks_confirm_the_current_thread_is_registered(monkeypatch):
+    """The current pointer is checked against the registry, not trusted."""
+    current, registered_only = _AddrHandle(0x1000), _AddrHandle(0x2000)
+    layout = KernelLayout(
+        structs={
+            "struct rt_thread": StructLayout(
+                "struct rt_thread",
+                fields={"name": StructField("name", ("name",))},
+            )
+        }
+    )
+    monkeypatch.setattr(diagnostics, "get_current_thread", lambda: current)
+    monkeypatch.setattr(diagnostics, "get_tick", lambda: 100)
+    monkeypatch.setattr(
+        diagnostics, "iter_threads", lambda _layout: iter([current, registered_only])
+    )
+    monkeypatch.setattr(diagnostics, "value_address", lambda value: value._address)
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: "worker")
+    monkeypatch.setattr(diagnostics, "read_cstring", lambda value: value)
+    monkeypatch.setattr(diagnostics, "iter_objects", lambda *_args: iter(()))
+
+    results = dict(diagnostics.system_checks(layout))
+
+    assert results["CurrentThread"] == "ok: worker@0x1000"
+    assert results["Tick"] == "ok: 100"
+
+    monkeypatch.setattr(diagnostics, "get_current_thread", lambda: _AddrHandle(0x3000))
+
+    assert dict(diagnostics.system_checks(layout))["CurrentThread"].startswith(
+        "fail: current thread 0x3000 not in the registry"
+    )
+
+
+def test_system_checks_report_an_unreadable_tick(monkeypatch):
+    """A stripped or pre-kernel tick symbol is reported as skipped."""
+    monkeypatch.setattr(diagnostics, "get_current_thread", lambda: None)
+    monkeypatch.setattr(diagnostics, "get_tick", lambda: None)
+    monkeypatch.setattr(diagnostics, "iter_objects", lambda *_args: iter(()))
+
+    assert dict(diagnostics.system_checks(KernelLayout()))["Tick"].startswith(
+        "skipped: rt_tick unreadable"
+    )
+
+
+def _object_type(code: int, struct_name: str, name: str):
+    from core.layout import ObjectTypeInfo
+
+    return ObjectTypeInfo(
+        type_code=code,
+        struct_name=struct_name,
+        list_path=("parent", "list"),
+        next_path=("next",),
+        name=name,
+    )
+
+
+def test_registry_type_checks_the_type_byte_of_every_object(monkeypatch):
+    """A type byte that disagrees with its container is a hard failure."""
+    layout = KernelLayout(
+        object_types={4: _object_type(4, "struct rt_semaphore", "semaphore")},
+        structs={
+            "struct rt_semaphore": StructLayout(
+                "struct rt_semaphore",
+                fields={"type": StructField("type", ("type",))},
+            )
+        },
+    )
+    value = _AddrHandle(0x1000)
+    monkeypatch.setattr(diagnostics, "iter_objects", lambda *_args: iter([value]))
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: 0x09)
+    monkeypatch.setattr(diagnostics, "read_int", lambda raw: raw)
+    monkeypatch.setattr(diagnostics, "value_address", lambda v: v._address)
+
+    assert diagnostics._registry_type_checks(layout) == [
+        ("RegistryTypes", "fail: semaphore 0x1000 has type byte 0x9")
+    ]
+
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: 0x04)
+
+    assert diagnostics._registry_type_checks(layout) == [
+        ("RegistryTypes", "ok: 1 objects")
+    ]
+
+
+def test_registry_type_checks_skip_unreadable_types(monkeypatch):
+    """An unreadable type byte and a missing struct layout both count as no data."""
+    layout = KernelLayout(
+        object_types={
+            4: _object_type(4, "struct rt_semaphore", "semaphore"),
+            5: _object_type(5, "struct rt_mutex", "mutex"),
+        },
+        structs={
+            "struct rt_semaphore": StructLayout(
+                "struct rt_semaphore",
+                fields={"type": StructField("type", ("type",))},
+            )
+        },
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "iter_objects",
+        lambda code, _l: iter([_AddrHandle(0x1000)]) if code else iter(()),
+    )
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: None)
+    monkeypatch.setattr(diagnostics, "read_int", lambda _raw: None)
+
+    assert diagnostics._registry_type_checks(layout) == [
+        ("RegistryTypes", "ok: 1 objects")
+    ]
+
+    monkeypatch.setattr(diagnostics, "iter_objects", lambda *_args: iter(()))
+
+    assert diagnostics._registry_type_checks(layout) == [
+        ("RegistryTypes", "skipped: object registry unreadable (no objects)")
+    ]
+
+
+def test_timer_checks_flag_a_linked_but_deactivated_timer(monkeypatch):
+    """A timer still on an active list after stopping is a real defect."""
+    layout = KernelLayout(structs={"struct rt_timer": StructLayout("struct rt_timer")})
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: 0)
+    monkeypatch.setattr(diagnostics, "read_int", lambda value: value)
+
+    assert diagnostics.timer_checks(object(), layout, False) == [
+        ("ListMembership", "ok")
+    ]
+    assert diagnostics.timer_checks(object(), layout, True) == [
+        ("ListMembership", "fail: deactivated but still linked")
+    ]
+
+
+def test_registry_type_checks_skip_a_disabled_object_type(monkeypatch):
+    """A type the kernel does not compile contributes no objects."""
+    layout = KernelLayout(
+        object_types={4: _object_type(4, "struct rt_semaphore", "semaphore")},
+        structs={
+            "struct rt_semaphore": StructLayout(
+                "struct rt_semaphore",
+                fields={"type": StructField("type", ("type",))},
+            )
+        },
+    )
+    layout.object_types[4].enabled = False
+    monkeypatch.setattr(
+        diagnostics,
+        "iter_objects",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("unused")),
+    )
+
+    assert diagnostics._registry_type_checks(layout) == [
+        ("RegistryTypes", "skipped: object registry unreadable (no objects)")
+    ]
+
+
+def _timer_scope_adapter(**layout_kwargs) -> RtThreadAdapter:
+    layout = KernelLayout(
+        object_codes={"timer": 9},
+        structs={"struct rt_timer": StructLayout("struct rt_timer")},
+        **layout_kwargs,
+    )
+    return RtThreadAdapter(layout, heap_type="none")
+
+
+def _capture_check(monkeypatch, adapter, *, warnings=None):
+    captured: list[tuple[list[list[str]], list[str]]] = []
+    infos: list[str] = []
+    sink = warnings if warnings is not None else []
+    monkeypatch.setattr(checks_module, "active", lambda: adapter)
+    monkeypatch.setattr(checks_module, "info", infos.append)
+    monkeypatch.setattr(checks_module, "warn", sink.append)
+    monkeypatch.setattr(
+        checks_module,
+        "print_table",
+        lambda rows, headers: captured.append((rows, headers)),
+    )
+    return captured, infos
+
+
+def test_render_check_timer_reports_each_timer_with_its_checks(monkeypatch):
+    """Timer checks run against both evidence sources for every timer."""
+    import rtthread.adapter as adapter_module
+
+    adapter = _timer_scope_adapter()
+    active, unproven = _AddrHandle(0x1000), _AddrHandle(0x2000)
+    captured, infos = _capture_check(monkeypatch, adapter)
+    monkeypatch.setattr(
+        checks_module, "active_timer_addresses", lambda _layout: {0x1000}
+    )
+    monkeypatch.setattr(
+        checks_module, "iter_objects", lambda _code, _layout: iter([active])
+    )
+    monkeypatch.setattr(
+        checks_module, "iter_timers", lambda _layout: iter([active, unproven])
+    )
+    monkeypatch.setattr(checks_module, "value_address", lambda value: value._address)
+    monkeypatch.setattr(
+        adapter_module,
+        "value_to_timer",
+        lambda value, _layout: Timer(name=f"t{value._address:x}"),
+    )
+    seen_membership: list[bool | None] = []
+    monkeypatch.setattr(
+        checks_module,
+        "timer_checks",
+        lambda _v, _l, in_active_list: (
+            seen_membership.append(in_active_list) or [("ListMembership", "ok")]
+        ),
+    )
+    monkeypatch.setattr(
+        checks_module,
+        "object_identity_checks",
+        lambda _v, _l, _s, _c: [("ObjectType", "ok")],
+    )
+    monkeypatch.setattr(
+        checks_module,
+        "_name_uniqueness",
+        lambda _names, address, _name: (
+            ("NameUnique", "ok") if address == 0x1000 else None
+        ),
+    )
+
+    checks_module.render_check("timer", None)
+
+    assert seen_membership == [True, None]
+    assert [row[0] for row in captured[0][0]] == [
+        "t1000@0x1000",
+        "t1000@0x1000",
+        "t1000@0x1000",
+        "t2000@0x2000",
+        "t2000@0x2000",
+    ]
+    assert [row[1] for row in captured[0][0]] == [
+        "ListMembership",
+        "ObjectType",
+        "NameUnique",
+        "ListMembership",
+        "ObjectType",
+    ]
+    assert infos and infos[0].startswith("check inspects one halted snapshot")
+
+
+def test_render_check_timer_honors_a_named_target(monkeypatch):
+    """A named timer target narrows the rows to the resolved timer."""
+    import rtthread.adapter as adapter_module
+
+    adapter = _timer_scope_adapter()
+    wanted = _AddrHandle(0x1000)
+    captured, _infos = _capture_check(monkeypatch, adapter)
+    monkeypatch.setattr(
+        checks_module, "active_timer_addresses", lambda _layout: {0x1000}
+    )
+    monkeypatch.setattr(
+        checks_module, "iter_objects", lambda _code, _layout: iter([wanted])
+    )
+    monkeypatch.setattr(checks_module, "iter_timers", lambda _layout: iter([wanted]))
+    monkeypatch.setattr(checks_module, "value_address", lambda value: value._address)
+    monkeypatch.setattr(
+        adapter_module,
+        "value_to_timer",
+        lambda _value, _layout: Timer(name="heartbeat"),
+    )
+    monkeypatch.setattr(
+        checks_module,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: ObjectResolution("found", wanted),
+    )
+    monkeypatch.setattr(
+        checks_module,
+        "timer_checks",
+        lambda _v, _l, _a: [("ListMembership", "ok")],
+    )
+    monkeypatch.setattr(
+        checks_module,
+        "object_identity_checks",
+        lambda _v, _l, _s, _c: [("ObjectType", "ok")],
+    )
+
+    checks_module.render_check("timer", "heartbeat")
+
+    assert [row[0] for row in captured[0][0]] == ["heartbeat@0x1000"] * 3
+
+
+def test_render_check_timer_warns_on_an_ambiguous_target(monkeypatch):
+    """Two timers with the same name are reported instead of silently split."""
+    adapter = _timer_scope_adapter()
+    warnings: list[str] = []
+    captured, _infos = _capture_check(monkeypatch, adapter, warnings=warnings)
+    monkeypatch.setattr(checks_module, "active_timer_addresses", lambda _layout: set())
+    monkeypatch.setattr(checks_module, "iter_objects", lambda _code, _layout: iter(()))
+    monkeypatch.setattr(
+        checks_module,
+        "iter_timers",
+        lambda _layout: iter([_AddrHandle(0x1000), _AddrHandle(0x2000)]),
+    )
+    monkeypatch.setattr(checks_module, "value_address", lambda value: value._address)
+    monkeypatch.setattr(
+        checks_module,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: ObjectResolution(
+            "ambiguous", message="ambiguous timer name 'tick'"
+        ),
+    )
+
+    checks_module.render_check("timer", "tick")
+
+    assert captured == []
+    assert warnings == ["ambiguous timer name 'tick'"]
+
+
+def test_render_check_ipc_scope_reports_every_object(monkeypatch):
+    """An IPC scope renders the verdict rows of each object's detail pairs."""
+    adapter = RtThreadAdapter(
+        KernelLayout(
+            object_codes={"semaphore": 2},
+            structs={
+                "struct rt_semaphore": StructLayout(
+                    "struct rt_semaphore",
+                    fields={"name": StructField("name", ("name",))},
+                )
+            },
+        ),
+        heap_type="none",
+    )
+    value = _AddrHandle(0x1000)
+    captured, _infos = _capture_check(monkeypatch, adapter)
+    monkeypatch.setattr(
+        checks_module, "iter_objects", lambda _code, _layout: iter([value])
+    )
+    monkeypatch.setattr(checks_module, "value_address", lambda v: v._address)
+    monkeypatch.setattr(checks_module, "read_field", lambda _v, _l, _f: value)
+    monkeypatch.setattr(checks_module, "read_cstring", lambda _value: "work")
+    monkeypatch.setattr(
+        adapter,
+        "_detail_pairs_for",
+        lambda _scope, _value: [("Value", "3"), ("OffsetCheck", "ok")],
+    )
+    monkeypatch.setattr(
+        checks_module,
+        "object_identity_checks",
+        lambda _v, _l, _s, _c: [("ObjectType", "ok")],
+    )
+
+    checks_module.render_check("semaphore", None)
+
+    assert [row[1] for row in captured[0][0]] == [
+        "OffsetCheck",
+        "ObjectType",
+        "NameUnique",
+    ]
+    assert {row[0] for row in captured[0][0]} == {"work@0x1000"}
+
+
+def test_render_check_ipc_scope_honors_a_named_target(monkeypatch):
+    """A named IPC target narrows the rows to the resolved object."""
+    adapter = RtThreadAdapter(
+        KernelLayout(
+            object_codes={"semaphore": 2},
+            structs={"struct rt_semaphore": StructLayout("struct rt_semaphore")},
+        ),
+        heap_type="none",
+    )
+    wanted = _AddrHandle(0x1000)
+    captured, _infos = _capture_check(monkeypatch, adapter)
+    monkeypatch.setattr(
+        checks_module, "iter_objects", lambda _code, _layout: iter([wanted])
+    )
+    monkeypatch.setattr(checks_module, "value_address", lambda v: v._address)
+    monkeypatch.setattr(
+        checks_module,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: ObjectResolution("found", wanted),
+    )
+    monkeypatch.setattr(adapter, "_detail_pairs_for", lambda _scope, _value: [])
+    monkeypatch.setattr(
+        checks_module,
+        "object_identity_checks",
+        lambda _v, _l, _s, _c: [("ObjectType", "ok")],
+    )
+
+    checks_module.render_check("semaphore", "work")
+
+    assert [row[0] for row in captured[0][0]] == ["-@0x1000"]
+
+
+def test_render_check_ipc_scope_warns_on_an_ambiguous_target(monkeypatch):
+    """An ambiguous IPC reference stops the render with its own message."""
+    adapter = RtThreadAdapter(
+        KernelLayout(
+            object_codes={"semaphore": 2},
+            structs={"struct rt_semaphore": StructLayout("struct rt_semaphore")},
+        ),
+        heap_type="none",
+    )
+    warnings: list[str] = []
+    captured, _infos = _capture_check(monkeypatch, adapter, warnings=warnings)
+    monkeypatch.setattr(
+        checks_module,
+        "iter_objects",
+        lambda _code, _layout: iter([_AddrHandle(0x1000), _AddrHandle(0x2000)]),
+    )
+    monkeypatch.setattr(checks_module, "value_address", lambda v: v._address)
+    monkeypatch.setattr(
+        checks_module,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: ObjectResolution("ambiguous"),
+    )
+
+    checks_module.render_check("semaphore", "work")
+
+    assert captured == []
+    assert warnings == ["ambiguous semaphore reference 'work'"]
+
+
+def test_render_check_rejects_an_unknown_object_kind(monkeypatch):
+    """An enumerable kind the layout cannot resolve is reported, not guessed."""
+    adapter = RtThreadAdapter(KernelLayout(), heap_type="none")
+    warnings: list[str] = []
+    _captured, infos = _capture_check(monkeypatch, adapter, warnings=warnings)
+    monkeypatch.setattr(layout_module, "resolve_object_type_code", lambda *_a: None)
+
+    checks_module.render_check("device", None)
+
+    assert warnings == ["object kind 'device' is not reliably enumerable"]
+    assert infos == []
+
+
+def test_render_check_reports_an_empty_match_set(monkeypatch):
+    """No matching objects is reported instead of an empty table."""
+    adapter = RtThreadAdapter(
+        KernelLayout(
+            object_codes={"semaphore": 2},
+            structs={"struct rt_semaphore": StructLayout("struct rt_semaphore")},
+        ),
+        heap_type="none",
+    )
+    captured, infos = _capture_check(monkeypatch, adapter)
+    monkeypatch.setattr(checks_module, "iter_objects", lambda _code, _layout: iter(()))
+
+    checks_module.render_check("semaphore", None)
+
+    assert captured == []
+    assert infos == ["no semaphore objects matched None"]
+
+
+def test_walk_linked_addresses_stops_on_an_absent_head(monkeypatch):
+    """A null or absent head is an empty walk, not an error."""
+    monkeypatch.setattr(
+        diagnostics,
+        "read_uint_at",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unused")),
+    )
+
+    assert diagnostics.walk_linked_addresses(None, 4, "little", 4) == []
+    assert diagnostics.walk_linked_addresses(0, 4, "little", 4) == []
+
+
+def test_thread_names_requires_the_thread_struct_layout():
+    """Without ``struct rt_thread`` there are no names to pair."""
+    assert diagnostics._thread_names(KernelLayout()) == []
+
+
+def test_thread_names_pairs_the_registry_values_with_their_names(monkeypatch):
+    """Thread names are read once per registry value, in registry order."""
+    values = [_AddrHandle(0x1000), _AddrHandle(0x2000)]
+    monkeypatch.setattr(diagnostics, "iter_threads", lambda _layout: iter(values))
+    monkeypatch.setattr(diagnostics, "read_field", lambda _v, _l, _f: "worker")
+    monkeypatch.setattr(diagnostics, "read_cstring", lambda name: name)
+
+    assert diagnostics._thread_names(_thread_layout()) == [
+        (values[0], "worker"),
+        (values[1], "worker"),
+    ]
+
+
+def test_heap_accounting_skips_when_snapshot_counters_are_absent():
+    """Exact walk bytes without snapshot counters cannot be cross-checked."""
+    walk = checks_module.HeapWalk(
+        used_blocks=1,
+        free_blocks=0,
+        hole_sizes=[],
+        used_bytes=64,
+        total_bytes=256,
+    )
+
+    finding = diagnostics.heap_accounting_finding(
+        checks_module.HeapInfo(algorithm="small_mem", walk=walk)
+    )
+
+    assert finding.verdict == "skipped"
+    assert finding.detail == "snapshot counters unavailable"

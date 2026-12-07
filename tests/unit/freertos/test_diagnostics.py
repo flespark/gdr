@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import freertos.diagnostics as diagnostics
 from core import gdb_bridge
 from core.adapter import merged_detail_table
+from core.gdb_bridge import TARGET_ACCESS_ERRORS
 from freertos import adapter, commands, heap
 from freertos.layout import (
     FreeRtosConfig,
@@ -1225,3 +1226,776 @@ def test_checks_task_accepts_symbol_and_warns_on_duplicate_name(monkeypatch):
 
     diagnostics.render_checks("task", "g_worker2")
     assert captured[0][0] == [["worker@0x3000", "SpBounds", "ok", "-"]]
+
+
+# ---------------------------------------------------------------------------
+# Degraded reads: offsets, walk steps, list_checks and stack-fill probes
+# ---------------------------------------------------------------------------
+
+
+def _offsets_missing(missing: tuple[str, ...]):
+    """Offset table with selected member names unresolvable."""
+
+    def lookup(type_name: str, path: tuple[str | int, ...]) -> int | None:
+        first = path[0] if path and isinstance(path[0], str) else ""
+        if first in missing or type_name in missing:
+            return None
+        return _offsets(type_name, path)
+
+    return lookup
+
+
+def test_list_offsets_refuse_each_missing_member_group(monkeypatch):
+    """Every offset group is required before a raw walk can run."""
+    layout = _layout(monkeypatch)
+
+    monkeypatch.setattr(diagnostics, "member_offset", _offsets_missing(("pxIndex",)))
+    assert diagnostics._list_offsets(layout) is None
+
+    monkeypatch.setattr(
+        diagnostics, "member_offset", _offsets_missing(("struct xMINI_LIST_ITEM",))
+    )
+    assert diagnostics._list_offsets(layout) is None
+
+    monkeypatch.setattr(
+        diagnostics, "member_offset", _offsets_missing(("struct xLIST_ITEM",))
+    )
+    assert diagnostics._list_offsets(layout) is None
+
+
+def test_walk_list_raw_reports_unavailable_offsets(monkeypatch):
+    """Without DWARF member offsets the walk states why it cannot run."""
+    layout = _layout(monkeypatch)
+    monkeypatch.setattr(diagnostics, "member_offset", _offsets_missing(("pxNext",)))
+
+    walk = diagnostics.walk_list_raw(0x20000000, layout)
+
+    assert walk.incomplete_reason == "list member offsets unavailable"
+    assert walk.items == [] and not walk.corrupt
+
+
+def test_walk_list_raw_reports_an_unreadable_item(monkeypatch):
+    """A cut item block stops the walk with the item address."""
+    head, item = 0x20000000, 0x20000020
+    end = head + _END_OFFSET
+    mem = {
+        head: struct.pack("<II", 1, end),
+        end: struct.pack("<III", 0xFFFFFFFF, item, end),
+        item: struct.pack("<I", 0),
+    }
+    _patch_mem(monkeypatch, mem)
+    layout = _layout(monkeypatch)
+
+    walk = diagnostics.walk_list_raw(head, layout)
+
+    assert walk.corrupt
+    assert walk.corrupt_reason == f"unreadable list item at {item:#x}"
+    assert walk.items == [item]
+
+
+def test_list_checks_skip_without_a_container(monkeypatch):
+    """An unlinked task has no list, so every list check is skipped."""
+    layout = _layout(monkeypatch)
+
+    results = diagnostics.list_checks(None, layout)
+
+    assert [check for check, _status in results] == list(diagnostics._LIST_CHECK_NAMES)
+    assert {status for _check, status in results} == {"skipped: no container list"}
+
+
+def test_list_checks_skip_without_offsets(monkeypatch):
+    """A layout whose list members are unresolved skips, never fails."""
+    layout = _layout(monkeypatch)
+    monkeypatch.setattr(diagnostics, "member_offset", _offsets_missing(("pxNext",)))
+
+    results = diagnostics.list_checks(0x20000000, layout)
+
+    assert {status for _check, status in results} == {
+        "skipped: list offsets unavailable"
+    }
+
+
+def test_list_checks_skip_unreadable_sentinel_and_count(monkeypatch):
+    """Unreadable List_t fields are stated skips, not fabricated values."""
+    _patch_mem(monkeypatch, {})
+    layout = _layout(monkeypatch, smp=True)
+
+    results = dict(diagnostics.list_checks(0x20000000, layout))
+
+    assert results["ListInit"] == "skipped: unreadable"
+    assert results["ListCount"] == "skipped: unreadable"
+    assert results["ListIntegrity"].startswith("fail: unreadable list head")
+
+
+def test_list_checks_skip_an_unreadable_smp_index(monkeypatch):
+    """pxIndex is verified only on SMP builds, and only when readable."""
+    head = 0x20000000
+    mem = {head: struct.pack("<I", 0)}
+    _patch_mem(monkeypatch, mem)
+    layout = _layout(monkeypatch, smp=True)
+
+    results = dict(diagnostics.list_checks(head, layout))
+
+    assert results["ListIndex"] == "skipped: unreadable"
+
+
+def test_list_checks_report_a_corrupt_walk_on_every_cursor_check(monkeypatch):
+    """One corrupt walk fails integrity, count and index together."""
+    head = 0x20000000
+    _patch_mem(monkeypatch, {head: struct.pack("<II", 3, head + _END_OFFSET)})
+    layout = _layout(monkeypatch, smp=True)
+
+    results = dict(diagnostics.list_checks(head, layout))
+
+    assert results["ListIntegrity"].startswith("fail: unreadable list head")
+    assert results["ListCount"].startswith("fail: walk corrupt")
+    assert results["ListIndex"].startswith("fail: walk corrupt")
+
+
+def test_list_integrity_bytes_skip_without_the_member_offsets(monkeypatch):
+    """The gated integrity members must resolve before they are compared."""
+    head = 0x20000000
+    _patch_mem(monkeypatch, _list_mem(head, count=0, items=[]))
+    layout = _layout(monkeypatch, list_integrity_check=True)
+
+    results = dict(diagnostics.list_checks(head, layout))
+
+    assert results["ListIntegrityBytes"] == "skipped: unreadable"
+
+
+def test_list_integrity_bytes_skip_when_the_values_are_unreadable(monkeypatch):
+    """A resolved offset with an unreadable value is a skip, not a mismatch."""
+    head = 0x20000000
+    _patch_mem(monkeypatch, _list_mem(head, count=0, items=[]))
+    layout = _layout(monkeypatch, list_integrity_check=True)
+    monkeypatch.setattr(diagnostics, "member_offset", _integrity_offsets)
+
+    results = dict(diagnostics.list_checks(head, layout))
+
+    assert results["ListIntegrityBytes"] == "skipped: unreadable"
+
+
+def test_task_checks_skip_both_items_when_the_state_item_is_unreadable(monkeypatch):
+    """A TCB whose state item cannot be read skips its item checks."""
+    mem = {0x1000: b"\xa5" * 64}
+    tcb = _FakeTcb(
+        state_item=None,
+        event_item=_FakeItem(owner=0x400),
+        stack_base=0x1000,
+        top=0x1040,
+    )
+    layout = _patch_task(monkeypatch, tcb, mem, smp=True)
+
+    results = dict(diagnostics.task_checks(tcb, 0x400, layout))
+
+    assert results["ItemOwner"] == "skipped: unreadable"
+    assert results["ItemContainer"] == "skipped: unreadable"
+    assert results["StackFillPresent"] == "ok"
+
+
+def test_task_checks_report_both_item_owner_mismatches(monkeypatch):
+    """Both list items are stamped by the kernel, so both are verified."""
+    mem = {0x1000: b"\xa5" * 64}
+    tcb = _FakeTcb(
+        state_item=_FakeItem(owner=0x20000040, container=0),
+        event_item=_FakeItem(owner=0x20000050),
+        stack_base=0x1000,
+        top=0x1040,
+    )
+    layout = _patch_task(monkeypatch, tcb, mem, smp=True)
+
+    status = dict(diagnostics.task_checks(tcb, 0x400, layout))["ItemOwner"]
+
+    assert "state item pvOwner=0x20000040" in status
+    assert "event item pvOwner=0x20000050" in status
+
+
+def test_task_checks_skip_item_owner_when_both_owners_are_unreadable(monkeypatch):
+    """Neither item carrying a readable owner is a skip, not a pass."""
+    mem = {0x1000: b"\xa5" * 64}
+    tcb = _FakeTcb(
+        state_item=_FakeItem(owner=None, container=0),
+        event_item=_FakeItem(owner=None),
+        stack_base=0x1000,
+        top=0x1040,
+    )
+    layout = _patch_task(monkeypatch, tcb, mem, smp=True)
+
+    results = dict(diagnostics.task_checks(tcb, 0x400, layout))
+
+    assert results["ItemOwner"] == "skipped: unreadable"
+
+
+def test_task_checks_skip_an_unreadable_container(monkeypatch):
+    """A linked item with no readable pxContainer cannot be verified."""
+    mem = {0x1000: b"\xa5" * 64}
+    tcb = _FakeTcb(
+        state_item=_FakeItem(owner=0x400, container=None),
+        event_item=_FakeItem(owner=0x400),
+        stack_base=0x1000,
+        top=0x1040,
+    )
+    layout = _patch_task(monkeypatch, tcb, mem, smp=True)
+
+    results = dict(diagnostics.task_checks(tcb, 0x400, layout))
+
+    assert results["ItemContainer"] == "skipped: unreadable"
+
+
+def test_task_checks_report_a_corrupt_container_walk(monkeypatch):
+    """A container whose chain is corrupt fails instead of claiming a match."""
+    head = 0x20000000
+    _patch_mem(monkeypatch, {head: struct.pack("<II", 1, head + _END_OFFSET)})
+    tcb = _FakeTcb(
+        state_item=_FakeItem(owner=0x400, container=head, address=0x20000040),
+        event_item=_FakeItem(owner=0x400),
+        stack_base=0x1000,
+        top=0x1040,
+    )
+    layout = _patch_task(monkeypatch, tcb, {0x1000: b"\xa5" * 64}, smp=True)
+
+    status = dict(diagnostics.task_checks(tcb, 0x400, layout))["ItemContainer"]
+
+    assert status.startswith("fail: container walk corrupt")
+
+
+def test_task_checks_skip_a_truncated_container_walk(monkeypatch):
+    """Reaching the traversal bound is a skip, never a missing-item failure."""
+    head = 0x20000000
+    first, second = 0x20000020, 0x20000040
+    mem = _list_mem(head, count=2, items=[first, second])
+    _patch_mem(monkeypatch, mem)
+    tcb = _FakeTcb(
+        state_item=_FakeItem(owner=0x400, container=head, address=second),
+        event_item=_FakeItem(owner=0x400),
+        stack_base=0x1000,
+        top=0x1040,
+    )
+    layout = _patch_task(monkeypatch, tcb, {**mem, 0x1000: b"\xa5" * 64}, smp=True)
+
+    results = dict(diagnostics.task_checks(tcb, 0x400, layout, max_count=1))
+
+    assert results["ItemContainer"] == "skipped: traversal bound reached"
+    assert results["ListIntegrity"] == "skipped: traversal bound reached"
+
+
+def test_build_prefills_stacks_degrades_on_unreadable_populations(monkeypatch):
+    """Unreadable members are skipped; a readable fill anywhere proves the build."""
+    layout = _layout(monkeypatch)
+
+    def unreadable(_layout):
+        raise TARGET_ACCESS_ERRORS[0]("cannot read the task lists")
+
+    monkeypatch.setattr(diagnostics, "iter_tasks", unreadable)
+    assert diagnostics._build_prefills_stacks(layout) is False
+
+    tasks = [
+        _FakeTcb(_FakeItem(0x400), _FakeItem(0x400), None, 0x1040),
+        _FakeTcb(_FakeItem(0x400), _FakeItem(0x400), 0x2000, None),
+        _FakeTcb(_FakeItem(0x400), _FakeItem(0x400), 0x3000, 0x3000),
+        _FakeTcb(_FakeItem(0x400), _FakeItem(0x400), 0x5000, 0x5040),
+        _FakeTcb(_FakeItem(0x400), _FakeItem(0x400), 0x4000, 0x4040),
+    ]
+    _patch_mem(monkeypatch, {0x4000: b"\xa5" * 64})
+    monkeypatch.setattr(
+        diagnostics,
+        "read_field",
+        lambda value, _sl, field: {
+            "stack_base": value.stack_base,
+            "top_of_stack": value.top_of_stack,
+            "stack_end": value.stack_end,
+        }.get(field),
+    )
+    values = iter(tasks)
+    monkeypatch.setattr(
+        diagnostics,
+        "iter_tasks",
+        lambda _layout: [(value, "Ready", 0) for value in values],
+    )
+
+    assert diagnostics._build_prefills_stacks(layout) is True
+
+
+def test_stack_fill_present_skips_unreadable_and_empty_windows(monkeypatch):
+    """A TCB without a readable stack span is skipped with its reason."""
+    sl = object()
+
+    def fill(base, top, stack_end=None):
+        def fake_read_field(_value, _sl, field):
+            return {
+                "stack_base": base,
+                "top_of_stack": top,
+                "stack_end": stack_end,
+            }.get(field)
+
+        monkeypatch.setattr(diagnostics, "read_field", fake_read_field)
+        return diagnostics._stack_fill_present(object(), sl, layout)
+
+    layout = _layout(monkeypatch, smp=True)
+    _patch_mem(monkeypatch, {})
+
+    assert fill(None, 0x1040) == ("StackFillPresent", "skipped: unreadable")
+    assert fill(0x1000, None) == ("StackFillPresent", "skipped: unreadable")
+    assert fill(0x1000, 0x1000) == ("StackFillPresent", "skipped: empty window")
+    assert fill(0x1000, 0x1040) == ("StackFillPresent", "skipped: unreadable")
+
+
+# ---------------------------------------------------------------------------
+# NextUnblockTime, HeapCrossCheck and the suspended counter
+# ---------------------------------------------------------------------------
+
+
+def _patch_next_unblock(monkeypatch, *, symbols, walk, values=None, **config):
+    """Wire the delayed-list front: symbols, raw walk and item values."""
+    layout = _layout(monkeypatch, **config)
+    monkeypatch.setattr(diagnostics, "lookup_symbol", lambda name: symbols.get(name))
+    monkeypatch.setattr(diagnostics, "walk_list_raw", lambda *_args, **_kw: walk)
+    monkeypatch.setattr(
+        diagnostics,
+        "safe_dereference",
+        lambda value: object() if value is symbols.get("pxDelayedTaskList") else None,
+    )
+    monkeypatch.setattr(diagnostics, "value_address", lambda _value: 0x3000)
+    reads = dict(values or {})
+    monkeypatch.setattr(
+        diagnostics,
+        "read_uint_at",
+        lambda address, _size, **_kw: reads.get(address),
+    )
+    return layout
+
+
+def test_next_unblock_skips_an_unreadable_scheduler_state(monkeypatch):
+    """An unreadable xSchedulerRunning cannot be treated as running."""
+    layout = _patch_next_unblock(
+        monkeypatch,
+        symbols={"xSchedulerRunning": None},
+        walk=diagnostics.ListWalk(items=[], owners=[]),
+    )
+
+    assert diagnostics._next_unblock_check(layout) == (
+        "NextUnblockTime",
+        "skipped: scheduler state unreadable",
+    )
+
+
+def test_next_unblock_reports_a_corrupt_delayed_list(monkeypatch):
+    """A corrupt delayed chain fails with the walk's own reason."""
+    walk = diagnostics.ListWalk(corrupt=True, corrupt_reason="list cycle at 0x3000")
+    layout = _patch_next_unblock(
+        monkeypatch,
+        symbols={"xSchedulerRunning": 1, "uxSchedulerSuspended": 0},
+        walk=walk,
+    )
+
+    assert diagnostics._next_unblock_check(layout) == (
+        "NextUnblockTime",
+        "fail: delayed list corrupt (list cycle at 0x3000)",
+    )
+
+
+def test_next_unblock_skips_a_truncated_delayed_list(monkeypatch):
+    """A bounded walk cannot prove the earliest wake time."""
+    layout = _patch_next_unblock(
+        monkeypatch,
+        symbols={"xSchedulerRunning": 1, "uxSchedulerSuspended": 0},
+        walk=diagnostics.ListWalk(items=[], owners=[], truncated=True),
+    )
+
+    assert diagnostics._next_unblock_check(layout) == (
+        "NextUnblockTime",
+        "skipped: traversal bound reached",
+    )
+
+
+def test_next_unblock_skips_without_list_offsets(monkeypatch):
+    """The tick-width read needs the item-value offset."""
+    layout = _patch_next_unblock(
+        monkeypatch,
+        symbols={"xSchedulerRunning": 1, "uxSchedulerSuspended": 0},
+        walk=diagnostics.ListWalk(items=[0x3100], owners=[0]),
+    )
+    monkeypatch.setattr(diagnostics, "member_offset", _offsets_missing(("pxNext",)))
+
+    assert diagnostics._next_unblock_check(layout) == (
+        "NextUnblockTime",
+        "skipped: list offsets unavailable",
+    )
+
+
+def test_next_unblock_skips_an_unreadable_item_value(monkeypatch):
+    """An unreadable xItemValue on the delayed front is a skip."""
+    layout = _patch_next_unblock(
+        monkeypatch,
+        symbols={"xSchedulerRunning": 1, "uxSchedulerSuspended": 0},
+        walk=diagnostics.ListWalk(items=[0x3100], owners=[0]),
+    )
+
+    assert diagnostics._next_unblock_check(layout) == (
+        "NextUnblockTime",
+        "skipped: unreadable",
+    )
+
+
+def test_next_unblock_skips_an_unreadable_cached_deadline(monkeypatch):
+    """An unreadable xNextTaskUnblockTime cannot be compared."""
+    layout = _patch_next_unblock(
+        monkeypatch,
+        symbols={"xSchedulerRunning": 1, "uxSchedulerSuspended": 0},
+        walk=diagnostics.ListWalk(items=[], owners=[]),
+    )
+
+    assert diagnostics._next_unblock_check(layout) == (
+        "NextUnblockTime",
+        "skipped: unreadable",
+    )
+
+
+def test_next_unblock_accepts_an_empty_delayed_list(monkeypatch):
+    """An empty delayed list means portMAX_DELAY, so any cache is in time."""
+    layout = _patch_next_unblock(
+        monkeypatch,
+        symbols={
+            "xSchedulerRunning": 1,
+            "uxSchedulerSuspended": 0,
+            "xNextTaskUnblockTime": 0xFFFFFFFF,
+        },
+        walk=diagnostics.ListWalk(items=[], owners=[]),
+    )
+
+    assert diagnostics._next_unblock_check(layout) == ("NextUnblockTime", "ok")
+
+
+def test_heap_cross_check_maps_each_verdict(monkeypatch):
+    """ok/mismatch/unavailable/corrupt each map onto their own verdict."""
+    layout = _layout(monkeypatch)
+
+    def snapshot(verdict):
+        monkeypatch.setattr(
+            diagnostics,
+            "heap_snapshot",
+            lambda _layout: types.SimpleNamespace(cross_check=verdict),
+        )
+        return diagnostics._heap_cross_check(layout)
+
+    assert snapshot("ok") == ("HeapCrossCheck", "ok")
+    assert snapshot("mismatch: free=1 linear=2") == (
+        "HeapCrossCheck",
+        "fail: mismatch: free=1 linear=2",
+    )
+    assert snapshot("unavailable: heap not initialised") == (
+        "HeapCrossCheck",
+        "skipped: heap not initialised",
+    )
+    assert snapshot("corrupt: heap walk cycle") == (
+        "HeapCrossCheck",
+        "fail: corrupt: heap walk cycle",
+    )
+
+    def unreadable(_layout):
+        raise TARGET_ACCESS_ERRORS[0]("cannot read the heap")
+
+    monkeypatch.setattr(diagnostics, "heap_snapshot", unreadable)
+    assert diagnostics._heap_cross_check(layout) == (
+        "HeapCrossCheck",
+        "skipped: unreadable",
+    )
+
+
+def test_system_checks_skip_unreadable_task_lists_and_suspend_counter(monkeypatch):
+    """Unreadable system inputs degrade to explicit skips."""
+    monkeypatch.setattr(
+        diagnostics, "heap_snapshot", lambda _layout: SimpleNamespace(cross_check="ok")
+    )
+    layout = _patch_system(
+        monkeypatch,
+        symbols={"uxCurrentNumberOfTasks": 2, "uxSchedulerSuspended": None},
+        task_count=2,
+        mem={},
+        delayed_head=None,
+    )
+
+    results = dict(diagnostics.system_checks(layout))
+
+    assert results["TaskCount"] == "ok"
+    assert results["SchedulerSuspended"] == "skipped: unreadable"
+
+    def unreadable(_layout):
+        raise TARGET_ACCESS_ERRORS[0]("cannot read the task lists")
+
+    monkeypatch.setattr(diagnostics, "iter_tasks", unreadable)
+    results = dict(diagnostics.system_checks(layout))
+
+    assert results["TaskCount"] == "skipped: task lists unreadable"
+
+
+# ---------------------------------------------------------------------------
+# timer_checks
+# ---------------------------------------------------------------------------
+
+
+_PRESENT = object()
+
+
+def _patch_timer_checks(
+    monkeypatch,
+    fields: dict,
+    *,
+    queue=_PRESENT,
+    message_type=_PRESENT,
+    item_size=_PRESENT,
+    expected_size: int | None = 32,
+):
+    """Wire one timer's raw reads and the daemon queue comparison."""
+    layout = _layout(monkeypatch)
+    active_queue = object() if queue is _PRESENT else queue
+    active_type = object() if message_type is _PRESENT else message_type
+    queue_fields = dict(fields)
+    if item_size is not _PRESENT:
+        queue_fields.setdefault("item_size", item_size)
+    monkeypatch.setattr(
+        diagnostics,
+        "read_field",
+        lambda value, _sl, field: (
+            queue_fields.get(field) if value is active_queue else fields.get(field)
+        ),
+    )
+    monkeypatch.setattr(diagnostics, "read_int", lambda value: value)
+    monkeypatch.setattr(
+        diagnostics,
+        "lookup_symbol",
+        lambda name: active_queue if name == layout.symbols["timer_queue"] else None,
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "safe_dereference",
+        lambda value: value if value is active_queue else None,
+    )
+    monkeypatch.setattr(diagnostics, "lookup_type", lambda _name: active_type)
+    monkeypatch.setattr(diagnostics, "type_size", lambda _type: expected_size)
+    return layout
+
+
+def test_timer_checks_pass_on_a_consistent_timer(monkeypatch):
+    """An active, linked timer with a live callback and queue passes."""
+    layout = _patch_timer_checks(
+        monkeypatch,
+        {"status": 0x01, "container": 0x4000, "period": 100, "callback": 0x8000},
+        item_size=32,
+    )
+
+    results = dict(diagnostics.timer_checks(object(), layout))
+
+    assert results == {
+        "StatusListSync": "ok",
+        "Period": "ok",
+        "Callback": "ok",
+        "TimerQueueItemSize": "ok",
+    }
+
+
+def test_timer_checks_report_a_queued_command_and_bad_cells(monkeypatch):
+    """Status/list disagreement, a zero period and a NULL callback all fail."""
+    layout = _patch_timer_checks(
+        monkeypatch,
+        {"status": 0x01, "container": 0, "period": 0, "callback": 0},
+        item_size=16,
+    )
+
+    results = dict(diagnostics.timer_checks(object(), layout))
+
+    assert results["StatusListSync"].startswith("fail: ucStatus and the active list")
+    assert results["Period"] == "fail: period is 0 ticks"
+    assert results["Callback"] == "fail: callback is NULL"
+    assert results["TimerQueueItemSize"] == (
+        "fail: queue item size 16 != sizeof(DaemonTaskMessage_t) 32"
+    )
+
+
+def test_timer_checks_skip_unreadable_cells(monkeypatch):
+    """Unreadable ucStatus/container/period/callback are stated skips."""
+    layout = _patch_timer_checks(monkeypatch, {})
+
+    results = dict(diagnostics.timer_checks(object(), layout))
+
+    assert results["StatusListSync"] == "skipped: unreadable"
+    assert results["Period"] == "skipped: unreadable"
+    assert results["Callback"] == "skipped: unreadable"
+
+
+def test_timer_checks_skip_an_unavailable_queue(monkeypatch):
+    """Without the daemon queue or its message type nothing is compared."""
+    layout = _patch_timer_checks(monkeypatch, {"status": 0, "container": 0}, queue=None)
+
+    result = dict(diagnostics.timer_checks(object(), layout))["TimerQueueItemSize"]
+
+    assert result == "skipped: unreadable"
+
+    layout = _patch_timer_checks(monkeypatch, {}, message_type=None)
+    assert (
+        dict(diagnostics.timer_checks(object(), layout))["TimerQueueItemSize"]
+        == "skipped: unreadable"
+    )
+
+
+def test_timer_checks_skip_an_unsized_message_type(monkeypatch):
+    """A message type without a size ends the comparison early."""
+    layout = _patch_timer_checks(monkeypatch, {}, expected_size=None)
+
+    results = diagnostics.timer_checks(object(), layout)
+
+    assert dict(results)["TimerQueueItemSize"] == "skipped: unreadable"
+    assert len(results) == 4
+
+
+def test_timer_checks_skip_an_unreadable_queue_item_size(monkeypatch):
+    """A queue whose uxItemSize cannot be read is skipped, not compared."""
+    layout = _patch_timer_checks(
+        monkeypatch, {"status": 0, "container": 0}, item_size=None
+    )
+
+    assert (
+        dict(diagnostics.timer_checks(object(), layout))["TimerQueueItemSize"]
+        == "skipped: unreadable"
+    )
+
+
+# ---------------------------------------------------------------------------
+# render_checks resolution branches
+# ---------------------------------------------------------------------------
+
+
+def test_checks_route_warns_on_an_ambiguous_legacy_resolution(monkeypatch):
+    """A patched resolver that finds two matches must refuse to pick one."""
+    captured = _selected(monkeypatch)
+    warnings = []
+    monkeypatch.setattr(diagnostics, "warn", warnings.append)
+    monkeypatch.setattr(diagnostics, "discover", lambda *_args: [])
+    monkeypatch.setattr(diagnostics, "resolve_object", lambda *_args: None)
+    monkeypatch.setattr(
+        diagnostics,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status="ambiguous", message="'q' matches 2 queues", value=None
+        ),
+    )
+
+    diagnostics.render_checks("queue", "q")
+
+    assert warnings == ["'q' matches 2 queues"]
+    assert not captured
+
+
+def test_checks_route_uses_a_resolved_legacy_object(monkeypatch):
+    """A unique legacy resolution renders only the resolved object."""
+    captured = _selected(monkeypatch)
+    found = SimpleNamespace(name="q", address=0x2000, kind="queue", inferred_kind=False)
+    monkeypatch.setattr(diagnostics, "discover", lambda *_args: [found])
+    monkeypatch.setattr(diagnostics, "resolve_object", lambda *_args: found)
+    monkeypatch.setattr(
+        diagnostics,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status="found", message="", value=found
+        ),
+    )
+    monkeypatch.setattr(diagnostics, "_refine_queue_object", lambda obj, _layout: obj)
+    monkeypatch.setattr(adapter, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(diagnostics, "queue_checks", lambda *_args: [("Count", "ok")])
+
+    diagnostics.render_checks("queue", "q")
+
+    assert captured[0][0] == [["q@0x2000", "Count", "ok", "-"]]
+
+
+def test_checks_route_warns_on_an_ambiguous_discovered_kind(monkeypatch):
+    """Ambiguity among discovered objects is refused for every other kind."""
+    captured = _selected(monkeypatch)
+    warnings = []
+    monkeypatch.setattr(diagnostics, "warn", warnings.append)
+    monkeypatch.setattr(diagnostics, "discover", lambda *_args: [])
+    monkeypatch.setattr(
+        diagnostics,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status="ambiguous", message=None, value=None
+        ),
+    )
+
+    diagnostics.render_checks("timer", "t")
+
+    assert warnings == ["ambiguous timer reference 't'"]
+    assert not captured
+
+
+def test_queue_checks_skip_unreadable_fields(monkeypatch):
+    """Unreadable queue scalars are stated skips, never silent passes."""
+    layout = _layout(monkeypatch)
+    monkeypatch.setattr(diagnostics, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(diagnostics, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(diagnostics, "read_int", lambda value: value)
+
+    def check(kind: str, fields: dict) -> dict[str, str]:
+        monkeypatch.setattr(
+            diagnostics,
+            "read_field",
+            lambda _value, _sl, field, _fields=fields: _fields.get(field),
+        )
+        return dict(diagnostics.queue_checks(object(), kind, layout))
+
+    mutex = check(
+        "mutex",
+        {
+            "head": 0x2000,
+            "item_size": 4,
+            "length": None,
+            "count": None,
+            "mutex_holder": None,
+            "rx_lock": None,
+            "tx_lock": None,
+        },
+    )
+    assert mutex["Count"] == "skipped: unreadable"
+    assert mutex["MutexAccounting"] == "skipped: unreadable"
+    assert mutex["QueueLock"] == "skipped: unreadable"
+
+    semaphore = check(
+        "semaphore",
+        {"head": None, "item_size": 4, "length": 1, "count": 0, "rx_lock": -1},
+    )
+    assert semaphore["SemaphoreSelfHead"] == "skipped: unreadable"
+    assert semaphore["Storage"] == "skipped: not a data queue"
+
+
+def test_system_task_count_skips_an_unreadable_counter(monkeypatch):
+    """An unreadable uxCurrentNumberOfTasks cannot be compared."""
+    monkeypatch.setattr(
+        diagnostics, "heap_snapshot", lambda _layout: SimpleNamespace(cross_check="ok")
+    )
+    layout = _patch_system(
+        monkeypatch,
+        symbols={"uxCurrentNumberOfTasks": None, "uxSchedulerSuspended": None},
+        task_count=1,
+        mem={},
+        delayed_head=None,
+    )
+
+    results = dict(diagnostics.system_checks(layout))
+
+    assert results["TaskCount"] == "skipped: unreadable"
+
+
+def test_checks_refuse_to_run_before_init(monkeypatch):
+    """Without an active FreeRTOS adapter the route states what to run."""
+    warnings: list[str] = []
+    monkeypatch.setattr(diagnostics, "active", lambda: object())
+    monkeypatch.setattr(diagnostics, "warn", warnings.append)
+    monkeypatch.setattr(
+        diagnostics,
+        "print_table",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("must not render")),
+    )
+
+    diagnostics.render_checks("system", None)
+
+    assert warnings == ["run `gdr init freertos <version>` first"]

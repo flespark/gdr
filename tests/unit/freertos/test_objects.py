@@ -23,6 +23,7 @@ import freertos.views as details_module
 from freertos.adapter import FreeRtosTimerObject
 from freertos.layout import (
     FreeRtosConfig,
+    FreeRtosLayout,
     build_layout,
 )
 from freertos.navigation import DiscoveredObject
@@ -211,6 +212,24 @@ def test_timer_epoch_follows_swapped_pointers(monkeypatch):
     assert timers.timer_epoch(0x9999) is None
 
 
+def test_timer_list_label_falls_back_to_the_epoch(monkeypatch):
+    """A container matching neither declared list symbol renders the epoch."""
+    _wire_timer_lists(monkeypatch, 0x3000, 0x3100, list1_addr=0x3000, list2_addr=0x4000)
+    assert timers.timer_list_label(0x3100) == "overflow"
+
+
+def test_timer_list_value_dereferences_the_static_pointer(monkeypatch):
+    """The static List_t * is dereferenced through the bridge helper."""
+    target = object()
+    monkeypatch.setattr(
+        timers,
+        "lookup_symbol",
+        lambda name: target if name == "pxCurrentTimerList" else None,
+    )
+    monkeypatch.setattr(timers, "safe_dereference", lambda value: ("list", value))
+    assert timers._timer_list_value("pxCurrentTimerList") == ("list", target)
+
+
 # ---------------------------------------------------------------------------
 # daemon-is-current
 # ---------------------------------------------------------------------------
@@ -230,6 +249,13 @@ def test_daemon_is_current_detects_running_daemon(monkeypatch):
     monkeypatch.setattr(timers, "current_tasks", lambda _layout: [(0, 0x3000)])
     assert timers.daemon_is_current(build_layout(FreeRtosConfig())) is False
     monkeypatch.setattr(timers, "current_tasks", lambda _layout: [])
+    assert timers.daemon_is_current(build_layout(FreeRtosConfig())) is False
+
+
+def test_daemon_is_current_without_a_handle(monkeypatch):
+    """An absent xTimerTaskHandle means no daemon task is running."""
+    monkeypatch.setattr(timers, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(timers, "current_tasks", lambda _layout: [(0, 0x2000)])
     assert timers.daemon_is_current(build_layout(FreeRtosConfig())) is False
 
 
@@ -435,7 +461,51 @@ def test_value_to_timer_object_gates_timer_number_on_trace_facility(monkeypatch)
 # ---------------------------------------------------------------------------
 
 
-def _wire_command_queue(monkeypatch, paths: dict, msg_size: int = 12):
+def test_timer_name_at_degrades_without_dwarf_or_memory(monkeypatch):
+    """The Timer cell names the object only when its DWARF and memory read."""
+    layout = build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+    assert timers.timer_name_at(None, layout) is None
+    assert timers.timer_name_at(0, layout) is None
+
+    monkeypatch.setattr(timers, "gdb", object())
+    assert timers.timer_name_at(0x2000, FreeRtosLayout(version=(10, 3, 1))) is None
+    monkeypatch.setattr(timers, "value_at", lambda _address, _sl: None)
+    assert timers.timer_name_at(0x2000, layout) is None
+
+    name = object()
+    monkeypatch.setattr(timers, "value_at", lambda _address, _sl: object())
+    monkeypatch.setattr(
+        timers,
+        "read_field",
+        lambda _value, _sl, field: name if field == "name" else None,
+    )
+    monkeypatch.setattr(timers, "read_cstring", lambda _value: "gdr_timer")
+    assert timers.timer_name_at(0x2000, layout) == "gdr_timer"
+
+
+def test_message_value_casts_the_slot_through_the_layout(monkeypatch):
+    """A ring slot is cast to the daemon message layout before decoding."""
+    msg_layout = object()
+    monkeypatch.setattr(timers, "value_at", lambda address, layout: (address, layout))
+    assert timers._message_value(0x2008, msg_layout) == (0x2008, msg_layout)
+
+
+def test_callback_arm_present_probes_the_union_members(monkeypatch):
+    """The arm exists only when DWARF exposes u.xCallbackParameters."""
+    union = types.SimpleNamespace(type=object())
+    msg_type = {"u": union}
+    monkeypatch.setattr(
+        timers, "type_field_names", lambda _type: frozenset({"xCallbackParameters"})
+    )
+    assert timers._callback_arm_present(msg_type) is True
+
+    monkeypatch.setattr(timers, "type_field_names", lambda _type: frozenset())
+    assert timers._callback_arm_present(msg_type) is False
+    assert timers._callback_arm_present({}) is False
+    assert timers._callback_arm_present(None) is False
+
+
+def _wire_command_queue(monkeypatch, paths: dict, msg_size: int | None = 12):
     """Serve xTimerQueue + the DaemonTaskMessage_t type through helpers."""
     queue_ref = object()
     monkeypatch.setattr(
@@ -663,6 +733,95 @@ def test_timer_commands_skip_slot_when_message_unreadable(monkeypatch):
     messages, commands = timers.iter_timer_commands(layout)
     assert messages == []
     assert commands[0].message_id is None
+
+
+def test_timer_commands_skip_slot_when_message_id_unreadable(monkeypatch):
+    """A readable slot whose xMessageID is unreadable stays an unreadable row."""
+    layout = build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+    paths = {
+        ("pcHead",): 0x2000,
+        ("u", "xQueue", "pcTail"): 0x200C,
+        ("u", "xQueue", "pcReadFrom"): 0x2000,
+        ("uxLength",): 1,
+        ("uxMessagesWaiting",): 1,
+        ("uxItemSize",): 12,
+    }
+    _wire_command_queue(monkeypatch, paths)
+    monkeypatch.setattr(timers, "_message_value", lambda _a, _t: object())
+
+    messages, commands = timers.iter_timer_commands(layout)
+    assert messages == []
+    assert commands[0].message_id is None
+
+
+def test_timer_commands_report_missing_dwarf_and_unreadable_sizes(monkeypatch):
+    """Each queue probe degrades to one honest reason, never a fake table."""
+    layout = build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+
+    _wire_command_queue(monkeypatch, {})
+    monkeypatch.setattr(timers, "lookup_type", lambda _name: None)
+    assert timers.iter_timer_commands(layout) == (
+        ["DaemonTaskMessage_t is not in DWARF; cannot decode commands"],
+        [],
+    )
+
+    _wire_command_queue(monkeypatch, {}, msg_size=None)
+    messages, commands = timers.iter_timer_commands(layout)
+    assert messages == ["timer command queue message size is unreadable"]
+    assert commands == []
+
+    _wire_command_queue(monkeypatch, {})
+    messages, _commands = timers.iter_timer_commands(layout)
+    assert messages == ["timer command queue item size is unreadable"]
+
+    _wire_command_queue(monkeypatch, {("uxItemSize",): 12})
+    messages, _commands = timers.iter_timer_commands(layout)
+    assert messages == ["timer command queue uxMessagesWaiting is unreadable"]
+
+
+def test_callback_value_without_parameters_names_the_callback():
+    """An arm-present row with no readable parameters still states its kind."""
+    layout = build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+    cell = timers.commands_cell(
+        [], [TimerCommand(seq=0, message_id=-1, callback_arm=True)], layout
+    )
+    assert "execute-callback" in cell
+    assert "pended callback" in cell
+    assert "0x" not in cell
+
+
+def test_callback_value_renders_each_readable_parameter():
+    """A partially readable callback row still shows every value it has."""
+    layout = build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+    only_p1 = timers.commands_cell(
+        [],
+        [
+            TimerCommand(
+                seq=0, message_id=-1, callback_arm=True, callback_parameter1=0xAA
+            )
+        ],
+        layout,
+    )
+    assert "p1=0xaa" in only_p1
+    assert "p2=" not in only_p1
+
+    only_p2 = timers.commands_cell(
+        [],
+        [
+            TimerCommand(
+                seq=0, message_id=-1, callback_arm=True, callback_parameter2=0xBB
+            )
+        ],
+        layout,
+    )
+    assert "p2=0xbb" in only_p2
+    assert "p1=" not in only_p2
+
+
+def test_commands_cell_reports_no_pending_commands():
+    """An empty queue with no messages renders the empty-state sentence."""
+    layout = build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+    assert timers.commands_cell([], [], layout) == "no pending timer commands"
 
 
 # ---------------------------------------------------------------------------
@@ -916,6 +1075,19 @@ def test_event_group_static_flag_only_when_gated(monkeypatch):
     assert gated.statically_allocated is True
 
 
+def test_event_group_object_without_a_value_keeps_the_channel_identity():
+    """An unreadable slot renders no bits and no waiters, but keeps provenance."""
+    found = DiscoveredObject(
+        kind="eventgroup", address=0x2000, name="gdr_eg", source="symbol"
+    )
+    obj = events.value_to_event_group_object(
+        None, found, build_layout(FreeRtosConfig(), (10, 3, 1))
+    )
+    assert (obj.name, obj.address, obj.bits) == ("gdr_eg", 0x2000, None)
+    assert obj.waiters == []
+    assert obj.statically_allocated is None
+
+
 def test_event_group_table_contract():
     """frt eventgroups owns the verbatim header contract."""
     obj = FreeRtosEventGroupObject(
@@ -933,6 +1105,14 @@ def test_event_group_table_absence_is_a_note_not_empty_row(monkeypatch):
     table = events.event_group_table([], layout)
     assert table.rows == []
     assert any("no event groups" in message for message in table.messages)
+
+
+def test_event_group_table_on_an_enabled_build_has_no_absence_note():
+    """A build with event groups reports zero rows without a capability note."""
+    layout = build_layout(FreeRtosConfig(event_groups=True), (10, 3, 1))
+    table = events.event_group_table([], layout)
+    assert table.rows == []
+    assert table.messages == []
 
 
 @pytest.mark.parametrize("tick_bits", [16, 32, 64])
@@ -1041,6 +1221,107 @@ def test_iter_waiters_walks_the_item_chain(monkeypatch):
     assert all(w.task == "gdr_blocked" for w in waiters)
     assert waiters[0].wants == 0x3
     assert waiters[1].wants == 0x5
+
+
+def test_decode_waiter_rejects_an_unreadable_value():
+    """An unreadable xItemValue yields no waiter instead of a zero request."""
+    assert events.decode_waiter(None, 0, events.event_bit_masks(32)) is None
+
+
+def test_iter_waiters_stops_on_out_of_range_and_repeated_nodes(monkeypatch):
+    """Out-of-map and repeated next pointers end the walk with a warning."""
+    layout = build_layout(FreeRtosConfig(tick_bits=32), (10, 3, 1))
+    head, end, node = object(), object(), object()
+    warnings: list[str] = []
+
+    def fake_read_field(_value, _struct_layout, field):
+        if field == "waiting":
+            return head
+        if field == "end":
+            return end
+        if field == "next":
+            return node
+        return None
+
+    monkeypatch.setattr(events, "read_field", fake_read_field)
+    monkeypatch.setattr(events, "value_address", lambda _value: 0x100)
+    monkeypatch.setattr(events, "safe_int", lambda _value: 0x2000)
+    monkeypatch.setattr(events, "mapped_ranges", lambda: ((0x3000, 0x4000),))
+    monkeypatch.setattr(events, "warn", warnings.append)
+
+    assert list(events.iter_waiters(object(), layout, 0)) == []
+    assert warnings == [
+        "FreeRTOS waiter list traversal stopped at out-of-range node 0x2000"
+    ]
+
+    warnings.clear()
+    monkeypatch.setattr(events, "mapped_ranges", lambda: ())
+    monkeypatch.setattr(events, "safe_dereference", lambda value: value)
+    monkeypatch.setattr(events, "read_int", lambda _value: None)
+
+    assert list(events.iter_waiters(object(), layout, 0)) == []
+    assert warnings == [
+        "FreeRTOS waiter list traversal stopped at repeated node 0x2000"
+    ]
+
+
+def test_iter_waiters_stops_on_unreadable_nodes_or_data(monkeypatch):
+    """An invalid node and unreadable member reads both end the walk."""
+    layout = build_layout(FreeRtosConfig(tick_bits=32), (10, 3, 1))
+    head, end, node = object(), object(), object()
+
+    def fake_read_field(_value, _struct_layout, field):
+        if field == "waiting":
+            return head
+        if field == "end":
+            return end
+        if field == "next":
+            return node
+        return None
+
+    monkeypatch.setattr(events, "read_field", fake_read_field)
+    monkeypatch.setattr(events, "value_address", lambda _value: 0x100)
+    monkeypatch.setattr(events, "safe_int", lambda _value: 0x2000)
+    monkeypatch.setattr(events, "mapped_ranges", lambda: ())
+    monkeypatch.setattr(events, "safe_dereference", lambda _value: None)
+
+    assert list(events.iter_waiters(object(), layout, 0)) == []
+
+    def raising_read_field(_value, _struct_layout, field):
+        if field == "waiting":
+            return head
+        raise TypeError("unreadable node data")
+
+    monkeypatch.setattr(events, "read_field", raising_read_field)
+    assert list(events.iter_waiters(object(), layout, 0)) == []
+
+
+def test_iter_waiters_completes_the_bounded_walk(monkeypatch):
+    """Every undecodable item is skipped until the traversal bound is spent."""
+    layout = build_layout(FreeRtosConfig(tick_bits=32), (10, 3, 1))
+    head, end = object(), object()
+    counter = {"next": 0}
+
+    def fake_read_field(_value, _struct_layout, field):
+        if field == "waiting":
+            return head
+        if field == "end":
+            return end
+        if field == "next":
+            counter["next"] += 1
+            return counter["next"]
+        return None
+
+    monkeypatch.setattr(events, "read_field", fake_read_field)
+    monkeypatch.setattr(events, "value_address", lambda _value: 0xFFFF)
+    monkeypatch.setattr(events, "safe_int", lambda value: value)
+    monkeypatch.setattr(events, "mapped_ranges", lambda: ())
+    monkeypatch.setattr(events, "safe_dereference", lambda value: value)
+    monkeypatch.setattr(events, "read_int", lambda _value: None)
+    monkeypatch.setattr(events, "GDR_MAX_TRAVERSAL_COUNT", 2)
+
+    assert list(events.iter_waiters(object(), layout, 0)) == []
+    assert counter["next"] == 3
 
 
 def _patch_stream_reads(monkeypatch, paths: dict):
@@ -1364,3 +1645,224 @@ def test_next_message_prefix_wraps_ring_end(monkeypatch):
     # 8 bytes stored (head wrapped to 2): bytes > 4 so the prefix is read.
     assert obj.bytes_used == 8
     assert reads == [(0x101F, 2), (0x1000, 2)], reads
+
+
+def test_stream_buffer_table_on_an_enabled_build_has_no_absence_note():
+    """A build with stream buffers states only the waiter-channel limitation."""
+    layout = build_layout(FreeRtosConfig(stream_buffers=True), (10, 3, 1))
+    table = events.stream_buffer_table([], layout)
+    assert table.rows == []
+    assert not any("no stream buffers" in message for message in table.messages)
+
+
+def test_stream_buffer_object_without_a_value_keeps_the_channel_identity():
+    """An unreadable slot keeps its provenance and reads no ring geometry."""
+    found = DiscoveredObject(
+        kind="streambuffer", address=0x2000, name="gdr_sb", source="symbol"
+    )
+    obj = streams.value_to_stream_buffer_object(
+        None, found, build_layout(FreeRtosConfig(), (10, 3, 1))
+    )
+    assert (obj.name, obj.address, obj.length) == ("gdr_sb", 0x2000, None)
+    assert obj.kind == "stream"
+    assert obj.deleted is False
+
+
+def test_unreadable_ring_geometry_leaves_byte_cells_unset(monkeypatch):
+    """An unreadable xLength cannot yield bytes, space or a trigger verdict."""
+    found = DiscoveredObject(
+        kind="streambuffer", address=0x2000, name="gdr_sb", source="symbol"
+    )
+    monkeypatch.setattr(streams, "type_size", lambda _name: None)
+    _patch_stream_reads(monkeypatch, {("pucBuffer",): 0x1000, ("ucFlags",): 0})
+    obj = streams.value_to_stream_buffer_object(
+        object(), found, build_layout(FreeRtosConfig(), (10, 3, 1))
+    )
+
+    assert obj.deleted is False
+    assert obj.capacity is None
+    assert obj.bytes_used is None
+    assert obj.space is None
+    assert obj.trigger_met is None
+
+
+def test_stream_buffer_waiters_render_task_names(monkeypatch):
+    """The single TaskHandle_t waiters resolve to task names when they read."""
+    found = DiscoveredObject(
+        kind="streambuffer", address=0x2000, name="gdr_sb", source="symbol"
+    )
+    paths = {
+        ("xLength",): 33,
+        ("pucBuffer",): 0x1000,
+        ("xHead",): 0,
+        ("xTail",): 0,
+        ("xTriggerLevelBytes",): 1,
+        ("ucFlags",): 0,
+        ("xTaskWaitingToReceive",): 0x2000,
+        ("xTaskWaitingToSend",): 0x3000,
+    }
+    monkeypatch.setattr(streams, "type_size", lambda _name: None)
+    _patch_stream_reads(monkeypatch, paths)
+    monkeypatch.setattr(
+        streams,
+        "task_name_at",
+        lambda address, _layout: {0x2000: "gdr_recv", 0x3000: "gdr_send"}[address],
+    )
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    obj = streams.value_to_stream_buffer_object(object(), found, layout)
+
+    assert (obj.recv_waiter, obj.send_waiter) == ("gdr_recv", "gdr_send")
+    table = streams.stream_buffer_table([obj], layout)
+    assert table.rows[0][7:9] == ["gdr_recv", "gdr_send"]
+
+
+def test_read_prefix_refuses_impossible_ring_geometries():
+    """A missing/zero length, a bad tail offset or a wide prefix read nothing."""
+    assert (
+        streams._read_prefix(
+            0x1000, 0, FreeRtosStreamBufferObject(length=0, message_length_bytes=4)
+        )
+        is None
+    )
+    assert (
+        streams._read_prefix(
+            0x1000, 8, FreeRtosStreamBufferObject(length=8, message_length_bytes=4)
+        )
+        is None
+    )
+    assert (
+        streams._read_prefix(
+            0x1000, 0, FreeRtosStreamBufferObject(length=2, message_length_bytes=4)
+        )
+        is None
+    )
+
+
+def test_read_prefix_reports_unreadable_memory(monkeypatch):
+    """A failed storage read yields no prefix instead of a truncated number."""
+    monkeypatch.setattr(streams, "read_bytes", lambda _address, _size: None)
+    obj = FreeRtosStreamBufferObject(length=8, message_length_bytes=4)
+    assert streams._read_prefix(0x1000, 0, obj) is None
+
+
+def test_read_prefix_decodes_the_target_byte_order(monkeypatch):
+    """A big-endian target reads the prefix big-endian, everything else little."""
+    monkeypatch.setattr(
+        streams, "read_bytes", lambda _address, _size: b"\x01\x02\x03\x04"
+    )
+    obj = FreeRtosStreamBufferObject(length=8, message_length_bytes=4)
+    monkeypatch.setattr(
+        streams, "get_arch_info", lambda: types.SimpleNamespace(endian="big")
+    )
+    assert streams._read_prefix(0x1000, 0, obj) == 0x01020304
+    monkeypatch.setattr(streams, "get_arch_info", lambda: None)
+    assert streams._read_prefix(0x1000, 0, obj) == 0x04030201
+
+
+def test_bounds_check_three_states(monkeypatch):
+    """Deleted, NULL-buffer and out-of-range rings each get their own verdict."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    deleted = FreeRtosStreamBufferObject(deleted=True)
+    assert streams.bounds_check(deleted, object(), layout) == "skipped: deleted buffer"
+
+    live = FreeRtosStreamBufferObject(length=33)
+    _patch_stream_reads(monkeypatch, {("xHead",): 0, ("xTail",): 0, ("pucBuffer",): 0})
+    assert (
+        streams.bounds_check(live, object(), layout)
+        == "fail: pucBuffer is NULL on a live buffer"
+    )
+
+    _patch_stream_reads(
+        monkeypatch, {("xHead",): 33, ("xTail",): 0, ("pucBuffer",): 0x1000}
+    )
+    assert (
+        streams.bounds_check(live, object(), layout)
+        == "fail: xHead/xTail outside [0, xLength)"
+    )
+
+    _patch_stream_reads(
+        monkeypatch, {("xHead",): 0, ("xTail",): 32, ("pucBuffer",): 0x1000}
+    )
+    assert streams.bounds_check(live, object(), layout) == "ok"
+
+
+def test_resolve_discovered_object_uses_the_shared_resolver():
+    """The default resolver matches discovery names and user addresses alike."""
+    layout = build_layout(
+        FreeRtosConfig(queue_registry=True, queue_registry_size=1), (10, 3, 1)
+    )
+    found = DiscoveredObject(
+        kind="queue", address=0x20001000, name="gdr_queue", source="registry"
+    )
+
+    def default_resolve_fn(*_args):
+        return None
+
+    by_name = timers.resolve_discovered_object(
+        "queue",
+        "gdr_queue",
+        layout,
+        discover_fn=lambda _kind, _layout: [found],
+        resolve_object_fn=default_resolve_fn,
+        default_resolve_fn=default_resolve_fn,
+    )
+    assert by_name.status == "found"
+    assert by_name.value is found
+
+    by_address = timers.resolve_discovered_object(
+        "queue",
+        "0x20001000",
+        layout,
+        discover_fn=lambda _kind, _layout: [],
+        resolve_object_fn=default_resolve_fn,
+        default_resolve_fn=default_resolve_fn,
+    )
+    assert by_address.status == "found"
+    assert by_address.value.address == 0x20001000
+    assert by_address.value.source == "user"
+
+
+def test_resolve_discovered_object_prefers_a_custom_resolver():
+    """A custom resolver sees names discovery missed and may still fail."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    found = DiscoveredObject(
+        kind="queue", address=0x2000, name="gdr_queue", source="registry"
+    )
+
+    def custom_resolver(kind, target, _layout):
+        return DiscoveredObject(kind=kind, address=0x3000, name=target, source="user")
+
+    def unused_default(*_args):
+        return None
+
+    resolved = timers.resolve_discovered_object(
+        "queue",
+        "gdr_unregistered",
+        layout,
+        discover_fn=lambda _kind, _layout: [found],
+        resolve_object_fn=custom_resolver,
+        default_resolve_fn=unused_default,
+    )
+    assert resolved.status == "found"
+    assert resolved.value.address == 0x3000
+
+    missing = timers.resolve_discovered_object(
+        "queue",
+        "gdr_unregistered",
+        layout,
+        discover_fn=lambda _kind, _layout: [found],
+        resolve_object_fn=lambda *_args: None,
+        default_resolve_fn=unused_default,
+    )
+    assert missing.status == "not_found"
+
+    discovered = timers.resolve_discovered_object(
+        "queue",
+        "gdr_queue",
+        layout,
+        discover_fn=lambda _kind, _layout: [found],
+        resolve_object_fn=custom_resolver,
+        default_resolve_fn=unused_default,
+    )
+    assert discovered.status == "found"
+    assert discovered.value is found

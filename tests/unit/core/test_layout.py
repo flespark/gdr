@@ -287,7 +287,7 @@ class _FieldType:
 
 
 class _Member:
-    def __init__(self, name: str, bitpos: int, type_):
+    def __init__(self, name: str, bitpos: int | None, type_):
         self.name = name
         self.bitpos = bitpos
         self.type = type_
@@ -426,3 +426,228 @@ def test_register_functions_resumes_after_a_partial_failure(monkeypatch):
         "gdr_tasks",
         "gdr_object",
     }
+
+
+# ---------------------------------------------------------------------------
+# member_offset / container_of / read_path / read_field
+# ---------------------------------------------------------------------------
+
+
+class _SizedType:
+    def __init__(self, sizeof: int | None = None):
+        self.sizeof = sizeof
+
+    def fields(self):
+        return []
+
+
+class _ArrayType:
+    code = 5
+
+    def __init__(self, element):
+        self._element = element
+
+    def target(self):
+        return self._element
+
+
+class _MemberStructType:
+    code = 3
+    sizeof = 12
+
+    def __init__(self, members: dict[str, tuple[int | None, object]]):
+        self._members = members
+
+    def fields(self):
+        return [
+            _Member(name, bitpos, typ) for name, (bitpos, typ) in self._members.items()
+        ]
+
+    def pointer(self):
+        return _PointerType()
+
+    def target(self):
+        return _SizedType(8)
+
+
+class _AccessorGdb(_FakeGdb):
+    TYPE_CODE_ARRAY = 5
+    TYPE_CODE_STRUCT = 3
+
+    def __init__(self, types: dict[str, object]):
+        super().__init__()
+        self._types = types
+        self.addresses: list[int] = []
+        self.lookups: list[str] = []
+
+    def lookup_type(self, name: str):
+        self.lookups.append(name)
+        return self._types.get(name)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(layout, "gdb", self)
+        monkeypatch.setattr(layout, "lookup_type", self.lookup_type)
+
+    def Value(self, address: int):
+        self.addresses.append(int(address))
+        return _CastableValue(int(address))
+
+
+def _item_type(members: dict[str, tuple[int | None, object]]) -> _MemberStructType:
+    return _MemberStructType(members)
+
+
+def test_member_offset_walks_array_indices_and_nested_members(monkeypatch):
+    element = _item_type({"magic": (32, _SizedType(4))})
+    holder = _ArrayType(element)
+    fake = _AccessorGdb({"struct holder": holder, "struct item": element})
+    fake.install(monkeypatch)
+
+    assert layout.member_offset("struct holder", (0, "magic")) == 4
+    assert layout.member_offset("struct holder", (2, "magic")) == 28
+
+
+def test_member_offset_degrades_for_non_arrays_unsized_targets_and_bad_paths(
+    monkeypatch,
+):
+    plain = _item_type({"magic": (0, _SizedType(4))})
+    unsized = _ArrayType(object())
+    nullable = _item_type({"magic": (None, _SizedType(4))})
+    fake = _AccessorGdb(
+        {
+            "struct plain": plain,
+            "struct unsized": unsized,
+            "struct nullable": nullable,
+        }
+    )
+    fake.install(monkeypatch)
+
+    assert layout.member_offset("struct plain", (0,)) is None
+    assert layout.member_offset("struct unsized", (0,)) is None
+    assert layout.member_offset("struct nullable", ("magic",)) is None
+    assert layout.member_offset("struct plain", ("absent",)) is None
+    assert layout.member_offset("struct missing", ("magic",)) is None
+
+
+def test_member_offset_requires_gdb(monkeypatch):
+    monkeypatch.setattr(layout, "gdb", None)
+    with pytest.raises(RuntimeError, match="not running inside GDB"):
+        layout.member_offset("struct item", ("node",))
+
+
+def test_container_of_recovers_the_container_address(monkeypatch):
+    fake = _AccessorGdb({"struct item": _item_type({"node": (0, _SizedType(8))})})
+    fake.install(monkeypatch)
+
+    container = layout.container_of(_FakeNode(0x1010), "struct item", ("node",))
+    assert isinstance(container, _DerefTarget)
+    assert fake.addresses == [0x1010]
+
+
+class _VanishingTypeGdb(_AccessorGdb):
+    def __init__(self):
+        super().__init__({"struct item": _item_type({"node": (0, _SizedType(8))})})
+        self.calls = 0
+
+    def lookup_type(self, name: str):
+        self.calls += 1
+        return self._types[name] if self.calls == 1 else None
+
+
+def test_container_of_rejects_unresolvable_offsets_pointers_and_types(monkeypatch):
+    fake = _AccessorGdb({"struct item": _item_type({"node": (64, _SizedType(8))})})
+    fake.install(monkeypatch)
+    with pytest.raises(ValueError, match="cannot compute offset"):
+        layout.container_of(_FakeNode(0x1010), "struct item", ("absent",))
+    with pytest.raises(ValueError, match="cannot resolve node pointer"):
+        layout.container_of(object(), "struct item", ("node",))
+    vanishing = _VanishingTypeGdb()
+    vanishing.install(monkeypatch)
+    with pytest.raises(ValueError, match="cannot resolve type"):
+        layout.container_of(_FakeNode(0x1010), "struct item", ("node",))
+
+
+def test_container_of_requires_gdb(monkeypatch):
+    monkeypatch.setattr(layout, "gdb", None)
+    with pytest.raises(RuntimeError, match="not running inside GDB"):
+        layout.container_of(_FakeNode(0x1010), "struct item", ("node",))
+
+
+def test_value_at_degrades_on_a_target_access_error(monkeypatch):
+    class _FailingValueGdb(_AccessorGdb):
+        def Value(self, address: int):
+            raise TypeError(f"cannot read {address:#x}")
+
+    fake = _FailingValueGdb({"struct item": _StructType()})
+    fake.install(monkeypatch)
+
+    assert layout.value_at(0x1000, layout.StructLayout("struct item")) is None
+
+
+def test_read_path_returns_the_nested_value_or_none():
+    nested = [[10, 11]]
+
+    assert layout.read_path(nested, (0, 1)) == 11
+    assert layout.read_path(nested, (5,)) is None
+    assert layout.read_path(nested, (0, 9)) is None
+
+
+def test_read_field_uses_the_layout_path(monkeypatch):
+    calls: list[tuple[object, tuple[str | int, ...]]] = []
+
+    def fake_read_path(value: object, path: tuple[str | int, ...]):
+        calls.append((value, path))
+        return "field-value"
+
+    monkeypatch.setattr(layout, "read_path", fake_read_path)
+    sl = _sl_with_field("magic", ("magic",))
+
+    assert layout.read_field({"magic": 1}, sl, "magic") == "field-value"
+    assert layout.read_field({"magic": 1}, sl, "absent") is None
+    assert calls == [({"magic": 1}, ("magic",))]
+
+
+def test_resolve_list_head_returns_the_symbol_value_or_none(monkeypatch):
+    monkeypatch.setattr(layout, "lookup_symbol", lambda _name: None)
+    assert layout.resolve_list_head(_HOOK) is None
+
+    monkeypatch.setattr(layout, "lookup_symbol", lambda _name: "head-value")
+    assert layout.resolve_list_head(_HOOK) == "head-value"
+
+    class _Unindexable:
+        def __getitem__(self, index: int):
+            raise ValueError(f"no slot {index}")
+
+    monkeypatch.setattr(layout, "lookup_symbol", lambda _name: _Unindexable())
+    indexed_hook = layout.ListHook(
+        head_symbol="head",
+        node_path=("node",),
+        container_type="struct item",
+        next_path=("next",),
+        head_index=0,
+    )
+    assert layout.resolve_list_head(indexed_hook) is None
+
+
+def test_iter_list_yields_nothing_for_an_empty_list(monkeypatch):
+    warnings = _configure_iter_list(monkeypatch)
+    head = _FakeNode(0x100)
+
+    assert list(layout.iter_list(head, _HOOK)) == []
+    assert warnings == []
+
+
+class _UnaddressableNode:
+    address = "not-an-address"
+
+
+def test_iter_list_stops_on_a_target_access_error(monkeypatch):
+    _configure_iter_list(monkeypatch)
+
+    assert list(layout.iter_list(_UnaddressableNode(), _HOOK)) == []
+
+
+def test_iter_list_requires_gdb(monkeypatch):
+    monkeypatch.setattr(layout, "gdb", None)
+    with pytest.raises(RuntimeError, match="not running inside GDB"):
+        list(layout.iter_list(_FakeNode(0x100), _HOOK))

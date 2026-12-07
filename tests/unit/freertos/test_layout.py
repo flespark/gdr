@@ -39,6 +39,21 @@ class _FakeArrayType:
 _FAKE_ARCH = type("_Arch", (), {"ptrsize": 4, "endian": "little"})()
 
 
+class _FakeGdb:
+    """Minimal ``gdb`` module surface used by the config probes."""
+
+    TYPE_CODE_ARRAY = 8
+
+
+class _FakeArrayTypeData:
+    """A ``gdb.Type`` stand-in for an array member, code preserved by strip."""
+
+    code = _FakeGdb.TYPE_CODE_ARRAY
+
+    def strip_typedefs(self):
+        return self
+
+
 class _ArrayValue:
     """Minimal ``gdb.Value``-like array symbol with a decodable bound."""
 
@@ -343,6 +358,173 @@ def test_mini_list_detected_when_x_list_end_lacks_pv_owner(monkeypatch):
 def test_mini_list_false_when_x_list_end_is_full_list_item(monkeypatch):
     cfg = _mini_config(monkeypatch, has_owner=True)
     assert cfg.mini_list is False
+
+
+def test_mini_list_detection_skips_other_list_members(monkeypatch):
+    """xListEnd is found among the other xLIST members, not assumed first."""
+    end = _FakeStruct([_FakeField("xItemValue"), _FakeField("pxNext")])
+    list_type = _FakeStruct(
+        [_FakeField("uxNumberOfItems"), _FakeField("xListEnd", end)]
+    )
+    monkeypatch.setattr(
+        layout_module,
+        "lookup_type",
+        lambda name: list_type if name == "struct xLIST" else None,
+    )
+    assert layout_module._mini_list_detected() is True
+
+
+def test_mini_list_probe_errors_are_unknown(monkeypatch):
+    """An unreadable xLIST type reports unknown, never a guessed shape."""
+
+    class _BrokenStruct:
+        def fields(self):
+            raise TypeError("unreadable DWARF type")
+
+    monkeypatch.setattr(layout_module, "lookup_type", lambda _name: _BrokenStruct())
+    assert layout_module._mini_list_detected() is None
+
+
+def test_mini_list_detection_without_an_x_list_end_member(monkeypatch):
+    """An xLIST type without xListEnd leaves the shape unknown."""
+    monkeypatch.setattr(
+        layout_module,
+        "lookup_type",
+        lambda _name: _FakeStruct([_FakeField("uxNumberOfItems")]),
+    )
+    assert layout_module._mini_list_detected() is None
+
+
+def test_thin_probe_helpers_delegate_to_the_bridge(monkeypatch):
+    """_fields and _macro_int are the named seams config probes call."""
+    monkeypatch.setattr(
+        layout_module,
+        "type_field_names",
+        lambda name: (
+            ("uxPriority", "pcTaskName") if name == "struct tskTaskControlBlock" else ()
+        ),
+    )
+    monkeypatch.setattr(
+        layout_module,
+        "read_macro_int",
+        lambda name: 4 if name == "configNUMBER_OF_CORES" else None,
+    )
+    assert layout_module._fields("struct tskTaskControlBlock") == {
+        "uxPriority",
+        "pcTaskName",
+    }
+    assert layout_module._macro_int("configNUMBER_OF_CORES") == 4
+    assert layout_module._macro_int("configMISSING") is None
+
+
+# --- notification slots / tick widths -------------------------------------
+
+
+def _stub_config_probes(monkeypatch, lookup_type: object):
+    monkeypatch.setattr(layout_module, "_fields", lambda _name: set())
+    monkeypatch.setattr(layout_module, "lookup_symbol", lambda _name: None)
+    monkeypatch.setattr(layout_module, "lookup_type", lookup_type)
+    monkeypatch.setattr(layout_module, "get_arch_info", lambda: _FAKE_ARCH)
+    monkeypatch.setattr(layout_module, "symbol_exists", lambda _name: False)
+    monkeypatch.setattr(layout_module, "_macro_int", lambda _name: None)
+
+
+def test_detect_config_reads_the_notification_array_shape(monkeypatch):
+    """A ulNotifiedValue array turns on per-slot notification decoding."""
+    array_type = _FakeArrayTypeData()
+    tcb_type = _FakeStruct([_FakeField("ulNotifiedValue", array_type)])
+
+    def lookup_type(name):
+        return tcb_type if name == "struct tskTaskControlBlock" else None
+
+    _stub_config_probes(monkeypatch, lookup_type)
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+    monkeypatch.setattr(layout_module, "array_bound", lambda _value: 4)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.notification_array is True
+    assert cfg.notification_count == 4
+
+    monkeypatch.setattr(layout_module, "array_bound", lambda _value: None)
+    cfg = layout_module.detect_config()
+    assert cfg.notification_array is True
+    assert cfg.notification_count == 1
+
+
+def test_detect_config_keeps_scalar_notifications(monkeypatch):
+    """A scalar ulNotifiedValue keeps the single-slot notification path."""
+    import types as pytypes
+
+    plain = pytypes.SimpleNamespace(
+        strip_typedefs=lambda: pytypes.SimpleNamespace(code=0)
+    )
+    tcb_type = _FakeStruct([_FakeField("ulNotifiedValue", plain)])
+    _stub_config_probes(
+        monkeypatch,
+        lambda name: tcb_type if name == "struct tskTaskControlBlock" else None,
+    )
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.notification_array is False
+    assert cfg.notification_count == 1
+
+
+def test_detect_config_tolerates_an_unreadable_notification_shape(monkeypatch):
+    """A DWARF failure while probing ulNotifiedValue leaves the default off."""
+
+    class _BrokenFields:
+        def fields(self):
+            raise TypeError("unreadable TCB type")
+
+    _stub_config_probes(monkeypatch, lambda _name: _BrokenFields())
+    monkeypatch.setattr(layout_module, "gdb", _FakeGdb)
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.notification_array is False
+
+
+def test_detect_config_reads_tick_and_runtime_counter_widths(monkeypatch):
+    """TickType_t and configRUN_TIME_COUNTER_TYPE widths feed the masks."""
+    tick_type = object()
+    runtime_type = object()
+    sizes = {id(tick_type): 2, id(runtime_type): 8}
+
+    _stub_config_probes(
+        monkeypatch,
+        lambda name: {
+            "TickType_t": tick_type,
+            "configRUN_TIME_COUNTER_TYPE": runtime_type,
+        }.get(name),
+    )
+    monkeypatch.setattr(layout_module, "type_size", lambda value: sizes.get(id(value)))
+
+    cfg = layout_module.detect_config()
+
+    assert cfg.tick_bits == 16
+    assert cfg.runtime_counter_bits == 64
+
+
+def test_detect_config_keeps_the_word_default_without_arch_info(monkeypatch):
+    """No StackType_t and no decoded architecture keeps the 4-byte word."""
+    _stub_config_probes(monkeypatch, lambda _name: None)
+    monkeypatch.setattr(layout_module, "get_arch_info", lambda: None)
+
+    assert layout_module.detect_config().stack_word_bytes == 4
+
+
+def test_detect_config_keeps_the_word_default_without_a_stack_size(monkeypatch):
+    """A StackType_t without sizeof keeps the 4-byte stack word."""
+    stack_type = object()
+    _stub_config_probes(
+        monkeypatch, lambda name: stack_type if name == "StackType_t" else None
+    )
+    monkeypatch.setattr(layout_module, "type_size", lambda _value: None)
+
+    assert layout_module.detect_config().stack_word_bytes == 4
 
 
 # --- number_of_cores --------------------------------------------------------

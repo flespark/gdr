@@ -391,3 +391,99 @@ def test_arm_capacity_guard_keeps_external_bounds(number, limit, reason):
     from core.backtrace.unwind_arm import arm_capacity_exception_guard
 
     assert arm_capacity_exception_guard(limit, "armv7-m")(number, 0x1000) == reason
+
+
+def test_non_fault_exception_numbers_are_not_precise():
+    calls: list[int] = []
+
+    def read(address: int, _size: int) -> bytes:
+        calls.append(address)
+        return bytes(4)
+
+    verdict = arm_fault_precision(11, "armv7-m", read=read)
+
+    assert verdict.precise is False
+    assert verdict.fault == "non-fault"
+    assert "11" in verdict.evidence
+    assert calls == []
+
+
+def test_unreadable_fault_registers_via_runtime_error_fail_closed():
+    def read(_address: int, _size: int) -> bytes:
+        raise RuntimeError("no target memory")
+
+    verdict = arm_fault_precision(6, "armv7-m", read=read)
+
+    assert verdict.precise is False
+    assert verdict.fault == "unknown"
+
+
+def test_fault_address_registers_report_unreadable_evidence():
+    from core.backtrace.unwind_arm import CFSR_BFARVALID, CFSR_DACCVIOL, CFSR_MMARVALID
+
+    def read(address: int, _size: int) -> bytes | None:
+        if address == CFSR:
+            return struct.pack("<I", CFSR_MMARVALID | CFSR_BFARVALID | CFSR_DACCVIOL)
+        if address == HFSR:
+            return struct.pack("<I", 0)
+        return None
+
+    verdict = arm_fault_precision(4, "armv7-m", read=read)
+
+    assert verdict.precise is True
+    assert "MMFAR-unreadable" in verdict.evidence
+    assert "BFAR-unreadable" in verdict.evidence
+
+
+def _single_bit_regs(bit: int):
+    def read(address: int, _size: int) -> bytes | None:
+        if address == CFSR:
+            return struct.pack("<I", bit)
+        if address == HFSR:
+            return struct.pack("<I", 0)
+        return None
+
+    return read
+
+
+def test_memmanage_escalated_usage_fault_is_precise():
+    from core.backtrace.unwind_arm import CFSR_UNDEFINSTR
+
+    verdict = arm_fault_precision(4, "armv7-m", read=_single_bit_regs(CFSR_UNDEFINSTR))
+
+    assert verdict.precise is True
+    assert verdict.fault == "MemManage:escalated-UsageFault:UNDEFINSTR"
+
+
+def test_busfault_escalated_usage_fault_is_precise():
+    from core.backtrace.unwind_arm import CFSR_INVSTATE
+
+    verdict = arm_fault_precision(5, "armv7-m", read=_single_bit_regs(CFSR_INVSTATE))
+
+    assert verdict.precise is True
+    assert verdict.fault == "BusFault:escalated-UsageFault:INVSTATE"
+
+
+def test_armv8m_mainline_transition_decodes_the_shared_frame():
+    from core.backtrace.unwind_arm import armv8m_mainline_exception_transition
+    from core.backtrace.unwind_segments import ExceptionTransitionContext
+
+    frame = struct.pack("<8I", 1, 2, 3, 4, 12, 0x1101, 0x1010, 0x01000019)
+    context = ExceptionTransitionContext(
+        value=0xFFFFFFF1,
+        registers={13: 0x3010, 14: 0xFFFFFFF1},
+        frame_sp=0x3010,
+        current_segment=IRQ,
+        segments={TASK.ident: TASK, IRQ.ident: IRQ},
+        process_sp=0x2100,
+        read=_Memory({0x3010: frame}),
+        stkalign=True,
+        remaining_exception_bytes=256,
+    )
+
+    result = armv8m_mainline_exception_transition(context)
+
+    assert not isinstance(result, str) and result is not None
+    assert result.pc == 0x1010
+    assert result.evidence.startswith("EXC_RETURN=0xfffffff1 handler/main")
+    assert result.source == "armv7m-basic-exception-frame"

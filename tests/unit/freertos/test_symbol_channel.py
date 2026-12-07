@@ -453,3 +453,179 @@ def test_symbol_channel_cap_falls_back_to_the_whole_value(monkeypatch):
     found = list(symbol_channel.iter_static_symbol_objects(layout))
 
     assert [(obj.name, obj.address) for obj in found] == [("gdr_pool_bufs", 0x20001000)]
+
+
+class _FakeScalarType:
+    code = 1
+
+
+class _FakeScalarValue:
+    """Non-array value whose stripped type is a struct."""
+
+    type = types.SimpleNamespace(strip_typedefs=lambda: _FakeScalarType())
+
+
+_TIMER_INFO_VARIABLES = """\
+All defined variables:
+
+File /fixture/main.c:
+60:\tstatic TimerHandle_t gdr_named_timer;
+61:\tstatic TimerHandle_t gdr_anonymous_timer;
+"""
+
+
+def test_info_variables_text_returns_the_scan_output(monkeypatch):
+    """The scan output is passed through verbatim when GDB answers."""
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+    monkeypatch.setattr(
+        symbol_channel, "list_variables", lambda: _INFO_VARIABLES_SAMPLE
+    )
+
+    assert symbol_channel._info_variables_text() == _INFO_VARIABLES_SAMPLE
+
+
+def test_info_variables_text_warns_once_when_the_scan_is_empty(monkeypatch):
+    """An empty scan still returns text so the caller degrades to no objects."""
+    warnings: list[str] = []
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+    monkeypatch.setattr(symbol_channel, "list_variables", lambda: "")
+    monkeypatch.setattr(symbol_channel, "warn", warnings.append)
+
+    assert symbol_channel._info_variables_text() == ""
+    assert warnings == ["symbol object scan failed: 'info variables' is unavailable"]
+
+
+def test_info_variables_text_without_gdb_skips_the_scan(monkeypatch):
+    """Outside GDB the scan is never attempted."""
+    monkeypatch.setattr(symbol_channel, "gdb", None)
+    monkeypatch.setattr(
+        symbol_channel,
+        "list_variables",
+        lambda: (_ for _ in ()).throw(AssertionError("must not scan")),
+    )
+
+    assert symbol_channel._info_variables_text() == ""
+
+
+def test_declared_array_count_ignores_non_array_values(monkeypatch):
+    """Scalars keep the single-object path instead of being iterated."""
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+
+    assert symbol_channel._declared_array_count(_FakeScalarValue()) is None
+
+
+def test_declared_array_count_ignores_values_without_a_type(monkeypatch):
+    """A value whose type cannot be inspected is treated as a scalar."""
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+
+    assert symbol_channel._declared_array_count(object()) is None
+
+
+def test_declared_array_count_without_gdb_is_scalar(monkeypatch):
+    monkeypatch.setattr(symbol_channel, "gdb", None)
+
+    assert symbol_channel._declared_array_count(_FakeArrayValue([1, 2])) is None
+
+
+def test_timer_name_requires_a_timer_struct_layout(monkeypatch):
+    """A layout without the timer struct cannot name a timer object."""
+    layout = build_layout(FreeRtosConfig())
+    del layout.structs["struct tmrTimerControl"]
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+    monkeypatch.setattr(
+        symbol_channel,
+        "value_at",
+        lambda _address, _struct_layout: (_ for _ in ()).throw(
+            AssertionError("must not cast")
+        ),
+    )
+
+    assert symbol_channel._timer_name_at(0x20001000, layout) is None
+
+
+def test_timer_name_returns_none_for_a_null_address(monkeypatch):
+    """A NULL handle has no timer struct to read."""
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+    layout = build_layout(FreeRtosConfig())
+
+    assert symbol_channel._timer_name_at(0, layout) is None
+
+
+def test_timer_name_returns_none_without_gdb(monkeypatch):
+    monkeypatch.setattr(symbol_channel, "gdb", None)
+    layout = build_layout(FreeRtosConfig())
+
+    assert symbol_channel._timer_name_at(0x20001000, layout) is None
+
+
+def test_timer_name_returns_none_for_an_unreadable_struct(monkeypatch):
+    """A cast that GDB cannot make stays unnamed rather than raising."""
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+    monkeypatch.setattr(
+        symbol_channel, "value_at", lambda _address, _struct_layout: None
+    )
+    layout = build_layout(FreeRtosConfig())
+
+    assert symbol_channel._timer_name_at(0x20001000, layout) is None
+
+
+def test_timer_name_reads_the_name_field(monkeypatch):
+    """The name comes from the layout's string field, not a hard-coded offset."""
+    monkeypatch.setattr(symbol_channel, "gdb", _ArrayGdb)
+    layout = build_layout(FreeRtosConfig())
+    sl = layout.structs["struct tmrTimerControl"]
+    timer_value = object()
+    reads: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        symbol_channel,
+        "value_at",
+        lambda address, struct_layout: (
+            timer_value if (address, struct_layout) == (0x20001000, sl) else None
+        ),
+    )
+    monkeypatch.setattr(
+        symbol_channel,
+        "read_field",
+        lambda _value, struct_layout, field: (
+            reads.append((struct_layout.struct_name, field)) or "name-pointer"
+        ),
+    )
+    monkeypatch.setattr(
+        symbol_channel,
+        "read_cstring",
+        lambda value: "gdr_blink" if value == "name-pointer" else None,
+    )
+
+    assert symbol_channel._timer_name_at(0x20001000, layout) == "gdr_blink"
+    assert reads == [("struct tmrTimerControl", "name")]
+
+
+def test_symbol_channel_names_timer_objects_from_pcTimerName(monkeypatch):
+    """A timer handle resolves to the timer's own name, falling back to the symbol."""
+    layout = build_layout(FreeRtosConfig())
+    monkeypatch.setattr(
+        symbol_channel, "_info_variables_text", lambda: _TIMER_INFO_VARIABLES
+    )
+    handles = {"gdr_named_timer": 0x20004000, "gdr_anonymous_timer": 0x20005000}
+    names: dict[int, str | None] = {0x20004000: "gdr_blink", 0x20005000: None}
+    monkeypatch.setattr(
+        symbol_channel,
+        "lookup_symbol",
+        lambda name: (
+            _FakeValue("TimerHandle_t", 0x20001000, handles[name])
+            if name in handles
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        symbol_channel,
+        "_timer_name_at",
+        lambda address, _layout: names.get(address),
+    )
+
+    found = list(symbol_channel.iter_static_symbol_objects(layout))
+
+    assert [(obj.name, obj.address, obj.kind) for obj in found] == [
+        ("gdr_blink", 0x20004000, "timer"),
+        ("gdr_anonymous_timer", 0x20005000, "timer"),
+    ]

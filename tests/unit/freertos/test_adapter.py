@@ -991,6 +991,40 @@ def test_core_of_yielding_task_scans_px_current_tcbs(monkeypatch):
     assert navigation.core_of(tcb, layout) == 1
 
 
+def test_core_of_yielding_task_without_a_matching_core(monkeypatch):
+    """A scheduled-to-yield task absent from pxCurrentTCBs has no core."""
+    config = FreeRtosConfig(
+        smp=True,
+        number_of_cores=2,
+        tcb_fields=frozenset({"xTaskRunState"}),
+    )
+    layout = build_layout(config, (10, 5, 1))
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: -2)
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: "tcbs")
+    monkeypatch.setattr(navigation, "_array_item", lambda _table, _index: "ptr")
+    monkeypatch.setattr(navigation, "safe_dereference", lambda _value: None)
+
+    assert navigation.core_of(_Target(CURRENT_TCB), layout) is None
+
+
+def test_core_of_returns_none_for_an_unknown_run_state(monkeypatch):
+    """A run state that is neither a core index nor -2 has no core."""
+    layout = build_layout(
+        FreeRtosConfig(
+            smp=True,
+            number_of_cores=2,
+            tcb_fields=frozenset({"xTaskRunState"}),
+        ),
+        (10, 5, 1),
+    )
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: -1)
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+
+    assert navigation.core_of(_Target(CURRENT_TCB), layout) is None
+
+
 def test_core_of_returns_none_outside_smp():
     """Single-core targets never report a core index."""
     config = FreeRtosConfig(number_of_cores=1)
@@ -1192,3 +1226,653 @@ def test_resolve_task_accepts_symbols_and_flags_duplicate_names_or_symbols(monke
     detail = adapter.object_detail("task", "worker")
     assert detail is not None and detail.found is False
     assert detail.message is not None and "ambiguous task name" in detail.message
+
+
+# --- task model probes -------------------------------------------------------
+
+
+def test_stack_type_size_falls_back_to_four_bytes_without_a_layout():
+    """No probed layout keeps the 4-byte ARM stack word."""
+    assert adapter_module._stack_type_size() == 4
+    assert adapter_module._stack_type_size(FreeRtosLayout()) == 4
+
+
+def test_read_notifications_decodes_scalar_and_array_shapes(monkeypatch):
+    """A scalar member yields one pair; a gated array yields every slot."""
+    scalar = build_layout(FreeRtosConfig(notifications=True), (10, 3, 1))
+    monkeypatch.setattr(adapter_module, "read_field", lambda _v, _sl, field: field)
+    monkeypatch.setattr(
+        adapter_module,
+        "read_int",
+        lambda value: {"notify_value": 7, "notify_state": 1}[value],
+    )
+    scalar_layout = scalar.structs["struct tskTaskControlBlock"]
+    assert adapter_module._read_notifications(object(), scalar_layout, scalar) == [
+        (7, 1)
+    ]
+
+    array = build_layout(
+        FreeRtosConfig(
+            notifications=True, notification_array=True, notification_count=2
+        ),
+        (10, 4, 0),
+    )
+
+    class _Slots:
+        def __init__(self, values: list[int]):
+            self.values = values
+
+        def __getitem__(self, index: int) -> int:
+            return self.values[index]
+
+    monkeypatch.setattr(
+        adapter_module,
+        "read_field",
+        lambda _v, _sl, field: (
+            _Slots([1, 2]) if field == "notify_value" else _Slots([1, 0])
+        ),
+    )
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    array_layout = array.structs["struct tskTaskControlBlock"]
+    assert adapter_module._read_notifications(object(), array_layout, array) == [
+        (1, 1),
+        (2, 0),
+    ]
+
+
+def test_value_to_task_reads_the_state_list_wake_tick(monkeypatch):
+    """A present state list item carries the task's absolute wake tick."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    item = object()
+    values = {
+        "top_of_stack": 0x1180,
+        "stack_base": 0x1000,
+        "state_list_item": item,
+    }
+
+    def read_field(value, _struct_layout, field):
+        if value is item:
+            return 99 if field == "value" else None
+        return values.get(field)
+
+    monkeypatch.setattr(adapter_module, "read_field", read_field)
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    monkeypatch.setattr(adapter_module, "read_cstring", lambda _value: "w")
+    monkeypatch.setattr(adapter_module, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(adapter_module, "is_idle_task", lambda _value, _layout: False)
+
+    task = adapter_module.value_to_task(object(), "Blocked", None, layout)
+
+    assert task.wake_tick == 99
+    assert task.state == "Blocked"
+
+
+def test_value_to_task_keeps_high_water_unavailable_on_an_unfilled_stack(monkeypatch):
+    """Recorded bounds with a never-filled stack leave the watermark unknown."""
+    layout = build_layout(FreeRtosConfig(stack_end_field="pxEndOfStack"), (10, 3, 1))
+    values = {"top_of_stack": 0x1180, "stack_base": 0x1000, "stack_end": 0x1200}
+    monkeypatch.setattr(
+        adapter_module, "read_field", lambda _v, _sl, field: values.get(field)
+    )
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    monkeypatch.setattr(adapter_module, "read_cstring", lambda _value: "w")
+    monkeypatch.setattr(adapter_module, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(adapter_module, "read_bytes", lambda _a, size: b"\x00" * size)
+    monkeypatch.setattr(adapter_module, "is_idle_task", lambda _value, _layout: False)
+
+    task = adapter_module.value_to_task(object(), "Ready", None, layout)
+
+    assert task.stack_size == 0x204
+    assert task.high_water_mark is None
+
+
+def test_value_to_task_skips_context_decode_for_stack_saved_contexts(monkeypatch):
+    """A stack-saved MPU context keeps the recorded SP instead of decoding."""
+    from freertos.backtrace.unwind import ARMV8M_MAINLINE_INTEGER
+
+    layout = build_layout(
+        FreeRtosConfig(mpu_context=True, stack_end_field="pxEndOfStack")
+    )
+    values = {"top_of_stack": 0x1180, "stack_base": 0x1000, "stack_end": 0x1200}
+    monkeypatch.setattr(
+        adapter_module, "read_field", lambda _v, _sl, field: values.get(field)
+    )
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    monkeypatch.setattr(adapter_module, "read_cstring", lambda _value: "w")
+    monkeypatch.setattr(adapter_module, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(adapter_module, "read_bytes", lambda _a, size: b"\xa5" * size)
+    monkeypatch.setattr(adapter_module, "is_idle_task", lambda _value, _layout: False)
+    monkeypatch.setattr(
+        adapter_module,
+        "_loaded_context",
+        lambda _layout: StackContextSelection(
+            "armv8-m.mainline", "arm", ARMV8M_MAINLINE_INTEGER, "ok"
+        ),
+    )
+
+    task = adapter_module.value_to_task(object(), "Blocked", None, layout)
+
+    assert task.stack_size == 0x204
+    assert task.stack_used is None
+    assert task.high_water_mark == 0
+
+
+def test_iter_task_names_skips_unnamed_tasks(monkeypatch):
+    """Completion offers only non-empty task names."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    raw = object()
+    names = iter(["worker", None, ""])
+    monkeypatch.setattr(
+        adapter_module, "iter_tasks", lambda _layout: iter([(raw, "Ready", None)] * 3)
+    )
+    monkeypatch.setattr(
+        adapter_module, "read_field", lambda _v, _sl, _field: next(names)
+    )
+    monkeypatch.setattr(adapter_module, "read_cstring", lambda value: value)
+
+    assert list(adapter_module.iter_task_names(layout)) == ["worker"]
+
+
+# --- casting / kind gating ---------------------------------------------------
+
+
+def test_cast_object_requires_gdb_and_a_known_layout(monkeypatch):
+    """Casting needs a GDB session, a known kind and the kind's struct layout."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    assert adapter_module._cast_object(0x2000, "queue", layout) is None
+
+    monkeypatch.setattr(adapter_module, "gdb", object())
+    assert adapter_module._cast_object(0x2000, "bogus", layout) is None
+    assert adapter_module._cast_object(0x2000, "queue", FreeRtosLayout()) is None
+
+    monkeypatch.setattr(
+        adapter_module,
+        "value_at",
+        lambda address, struct_layout: (address, struct_layout),
+    )
+    assert adapter_module._cast_object(0x2000, "Queue", layout) == (
+        0x2000,
+        layout.structs["struct QueueDefinition"],
+    )
+
+
+def test_kind_enabled_gates_on_the_probed_config():
+    """Only kinds whose DWARF type or config toggle exists are reportable."""
+    layout = build_layout(FreeRtosConfig(queue_support=True, timers=True), (10, 3, 1))
+    assert adapter_module._queue_type_present(layout) is True
+    assert adapter_module._kind_enabled("task", layout) is True
+    assert adapter_module._kind_enabled("queue", layout) is True
+    assert adapter_module._kind_enabled("semaphore", layout) is True
+    assert adapter_module._kind_enabled("mutex", layout) is True
+    assert adapter_module._kind_enabled("timer", layout) is True
+    assert adapter_module._kind_enabled("eventgroup", layout) is False
+    assert adapter_module._kind_enabled("streambuffer", layout) is False
+    assert adapter_module._kind_enabled("bogus", layout) is False
+
+
+def test_waiter_names_without_a_list_head_is_unavailable(monkeypatch):
+    """An unreadable wait-list head reports no waiters, not an empty list."""
+    layout = build_layout(FreeRtosConfig(), (10, 3, 1))
+    monkeypatch.setattr(adapter_module, "read_field", lambda *_args: None)
+
+    assert adapter_module.waiter_names(object(), layout, "send") is None
+
+
+def test_queue_object_without_a_readable_length_leaves_free_unset(monkeypatch):
+    """An unreadable uxLength cannot produce a free-slot count."""
+    layout = build_layout(FreeRtosConfig(queue_support=True), (11, 1, 0))
+    monkeypatch.setattr(adapter_module, "read_field", lambda *_args: None)
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    monkeypatch.setattr(adapter_module, "waiter_names", lambda *_args: [])
+    found = navigation.DiscoveredObject(
+        kind="queue", address=0x2000, name="gdr_q", source="registry"
+    )
+
+    obj = adapter_module.value_to_queue_object(object(), found, layout)
+
+    assert obj.length is None
+    assert obj.count is None
+    assert obj.free is None
+
+
+def test_normalize_lock_maps_the_unsigned_unlocked_sentinel():
+    """255 is the same byte as -1 (queueUNLOCKED) and decodes as unlocked."""
+    assert adapter_module._normalize_lock(None) is None
+    assert adapter_module._normalize_lock(255) == -1
+    assert adapter_module._normalize_lock(3) == 3
+
+
+def test_queue_object_reads_the_set_container_and_optional_type(monkeypatch):
+    """Queue sets expose the Set cell; a build without trace has no type code."""
+    values = {"length": 4, "count": 1, "item_size": 2, "set_container": 0x4000}
+    monkeypatch.setattr(
+        adapter_module, "read_field", lambda _v, _sl, field: values.get(field)
+    )
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    monkeypatch.setattr(adapter_module, "waiter_names", lambda *_args: [])
+    found = navigation.DiscoveredObject(
+        kind="queue", address=0x2000, name="gdr_q", source="registry"
+    )
+
+    with_sets = build_layout(
+        FreeRtosConfig(queue_support=True, queue_sets=True), (11, 1, 0)
+    )
+    obj = adapter_module.value_to_queue_object(object(), found, with_sets)
+    assert obj.set_container == 0x4000
+    table = adapter_module.FreeRtosAdapter(with_sets)._queue_table([obj])
+    assert "Set" in table.headers
+    assert table.rows[0][table.headers.index("Set")] == "0x4000"
+
+    plain = build_layout(FreeRtosConfig(queue_support=True), (11, 1, 0))
+    obj = adapter_module.value_to_queue_object(object(), found, plain)
+    assert obj.type_code is None
+    assert obj.set_container is None
+
+
+def test_mutex_object_without_a_holder_keeps_the_recursive_count(monkeypatch):
+    """An unlocked mutex has no holder name but still reports its nesting."""
+    layout = build_layout(FreeRtosConfig(queue_support=True), (11, 1, 0))
+    values = {"length": 1, "count": 1, "item_size": 0, "recursive_count": 0}
+    monkeypatch.setattr(
+        adapter_module, "read_field", lambda _v, _sl, field: values.get(field)
+    )
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    monkeypatch.setattr(adapter_module, "waiter_names", lambda *_args: [])
+    found = navigation.DiscoveredObject(
+        kind="mutex", address=0x2000, name="gdr_m", source="symbol"
+    )
+
+    obj = adapter_module.value_to_queue_object(object(), found, layout)
+
+    assert obj.holder is None
+    assert obj.holder_address is None or obj.holder_address == 0
+    assert obj.recursive_count == 0
+
+
+# --- image context cache / selected core -------------------------------------
+
+
+def test_loaded_context_caches_the_image_profile(monkeypatch):
+    """The profile is read from the ELF once per image and config key."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    selection = StackContextSelection("armv8-m.mainline", "arm", None, "ok")
+    loads: list[str] = []
+    monkeypatch.setattr(adapter_module, "_context_cache", None)
+    monkeypatch.setattr(adapter_module, "loaded_object_path", lambda: "/tmp/gdr_fw.elf")
+    monkeypatch.setattr(adapter_module, "macro_definitions_from_elf", lambda _p: {})
+    monkeypatch.setattr(
+        adapter_module.ElfImage,
+        "from_path",
+        staticmethod(lambda path: loads.append(path) or object()),
+    )
+    monkeypatch.setattr(adapter_module, "select_context", lambda *_a, **_k: selection)
+
+    assert adapter_module._loaded_context(layout) is selection
+    assert adapter_module._loaded_context(layout) is selection
+    assert loads == ["/tmp/gdr_fw.elf"]
+
+
+def test_loaded_context_degrades_without_an_image_path_or_elf(monkeypatch):
+    """No loaded image, or an unreadable one, yields the unknown profile."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    monkeypatch.setattr(adapter_module, "_context_cache", None)
+    monkeypatch.setattr(adapter_module, "loaded_object_path", lambda: None)
+    unknown = adapter_module._loaded_context(layout)
+    assert unknown.context is None
+    assert unknown.reason == "port-undetermined"
+
+    monkeypatch.setattr(adapter_module, "_context_cache", None)
+    monkeypatch.setattr(adapter_module, "loaded_object_path", lambda: "/tmp/gdr_fw.elf")
+    monkeypatch.setattr(
+        adapter_module.ElfImage, "from_path", staticmethod(lambda _p: None)
+    )
+    unknown = adapter_module._loaded_context(layout)
+    assert unknown.context is None
+    assert unknown.reason == "port-undetermined"
+
+
+def test_selected_core_follows_the_gdb_thread_and_degrades(monkeypatch):
+    """The selected GDB thread maps to its core; failures select core 0."""
+    import types
+
+    adapter = adapter_module.FreeRtosAdapter(build_layout(FreeRtosConfig(), (11, 1, 0)))
+    assert adapter._selected_core() == 0
+
+    class _NoThread:
+        error = RuntimeError
+
+        @staticmethod
+        def selected_thread():
+            return None
+
+    monkeypatch.setattr(adapter_module, "gdb", _NoThread)
+    assert adapter._selected_core() == 0
+
+    class _SecondThread:
+        error = RuntimeError
+
+        @staticmethod
+        def selected_thread():
+            return types.SimpleNamespace(num=2)
+
+    monkeypatch.setattr(adapter_module, "gdb", _SecondThread)
+    assert adapter._selected_core() == 1
+
+    class _Broken:
+        error = RuntimeError
+
+        @staticmethod
+        def selected_thread():
+            raise RuntimeError("no selected thread")
+
+    monkeypatch.setattr(adapter_module, "gdb", _Broken)
+    assert adapter._selected_core() == 0
+
+
+def test_pc_cell_reports_na_when_the_live_pc_is_unreadable(monkeypatch):
+    """A failing newest-frame read and a zero PC both render N/A."""
+    import types
+
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    monkeypatch.setattr(
+        adapter,
+        "_context_selection",
+        lambda: StackContextSelection("armv8-m.mainline", "arm", None, "ok"),
+    )
+    monkeypatch.setattr(adapter_module, "system_value", lambda *_args: 1)
+    monkeypatch.setattr(adapter_module, "arm_boot_state", lambda *_a, **_kw: "other")
+    task = adapter_module.FreeRtosTask(core=0, top_of_stack=0x2000)
+
+    class _Broken:
+        error = RuntimeError
+
+        @staticmethod
+        def selected_thread():
+            return types.SimpleNamespace(num=1)
+
+        @staticmethod
+        def newest_frame():
+            raise RuntimeError("no frame")
+
+    monkeypatch.setattr(adapter_module, "gdb", _Broken)
+    assert adapter._pc_cell(task).text == "N/A"
+
+    class _ZeroPc:
+        error = RuntimeError
+
+        @staticmethod
+        def selected_thread():
+            return types.SimpleNamespace(num=1)
+
+        @staticmethod
+        def newest_frame():
+            return types.SimpleNamespace(pc=lambda: 0)
+
+    monkeypatch.setattr(adapter_module, "gdb", _ZeroPc)
+    assert adapter._pc_cell(task).text == "N/A"
+
+
+def test_pc_cell_reports_na_without_a_saved_pc_layout_or_decode(monkeypatch):
+    """A refused saved-frame layout or decode renders N/A instead of a guess."""
+    from freertos.backtrace.unwind import ARMV8M_MAINLINE_INTEGER
+
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    monkeypatch.setattr(
+        adapter,
+        "_context_selection",
+        lambda: StackContextSelection(
+            "armv8-m.mainline", "arm", ARMV8M_MAINLINE_INTEGER, "ok"
+        ),
+    )
+    monkeypatch.setattr(adapter_module, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(
+        adapter_module, "saved_pc_layout_for_task", lambda *_a, **_kw: None
+    )
+    task = adapter_module.FreeRtosTask(top_of_stack=0x2000)
+    assert adapter._pc_cell(task).text == "N/A"
+
+    monkeypatch.setattr(
+        adapter_module, "saved_pc_layout_for_task", lambda *_a, **_kw: object()
+    )
+    monkeypatch.setattr(adapter_module, "decode_saved_pc", lambda *_a, **_kw: None)
+    assert adapter._pc_cell(task).text == "N/A"
+
+
+def test_backtrace_delegates_to_the_gdb_unwinder(monkeypatch):
+    """The adapter passes itself, the target and the depth to the unwinder."""
+    import freertos.backtrace.unwind_gdb as unwind_gdb
+
+    adapter = adapter_module.FreeRtosAdapter(FreeRtosLayout(version=(11, 1, 0)))
+    calls: list[tuple[object, str | None, int]] = []
+    monkeypatch.setattr(
+        unwind_gdb,
+        "backtrace",
+        lambda owner, target, depth: calls.append((owner, target, depth)) or "report",
+    )
+
+    assert adapter.backtrace("worker", 8) == "report"
+    assert calls == [(adapter, "worker", 8)]
+
+
+def test_reset_drops_the_session_caches(monkeypatch):
+    """A re-init drops the symbol scan, image profile and cached unwind tables."""
+    import freertos.symbol_channel as symbol_channel
+
+    resets: list[bool] = []
+    monkeypatch.setattr(
+        symbol_channel, "reset_symbol_object_cache", lambda: resets.append(True)
+    )
+    monkeypatch.setattr(
+        adapter_module,
+        "_context_cache",
+        (("p", False, False), StackContextSelection(None, "unknown", None, "x")),
+    )
+    adapter = adapter_module.FreeRtosAdapter(FreeRtosLayout(version=(11, 1, 0)))
+    adapter._unwind_cache = ("p", None)
+
+    adapter.reset()
+
+    assert resets == [True]
+    assert adapter_module._context_cache is None
+    assert adapter._unwind_cache is None
+
+
+# --- resolution routing ------------------------------------------------------
+
+
+def test_resolve_target_routes_tasks_and_reports_missing_kinds(monkeypatch):
+    """The task branch wins when it resolves; otherwise discovery answers."""
+    from core.object_ref import ObjectResolution
+
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    raw = object()
+    monkeypatch.setattr(
+        adapter_module.FreeRtosAdapter,
+        "_resolve_task",
+        lambda _self, _target: ObjectResolution("found", raw, 0x2000),
+    )
+    assert adapter.resolve_target("task", "worker").value is raw
+
+    monkeypatch.setattr(
+        adapter_module.FreeRtosAdapter,
+        "_resolve_task",
+        lambda _self, _target: ObjectResolution("not_found"),
+    )
+    monkeypatch.setattr(
+        adapter_module.FreeRtosAdapter,
+        "_resolve_discovered",
+        lambda _self, _kind, _target: ObjectResolution("not_found"),
+    )
+    assert adapter.resolve_target("task", "worker").status == "not_found"
+    assert adapter.find_object("task", "worker") is None
+
+
+def test_adapter_find_task_uses_the_scheduler_walk(monkeypatch):
+    """The adapter method is the module resolver bound to its layout."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    monkeypatch.setattr(
+        adapter_module, "find_task", lambda target, _layout: ("tcb", target)
+    )
+
+    assert adapter.find_task("worker") == ("tcb", "worker")
+
+
+def test_object_table_returns_none_for_unknown_kinds():
+    """Kinds outside the FreeRTOS object model have no table."""
+    adapter = adapter_module.FreeRtosAdapter(build_layout(FreeRtosConfig(), (11, 1, 0)))
+    assert adapter.object_table("bogus") is None
+
+
+def test_object_summary_table_with_a_registry_has_no_disable_note(monkeypatch):
+    """An enabled queue registry never renders the disabled-channel note."""
+    layout = build_layout(
+        FreeRtosConfig(queue_registry=True, queue_registry_size=4), (11, 1, 0)
+    )
+    monkeypatch.setattr(
+        adapter_module, "iter_converted_tasks", lambda _layout: iter(())
+    )
+    monkeypatch.setattr(adapter_module, "_kind_enabled", lambda _kind, _layout: False)
+
+    table = adapter_module.FreeRtosAdapter(layout).object_summary_table()
+
+    assert table.rows == [["task", "0", "scheduler=0"]]
+    assert not any("queue registry" in message for message in table.messages)
+
+
+def test_adapter_iter_tasks_yields_the_scheduler_values(monkeypatch):
+    """The adapter iterator is the raw scheduler-list walk."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    raw = object()
+    monkeypatch.setattr(
+        adapter_module, "iter_tasks", lambda _layout: iter([(raw, "Ready", 0)])
+    )
+
+    assert list(adapter.iter_tasks()) == [raw]
+
+
+# --- object detail routing through discovery ---------------------------------
+
+
+def test_object_detail_task_fallback_reports_ambiguity(monkeypatch):
+    """A scheduler-list miss can still be ambiguous through the user channel."""
+    from core.object_ref import ObjectResolution
+
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    monkeypatch.setattr(
+        adapter_module.FreeRtosAdapter,
+        "_resolve_task",
+        lambda _self, _target: ObjectResolution("not_found"),
+    )
+    monkeypatch.setattr(
+        adapter_module,
+        "resolve_or_legacy",
+        lambda *_args: ObjectResolution("ambiguous", message="duplicate task symbol"),
+    )
+
+    detail = adapter.object_detail("task", "dup")
+
+    assert detail is not None
+    assert detail.found is False
+    assert detail.message == "duplicate task symbol"
+
+
+def test_object_detail_uses_discovery_for_the_default_resolver(monkeypatch):
+    """Timers resolve through the shared discovery path, not the legacy hook."""
+    from core.object_ref import ObjectResolution
+
+    layout = build_layout(FreeRtosConfig(timers=True), (11, 1, 0))
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    found = navigation.DiscoveredObject(
+        kind="timer", address=0x2000, name="gdr_timer", source="active"
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(
+        adapter_module,
+        "value_to_timer_object",
+        lambda *_args: adapter_module.FreeRtosTimerObject(name="gdr_timer"),
+    )
+    monkeypatch.setattr(
+        adapter_module,
+        "timer_detail",
+        lambda converted, _value, _layout: [("Name", converted.name)],
+    )
+    monkeypatch.setattr(
+        adapter_module,
+        "resolve_discovered_object",
+        lambda *_a, **_k: ObjectResolution("found", found, found.address),
+    )
+    detail = adapter.object_detail("timer", "gdr_timer")
+    assert detail is not None
+    assert detail.pairs == [("Name", "gdr_timer")]
+
+    monkeypatch.setattr(
+        adapter_module,
+        "resolve_discovered_object",
+        lambda *_a, **_k: ObjectResolution("ambiguous", message="duplicate timer"),
+    )
+    detail = adapter.object_detail("timer", "gdr_timer")
+    assert detail is not None
+    assert detail.found is False
+    assert detail.message == "duplicate timer"
+
+    monkeypatch.setattr(
+        adapter_module,
+        "resolve_discovered_object",
+        lambda *_a, **_k: ObjectResolution("not_found"),
+    )
+    detail = adapter.object_detail("timer", "gdr_timer")
+    assert detail is not None
+    assert detail.found is False
+    assert detail.message is None
+
+
+def test_timer_table_without_timers_omits_the_provenance_message(monkeypatch):
+    """An empty timer list still states the tick and the enumeration limits."""
+    layout = build_layout(FreeRtosConfig(timers=True), (10, 3, 1))
+    monkeypatch.setattr(adapter_module, "timer_subsystem_ready", lambda: True)
+    monkeypatch.setattr(adapter_module, "discover", lambda _kind, _layout: [])
+    monkeypatch.setattr(adapter_module, "system_value", lambda _key, _layout: 1000)
+    monkeypatch.setattr(adapter_module, "daemon_is_current", lambda _layout: False)
+
+    table = adapter_module.FreeRtosAdapter(layout)._timer_table()
+
+    assert table.rows == []
+    assert table.messages[0] == "Kernel tick: 1000"
+    assert not any(message.startswith("provenance:") for message in table.messages)
+
+
+def test_capability_notes_without_gaps():
+    """A fully featured build reports no gaps but the watermark caveat."""
+    layout = build_layout(
+        FreeRtosConfig(
+            smp=True,
+            number_of_cores=2,
+            stack_end_field="pxEndOfStack",
+            trace_facility=True,
+            queue_registry=True,
+            queue_registry_size=4,
+            queue_sets=True,
+            tcb_fields=frozenset({"uxBasePriority", "ulRunTimeCounter"}),
+        ),
+        (11, 1, 0),
+    )
+    adapter = adapter_module.FreeRtosAdapter(layout)
+    flags = {
+        "base_priority": True,
+        "stack": True,
+        "runtime": True,
+        "smp": True,
+        "affinity": True,
+    }
+
+    assert adapter._build_hints(flags) == []
+    note = adapter._task_note(flags)
+    assert note is not None
+    assert "HighWater" in note
+    assert adapter._queue_note() is None

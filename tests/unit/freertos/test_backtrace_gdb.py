@@ -10,6 +10,7 @@ import pytest
 import freertos.backtrace.unwind_context as unwind_context
 import freertos.backtrace.unwind_gdb as bridge
 import freertos.stack_frame_profile as ports
+from core.adapter import BacktraceReport
 from core.backtrace import unwind_gdb as core_unwind_gdb
 from core.backtrace.unwind import SeedFrame, UnwindFrame, UnwindResult, unwind_chain
 from core.backtrace.unwind_arm import (
@@ -17,6 +18,7 @@ from core.backtrace.unwind_arm import (
     armv7m_exception_transition,
 )
 from core.backtrace.unwind_cfi import CfiTable
+from core.backtrace.unwind_gdb import HandlerSetup
 from core.backtrace.unwind_segments import StackSegment
 from core.elf import Cpu
 from core.stack_frame_parser import StackContextSelection
@@ -2015,3 +2017,1855 @@ def test_arm_runtime_switch_classification(monkeypatch):
     )
     assert dec_bad is not None and dec_bad.seed is None
     assert dec_bad.reason == "scheduler-stage-ambiguous:vTaskSwitchContext"
+
+
+# ---------------------------------------------------------------------------
+# RISC-V interrupted-frame ownership and current-PC dispatch
+# ---------------------------------------------------------------------------
+
+
+def _riscv_snap(*, pc=0x1000, sp=0x2000, mcause=0x80000007, mepc=0x1000, xlen=32):
+    from core.backtrace.unwind_riscv import RiscvSnapshot
+
+    return RiscvSnapshot(
+        xlen=xlen,
+        pc=pc,
+        sp=sp,
+        mstatus=0,
+        mcause=mcause,
+        mepc=mepc,
+        mtvec=0,
+        registers={},
+    )
+
+
+def _riscv_selection(*, verified=True):
+    context = RISCV32_INTEGER if verified else None
+    return StackContextSelection(
+        "riscv32",
+        "riscv",
+        context,
+        "ok" if verified else "unverified-port",
+    )
+
+
+def test_task_value_by_address_falls_back_to_the_named_object(monkeypatch):
+    """A TCB outside the scheduler lists resolves through the object API."""
+    live, found = object(), object()
+    monkeypatch.setattr(bridge, "iter_tasks", lambda _layout: [(live, "Running", 0)])
+    _patch_gdb_read(monkeypatch, "value_address", lambda _value: 0x4000)
+    adapter = SimpleNamespace(
+        layout=build_layout(FreeRtosConfig()),
+        find_object=lambda kind, target: (
+            found if (kind, target) == ("task", "0x5000") else None
+        ),
+    )
+
+    assert bridge._task_value_by_address(adapter, 0x5000) is found
+    assert bridge._task_value_by_address(adapter, 0x4000) is live
+
+
+def test_task_value_by_address_falls_back_to_symbol_lookup(monkeypatch):
+    """Without a struct layout or a named object the symbol lookup decides."""
+    monkeypatch.setattr(bridge, "iter_tasks", lambda _layout: [])
+    resolved = object()
+    monkeypatch.setattr(bridge, "find_task", lambda _target, _layout: resolved)
+    adapter = SimpleNamespace(
+        layout=SimpleNamespace(structs=None), find_object=lambda *_args: None
+    )
+
+    assert bridge._task_value_by_address(adapter, 0x5000) is resolved
+
+
+def _interrupted_frames(monkeypatch, *, tops, current_tcb, tasks):
+    """Wire the interrupted-frame search; *tops* decides which frames match."""
+    layout = build_layout(FreeRtosConfig())
+    adapter = SimpleNamespace(layout=layout)
+    seen: list[tuple[int, int, str]] = []
+    monkeypatch.setattr(
+        bridge, "_decode_riscv_mcause", lambda mcause, _xlen: (mcause >> 31 == 1, 7)
+    )
+    _patch_gdb_read(monkeypatch, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(unwind_context, "current_tcb_address", lambda: current_tcb)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x1200)
+    monkeypatch.setattr(
+        bridge,
+        "iter_tasks",
+        lambda _layout: (
+            [(task, "Ready", None) for task in tasks if not isinstance(task, type)]
+            if not isinstance(tasks, type)
+            else (_ for _ in ()).throw(tasks())
+        ),
+    )
+
+    def converted(value, _state, _core, _layout, **_kwargs):
+        return value
+
+    monkeypatch.setattr(bridge, "value_to_task", converted)
+    monkeypatch.setattr(bridge, "task_state", lambda *_args: ("Ready", None))
+
+    def frame_matches(
+        top,
+        _low,
+        _high,
+        _snap,
+        _context,
+        *,
+        read,
+        endian,
+        expected_epc,
+        mstatus_offset=None,
+        exit_pc=None,
+    ):
+        seen.append((top, expected_epc, endian))
+        assert read is bridge.read_bytes
+        assert mstatus_offset is None
+        assert exit_pc == 0x1200
+        return top in tops
+
+    monkeypatch.setattr(bridge, "riscv_interrupted_frame_matches", frame_matches)
+    return adapter, seen
+
+
+def test_interrupted_task_returns_the_single_matching_candidate(monkeypatch):
+    """One clean frame match names the interrupted task and its stack top."""
+    from freertos.backtrace import unwind_context as module
+
+    first = FreeRtosTask(
+        name="first", address=0x4000, top_of_stack=0x2080, stack_base=0x2000
+    )
+    second = FreeRtosTask(
+        name="second", address=0x5000, top_of_stack=0x3080, stack_base=0x3000
+    )
+    adapter, seen = _interrupted_frames(
+        monkeypatch, tops={0x3080}, current_tcb=None, tasks=[first, second]
+    )
+    monkeypatch.setattr(
+        module, "task_bounds", lambda task: (task.stack_base, 0x4000, "recorded")
+    )
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter,
+        _riscv_snap(mcause=0x80000007, mepc=0x1000),
+        object(),
+        exit_pc=0x1200,
+    )
+
+    assert resolved == (0x5000, 0x3080)
+    assert seen == [(0x2080, 0x1000, "little"), (0x3080, 0x1000, "little")]
+
+
+def test_interrupted_task_conflicts_on_two_matching_candidates(monkeypatch):
+    """Two matching frames mean the interrupt boundary cannot be attributed."""
+    from freertos.backtrace import unwind_context as module
+
+    tasks = [
+        FreeRtosTask(name="a", address=0x4000, top_of_stack=0x2080, stack_base=0x2000),
+        FreeRtosTask(name="b", address=0x5000, top_of_stack=0x3080, stack_base=0x3000),
+    ]
+    adapter, _seen = _interrupted_frames(
+        monkeypatch, tops={0x2080, 0x3080}, current_tcb=None, tasks=tasks
+    )
+    monkeypatch.setattr(
+        module, "task_bounds", lambda task: (task.stack_base, 0x4000, "recorded")
+    )
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter, _riscv_snap(mcause=0x80000007, mepc=0x1000), object()
+    )
+
+    assert resolved == "exception-task-context-conflict"
+
+
+def test_interrupted_task_conflicts_without_a_matching_candidate(monkeypatch):
+    """No matching frame is an honest conflict, never a guessed task."""
+    from freertos.backtrace import unwind_context as module
+
+    tasks = [
+        FreeRtosTask(name="a", address=0x4000, top_of_stack=0x2080, stack_base=0x2000)
+    ]
+    adapter, _seen = _interrupted_frames(
+        monkeypatch, tops=set(), current_tcb=None, tasks=tasks
+    )
+    monkeypatch.setattr(
+        module, "task_bounds", lambda task: (task.stack_base, 0x4000, "recorded")
+    )
+
+    assert (
+        bridge._resolve_riscv_interrupted_task(
+            adapter, _riscv_snap(mcause=0x80000007, mepc=0x1000), object()
+        )
+        == "exception-task-context-conflict"
+    )
+
+
+def test_interrupted_task_refuses_a_degenerate_expected_pc(monkeypatch):
+    """mepc == 0 has no return address to compare, so no frame is inspected."""
+    adapter, seen = _interrupted_frames(
+        monkeypatch, tops={0x2080}, current_tcb=None, tasks=[]
+    )
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter, _riscv_snap(mcause=0x80000007, mepc=0), object()
+    )
+
+    assert resolved == "exception-task-context-conflict"
+    assert seen == []
+
+
+def test_interrupted_task_uses_the_known_task_for_the_current_tcb(monkeypatch):
+    """A known task already owning pxCurrentTCB is never re-resolved."""
+    from freertos.backtrace import unwind_context as module
+
+    known = FreeRtosTask(
+        name="current", address=0x6000, top_of_stack=0x4080, stack_base=0x4000
+    )
+    adapter, seen = _interrupted_frames(
+        monkeypatch, tops={0x4080}, current_tcb=known.address, tasks=[]
+    )
+    monkeypatch.setattr(
+        module, "task_bounds", lambda task: (task.stack_base, 0x5000, "recorded")
+    )
+    monkeypatch.setattr(
+        bridge,
+        "_task_value_by_address",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("must not resolve")),
+    )
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter,
+        _riscv_snap(mcause=0x80000007, mepc=0x1000),
+        object(),
+        known_task=known,
+    )
+
+    assert resolved == (0x6000, 0x4080)
+    assert seen == [(0x4080, 0x1000, "little")]
+
+
+def test_interrupted_task_skips_an_unresolvable_current_tcb(monkeypatch):
+    """An unreadable pxCurrentTCB leaves the candidate scan to decide."""
+    from freertos.backtrace import unwind_context as module
+
+    other = FreeRtosTask(
+        name="other", address=0x6000, top_of_stack=0x4080, stack_base=0x4000
+    )
+    adapter, seen = _interrupted_frames(
+        monkeypatch, tops={0x4080}, current_tcb=0x9000, tasks=[other]
+    )
+    monkeypatch.setattr(
+        module, "task_bounds", lambda task: (task.stack_base, 0x5000, "recorded")
+    )
+
+    def unresolvable(*_args):
+        raise RuntimeError("cannot read pxCurrentTCB")
+
+    monkeypatch.setattr(bridge, "_task_value_by_address", unresolvable)
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter, _riscv_snap(mcause=0x80000007, mepc=0x1000), object()
+    )
+
+    assert resolved == (0x6000, 0x4080)
+    assert seen == [(0x4080, 0x1000, "little")]
+
+
+def test_interrupted_task_resolves_the_current_tcb_and_survives_a_broken_scan(
+    monkeypatch,
+):
+    """The current TCB is decoded once; a failing list scan still decides."""
+    from freertos.backtrace import unwind_context as module
+
+    current = FreeRtosTask(
+        name="halted", address=0x6000, top_of_stack=0x4080, stack_base=0x4000
+    )
+    adapter, seen = _interrupted_frames(
+        monkeypatch, tops={0x4080}, current_tcb=current.address, tasks=RuntimeError
+    )
+    monkeypatch.setattr(
+        module, "task_bounds", lambda task: (task.stack_base, 0x5000, "recorded")
+    )
+    monkeypatch.setattr(bridge, "_task_value_by_address", lambda *_args: current)
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter, _riscv_snap(mcause=0x00000007, mepc=0x1000), object()
+    )
+
+    assert resolved == (0x6000, 0x4080)
+    assert seen == [(0x4080, 0x1004, "little")]
+
+
+def test_interrupted_task_skips_the_current_tcb_candidate(monkeypatch):
+    """The pxCurrentTCB task is never also scanned as a candidate."""
+    from freertos.backtrace import unwind_context as module
+
+    current = FreeRtosTask(
+        name="halted", address=0x6000, top_of_stack=0x4080, stack_base=0x4000
+    )
+    adapter, seen = _interrupted_frames(
+        monkeypatch, tops={0x4080}, current_tcb=current.address, tasks=[current]
+    )
+    monkeypatch.setattr(
+        module, "task_bounds", lambda task: (task.stack_base, 0x5000, "recorded")
+    )
+    monkeypatch.setattr(bridge, "_task_value_by_address", lambda *_args: None)
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter, _riscv_snap(mcause=0x80000007, mepc=0x1000), object()
+    )
+
+    assert resolved == "exception-task-context-conflict"
+    assert seen == []
+
+
+def _isr_owner_env(monkeypatch, *, isr_bounds=(0x1000, 0x2000), snap=None, elf=None):
+    """Wire the ISR-owner gates for one RISC-V selection."""
+    selection = _riscv_selection()
+    adapter = SimpleNamespace(layout=build_layout(FreeRtosConfig()))
+    monkeypatch.setattr(
+        unwind_context, "riscv_isr_stack_bounds", lambda _elf: isr_bounds
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_snapshot",
+        lambda *, xlen: (snap if xlen in (32, 64) else None, "ok"),
+    )
+    monkeypatch.setattr(unwind_context, "target_exit_pc", lambda _elf: 0x1300)
+    monkeypatch.setattr(
+        bridge, "_decode_riscv_mcause", lambda mcause, _xlen: (mcause >> 31 == 1, 7)
+    )
+    metadata = cast(
+        Any,
+        SimpleNamespace(
+            elf=elf
+            if elf is not None
+            else SimpleNamespace(function_containing=lambda _pc: None)
+        ),
+    )
+    return adapter, selection, metadata
+
+
+def test_isr_owner_requires_linker_stack_bounds(monkeypatch):
+    """Without a linker-owned ISR span no frame can be attributed."""
+    adapter, selection, metadata = _isr_owner_env(monkeypatch, isr_bounds=None)
+
+    assert bridge._riscv_active_isr_owner(adapter, selection, metadata) is None
+
+
+def test_isr_owner_requires_a_clean_snapshot_inside_the_span(monkeypatch):
+    """A missing snapshot or an SP outside xISRStack belongs to no ISR frame."""
+    adapter, selection, metadata = _isr_owner_env(monkeypatch, snap=None)
+
+    assert bridge._riscv_active_isr_owner(adapter, selection, metadata) is None
+
+    adapter, selection, metadata = _isr_owner_env(
+        monkeypatch, snap=_riscv_snap(sp=0x8000)
+    )
+    assert bridge._riscv_active_isr_owner(adapter, selection, metadata) is None
+
+
+def test_isr_owner_requires_an_interrupt_exception(monkeypatch):
+    """A synchronous exception on the ISR span is not a yield-from-ISR."""
+    adapter, selection, metadata = _isr_owner_env(
+        monkeypatch, snap=_riscv_snap(sp=0x1800, mcause=0x00000007)
+    )
+
+    assert bridge._riscv_active_isr_owner(adapter, selection, metadata) is None
+
+
+def test_isr_owner_refuses_scheduler_symbols(monkeypatch):
+    """A PC inside the scheduler switch is a transition, not an ISR owner."""
+    for name in ("vTaskSwitchContext", "processed_source", "xPortStartFirstTask"):
+        adapter, selection, metadata = _isr_owner_env(
+            monkeypatch,
+            snap=_riscv_snap(pc=0x1010, sp=0x1800),
+            elf=SimpleNamespace(
+                function_containing=lambda _pc, _name=name: SimpleNamespace(name=_name)
+            ),
+        )
+
+        assert bridge._riscv_active_isr_owner(adapter, selection, metadata) is None
+
+
+def test_isr_owner_refuses_scheduler_restore_and_trap_stages(monkeypatch):
+    """A verified stage that restores or traps owns no interrupted task."""
+    for stage_name in ("restore-sp-popped", "trap-prologue-entry", "trap-sync-save"):
+        adapter, selection, metadata = _isr_owner_env(
+            monkeypatch, snap=_riscv_snap(pc=0x1010, sp=0x1800)
+        )
+        monkeypatch.setattr(
+            bridge,
+            "build_riscv_scheduler_profile",
+            lambda _elf: (SimpleNamespace(mstatus_offset=16), "ok"),
+        )
+        monkeypatch.setattr(
+            bridge,
+            "classify_riscv_stage",
+            lambda _profile, _pc, _name=stage_name: SimpleNamespace(name=_name),
+        )
+        monkeypatch.setattr(
+            bridge,
+            "_resolve_riscv_interrupted_task",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("must not resolve")
+            ),
+        )
+
+        assert bridge._riscv_active_isr_owner(adapter, selection, metadata) is None
+
+
+def test_isr_owner_uses_the_verified_profile_mstatus_offset(monkeypatch):
+    """A verified scheduler profile supplies the mstatus slot to the search."""
+    adapter, selection, metadata = _isr_owner_env(
+        monkeypatch, snap=_riscv_snap(pc=0x1010, sp=0x1800)
+    )
+    monkeypatch.setattr(
+        bridge,
+        "build_riscv_scheduler_profile",
+        lambda _elf: (SimpleNamespace(mstatus_offset=16), "ok"),
+    )
+    monkeypatch.setattr(bridge, "classify_riscv_stage", lambda _profile, _pc: None)
+    monkeypatch.setattr(bridge, "analyze_riscv_trap_profile", lambda _elf: None)
+    captured: dict[str, object] = {}
+
+    def resolve(*_args, **kwargs):
+        captured.update(kwargs)
+        return (0x4000, 0x2080)
+
+    monkeypatch.setattr(bridge, "_resolve_riscv_interrupted_task", resolve)
+
+    owner = bridge._riscv_active_isr_owner(adapter, selection, metadata)
+
+    assert owner == (0x4000, 0x2080)
+    assert captured["mstatus_offset"] == 16
+    assert captured["exit_pc"] == 0x1300
+
+
+def test_isr_owner_falls_back_to_the_trap_profile_offset(monkeypatch):
+    """Without a scheduler profile the trap prologue's offset is authoritative."""
+    adapter, selection, metadata = _isr_owner_env(
+        monkeypatch, snap=_riscv_snap(pc=0x1010, sp=0x1800)
+    )
+    monkeypatch.setattr(
+        bridge, "build_riscv_scheduler_profile", lambda _elf: (None, "unavailable")
+    )
+    monkeypatch.setattr(
+        bridge,
+        "analyze_riscv_trap_profile",
+        lambda _elf: SimpleNamespace(layout=SimpleNamespace(mstatus_offset=28)),
+    )
+    captured: dict[str, object] = {}
+
+    def resolve(*_args, **kwargs):
+        captured.update(kwargs)
+        return "exception-task-context-conflict"
+
+    monkeypatch.setattr(bridge, "_resolve_riscv_interrupted_task", resolve)
+
+    owner = bridge._riscv_active_isr_owner(adapter, selection, metadata)
+
+    assert owner == "exception-task-context-conflict"
+    assert captured["mstatus_offset"] == 28
+
+
+def test_isr_owner_without_any_profile_passes_no_mstatus_offset(monkeypatch):
+    """Neither profile shape available still searches with the default slot."""
+    adapter, selection, metadata = _isr_owner_env(
+        monkeypatch, snap=_riscv_snap(pc=0x1010, sp=0x1800)
+    )
+    monkeypatch.setattr(
+        bridge, "build_riscv_scheduler_profile", lambda _elf: (None, "unavailable")
+    )
+    monkeypatch.setattr(bridge, "analyze_riscv_trap_profile", lambda _elf: None)
+    captured: dict[str, object] = {}
+
+    def resolve(*_args, **kwargs):
+        captured.update(kwargs)
+        return
+
+    monkeypatch.setattr(bridge, "_resolve_riscv_interrupted_task", resolve)
+
+    assert bridge._riscv_active_isr_owner(adapter, selection, metadata) is None
+    assert captured["mstatus_offset"] is None
+
+
+def test_current_pc_backtrace_requires_a_verified_profile(monkeypatch):
+    """An unusable current TCB and an unverified context fail closed."""
+    adapter = SimpleNamespace(
+        layout=build_layout(FreeRtosConfig()),
+        _context_selection=lambda: StackContextSelection(
+            "armv7-m", "arm", None, "unverified-port"
+        ),
+    )
+    monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [])
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: None)
+    monkeypatch.setattr(bridge, "arm_boot_state", lambda *_args, **_kwargs: "other")
+    _patch_gdb_read(monkeypatch, "gdb", _core_stub_gdb())
+
+    report = bridge._current_pc_backtrace(adapter, 16)
+
+    assert report.complete is False
+    assert report.stop_reason == "unverified-port"
+    assert report.task == "<current>"
+    assert report.bounds == "unknown"
+
+
+def test_current_pc_backtrace_ignores_an_unresolvable_current_tcb(monkeypatch):
+    """A TCB address without a live value still reaches the report gates."""
+    adapter = SimpleNamespace(
+        layout=build_layout(FreeRtosConfig()),
+        _context_selection=lambda: StackContextSelection(
+            "armv7-m", "arm", None, "unverified-port"
+        ),
+    )
+    monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, 0x4000)])
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: None)
+    monkeypatch.setattr(bridge, "arm_boot_state", lambda *_args, **_kwargs: "other")
+    monkeypatch.setattr(bridge, "_task_value_by_address", lambda *_args: None)
+    _patch_gdb_read(monkeypatch, "gdb", _core_stub_gdb())
+
+    report = bridge._current_pc_backtrace(adapter, 16)
+
+    assert report.complete is False
+    assert report.stop_reason == "unverified-port"
+
+
+def test_current_pc_backtrace_refuses_a_halted_riscv_scheduler_transition(monkeypatch):
+    """A halted scheduler PC on RISC-V stops before any live unwinder runs."""
+    adapter = SimpleNamespace(
+        layout=build_layout(FreeRtosConfig()),
+        _context_selection=_riscv_selection,
+    )
+    monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [])
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: False)
+    monkeypatch.setattr(
+        unwind_context,
+        "unwind_metadata",
+        lambda _adapter: SimpleNamespace(elf=object()),
+    )
+    monkeypatch.setattr(bridge, "arm_boot_state", lambda *_args, **_kwargs: "other")
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_snapshot",
+        lambda *, xlen: (_riscv_snap(pc=0x1010) if xlen == 32 else None, "ok"),
+    )
+    monkeypatch.setattr(
+        bridge, "riscv_pc_in_scheduler_symbol", lambda _elf, pc: pc == 0x1010
+    )
+    _patch_gdb_read(monkeypatch, "gdb", _core_stub_gdb())
+
+    report = bridge._current_pc_backtrace(adapter, 16)
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "scheduler-not-running"
+    assert report.task == "<current>"
+
+
+def _core_stub_gdb():
+    """A GDB double with no selected core and no readable frames."""
+    return SimpleNamespace(
+        selected_thread=lambda: None,
+        error=RuntimeError,
+        newest_frame=lambda: None,
+    )
+
+
+def _task_value_session(monkeypatch, *, current=()):
+    """One task-value backtrace session over a bounded RISC-V task."""
+    task = FreeRtosTask(
+        name="worker",
+        address=0x4000,
+        top_of_stack=0x2080,
+        stack_base=0x2000,
+        stack_size=0x200,
+    )
+    adapter = SimpleNamespace(
+        layout=build_layout(FreeRtosConfig()),
+        _context_selection=_riscv_selection,
+    )
+    monkeypatch.setattr(bridge, "task_state", lambda *_args: ("Ready", None))
+    monkeypatch.setattr(bridge, "value_to_task", lambda *_args, **_kwargs: task)
+    monkeypatch.setattr(bridge, "current_tasks", lambda _layout: list(current))
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: None)
+    return adapter, task
+
+
+def test_task_value_backtrace_adopts_the_interrupted_trap_top(monkeypatch):
+    """The interrupted task's own frame supplies the seed's stack top."""
+    adapter, task = _task_value_session(monkeypatch, current=[])
+    monkeypatch.setattr(
+        bridge,
+        "_riscv_active_isr_owner",
+        lambda *_args, **_kwargs: (task.address, 0x2090),
+    )
+    captured: dict[str, object] = {}
+
+    def resolve(ctx):
+        captured["live_owner"] = ctx.live_owner
+        captured["trap_top_override"] = ctx.trap_top_override
+        return bridge.stop_report(None, "riscv32", None, 16, "seed", "stopped")
+
+    monkeypatch.setattr(unwind_context, "resolve_target_seed", resolve)
+
+    report = bridge._backtrace_task_value(adapter, object(), "worker")
+
+    assert report.stop_reason == "seed"
+    assert captured == {"live_owner": True, "trap_top_override": 0x2090}
+
+
+def test_task_value_backtrace_demotes_a_foreign_isr_owner(monkeypatch):
+    """Another task owning the ISR frame means this task is not live."""
+    adapter, _task = _task_value_session(monkeypatch, current=[(0, 0x9000)])
+    monkeypatch.setattr(
+        bridge, "_riscv_active_isr_owner", lambda *_args, **_kwargs: (0x9000, 0x2090)
+    )
+    captured: dict[str, object] = {}
+
+    def resolve(ctx):
+        captured["live_owner"] = ctx.live_owner
+        captured["trap_top_override"] = ctx.trap_top_override
+        return bridge.stop_report(None, "riscv32", None, 16, "seed", "stopped")
+
+    monkeypatch.setattr(unwind_context, "resolve_target_seed", resolve)
+
+    bridge._backtrace_task_value(adapter, object(), "worker")
+
+    assert captured == {"live_owner": False, "trap_top_override": None}
+
+
+def test_task_value_backtrace_refuses_an_ambiguous_isr_frame(monkeypatch):
+    """An unattributable ISR frame stops the backtrace instead of guessing."""
+    adapter, _task = _task_value_session(monkeypatch, current=[(0, 0x4000)])
+    monkeypatch.setattr(
+        bridge,
+        "_riscv_active_isr_owner",
+        lambda *_args, **_kwargs: "exception-task-context-conflict",
+    )
+
+    report = bridge._backtrace_task_value(adapter, object(), "worker")
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "exception-task-context-conflict"
+    assert report.task == "worker"
+
+
+def test_task_value_by_address_without_a_named_object_uses_the_symbol(monkeypatch):
+    """An adapter without the object API falls back to the symbol lookup."""
+    resolved = object()
+    monkeypatch.setattr(bridge, "iter_tasks", lambda _layout: [])
+    monkeypatch.setattr(bridge, "find_task", lambda _target, _layout: resolved)
+    adapter = SimpleNamespace(layout=build_layout(FreeRtosConfig()))
+
+    assert bridge._task_value_by_address(adapter, 0x5000) is resolved
+
+
+def test_interrupted_task_scans_candidates_when_the_current_frame_misses(
+    monkeypatch,
+):
+    """A current task whose saved frame mismatches leaves the scan to decide."""
+    from freertos.backtrace import unwind_context as module
+
+    current = FreeRtosTask(
+        name="halted", address=0x6000, top_of_stack=0x4080, stack_base=0x4000
+    )
+    other = FreeRtosTask(
+        name="victim", address=0x7000, top_of_stack=0x5080, stack_base=0x5000
+    )
+    adapter, seen = _interrupted_frames(
+        monkeypatch, tops={0x5080}, current_tcb=current.address, tasks=[other]
+    )
+    monkeypatch.setattr(
+        module,
+        "task_bounds",
+        lambda task: (task.stack_base, task.stack_base + 0x1000, "recorded"),
+    )
+    monkeypatch.setattr(bridge, "_task_value_by_address", lambda *_args: current)
+
+    resolved = bridge._resolve_riscv_interrupted_task(
+        adapter, _riscv_snap(mcause=0x80000007, mepc=0x1000), object()
+    )
+
+    assert resolved == (0x7000, 0x5080)
+    assert seen == [(0x4080, 0x1000, "little"), (0x5080, 0x1000, "little")]
+
+
+# ---------------------------------------------------------------------------
+# unwind_context direct contracts
+# ---------------------------------------------------------------------------
+
+
+def _ctx(
+    *,
+    live_owner: bool = False,
+    trap_top_override: int | None = None,
+    selection=None,
+    metadata=None,
+    task=None,
+) -> unwind_context.TargetContext:
+    """One backtrace context over a bounded task, without a live target."""
+    return unwind_context.TargetContext(
+        adapter=SimpleNamespace(layout=build_layout(FreeRtosConfig())),
+        value=object(),
+        current_core=None,
+        live_owner=live_owner,
+        trap_top_override=trap_top_override,
+        task=task
+        or FreeRtosTask(
+            name="worker",
+            address=0x4000,
+            top_of_stack=0x2080,
+            stack_base=0x2000,
+            stack_size=0x200,
+        ),
+        target="worker",
+        selection=selection or _riscv_selection(),
+        low=0x2000,
+        high=0x2200,
+        metadata=metadata,
+        max_depth=16,
+    )
+
+
+def test_unwind_metadata_passes_the_loaded_object_path(monkeypatch):
+    """The metadata cache is keyed by the path the live ELF reports."""
+    sentinel = object()
+    captured: dict[str, Any] = {}
+
+    def cached(adapter, *, path_reader):
+        captured["adapter"] = adapter
+        captured["path"] = path_reader()
+        return sentinel
+
+    monkeypatch.setattr(unwind_context, "cached_unwind_metadata", cached)
+    monkeypatch.setattr(unwind_context, "loaded_object_path", lambda: "/tmp/fw.elf")
+    adapter = object()
+
+    assert unwind_context.unwind_metadata(adapter) is sentinel
+    assert captured == {"adapter": adapter, "path": "/tmp/fw.elf"}
+
+
+def test_target_exit_pc_prefers_the_zero_lr_sentinel(monkeypatch):
+    """A link-register-zero port returns to 0, not to a symbol."""
+    monkeypatch.setattr(unwind_context, "riscv_zero_lr_sentinel", lambda _elf: True)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: 0x1234)
+
+    assert unwind_context.target_exit_pc(cast(Any, object())) == 0
+
+
+def test_target_exit_pc_falls_back_to_the_static_symbol(monkeypatch):
+    """Without a live identifier the ELF's static symbol is the sentinel."""
+    elf = cast(
+        Any,
+        SimpleNamespace(
+            resolve_static_symbol=lambda name: (
+                0x2000 if name == "prvTaskExitError" else None
+            )
+        ),
+    )
+    monkeypatch.setattr(unwind_context, "riscv_zero_lr_sentinel", lambda _elf: False)
+    monkeypatch.setattr(unwind_context, "exit_pc", lambda: None)
+
+    assert unwind_context.target_exit_pc(elf) == 0x2000
+    assert unwind_context.target_exit_pc(None) is None
+
+
+def test_riscv_snapshot_forwards_the_width_and_module(monkeypatch):
+    """The live snapshot is read at the requested XLEN through the bridge."""
+    gdb_stub = object()
+    captured: dict[str, Any] = {}
+
+    def snapshot(*, xlen, gdb_module):
+        captured.update({"xlen": xlen, "gdb": gdb_module})
+        return None, "live-registers-unavailable"
+
+    monkeypatch.setattr(unwind_context, "_core_riscv_snapshot", snapshot)
+    monkeypatch.setattr(unwind_context, "gdb", gdb_stub)
+
+    assert unwind_context.riscv_snapshot(xlen=64) == (
+        None,
+        "live-registers-unavailable",
+    )
+    assert captured == {"xlen": 64, "gdb": gdb_stub}
+
+
+def test_riscv_isr_stack_bounds_reads_the_stack_object(monkeypatch):
+    """xISRStack's live value and type size give the M-mode ISR span."""
+    captured: dict[str, Any] = {}
+
+    def resolve(**kwargs):
+        captured.update(kwargs)
+        return kwargs["stack_object_bounds"]()
+
+    monkeypatch.setattr(
+        unwind_context, "resolve_riscv_irq_stack_bounds_detail", resolve
+    )
+    monkeypatch.setattr(unwind_context, "linker_symbol_address", lambda _name: 1)
+    monkeypatch.setattr(unwind_context, "value_address", lambda _value: 0x2000)
+    monkeypatch.setattr(unwind_context, "type_size", lambda _type: 0x100)
+    stack = SimpleNamespace(type=object())
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda _name: stack)
+
+    assert unwind_context.riscv_isr_stack_bounds(None) == (0x2000, 0x2100)
+    assert captured["section_names"] == (".irq_stack", ".isr_stack")
+
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda _name: None)
+    assert unwind_context.riscv_isr_stack_bounds(None) is None
+
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda _name: stack)
+    monkeypatch.setattr(unwind_context, "type_size", lambda _type: 0)
+    assert unwind_context.riscv_isr_stack_bounds(None) is None
+
+
+def test_task_bounds_report_unknown_without_a_stack_base():
+    """A TCB with no recorded pxStack base has no usable span."""
+    task = FreeRtosTask(
+        name="t", address=0x4000, top_of_stack=0x2080, stack_base=0, stack_size=0x200
+    )
+
+    assert unwind_context.task_bounds(task) == (None, None, "unknown")
+
+
+def test_ccr_stkalign_reads_the_register_through_the_bridge(monkeypatch):
+    """CCR.STKALIGN is read via the shared raw-memory reader."""
+    monkeypatch.setattr(
+        unwind_context,
+        "_core_ccr_stkalign",
+        lambda *, read: read is unwind_context.read_bytes or None,
+    )
+
+    assert unwind_context._ccr_stkalign() is True
+
+    def unreadable(*, read):
+        assert read is unwind_context.read_bytes
+
+    monkeypatch.setattr(unwind_context, "_core_ccr_stkalign", unreadable)
+    assert unwind_context._ccr_stkalign() is None
+
+
+def test_armv6m_port_limit_resolves_the_elf_from_the_active_adapter(monkeypatch):
+    """The fixed-zero vector map is read from the active image when unset."""
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        unwind_context,
+        "resolve_armv6m_vector_limit",
+        lambda **kwargs: captured.append(kwargs) or len(captured),
+    )
+    monkeypatch.setattr(unwind_context, "linker_symbol_address", lambda _name: None)
+    monkeypatch.setattr(unwind_context, "read_bytes", lambda *_args: None)
+
+    monkeypatch.setattr(unwind_context, "active", lambda: None)
+    assert unwind_context._armv6m_port_limit() == 1
+    assert captured[0]["elf"] is None
+
+    monkeypatch.setattr(unwind_context, "active", lambda: object())
+    monkeypatch.setattr(unwind_context, "unwind_metadata", lambda _adapter: None)
+    assert unwind_context._armv6m_port_limit() == 2
+    assert captured[1]["elf"] is None
+
+    elf = object()
+    monkeypatch.setattr(
+        unwind_context, "unwind_metadata", lambda _adapter: SimpleNamespace(elf=elf)
+    )
+    assert unwind_context._armv6m_port_limit() == 3
+    assert captured[2]["elf"] is elf
+
+    direct = cast(Any, "direct")
+    assert unwind_context._armv6m_port_limit(elf=direct) == 4
+    assert captured[3]["elf"] == direct
+
+
+def test_vector_entry_readers_forward_their_options(monkeypatch):
+    """Both fixed-map readers pass the shared readers and the ELF image."""
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(unwind_context, "linker_symbol_address", lambda _name: 0x10)
+    monkeypatch.setattr(unwind_context, "read_bytes", lambda *_args: b"\x01")
+
+    def armv6m(number, **kwargs):
+        captured.append(kwargs)
+        return number + 1
+
+    def armv7m(number, **kwargs):
+        captured.append(kwargs)
+        return number + 2
+
+    monkeypatch.setattr(unwind_context, "_core_armv6m_vector_entry", armv6m)
+    monkeypatch.setattr(unwind_context, "_core_armv7m_vector_entry", armv7m)
+
+    elf = cast(Any, "elf")
+    assert unwind_context._armv6m_vector_entry(3, elf=elf) == 4
+    assert unwind_context._vector_entry(3, elf=elf) == 5
+    assert captured == [
+        {
+            "read": unwind_context.read_bytes,
+            "elf": elf,
+            "symbol_lookup": unwind_context.linker_symbol_address,
+        },
+        {
+            "read": unwind_context.read_bytes,
+            "elf": elf,
+            "symbol_lookup": unwind_context.linker_symbol_address,
+        },
+    ]
+
+
+def test_scheduler_running_and_tcb_address_read_their_identifiers(monkeypatch):
+    """xSchedulerRunning and pxCurrentTCB stay identifier-only reads."""
+    identifiers = {"xSchedulerRunning": 1, "pxCurrentTCB": 0x2000}
+    monkeypatch.setattr(
+        unwind_context, "eval_identifier", lambda name: identifiers.get(name)
+    )
+    monkeypatch.setattr(unwind_context, "read_int", lambda value: value)
+
+    assert unwind_context.scheduler_running() is True
+    assert unwind_context.current_tcb_address() == 0x2000
+
+    identifiers["xSchedulerRunning"] = 0
+    assert unwind_context.scheduler_running() is False
+
+    monkeypatch.setattr(unwind_context, "eval_identifier", lambda _name: None)
+    assert unwind_context.scheduler_running() is None
+    assert unwind_context.current_tcb_address() is None
+
+
+def _riscv_decision_env(monkeypatch, **overrides):
+    """Wire the RISC-V scheduler decision's leaf dependencies."""
+    env = {
+        "snapshot": (_riscv_snap(pc=0x1010), "ok"),
+        "profile": (SimpleNamespace(mstatus_offset=16), "ok"),
+        "stage": None,
+        "interrupt": (True, 7),
+        "fault": None,
+        "running": True,
+        "current": 0x4000,
+        "isr_bounds": (0x2000, 0x3000),
+        "in_scheduler_symbol": False,
+        "live": (None, "unavailable"),
+        "runtime_stage": None,
+        "seed": None,
+    }
+    env.update(overrides)
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_snapshot",
+        lambda *, xlen: env["snapshot"] if xlen in (32, 64) else (None, "bad-xlen"),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "build_riscv_scheduler_profile",
+        lambda _elf: env["profile"],
+    )
+    monkeypatch.setattr(
+        unwind_context, "classify_riscv_stage", lambda _profile, _pc: env["stage"]
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "_decode_riscv_mcause",
+        lambda _mcause, _xlen: env["interrupt"],
+    )
+    monkeypatch.setattr(
+        unwind_context, "riscv_fault_precision", lambda *_args, **_kwargs: env["fault"]
+    )
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: env["running"])
+    monkeypatch.setattr(unwind_context, "current_tcb_address", lambda: env["current"])
+    monkeypatch.setattr(
+        unwind_context, "riscv_isr_stack_bounds", lambda _elf: env["isr_bounds"]
+    )
+    monkeypatch.setattr(unwind_context, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(unwind_context, "target_exit_pc", lambda _elf: 0x1300)
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_pc_in_scheduler_symbol",
+        lambda _elf, _pc: env["in_scheduler_symbol"],
+    )
+    monkeypatch.setattr(unwind_context, "_live_seed_detail", lambda *_a: env["live"])
+    monkeypatch.setattr(
+        unwind_context,
+        "resolve_riscv_switch_runtime_stage",
+        lambda *_args, **_kwargs: env["runtime_stage"],
+    )
+    monkeypatch.setattr(
+        unwind_context, "build_riscv_stage_seed", lambda *_args, **_kwargs: env["seed"]
+    )
+    return env
+
+
+def _riscv_decision(*, isa="riscv32"):
+    task = FreeRtosTask(
+        name="worker", address=0x4000, top_of_stack=0x2080, stack_base=0x2000
+    )
+    return unwind_context._riscv_scheduler_live_decision(
+        cast(Any, object()), object(), task, 0x2000, 0x2200, isa=isa
+    )
+
+
+def test_riscv_decision_reports_unreadable_exception_csrs(monkeypatch):
+    """A scheduler PC with unreadable CSRs refuses with the CSR reason."""
+    _riscv_decision_env(
+        monkeypatch,
+        snapshot=(None, "exception-registers-unavailable"),
+        live=(SeedFrame(0x6004, 0x2080, {13: 0x2080}), "ok"),
+        in_scheduler_symbol=True,
+    )
+
+    decision = _riscv_decision()
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "exception-registers-unavailable"
+    assert "CSRs" in decision.message
+
+
+def test_riscv_decision_ignores_missing_registers_off_the_scheduler(monkeypatch):
+    """Unreadable CSRs outside the scheduler are an ordinary stop."""
+    _riscv_decision_env(monkeypatch, snapshot=(None, "exception-registers-unavailable"))
+
+    assert _riscv_decision() is None
+
+    _riscv_decision_env(
+        monkeypatch,
+        snapshot=(None, "exception-registers-unavailable"),
+        live=(SeedFrame(0x6004, 0x2080, {13: 0x2080}), "ok"),
+        in_scheduler_symbol=False,
+    )
+    assert _riscv_decision() is None
+
+    _riscv_decision_env(monkeypatch, snapshot=(None, "live-registers-unavailable"))
+    assert _riscv_decision() is None
+
+
+def test_riscv_decision_refuses_an_unverified_profile_on_scheduler_code(monkeypatch):
+    """A scheduler PC without a verified profile names the profile reason."""
+    _riscv_decision_env(
+        monkeypatch,
+        profile=(None, "scheduler-profile-unavailable"),
+        in_scheduler_symbol=True,
+    )
+
+    decision = _riscv_decision()
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "scheduler-profile-unavailable"
+    assert "does not match" in decision.message
+
+    _riscv_decision_env(
+        monkeypatch,
+        profile=(None, "scheduler-profile-unavailable"),
+        in_scheduler_symbol=False,
+    )
+    assert _riscv_decision() is None
+
+
+def test_riscv_decision_requires_a_proven_stage(monkeypatch):
+    """An unrecognised PC and a shared runtime PC both decide explicitly."""
+    _riscv_decision_env(monkeypatch, stage=None)
+    assert _riscv_decision() is None
+
+    _riscv_decision_env(monkeypatch, stage="switch-runtime-pending")
+    decision = _riscv_decision()
+
+    assert decision is not None and decision.reason == "switch-runtime-pending"
+    assert "not a proven stage" in decision.message
+
+
+def test_riscv_decision_ignores_interrupt_trap_dispatch(monkeypatch):
+    """An asynchronous trap entry continues to the ordinary live path."""
+    for stage_name in ("trap-entry", "trap-dispatch"):
+        _riscv_decision_env(
+            monkeypatch, stage=SimpleNamespace(name=stage_name), interrupt=(True, 7)
+        )
+        assert _riscv_decision() is None
+
+
+def test_riscv_decision_ignores_a_precise_synchronous_trap(monkeypatch):
+    """A precise fault inside the trap entry is handled by the fault path."""
+    _riscv_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="trap-entry", seed="saved"),
+        interrupt=(False, 5),
+        fault=SimpleNamespace(),
+    )
+
+    assert _riscv_decision() is None
+
+    outcome = SimpleNamespace(
+        seed=SeedFrame(0x1004, 0x2080, {13: 0x2080}), evidence="trap", fault=None
+    )
+    _riscv_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="trap-sync-unhandled", seed="refused"),
+        interrupt=(False, 5),
+        fault=None,
+        seed=outcome,
+    )
+    decision = _riscv_decision()
+
+    assert decision is not None and decision.seed is outcome.seed
+
+
+def test_riscv_decision_refuses_unreadable_stopped_and_ownerless_schedulers(
+    monkeypatch,
+):
+    """Each missing scheduler fact refuses with its own reason."""
+    stage = SimpleNamespace(name="switch-before-update", seed="saved")
+
+    _riscv_decision_env(monkeypatch, stage=stage, running=None)
+    assert _riscv_decision().reason == "scheduler-state-unavailable"
+
+    _riscv_decision_env(monkeypatch, stage=stage, running=False)
+    assert _riscv_decision().reason == "scheduler-not-running"
+
+    _riscv_decision_env(monkeypatch, stage=stage, current=None)
+    assert _riscv_decision().reason == "scheduler-current-tcb-unavailable"
+
+
+def test_riscv_decision_refuses_a_runtime_stage_without_a_owner(monkeypatch):
+    """An unresolved runtime stage cannot name the interrupted task."""
+    _riscv_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-runtime-pending", seed="saved"),
+        runtime_stage="switch-runtime-unproven",
+    )
+
+    decision = _riscv_decision()
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "switch-runtime-unproven"
+    assert "does not prove" in decision.message
+
+
+def test_riscv_decision_reports_an_inconsistent_stage_seed(monkeypatch):
+    """A visible stage whose registers disagree is a refusal with its reason."""
+    _riscv_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-before-update", seed="saved"),
+        seed="seed-context-mismatch",
+    )
+
+    decision = _riscv_decision()
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "seed-context-mismatch"
+    assert "do not form one task's consistent seed" in decision.message
+
+
+def test_riscv_decision_returns_the_verified_stage_seed(monkeypatch):
+    """A consistent stage returns its seed, evidence and fault precision."""
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+    fault = SimpleNamespace()
+    outcome = SimpleNamespace(seed=seed, evidence="stage=switch", fault=fault)
+    _riscv_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-runtime-pending", seed="saved"),
+        runtime_stage=SimpleNamespace(name="restore-sp-loaded", seed="saved"),
+        seed=outcome,
+    )
+
+    decision = _riscv_decision()
+
+    assert decision is not None
+    assert decision.seed is seed
+    assert decision.message == "stage=switch"
+    assert decision.fault is fault
+
+
+def _arm_decision_env(monkeypatch, **overrides):
+    """Wire the Arm scheduler decision's leaf dependencies."""
+    env = {
+        "snapshot": SimpleNamespace(
+            pc=0x3001,
+            sp=0x203FF000,
+            msp=0x203FF000,
+            psp=0x2080,
+            xpsr=0x0100000E,
+            registers={13: 0x203FF000},
+        ),
+        "profile": (
+            SimpleNamespace(pendsv_after_switch=0x3014, mstatus_offset=16),
+            "ok",
+        ),
+        "stage": None,
+        "running": True,
+        "irq_bounds": (0x203FC000, 0x20400000),
+        "stkalign": True,
+        "current": 0x4000,
+        "psplim": 0x2000,
+        "symbol": None,
+        "runtime_stage": None,
+        "seed": None,
+        "exit": 0x1200,
+    }
+    env.update(overrides)
+    for name, value in (
+        ("arm_snapshot", lambda: (env["snapshot"], "ok")),
+        ("build_scheduler_profile", lambda _elf: env["profile"]),
+        ("classify_stage", lambda _profile, _pc: env["stage"]),
+        ("scheduler_running", lambda: env["running"]),
+        ("_irq_stack_bounds", lambda **_kwargs: env["irq_bounds"]),
+        ("_ccr_stkalign", lambda: env["stkalign"]),
+        ("current_tcb_address", lambda: env["current"]),
+        ("read_armv8m_regs", lambda _gdb: (env["psplim"], 0)),
+        ("exit_pc", lambda: env["exit"]),
+        ("resolve_arm_switch_runtime_stage", lambda *_a, **_kw: env["runtime_stage"]),
+        ("build_stage_seed", lambda *_a, **_kw: env["seed"]),
+        ("build_arm_scheduler_handler", lambda *_a, **_kw: "handler"),
+    ):
+        monkeypatch.setattr(unwind_context, name, value)
+    monkeypatch.setattr(
+        unwind_context,
+        "gdb",
+        SimpleNamespace(error=RuntimeError),
+    )
+    return env
+
+
+def _arm_decision(env, *, isa="armv7-m"):
+    fallback = SimpleNamespace(name="worker", start=0x3000)
+    elf = cast(
+        Any,
+        SimpleNamespace(
+            function_containing=lambda _pc: (
+                env["symbol"] if env["symbol"] is not None else fallback
+            )
+        ),
+    )
+    task = FreeRtosTask(
+        name="worker", address=0x4000, top_of_stack=0x2080, stack_base=0x2000
+    )
+    return unwind_context._scheduler_live_decision(
+        elf, object(), task, 0x2000, 0x2200, isa=isa, metadata=None
+    )
+
+
+def test_arm_decision_returns_none_without_a_live_snapshot(monkeypatch):
+    """Without a readable register set the ordinary live path continues."""
+    env = _arm_decision_env(monkeypatch, snapshot=None)
+
+    assert _arm_decision(env) is None
+
+
+def test_arm_decision_refuses_scheduler_code_without_a_profile(monkeypatch):
+    """Scheduler code without a verified profile states the profile reason."""
+    env = _arm_decision_env(
+        monkeypatch,
+        profile=(None, "scheduler-profile-mismatch"),
+        symbol=SimpleNamespace(name="PendSV_Handler", start=0x3000),
+    )
+
+    decision = _arm_decision(env)
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "scheduler-profile-mismatch"
+    assert "ARM M-profile" in decision.message
+
+
+def test_arm_decision_ignores_ordinary_code_without_a_profile(monkeypatch):
+    """Ordinary code without a profile is not a scheduler stop."""
+    env = _arm_decision_env(monkeypatch, profile=(None, "scheduler-profile-mismatch"))
+
+    assert _arm_decision(env) is None
+
+
+def test_arm_decision_requires_a_proven_stage(monkeypatch):
+    """An unknown PC continues; a shared runtime PC refuses explicitly."""
+    env = _arm_decision_env(monkeypatch, stage=None)
+    assert _arm_decision(env) is None
+
+    env = _arm_decision_env(monkeypatch, stage="switch-runtime-pending")
+    decision = _arm_decision(env)
+
+    assert decision is not None and decision.reason == "switch-runtime-pending"
+
+
+def test_arm_decision_refuses_the_pending_first_start(monkeypatch):
+    """The pre-SVC initial context is not a running task seed."""
+    env = _arm_decision_env(
+        monkeypatch, stage=SimpleNamespace(name="start-first-svc-pending")
+    )
+
+    decision = _arm_decision(env)
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "scheduler-first-start-pending"
+    assert "SVC" in decision.message
+
+
+def test_arm_decision_refuses_unreadable_handler_state(monkeypatch):
+    """Each unproven handler fact refuses with its own reason."""
+    stage = SimpleNamespace(name="switch-before-update")
+
+    env = _arm_decision_env(monkeypatch, stage=stage, running=None)
+    assert _arm_decision(env).reason == "scheduler-state-unavailable"
+
+    env = _arm_decision_env(monkeypatch, stage=stage, running=False)
+    assert _arm_decision(env).reason == "scheduler-not-running"
+
+    env = _arm_decision_env(
+        monkeypatch,
+        stage=stage,
+        snapshot=SimpleNamespace(
+            pc=0x3000,
+            sp=0x2080,
+            msp=0x203FF000,
+            psp=0x2080,
+            xpsr=0x0100000E,
+            registers={},
+        ),
+    )
+    assert _arm_decision(env).reason == "scheduler-handler-mode-unproven"
+
+    env = _arm_decision_env(monkeypatch, stage=stage, irq_bounds=None)
+    assert _arm_decision(env).reason == "exception-stack-bounds-unavailable"
+
+    env = _arm_decision_env(monkeypatch, stage=stage, irq_bounds=(0x1000, 0x2000))
+    assert _arm_decision(env).reason == "exception-stack-outside-bounds"
+
+    env = _arm_decision_env(monkeypatch, stage=stage, stkalign=None)
+    assert _arm_decision(env).reason == "exception-alignment-unavailable"
+
+    env = _arm_decision_env(monkeypatch, stage=stage, current=None)
+    assert _arm_decision(env).reason == "scheduler-current-tcb-unavailable"
+
+
+def test_arm_decision_refuses_unreadable_mainline_registers(monkeypatch):
+    """Armv8-M Mainline PSPLIM must be readable before the stage is seeded."""
+    env = _arm_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-before-update"),
+        psplim=None,
+    )
+
+    decision = _arm_decision(env, isa="armv8-m.mainline")
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "live-registers-unavailable"
+    assert "PSPLIM" in decision.message
+
+
+def test_arm_decision_refuses_a_runtime_stage_without_an_owner(monkeypatch):
+    """An unresolved vTaskSwitchContext stage cannot name the active task."""
+    env = _arm_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-runtime-pending"),
+        runtime_stage="scheduler-stage-ambiguous:vTaskSwitchContext",
+    )
+
+    decision = _arm_decision(env)
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    assert "does not prove" in decision.message
+
+
+def test_arm_decision_reports_an_inconsistent_stage_seed(monkeypatch):
+    """A visible stage whose saved context disagrees is a refusal."""
+    env = _arm_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-before-update"),
+        seed="seed-context-mismatch",
+    )
+
+    decision = _arm_decision(env)
+
+    assert decision is not None and decision.seed is None
+    assert decision.reason == "seed-context-mismatch"
+    assert "do not form one task's consistent seed" in decision.message
+
+
+def test_arm_decision_returns_the_verified_stage_seed(monkeypatch):
+    """A consistent stage keeps its seed, evidence, fault and handler frame."""
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+    fault = SimpleNamespace()
+    outcome = SimpleNamespace(seed=seed, evidence="stage=switch", fault=fault)
+    env = _arm_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-before-update"),
+        seed=outcome,
+    )
+
+    decision = _arm_decision(env)
+
+    assert decision is not None
+    assert decision.seed is seed
+    assert decision.message == "stage=switch"
+    assert decision.fault is fault
+    assert decision.handler == "handler"
+
+
+def _trap_span(
+    *, entry=0x1004, exit_end=0x1100, refused=lambda _pc: None, layout_offset=16
+):
+    return SimpleNamespace(
+        entry=entry,
+        exit_end=exit_end,
+        refused_reason=refused,
+        layout=SimpleNamespace(mstatus_offset=layout_offset),
+    )
+
+
+def _trap_setup(seed, *, fault=None):
+    exception = StackSegment(
+        ident="exception:7",
+        owner="M-mode trap",
+        low=0x2000,
+        high=0x3000,
+        source="linker",
+        stack="main",
+        kind="exception",
+    )
+    return SimpleNamespace(
+        seed=seed,
+        fault=fault,
+        exception_segment=exception,
+        exception_detector=None,
+        exception_hook=None,
+        exception_guard=None,
+        stkalign=True,
+    )
+
+
+def _riscv_handler_env(monkeypatch, **env):
+    """Wire the RISC-V handler preparation's leaf dependencies."""
+    values = {
+        "span": _trap_span(),
+        "isr_bounds": (0x2000, 0x3000),
+        "snapshot": (_riscv_snap(sp=0x2100), "ok"),
+        "running": True,
+        "current": 0x4000,
+        "setup": None,
+    }
+    values.update(env)
+    monkeypatch.setattr(
+        unwind_context, "analyze_riscv_trap_profile", lambda _elf: values["span"]
+    )
+    monkeypatch.setattr(
+        unwind_context, "riscv_isr_stack_bounds", lambda _elf: values["isr_bounds"]
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_snapshot",
+        lambda *, xlen: values["snapshot"] if xlen in (32, 64) else (None, "bad-xlen"),
+    )
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: values["running"])
+    monkeypatch.setattr(
+        unwind_context, "current_tcb_address", lambda: values["current"]
+    )
+    monkeypatch.setattr(unwind_context, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(unwind_context, "read_uint_at", lambda *_a, **_kw: 0x2080)
+    monkeypatch.setattr(unwind_context, "target_exit_pc", lambda _elf: 0x1300)
+    monkeypatch.setattr(
+        unwind_context,
+        "prepare_riscv_handler_unwind",
+        lambda *_args, **_kwargs: values["setup"],
+    )
+    return values
+
+
+def _riscv_ctx(*, live_owner=True, trap_top_override=None, metadata=None):
+    return _ctx(
+        live_owner=live_owner,
+        trap_top_override=trap_top_override,
+        metadata=metadata if metadata is not None else SimpleNamespace(elf=object()),
+    )
+
+
+def test_riscv_handler_keeps_a_saved_task_on_its_own_stack(monkeypatch):
+    """A saved (not live) task needs no exception-stack transition."""
+    _riscv_handler_env(monkeypatch)
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+
+    setup = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(live_owner=False), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(setup, HandlerSetup)
+    assert setup.seed is seed
+    assert setup.segments is None
+
+
+def test_riscv_handler_keeps_a_scheduler_stage_on_the_process_stack(monkeypatch):
+    """A scheduler-note seed already names the active task's own stack."""
+    _riscv_handler_env(monkeypatch)
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+
+    setup = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note="stage=switch-before-update"
+    )
+
+    assert isinstance(setup, HandlerSetup)
+    assert setup.segments is not None
+    assert setup.current_segment == "task:0x4000"
+    assert setup.scheduler_handler is None
+
+
+def test_riscv_handler_ignores_a_frame_outside_the_trap_span(monkeypatch):
+    """A process-stack frame at an ordinary PC keeps the default setup."""
+    _riscv_handler_env(
+        monkeypatch, span=_trap_span(entry=0x9000, exit_end=0x9100), isr_bounds=None
+    )
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+
+    setup = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(setup, HandlerSetup)
+    assert setup.segments is not None
+    assert setup.current_segment == "task:0x4000"
+
+
+def test_riscv_handler_requires_the_trap_profile_for_an_isr_frame(monkeypatch):
+    """An ISR-stack frame without a verified trap profile refuses."""
+    _riscv_handler_env(monkeypatch, span=None)
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    report = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "exception-model-unverified"
+
+
+def test_riscv_handler_ignores_an_unreadable_trap_profile_off_the_isr_stack(
+    monkeypatch,
+):
+    """Without ISR-stack evidence a missing profile is not a trap frame."""
+    _riscv_handler_env(monkeypatch, span=None, isr_bounds=(0x4000, 0x5000))
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+
+    setup = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(setup, HandlerSetup)
+    assert setup.segments is not None
+
+
+def test_riscv_handler_requires_live_csrs(monkeypatch):
+    """A trap frame needs readable M-mode CSRs to prove its ownership."""
+    _riscv_handler_env(monkeypatch, snapshot=(None, "exception-registers-unavailable"))
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    report = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "exception-registers-unavailable"
+
+
+def test_riscv_handler_refuses_a_stopped_scheduler(monkeypatch):
+    """No trap handler can be active before the scheduler starts."""
+    _riscv_handler_env(monkeypatch, running=False)
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    report = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "scheduler-not-running"
+
+
+def test_riscv_handler_requires_a_current_tcb(monkeypatch):
+    """Without pxCurrentTCB the interrupted frame cannot be located."""
+    _riscv_handler_env(monkeypatch, current=None)
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    report = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "scheduler-current-tcb-unavailable"
+
+
+def test_riscv_handler_reports_an_unproven_trap_frame(monkeypatch):
+    """A refused trap-frame analysis stops with its own reason."""
+    _riscv_handler_env(monkeypatch, setup=("exception-frame-unproven", "no frame"))
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    report = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "exception-frame-unproven"
+
+
+def test_riscv_handler_refuses_an_unproven_ecall_transition(monkeypatch):
+    """An ECALL trap is only a scheduler transition when a stage proves it."""
+    _riscv_handler_env(
+        monkeypatch,
+        snapshot=(_riscv_snap(sp=0x2100, mcause=11), "ok"),
+        setup=_trap_setup(SeedFrame(0x1004, 0x2100, {13: 0x2100})),
+    )
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    report = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "scheduler-transition-unproven"
+
+
+def test_riscv_handler_refuses_a_foreign_current_tcb(monkeypatch):
+    """A trap frame owned by another TCB never becomes this task's frames."""
+    _riscv_handler_env(
+        monkeypatch, current=0x9000, setup=_trap_setup(SeedFrame(0, 0, {}))
+    )
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    report = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "exception-task-context-conflict"
+
+
+def test_riscv_handler_builds_the_exception_stack_for_its_own_frame(monkeypatch):
+    """An interrupted frame's own task becomes the exception-stack owner."""
+    trap_seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+    _riscv_handler_env(monkeypatch, current=0x4000, setup=_trap_setup(trap_seed))
+    seed = SeedFrame(0x1004, 0x2100, {13: 0x2100})
+
+    setup = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(setup, HandlerSetup)
+    assert setup.seed is trap_seed
+    assert setup.current_segment == "exception:7"
+    assert [segment.kind for segment in setup.segments or ()] == ["task", "exception"]
+
+
+def test_riscv_handler_uses_the_trap_top_override(monkeypatch):
+    """A resolved ISR owner supplies its own trap-frame stack top."""
+    captured: dict[str, Any] = {}
+    trap_seed = SeedFrame(0x1004, 0x2090, {13: 0x2090})
+    _riscv_handler_env(monkeypatch, setup=_trap_setup(trap_seed))
+
+    def prepare(*_args, **kwargs):
+        captured.update(kwargs)
+        return _trap_setup(trap_seed)
+
+    monkeypatch.setattr(unwind_context, "prepare_riscv_handler_unwind", prepare)
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+
+    setup = unwind_context._prepare_riscv_handler(
+        _riscv_ctx(trap_top_override=0x2090), seed, None, scheduler_note=None
+    )
+
+    assert isinstance(setup, HandlerSetup)
+    assert setup.seed is trap_seed
+    resolved = captured["task_frame_resolver"](None)
+    assert resolved == 0x2090
+
+
+def test_riscv_handler_reads_the_trap_top_from_the_current_tcb(monkeypatch):
+    """Without an override the TCB's saved stack pointer is the frame top."""
+    captured: dict[str, Any] = {}
+    trap_seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+
+    def prepare(*_args, **kwargs):
+        captured.update(kwargs)
+        return _trap_setup(trap_seed)
+
+    _riscv_handler_env(monkeypatch)
+    monkeypatch.setattr(unwind_context, "prepare_riscv_handler_unwind", prepare)
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+
+    unwind_context._prepare_riscv_handler(_riscv_ctx(), seed, None, scheduler_note=None)
+
+    assert captured["task_frame_resolver"](None) == 0x2080
+
+    monkeypatch.setattr(unwind_context, "read_uint_at", lambda *_a, **_kw: None)
+    assert captured["task_frame_resolver"](None) == "exception-frame-unreadable"
+
+
+def test_prepare_handler_setup_dispatches_by_family(monkeypatch):
+    """Each family keeps its own handler preparation, others stay default."""
+    arm_seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+    monkeypatch.setattr(
+        unwind_context, "_prepare_arm_handler", lambda *_args: "arm-handler"
+    )
+    monkeypatch.setattr(
+        unwind_context, "_prepare_riscv_handler", lambda *_a, **_kw: "riscv-handler"
+    )
+    arm = StackContextSelection("armv7-m", "arm", ARMV7M_INTEGER, "ok")
+    riscv = _riscv_selection()
+    other = StackContextSelection(None, "unknown", None, "unported")
+
+    def ctx_for(selection):
+        return _ctx(selection=selection, live_owner=True)
+
+    assert (
+        unwind_context.prepare_handler_setup(
+            ctx_for(arm), arm_seed, None, scheduler_note=None
+        )
+        == "arm-handler"
+    )
+    assert (
+        unwind_context.prepare_handler_setup(
+            ctx_for(riscv), arm_seed, None, scheduler_note=None
+        )
+        == "riscv-handler"
+    )
+    default = unwind_context.prepare_handler_setup(
+        ctx_for(other), arm_seed, None, scheduler_note=None
+    )
+    assert isinstance(default, HandlerSetup)
+    assert default.seed is arm_seed
+    assert default.segments is None
+
+
+def test_riscv_decision_uses_the_elf_entry_evidence(monkeypatch):
+    """The stage helpers receive an exact-entry predicate over the ELF."""
+    captured: list[bool] = []
+
+    def runtime_stage(*_args, **kwargs):
+        captured.append(kwargs["is_entry"](0x3000))
+        captured.append(kwargs["is_entry"](0x3010))
+        return SimpleNamespace(name="restore-sp-loaded", seed="saved")
+
+    outcome = SimpleNamespace(
+        seed=SeedFrame(0x1004, 0x2080, {13: 0x2080}), evidence="stage", fault=None
+    )
+    _riscv_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-runtime-pending", seed="saved"),
+        runtime_stage=None,
+        seed=outcome,
+    )
+    monkeypatch.setattr(
+        unwind_context, "resolve_riscv_switch_runtime_stage", runtime_stage
+    )
+    elf = cast(
+        Any,
+        SimpleNamespace(
+            function_containing=lambda pc: (
+                SimpleNamespace(start=0x3000) if pc == 0x3000 else None
+            )
+        ),
+    )
+    task = FreeRtosTask(
+        name="worker", address=0x4000, top_of_stack=0x2080, stack_base=0x2000
+    )
+
+    unwind_context._riscv_scheduler_live_decision(
+        elf, object(), task, 0x2000, 0x2200, isa="riscv32"
+    )
+
+    assert captured == [True, False]
+
+
+def test_live_seed_survives_an_unreadable_selected_thread(monkeypatch):
+    """A GDB thread read failure leaves the core index unknown."""
+    _riscv_handler_env(monkeypatch)
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+    monkeypatch.setattr(
+        unwind_context, "_live_seed_detail", lambda *_args: (seed, "ok")
+    )
+    monkeypatch.setattr(
+        unwind_context, "_riscv_scheduler_live_decision", lambda *_a, **_kw: None
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "gdb",
+        SimpleNamespace(
+            error=RuntimeError,
+            selected_thread=lambda: (_ for _ in ()).throw(RuntimeError("no thread")),
+        ),
+    )
+
+    resolved = unwind_context._resolve_live_seed(_riscv_ctx(live_owner=True))
+
+    assert resolved == (seed, None, None, None)
+
+
+def test_live_seed_takes_the_riscv_scheduler_decision(monkeypatch):
+    """A verified RISC-V stage supplies the seed, note and handler."""
+    seed = SeedFrame(0x6004, 0x2080, {13: 0x2080})
+    fault = SimpleNamespace()
+    handler = cast(Any, "handler")
+    decision = unwind_context._SchedulerDecision(
+        seed=seed,
+        message="stage=restore-sp-popped",
+        fault=cast(Any, fault),
+        handler=handler,
+    )
+    monkeypatch.setattr(unwind_context, "gdb", None)
+    monkeypatch.setattr(
+        unwind_context, "_riscv_scheduler_live_decision", lambda *_a, **_kw: decision
+    )
+
+    resolved = unwind_context._resolve_live_seed(_riscv_ctx(live_owner=True))
+
+    assert resolved == (seed, "stage=restore-sp-popped", fault, handler)
+
+
+def test_live_seed_requires_mainline_extension_registers(monkeypatch):
+    """Armv8-M Mainline seeds need both PSPLIM and CONTROL."""
+    _riscv_handler_env(monkeypatch)
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080}, source="current")
+    monkeypatch.setattr(unwind_context, "gdb", None)
+    monkeypatch.setattr(
+        unwind_context, "_live_seed_detail", lambda *_args: (seed, "ok")
+    )
+    monkeypatch.setattr(unwind_context, "read_armv8m_regs", lambda _gdb: (None, 2))
+    selection = StackContextSelection(
+        "armv8-m.mainline", "arm", ARMV8M_MAINLINE_INTEGER, "ok"
+    )
+
+    report = unwind_context._resolve_live_seed(
+        _ctx(selection=selection, live_owner=True)
+    )
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "live-registers-unavailable"
+    assert "PSPLIM" in report.messages[0]
+
+
+def test_saved_seed_requires_a_verified_profile():
+    """Without a save profile the saved path refuses with its reason."""
+    selection = StackContextSelection("armv7-m", "arm", None, "unverified-port")
+    ctx = _ctx(selection=selection, live_owner=False)
+
+    report = unwind_context.resolve_target_seed(ctx)
+
+    assert isinstance(report, BacktraceReport)
+    assert report.complete is False
+    assert report.stop_reason == "unverified-port"
+    assert report.source == "saved"
+
+
+def test_arm_decision_seeds_a_mainline_stage_with_readable_registers(monkeypatch):
+    """A readable PSPLIM lets an Armv8-M Mainline stage seed normally."""
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+    outcome = SimpleNamespace(seed=seed, evidence="stage=switch", fault=None)
+    env = _arm_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-before-update"),
+        seed=outcome,
+        psplim=0x2000,
+    )
+
+    decision = _arm_decision(env, isa="armv8-m.mainline")
+
+    assert decision is not None
+    assert decision.seed is seed
+    assert decision.message == "stage=switch"
+    assert decision.handler == "handler"
