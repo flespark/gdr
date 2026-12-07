@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import struct
+
 from freertos.backtrace.unwind import (
     ARMV7M_CM4F_BASIC,
     ARMV7M_CM4F_FPU,
@@ -12,11 +14,15 @@ from freertos.backtrace.unwind import (
     ARMV8M_MAINLINE_SMP_INTEGER,
     RISCV32_INTEGER,
     RISCV64_INTEGER,
+    _armv8m_mainline_non_mpu,
+    build_riscv_saved_context,
     decode_cm4f_saved_context,
     decode_cm33_saved_context,
     decode_saved_context,
     initial_context,
+    raw_context_words,
     validate_armv8m_live_registers,
+    validate_cm33_stage_psplim,
 )
 
 
@@ -722,3 +728,1404 @@ def test_fpu_profile_selection_without_static_fpu_helper_symbols(monkeypatch):
         ),
     )
     assert unwind_context.target_exit_pc(ambiguous) is None
+
+
+def test_cm4f_cm33_psplim_initial_and_raw_context_edge_paths():
+    """Cover CM4F/CM33 extension rejections, PSPLIM stage guards, initial_context errors, and raw_context_words."""
+    memory = _Memory()
+    top = 0x2000
+
+    # decode_cm4f_saved_context with extended EXC_RETURN and fpu=None fails closed.
+    _cm4f_fpu_context(memory, top)
+    assert decode_cm4f_saved_context(
+        top,
+        memory,
+        basic=ARMV7M_CM4F_BASIC,
+        fpu=None,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+    ) == (None, "unsupported-extension-context")
+
+    # decode_cm33_saved_context: unreadable EXC_RETURN, missing fpu profile, and non-0xFxxxxxxx word.
+    empty_mem = _Memory()
+    assert decode_cm33_saved_context(
+        top,
+        empty_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+    ) == (None, "saved-context-unreadable")
+
+    cm33_mem = _Memory()
+    cm33_mem.word(top, 0x1000)
+    cm33_mem.word(top + 4, 0xFFFFFFED)
+    assert decode_cm33_saved_context(
+        top,
+        cm33_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=None,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+    ) == (None, "unsupported-extension-context")
+
+    cm33_mem.word(top + 4, 0x12345678)
+    assert decode_cm33_saved_context(
+        top,
+        cm33_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+    ) == (None, "saved-context-exc-return-unproven")
+
+    # decode_saved_context on CM33 profile with unreadable PSPLIM slot fails closed.
+    no_psplim_mem = _Memory()
+    no_psplim_mem.word(top + 4, 0xFFFFFFFD)
+    for i in range(8):
+        no_psplim_mem.word(top + 8 + i * 4, 0x10 + i)
+    _write_cm33_hw_frame(no_psplim_mem, top + 40)
+    # Remove the PSPLIM word at top+0 by writing into a fresh block starting at top+4.
+    partial_mem = _Memory()
+    partial_mem.blocks[top + 4] = bytearray(no_psplim_mem(top + 4, 68) or b"")
+    assert decode_saved_context(
+        ARMV8M_MAINLINE_INTEGER,
+        top,
+        partial_mem,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+    ) == (None, "saved-context-unreadable")
+
+    # initial_context propagates decode_saved_context errors.
+    assert initial_context(ARMV7M_INTEGER, 0, empty_mem, endian="little") == (
+        None,
+        "no-saved-context",
+    )
+
+    # raw_context_words reads exact byte count and fails closed out of bounds.
+    assert raw_context_words(
+        ARMV7M_INTEGER, top, memory, count=2, stack_low=0x1000, stack_high=0x3000
+    ) == memory(top, 8)
+    assert (
+        raw_context_words(
+            ARMV7M_INTEGER, top, memory, count=2, stack_low=0x1000, stack_high=top + 4
+        )
+        is None
+    )
+
+    # validate_armv8m_live_registers: thread mode CONTROL.SPSEL / PSPLIM checks,
+    # and handler mode with process_sp in/out of bounds and missing bounds.
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x00,
+            mpu=False,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x2500,
+            0x02,
+            mpu=False,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x2500,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x2500,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x4000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=None,
+            stack_low=None,
+            stack_high=None,
+        )
+        == "unsupported-extension-context"
+    )
+
+    # validate_cm33_stage_psplim across non-CM33, live-frame, saved-tcb, and saved-buffer paths.
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm4f",
+            "saved-buffer",
+            "old",
+            read=empty_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1004,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "live-frame",
+            "old",
+            read=empty_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1004,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "live-frame",
+            "old",
+            read=empty_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x2500,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "live-frame",
+            "old",
+            read=empty_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-tcb",
+            "old",
+            read=empty_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x2500,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-tcb",
+            "old",
+            read=empty_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-buffer",
+            "old",
+            read=empty_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        == "scheduler-context-unreadable"
+    )
+    psplim_mem = _Memory()
+    psplim_mem.word(top, 0x1004)
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-buffer",
+            "old",
+            read=psplim_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        == "unsupported-extension-context"
+    )
+    psplim_mem.word(top, 0x1000)
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-buffer",
+            "old",
+            read=psplim_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1800,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-buffer",
+            "old",
+            read=psplim_mem,
+            task_top=top,
+            psp=top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        is None
+    )
+
+
+def test_profile_builders_riscv_unstarted_and_boundary_mutants():
+    """Verify profile builder invariants, RISC-V/Arm unstarted checks, and bounds forwarding."""
+    # Profile builders match the exported immutable constants and accept custom maps.
+    assert _armv8m_mainline_non_mpu("freertos/armv8-m.mainline/non-mpu") == (
+        ARMV8M_MAINLINE_INTEGER
+    )
+    assert build_riscv_saved_context("riscv32", 4) == RISCV32_INTEGER
+    assert build_riscv_saved_context("riscv64", 8) == RISCV64_INTEGER
+    custom_rv = build_riscv_saved_context(
+        "riscv32", 4, gpr_offsets={1: 4, 5: 8}, frame_bytes=16
+    )
+    assert custom_rv.registers == ((1, 4), (5, 8))
+    assert custom_rv.lr_offset == 4
+    assert custom_rv.sp_offset == 16
+    assert custom_rv.context_span == (0, 16)
+
+    # RISC-V unstarted proof: ra=0, ra=exit_pc|1, bit-1 mismatch, missing slot, and every callee reg.
+    rv_mem = _Memory()
+    rv_top = 0x5000
+    rv_entry = 0x80000120
+    rv_exit = 0x80000200
+    fill = RISCV32_INTEGER.fill_word
+    for _reg, offset in RISCV32_INTEGER.registers:
+        rv_mem.word(rv_top + offset, fill)
+    rv_mem.word(rv_top, rv_entry)
+    rv_mem.word(rv_top + 4, 0)
+    seed_zero, _ = decode_saved_context(
+        RISCV32_INTEGER,
+        rv_top,
+        rv_mem,
+        endian="little",
+        stack_low=0x4000,
+        stack_high=0x6000,
+        entry_pc=rv_entry,
+        exit_pc=rv_exit,
+    )
+    assert seed_zero is not None and seed_zero.source == "unstarted"
+
+    rv_mem.word(rv_top + 4, rv_exit | 1)
+    seed_exit, _ = decode_saved_context(
+        RISCV32_INTEGER,
+        rv_top,
+        rv_mem,
+        endian="little",
+        stack_low=0x4000,
+        stack_high=0x6000,
+        entry_pc=rv_entry,
+        exit_pc=rv_exit | 1,
+    )
+    assert seed_exit is not None and seed_exit.source == "unstarted"
+
+    for bad_ra in (1, rv_exit | 2, 0x80000300):
+        rv_mem.word(rv_top + 4, bad_ra)
+        bad_seed, _ = decode_saved_context(
+            RISCV32_INTEGER,
+            rv_top,
+            rv_mem,
+            endian="little",
+            stack_low=0x4000,
+            stack_high=0x6000,
+            entry_pc=rv_entry,
+            exit_pc=rv_exit,
+        )
+        assert bad_seed is not None and bad_seed.source == "saved"
+
+    rv_mem.word(rv_top + 4, 0)
+    for reg in (5, 6, 7, 8, 9, *range(18, 28)):
+        off = dict(RISCV32_INTEGER.registers)[reg]
+        rv_mem.word(rv_top + off, 0x1111)
+        mut_seed, _ = decode_saved_context(
+            RISCV32_INTEGER,
+            rv_top,
+            rv_mem,
+            endian="little",
+            stack_low=0x4000,
+            stack_high=0x6000,
+            entry_pc=rv_entry,
+            exit_pc=rv_exit,
+        )
+        assert mut_seed is not None and mut_seed.source == "saved", reg
+        rv_mem.word(rv_top + off, fill)
+
+    # Custom RISC-V profile missing callee-saved registers treats missing regs as 0 != fill,
+    # whereas changing x28 (outside 18..27) still counts as unstarted.
+    rv_mem.word(rv_top + 4, 0)
+    rv_mem.word(rv_top + dict(RISCV32_INTEGER.registers)[28], 0x1111)
+    x28_seed, _ = decode_saved_context(
+        RISCV32_INTEGER,
+        rv_top,
+        rv_mem,
+        endian="little",
+        stack_low=0x4000,
+        stack_high=0x6000,
+        entry_pc=rv_entry,
+        exit_pc=rv_exit,
+    )
+    assert x28_seed is not None and x28_seed.source == "unstarted"
+
+    partial_rv = build_riscv_saved_context(
+        "riscv32", 4, gpr_offsets={1: 4, 5: 8}, frame_bytes=16
+    )
+    rv_mem.word(rv_top + 4, 0)
+    rv_mem.word(rv_top + 8, partial_rv.fill_word)
+    partial_seed, _ = decode_saved_context(
+        partial_rv,
+        rv_top,
+        rv_mem,
+        endian="little",
+        stack_low=0x4000,
+        stack_high=0x6000,
+        entry_pc=rv_entry,
+        exit_pc=rv_exit,
+    )
+    assert partial_seed is not None and partial_seed.source == "saved"
+
+    # stack_low and initial_context bounds enforcement.
+    assert (
+        decode_saved_context(
+            ARMV7M_INTEGER,
+            0x2000,
+            _Memory(),
+            endian="little",
+        )[0]
+        is None
+    )
+    arm_check_mem = _Memory()
+    _arm_saved_context(arm_check_mem, 0x2000, fill=True)
+    assert (
+        decode_saved_context(
+            ARMV7M_INTEGER,
+            0x2000,
+            arm_check_mem,
+            endian="little",
+            stack_low=0x2004,
+            stack_high=0x3000,
+        )[0]
+        is None
+    )
+    assert (
+        initial_context(
+            ARMV7M_INTEGER,
+            0x2000,
+            arm_check_mem,
+            endian="little",
+            stack_low=0x2004,
+            stack_high=0x3000,
+            entry_pc=0x1000,
+            exit_pc=0x400,
+        )[0]
+        is None
+    )
+    assert (
+        initial_context(
+            ARMV7M_INTEGER,
+            0x2000,
+            arm_check_mem,
+            endian="little",
+            stack_low=0x1000,
+            stack_high=0x2010,
+            entry_pc=0x1000,
+            exit_pc=0x400,
+        )[0]
+        is None
+    )
+
+    # Arm unstarted proof checks r4, initial_registers, exit_pc bit-1, and status == 0x01000000.
+    arm_mem = _Memory()
+    arm_top = 0x2000
+    _arm_saved_context(arm_mem, arm_top, fill=True)
+    arm_mem.word(arm_top + 52, 0x402)  # exit_pc bit 1 set
+    arm_seed, _ = decode_saved_context(
+        ARMV7M_INTEGER,
+        arm_top,
+        arm_mem,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        exit_pc=0x403,
+        entry_pc=0x1000,
+    )
+    assert arm_seed is not None and arm_seed.source == "unstarted"
+
+    arm_mem.word(arm_top + 52, 0x402)
+    bad_lr_seed, _ = decode_saved_context(
+        ARMV7M_INTEGER,
+        arm_top,
+        arm_mem,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        exit_pc=0x400,
+        entry_pc=0x1000,
+    )
+    assert bad_lr_seed is not None and bad_lr_seed.source == "saved"
+
+    arm_mem.word(arm_top + 52, 0x400)
+    arm_mem.word(arm_top + 0, 0x1111)  # r4 alone differs
+    r4_seed, _ = decode_saved_context(
+        ARMV7M_INTEGER,
+        arm_top,
+        arm_mem,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        exit_pc=0x400,
+        entry_pc=0x1000,
+    )
+    assert r4_seed is not None and r4_seed.source == "saved"
+
+    arm_mem.word(arm_top + 0, 0xA5A5A5A5)
+    arm_mem.word(arm_top + 60, 0x61000000)  # non-initial xPSR flags
+    flags_seed, _ = decode_saved_context(
+        ARMV7M_INTEGER,
+        arm_top,
+        arm_mem,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        exit_pc=0x400,
+        entry_pc=0x1000,
+    )
+    assert flags_seed is not None and flags_seed.source == "saved"
+
+    # CM33 initial_registers unstarted and MPU context_low/context_high bounds enforcement.
+    cm33_mem = _Memory()
+    cm33_mem.word(arm_top, 0x1000)
+    cm33_mem.word(arm_top + 4, 0xFFFFFFFD)
+    for i, val in enumerate(ARMV8M_MAINLINE_INTEGER.initial_registers or ()):
+        cm33_mem.word(arm_top + 8 + i * 4, val)
+    for off, val in (
+        (40, 0),
+        (44, 0),
+        (48, 0),
+        (52, 0),
+        (56, 0),
+        (60, 0x400),
+        (64, 0x1001),
+        (68, 0x01000000),
+    ):
+        cm33_mem.word(arm_top + off, val)
+    cm33_unstarted, _ = decode_cm33_saved_context(
+        arm_top,
+        cm33_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        exit_pc=0x400,
+        entry_pc=0x1000,
+    )
+    assert cm33_unstarted is not None and cm33_unstarted.source == "unstarted"
+
+    cm33_mem.word(arm_top + 8, 0x9999)
+    cm33_started, _ = decode_cm33_saved_context(
+        arm_top,
+        cm33_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        exit_pc=0x400,
+        entry_pc=0x1000,
+    )
+    assert cm33_started is not None and cm33_started.source == "saved"
+
+    # Non-Secure / bit-0 odd 0xF0000001 EXC_RETURN is refused as unsupported extension.
+    cm33_mem.word(arm_top + 4, 0xF0000001)
+    assert decode_cm33_saved_context(
+        arm_top,
+        cm33_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+    ) == (None, "unsupported-extension-context")
+
+    # EXC_RETURN stack_low/stack_high checks on CM33 and CM4F even when memory is populated.
+    cm33_mem.word(arm_top + 4, 0xFFFFFFFD)
+    assert decode_cm33_saved_context(
+        arm_top,
+        cm33_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=arm_top + 8,
+        stack_high=0x3000,
+    ) == (None, "saved-context-unreadable")
+    assert decode_cm33_saved_context(
+        arm_top,
+        cm33_mem,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=arm_top + 6,
+    ) == (None, "saved-context-unreadable")
+    assert (
+        decode_cm33_saved_context(
+            arm_top,
+            cm33_mem,
+            basic=ARMV8M_MAINLINE_INTEGER,
+            fpu=ARMV8M_MAINLINE_FPU,
+            endian="little",
+            stack_low=0x1000,
+            stack_high=arm_top + 70,
+        )[0]
+        is None
+    )
+    cm33_mpu_mem = _Memory()
+    mpu_base = arm_top - 0x100
+    mpu_blob = cm33_mpu_mem.ensure(mpu_base, 0x300)
+
+    def _put_mpu(addr: int, val: int) -> None:
+        off_b = addr - mpu_base
+        mpu_blob[off_b : off_b + 4] = val.to_bytes(4, "little")
+
+    for reg, off in ARMV8M_MAINLINE_MPU_INTEGER.registers:
+        _put_mpu(arm_top + off, 0x100 + reg)
+    _put_mpu(arm_top - 24, 0x1235)
+    _put_mpu(arm_top - 20, 0x61000000)
+    _put_mpu(arm_top - 28, 0x222)
+    _put_mpu(arm_top - 16, 0x1080)
+    _put_mpu(arm_top - 12, 0x1000)
+    _put_mpu(arm_top + 4, 0xFFFFFFFD)
+    assert (
+        decode_cm33_saved_context(
+            arm_top,
+            cm33_mpu_mem,
+            basic=ARMV8M_MAINLINE_MPU_INTEGER,
+            fpu=None,
+            endian="little",
+            stack_low=0x1000,
+            stack_high=0x3000,
+            context_low=arm_top - 80,
+            context_high=arm_top + 8,
+        )[1]
+        == "ok"
+    )
+    assert (
+        decode_cm33_saved_context(
+            arm_top,
+            cm33_mpu_mem,
+            basic=ARMV8M_MAINLINE_MPU_INTEGER,
+            fpu=None,
+            endian="little",
+            stack_low=0x1000,
+            stack_high=0x3000,
+            context_low=arm_top - 4,
+            context_high=arm_top + 8,
+        )[0]
+        is None
+    )
+    assert (
+        decode_cm33_saved_context(
+            arm_top,
+            cm33_mpu_mem,
+            basic=ARMV8M_MAINLINE_MPU_INTEGER,
+            fpu=None,
+            endian="little",
+            stack_low=0x1000,
+            stack_high=0x3000,
+            context_low=arm_top - 80,
+            context_high=arm_top - 10,
+        )[0]
+        is None
+    )
+
+    _cm4f_basic_context(arm_mem, arm_top)
+    assert decode_cm4f_saved_context(
+        arm_top,
+        arm_mem,
+        basic=ARMV7M_CM4F_BASIC,
+        fpu=ARMV7M_CM4F_FPU,
+        endian="little",
+        stack_low=arm_top + 36,
+        stack_high=0x3000,
+    ) == (None, "saved-context-unreadable")
+    assert decode_cm4f_saved_context(
+        arm_top,
+        arm_mem,
+        basic=ARMV7M_CM4F_BASIC,
+        fpu=ARMV7M_CM4F_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=arm_top + 34,
+    ) == (None, "saved-context-unreadable")
+    assert (
+        decode_cm4f_saved_context(
+            arm_top,
+            arm_mem,
+            basic=ARMV7M_CM4F_BASIC,
+            fpu=ARMV7M_CM4F_FPU,
+            endian="little",
+            stack_low=arm_top + 16,
+            stack_high=0x3000,
+        )[0]
+        is None
+    )
+    assert (
+        decode_cm4f_saved_context(
+            arm_top,
+            arm_mem,
+            basic=ARMV7M_CM4F_BASIC,
+            fpu=ARMV7M_CM4F_FPU,
+            endian="little",
+            stack_low=0x1000,
+            stack_high=arm_top + 64,
+        )[0]
+        is None
+    )
+
+    # raw_context_words enforces stack_low even when memory exists.
+    assert (
+        raw_context_words(
+            ARMV7M_INTEGER,
+            arm_top,
+            arm_mem,
+            count=2,
+            stack_low=arm_top + 4,
+            stack_high=0x3000,
+        )
+        is None
+    )
+
+    # MPU context_low/context_high bounds on PSPLIM.
+    mpu_mem = _Memory()
+    mpu_top = 0x3000
+    for register, offset in ARMV8M_MAINLINE_MPU_INTEGER.registers:
+        mpu_mem.word(mpu_top + offset, 0x100 + register)
+    mpu_mem.word(mpu_top - 24, 0x1235)
+    mpu_mem.word(mpu_top - 20, 0x61000000)
+    mpu_mem.word(mpu_top - 28, 0x222)
+    mpu_mem.word(mpu_top - 16, 0x2080)
+    mpu_mem.word(mpu_top - 12, 0x2000)
+    assert (
+        decode_saved_context(
+            ARMV8M_MAINLINE_MPU_INTEGER,
+            mpu_top,
+            mpu_mem,
+            endian="little",
+            stack_low=0x2000,
+            stack_high=0x2100,
+            context_low=mpu_top - 80,
+            context_high=mpu_top,
+        )[1]
+        == "ok"
+    )
+    assert decode_saved_context(
+        ARMV8M_MAINLINE_MPU_INTEGER,
+        mpu_top,
+        mpu_mem,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=0x2100,
+        context_low=mpu_top - 8,
+        context_high=mpu_top,
+    ) == (None, "no-saved-context")
+
+    # validate_armv8m_live_registers boundary conditions.
+    assert (
+        validate_armv8m_live_registers(
+            -8,
+            0x02,
+            mpu=False,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x1001,
+            0x02,
+            mpu=False,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x2500,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=None,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x2000,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=None,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x2000,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x1000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x3800,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x3000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            -8,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x4000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x1001,
+            0x00,
+            mpu=False,
+            exception_number=11,
+            sp=0x3000,
+            process_sp=0x4000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+
+    # validate_cm33_stage_psplim boundary conditions.
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-tcb",
+            "new",
+            read=_Memory(),
+            task_top=arm_top,
+            psp=arm_top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=-8,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-tcb",
+            "new",
+            read=_Memory(),
+            task_top=arm_top,
+            psp=arm_top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "live-frame",
+            "old",
+            read=cm33_mem,
+            task_top=arm_top,
+            psp=arm_top + 40,
+            sw_size=40,
+            task_low=-8,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=-8,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "live-frame",
+            "old",
+            read=cm33_mem,
+            task_top=arm_top,
+            psp=arm_top + 40,
+            sw_size=40,
+            task_low=0,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "live-frame",
+            "old",
+            read=cm33_mem,
+            task_top=arm_top,
+            psp=arm_top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1001,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "first-start-saved",
+            "new",
+            read=_Memory(),
+            task_top=arm_top,
+            psp=arm_top + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        is None
+    )
+    buf_mem = _Memory()
+    buf_mem.word(0x1800, 0x1000)
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-buffer",
+            "old",
+            read=buf_mem,
+            task_top=0x1400,
+            psp=0x1800 + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-buffer",
+            "old",
+            read=buf_mem,
+            task_top=0x1400,
+            psp=0x1800 + 40,
+            sw_size=40,
+            task_low=0x1808,
+            task_high=0x3000,
+            seed_sp=0x2000,
+            live_psplim=0x1808,
+        )
+        == "scheduler-context-unreadable"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33",
+            "saved-buffer",
+            "old",
+            read=buf_mem,
+            task_top=0x1400,
+            psp=0x1800 + 40,
+            sw_size=40,
+            task_low=0x1000,
+            task_high=0x1802,
+            seed_sp=0x2000,
+            live_psplim=0x1000,
+        )
+        == "scheduler-context-unreadable"
+    )
+
+
+def test_arm_profile_selection_and_pendsv_decode_edges(monkeypatch):
+    """Armv6-M selection, PendSV decode guards, and Armv8-M configuration evidence."""
+    import struct
+
+    import freertos.stack_frame_profile as profile_module
+    from core.elf import ElfImage
+    from freertos.stack_frame_profile import (
+        ARMV6M_INTEGER,
+        ARMV8M_MAINLINE_FPU,
+        _pendsv_thumb_instructions,
+        select_context,
+    )
+    from tests.unit.core.oracle_support import (
+        SectionSpec,
+        SymbolSpec,
+        attributes_blob,
+        build_elf,
+    )
+
+    def _arm_elf(*, isa_attr, text, symbols):
+        attrs = attributes_blob(b"aeabi", isa_attr)
+        raw = build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, text, 1, 6),
+                SectionSpec(".ARM.attributes", 0, attrs, 0x70000003, 0),
+            ),
+            symbols=symbols,
+        )
+        elf = ElfImage.from_bytes(raw)
+        assert elf is not None
+        return elf
+
+    from dataclasses import replace
+
+    bx_lr = struct.pack("<H", 0x4770)
+    armv6m_attr = ((5, "6-M"), (6, 11), (7, "M"), (28, 0))
+    armv7_attr = ((5, "7E-M"), (6, 13), (7, "M"), (28, 0))
+    armv8m_attr = ((5, "8-M"), (6, 17), (7, "M"), (28, 0))
+    fpu_attr = ((5, "8-M"), (6, 17), (7, "M"), (28, 1))
+
+    # Armv6-M selects its integer profile through the shared Armv8-M evidence path.
+    v6_elf = _arm_elf(
+        isa_attr=armv6m_attr,
+        text=bx_lr * 4,
+        symbols=(
+            SymbolSpec("PendSV_Handler", 0x1000, 2, 2),
+            SymbolSpec("pxPortInitialiseStack", 0x1004, 2, 2),
+        ),
+    )
+    v6_selection = select_context(v6_elf)
+    assert v6_selection.reason == "ok" and v6_selection.context == ARMV6M_INTEGER
+
+    # An image without CPU attributes fails before profile selection.
+    assert (
+        select_context(
+            ElfImage(pointer_size=4, endian="little", machine=0, sections=())
+        ).reason
+        == "unsupported-cpu"
+    )
+
+    # PendSV decoding requires one sized candidate inside the code section.
+    assert (
+        _pendsv_thumb_instructions(
+            ElfImage(pointer_size=4, endian="little", machine=40, sections=())
+        )
+        == ()
+    )
+    ambiguous = _arm_elf(
+        isa_attr=armv7_attr,
+        text=bx_lr * 4,
+        symbols=(
+            SymbolSpec("PendSV_Handler", 0x1000, 2, 2),
+            SymbolSpec("PendSV_Handler", 0x1002, 2, 2),
+        ),
+    )
+    assert _pendsv_thumb_instructions(ambiguous) == ()
+    outside = _arm_elf(
+        isa_attr=armv7_attr,
+        text=bx_lr * 4,
+        symbols=(SymbolSpec("PendSV_Handler", 0x2000, 2, 2),),
+    )
+    assert _pendsv_thumb_instructions(outside) == ()
+    # A span that ends inside a halfword keeps the instructions decoded so far.
+    truncated = _arm_elf(
+        isa_attr=armv7_attr,
+        text=bx_lr * 2,
+        symbols=(SymbolSpec("PendSV_Handler", 0x1000, 3, 2),),
+    )
+    stopped = _pendsv_thumb_instructions(truncated)
+    assert len(stopped) == 1 and stopped[0].mnemonic == "bx"
+
+    # Unsupported Armv8-M FPU configurations are refused with their evidence reason.
+    cm33_fpu = _arm_elf(
+        isa_attr=fpu_attr,
+        text=struct.pack("<HHHH", 0xED20, 0x8A10, 0xEC90, 0x8A10) + bx_lr,
+        symbols=(
+            SymbolSpec("PendSV_Handler", 0x1000, 10, 2),
+            SymbolSpec("pxPortInitialiseStack", 0x100C, 2, 2),
+        ),
+    )
+    rejected = select_context(
+        cm33_fpu,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "0",
+            "configENABLE_MVE": "1",
+        },
+    )
+    assert rejected.reason == "unsupported-extension-context"
+    # A profile that is not live-validated cannot be selected even with clean evidence.
+    monkeypatch.setattr(
+        profile_module,
+        "ARMV8M_MAINLINE_FPU",
+        replace(ARMV8M_MAINLINE_FPU, validation="file-only"),
+    )
+    unverified = select_context(
+        cm33_fpu,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "0",
+        },
+    )
+    assert unverified.reason == "unverified-port"
+
+    # The MPU configuration refuses an FPU build because the wrappers replay the save area.
+    mpu_elf = _arm_elf(
+        isa_attr=armv8m_attr,
+        text=bx_lr * 4,
+        symbols=(
+            SymbolSpec("PendSV_Handler", 0x1000, 2, 2),
+            SymbolSpec("pxPortInitialiseStack", 0x1004, 2, 2),
+        ),
+    )
+    fpu_mpu = select_context(
+        mpu_elf,
+        mpu=True,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "1",
+            "configUSE_MPU_WRAPPERS_V1": "0",
+        },
+    )
+    assert fpu_mpu.reason == "unsupported-extension-context"
+
+
+# --- stack_frame_profile: PendSV decode and Armv8-M configuration evidence ---
+
+_PENDSV_ADDRESS = 0x1000
+_THUMB_VSTMDB = struct.pack("<HH", 0xED20, 0x8A10)
+_THUMB_VLDMIA = struct.pack("<HH", 0xECB0, 0x8A10)
+_THUMB_MRS_PSPLIM = struct.pack("<HH", 0xF3EF, 0x800B)
+_THUMB_MSR_PSPLIM = struct.pack("<HH", 0xF380, 0x880B)
+_THUMB_MRS_PSP = struct.pack("<HH", 0xF3EF, 0x8009)
+_THUMB_NOP32 = struct.pack("<HH", 0xF3AF, 0x8000)
+_THUMB_NOP16 = struct.pack("<H", 0xBF00)
+
+
+def _pendsv_image(
+    code, *, start=_PENDSV_ADDRESS, size=None, flags=6, extra=(), symbols=()
+):
+    from core.elf import ElfImage
+    from tests.unit.core.oracle_support import SectionSpec, SymbolSpec, build_elf
+
+    raw = build_elf(
+        is_64=False,
+        endian="little",
+        machine=40,
+        sections=(SectionSpec(".text", start, code, 1, flags), *extra),
+        symbols=(
+            SymbolSpec(
+                "PendSV_Handler",
+                start,
+                len(code) if size is None else size,
+                2,
+            ),
+            *symbols,
+        ),
+    )
+    elf = ElfImage.from_bytes(raw)
+    assert elf is not None
+    return elf
+
+
+def test_freertos_pendsv_decode_classifies_psplim_and_vfp_accesses() -> None:
+    from freertos.stack_frame_profile import (
+        _pendsv_has_vfp_stacking,
+        _pendsv_thumb_instructions,
+        _pendsv_uses_psplim,
+    )
+
+    assert _pendsv_uses_psplim(_pendsv_image(_THUMB_MRS_PSPLIM)) is True
+    assert _pendsv_uses_psplim(_pendsv_image(_THUMB_MSR_PSPLIM)) is True
+    assert _pendsv_uses_psplim(_pendsv_image(_THUMB_MRS_PSP)) is False
+    assert _pendsv_uses_psplim(_pendsv_image(_THUMB_VSTMDB)) is False
+    assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_VSTMDB)) is True
+    assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_VLDMIA)) is True
+    assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_MRS_PSPLIM)) is False
+    mnemonics = [
+        insn.mnemonic
+        for insn in _pendsv_thumb_instructions(
+            _pendsv_image(_THUMB_MRS_PSPLIM + _THUMB_MSR_PSPLIM + _THUMB_VLDMIA)
+        )
+    ]
+    assert mnemonics == ["mrs", "msr", "vldmia"]
+
+
+def test_freertos_pendsv_decode_enforces_the_verified_span() -> None:
+    from freertos.stack_frame_profile import _pendsv_thumb_instructions
+
+    # A symbol that runs past its code section is not decoded.
+    overrun = _pendsv_image(_THUMB_NOP32 * 2, size=16)
+    assert _pendsv_thumb_instructions(overrun) == ()
+    # Both edges of the decoded span must be executable.
+    straddling = _pendsv_image(
+        _THUMB_NOP32 + _THUMB_NOP16,
+        size=8,
+        extra=(_tail_section(),),
+    )
+    assert [insn.mnemonic for insn in _pendsv_thumb_instructions(straddling)] == [
+        "nop",
+        "nop",
+    ]
+
+
+def test_freertos_pendsv_decode_caps_the_span_and_instruction_count() -> None:
+    from freertos.stack_frame_profile import _pendsv_thumb_instructions
+
+    within = _pendsv_thumb_instructions(_pendsv_image(_THUMB_NOP32 * 256))
+    assert len(within) == 256
+    assert {insn.mnemonic for insn in within} == {"nop"}
+    beyond = _pendsv_thumb_instructions(
+        _pendsv_image(_THUMB_NOP32 * 256 + _THUMB_NOP16, size=1025)
+    )
+    assert beyond == ()
+    capped = _pendsv_thumb_instructions(_pendsv_image(_THUMB_NOP16 * 260))
+    assert len(capped) == 256
+
+
+def test_freertos_cm4f_port_rejects_a_psplim_pendsv() -> None:
+    from core.elf import Cpu
+    from freertos.stack_frame_profile import _is_cm4f_port
+    from tests.unit.core.oracle_support import SymbolSpec
+
+    cpu = Cpu("armv7e-m", "arm", "ok", "aapcs32-vfp")
+    systick = (SymbolSpec("xPortSysTickHandler", 0x2000, 2, 2),)
+    psplim = _pendsv_image(
+        _THUMB_VSTMDB + _THUMB_MRS_PSPLIM,
+        symbols=systick,
+    )
+    assert _is_cm4f_port(psplim, cpu) is False
+    assert _is_cm4f_port(_pendsv_image(_THUMB_VSTMDB, symbols=systick), cpu) is True
+    assert _is_cm4f_port(_pendsv_image(_THUMB_VSTMDB), cpu) is False
+
+
+def _tail_section():
+    from tests.unit.core.oracle_support import SectionSpec
+
+    return SectionSpec(".tail", _PENDSV_ADDRESS + 7, b"\xbf\x00", 1, 6)
+
+
+def _arm_attributes_elf(isa_attr, text, symbols):
+    from core.elf import ElfImage
+    from tests.unit.core.oracle_support import (
+        SectionSpec,
+        SymbolSpec,
+        attributes_blob,
+        build_elf,
+    )
+
+    specs = tuple(SymbolSpec(name, value, size, 2) for name, value, size in symbols)
+    raw = build_elf(
+        is_64=False,
+        endian="little",
+        machine=40,
+        sections=(
+            SectionSpec(".text", 0x1000, text, 1, 6),
+            SectionSpec(
+                ".ARM.attributes", 0, attributes_blob(b"aeabi", isa_attr), 0x70000003, 0
+            ),
+        ),
+        symbols=specs,
+    )
+    elf = ElfImage.from_bytes(raw)
+    assert elf is not None
+    return elf
+
+
+def test_freertos_armv8m_selection_reports_exact_evidence() -> None:
+    from freertos.stack_frame_profile import select_context
+
+    fpu_attr = ((5, "8-M"), (6, 17), (7, "M"), (28, 1))
+    fpu_elf = _arm_attributes_elf(
+        fpu_attr,
+        _THUMB_VSTMDB + _THUMB_NOP32,
+        (
+            ("PendSV_Handler", 0x1000, 4),
+            ("pxPortInitialiseStack", 0x1004, 4),
+        ),
+    )
+    selection = select_context(
+        fpu_elf,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "0",
+        },
+    )
+    assert selection.reason == "ok"
+    assert selection.evidence == (
+        "aapcs32-vfp ABI",
+        "port symbols",
+        "kernel configuration",
+    )
+
+
+def test_freertos_arm_selection_reports_unsupported_extension_evidence() -> None:
+    from freertos.stack_frame_profile import select_context
+
+    vfp_attr = ((5, "7E-M"), (6, 13), (7, "M"), (28, 1))
+    vfp_elf = _arm_attributes_elf(
+        vfp_attr,
+        _THUMB_NOP32,
+        (("PendSV_Handler", 0x1000, 4),),
+    )
+    selection = select_context(vfp_elf)
+    assert selection.reason == "unsupported-extension-context"
+    assert selection.evidence == ("aapcs32-vfp ABI",)
+
+
+def test_freertos_armv6m_mpu_selection_is_unverified() -> None:
+    from freertos.stack_frame_profile import select_context
+
+    armv6m_attr = ((5, "6-M"), (6, 11), (7, "M"), (28, 0))
+    elf = _arm_attributes_elf(
+        armv6m_attr,
+        _THUMB_NOP32,
+        (
+            ("PendSV_Handler", 0x1000, 4),
+            ("pxPortInitialiseStack", 0x1004, 4),
+        ),
+    )
+    assert select_context(elf, mpu=True).reason == "unverified-port"

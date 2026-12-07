@@ -78,8 +78,6 @@ def _thumb_step(
     if isinstance(instruction, str):
         return None
     mnemonic, operands = instruction.mnemonic, instruction.operands
-    if "cond" in operands and operands.get("cond") not in ("al", "unconditional"):
-        return None
     if mnemonic == "bx":
         return (instruction.size, None, True) if operands.get("rm") == 14 else None
     if mnemonic in {"nop", "cpsie", "cpsid", "dsb", "isb", "str_imm"}:
@@ -137,8 +135,6 @@ def _arm_step(elf: ElfImage, pc: int, end: int) -> tuple[int, int | None, bool] 
         "mov",
         "bic",
         "mvn",
-        "and_imm",
-        "bic_imm",
     }:
         register = operands.get("rd")
         return (
@@ -168,7 +164,7 @@ def _riscv_step(
     except EvidenceError:
         return None
     mnemonic = instruction[0]
-    if mnemonic == "ret" or instruction == ("jalr", 0, 1, 0):
+    if mnemonic == "ret":
         return size, None, True
     if mnemonic in {"nop", "sw", "sd", "csrw", "csrs"}:
         return size, None, False

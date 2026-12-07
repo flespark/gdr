@@ -9,6 +9,8 @@ import core.backtrace.unwind as driver
 from core.backtrace.unwind import SeedFrame, UnwindFrame, unwind_chain
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, RegisterRule, parse_cfi_section
 from core.elf import CodeSymbol
+from core.insn_arm import ArmInstruction
+from core.insn_thumb import ThumbInstruction
 from tests.unit.core.test_unwind import _cfi_bytes, _cfi_metadata, _Memory
 from tests.unit.core.test_unwind_cfi import _section
 
@@ -488,4 +490,83 @@ def test_cfi_ignores_architectural_fp_targets_but_rejects_unknown_and_fp_sources
             stack_high=0x2200,
         )
         == "cfi-cfa-register-unsupported"
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction,expected",
+    [
+        (ThumbInstruction(0x1000, 2, "cmp", {"cond": "al", "rn": 0, "rm": 1}), True),
+        (ArmInstruction(0x1000, 4, "tst_imm", {"cond": "al", "rd": 0}), True),
+        (ThumbInstruction(0x1000, 2, "cmp", {"cond": "ne"}), False),
+        (ThumbInstruction(0x1000, 2, "pop", {"cond": "al"}), False),
+        (
+            ArmInstruction(
+                0x1000, 4, "ldr", {"cond": "al", "pre": False, "wback": False, "rd": 0}
+            ),
+            False,
+        ),
+        (
+            ArmInstruction(
+                0x1000, 4, "ldr", {"cond": "al", "pre": True, "wback": True, "rd": 0}
+            ),
+            False,
+        ),
+        (
+            ArmInstruction(
+                0x1000, 4, "ldr", {"cond": "al", "pre": True, "wback": False, "rd": 8}
+            ),
+            True,
+        ),
+        (ThumbInstruction(0x1000, 2, "mov", {"rd": 13}), False),
+        (ThumbInstruction(0x1000, 2, "mov", {"rd": 14}), False),
+        (ThumbInstruction(0x1000, 2, "mov", {"rd": 15}), False),
+        (ThumbInstruction(0x1000, 2, "mov", {"rt": "sp"}), False),
+    ],
+)
+def test_pre_prologue_scalar_admits_only_sp_lr_preserving_forms(instruction, expected):
+    assert driver._is_pre_prologue_scalar(instruction) is expected
+
+
+def _thumb_span_image(anchors):
+    from core.elf import EM_ARM, ElfImage
+    from tests.unit.core.oracle_support import (
+        SHF_ALLOC,
+        SHF_EXECINSTR,
+        SectionSpec,
+        build_elf,
+    )
+
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=EM_ARM,
+            sections=(
+                SectionSpec(
+                    ".text", 0x1000, b"\x00\x20" * 16, flags=SHF_ALLOC | SHF_EXECINSTR
+                ),
+            ),
+        )
+    )
+    assert elf is not None
+    return replace(elf, anchors=anchors)
+
+
+@pytest.mark.parametrize(
+    "lookup_pc,anchors,expected",
+    [
+        (0x1008, (("fn", 0x1000), ("$a.0", 0x1000), ("$a.1", 0x1008)), True),
+        (0x1008, (("fn", 0x1000), ("$a.0", 0x1004)), False),
+        (0x1008, (("fn", 0x1000), ("$d.0", 0x1004)), False),
+        (0x1008, (("fn", 0x1000), ("$t.0", 0x1004)), True),
+    ],
+)
+def test_pre_prologue_span_refuses_isa_switches_and_literal_pools(
+    lookup_pc, anchors, expected
+):
+    symbol = CodeSymbol("fn", 0x1000, 0x20, True)
+    assert (
+        driver._is_arm_ehabi_pre_prologue(_thumb_span_image(anchors), symbol, lookup_pc)
+        is expected
     )

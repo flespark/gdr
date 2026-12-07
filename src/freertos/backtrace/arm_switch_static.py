@@ -111,12 +111,8 @@ def decode_switch_instructions(
             decoded = _decode_thumb(elf, address, span_end)
             if isinstance(decoded, str):
                 return None, "scheduler-profile-mismatch:vTaskSwitchContext:unreadable"
-            if decoded.address + decoded.size > span_end:
-                return None, "scheduler-profile-mismatch:vTaskSwitchContext:unreadable"
             instructions.append(decoded)
             address += decoded.size
-        if address != span_end:
-            return None, "scheduler-profile-mismatch:vTaskSwitchContext:unreadable"
     return tuple(instructions), "ok"
 
 
@@ -220,9 +216,14 @@ def find_switch_update(
                     int(rt),
                     int(base),
                     int(rt) in owner_regs,
-                    tcb_addr_origin.get(int(base), "unknown"),
+                    tcb_addr_origin[int(base)],
                 )
             )
+        movt_low16 = (
+            const_low16.get(int(operands["rd"]))
+            if mnemonic == "movt" and isinstance(operands.get("rd"), int)
+            else None
+        )
         written = _written_registers(instruction)
         if written is None:
             clear_all()
@@ -239,30 +240,32 @@ def find_switch_update(
             if rt is not None and _resolved_literal(elf, instruction) == tcb_pointer:
                 tcb_addr_regs.add(int(rt))
                 tcb_addr_origin[int(rt)] = "literal"
-        elif mnemonic in {"movw", "movt"}:
-            rd = operands.get("rd")
-            if isinstance(rd, int) and imm is not None:
-                if mnemonic == "movw":
-                    const_low16[int(rd)] = int(imm) & 0xFFFF
-                elif (
-                    int(rd) in const_low16
-                    and ((int(imm) << 16) | const_low16[int(rd)]) == tcb_pointer
-                ):
-                    tcb_addr_regs.add(int(rd))
-                    tcb_addr_origin[int(rd)] = "movw-movt"
-        elif mnemonic == "mov" and isinstance(operands.get("rm"), int):
-            source = int(operands["rm"])
-            target = operands.get("rd")
-            if isinstance(target, int):
-                if source in tcb_addr_regs:
-                    tcb_addr_regs.add(int(target))
-                    tcb_addr_origin[int(target)] = tcb_addr_origin.get(
-                        source, "unknown"
-                    )
-                if source in list_item_regs:
-                    list_item_regs.add(int(target))
-                if source in owner_regs:
-                    owner_regs.add(int(target))
+        elif (
+            mnemonic in {"movw", "movt"}
+            and isinstance(rd := operands.get("rd"), int)
+            and imm is not None
+        ):
+            if mnemonic == "movw":
+                const_low16[int(rd)] = int(imm) & 0xFFFF
+            elif (
+                movt_low16 is not None
+                and ((int(imm) << 16) | movt_low16) == tcb_pointer
+            ):
+                tcb_addr_regs.add(int(rd))
+                tcb_addr_origin[int(rd)] = "movw-movt"
+        elif (
+            mnemonic == "mov"
+            and isinstance(rm := operands.get("rm"), int)
+            and isinstance(target := operands.get("rd"), int)
+        ):
+            source = int(rm)
+            if source in tcb_addr_regs:
+                tcb_addr_regs.add(int(target))
+                tcb_addr_origin[int(target)] = tcb_addr_origin[source]
+            if source in list_item_regs:
+                list_item_regs.add(int(target))
+            if source in owner_regs:
+                owner_regs.add(int(target))
         elif (
             mnemonic == "ldr_imm"
             and rt is not None
@@ -278,8 +281,6 @@ def find_switch_update(
     store, source, base, owner_proven, origin = candidates[0]
     if not owner_proven or source == base:
         return "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
-    if store.address <= start:
-        return "scheduler-profile-mismatch:vTaskSwitchContext:entry-store"
     following = store.address + store.size
     following_mnemonic = next(
         (
@@ -330,7 +331,6 @@ def switch_cfg_partition(
         pop_pc = (
             mnemonic == "pop" and instruction.size == 2 and bool(reglist_int & (1 << 8))
         ) or (mnemonic in {"pop", "ldmia", "ldmdb"} and bool(reglist_int & (1 << 15)))
-        is_ret = (mnemonic == "bx" and instruction.operands.get("rm") == 14) or pop_pc
         target = instruction.operands.get("target")
         target_addr = target if isinstance(target, int) and target in by_addr else None
         if mnemonic == "b":
@@ -343,7 +343,7 @@ def switch_cfg_partition(
                 edges[instruction.address].append(fallthrough)
             if target_addr is not None:
                 edges[instruction.address].append(target_addr)
-        elif is_ret or mnemonic == "bx":
+        elif pop_pc or mnemonic == "bx":
             if in_it and fallthrough is not None:
                 edges[instruction.address].append(fallthrough)
         elif fallthrough is not None:

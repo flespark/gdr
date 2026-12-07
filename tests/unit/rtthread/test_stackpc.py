@@ -367,3 +367,257 @@ def test_verified_mprofile_and_rv32_saved_pc_handles_fpu_and_basic_frames():
         symbolised=_symbolised({pc}),
     )
     assert rv_dec is not None and rv_dec.pc == pc
+
+
+def test_selected_saved_pc_layout_and_edge_cases():
+    """selected_saved_pc_layout covers switch_address=None, verified rv64, and fallbacks."""
+    from dataclasses import replace
+
+    from core.stack_frame_parser import StackContextSelection
+    from rtthread.backtrace.unwind import RISCV64_INTEGER
+    from rtthread.stackpc import selected_saved_pc_layout
+
+    rv64_sel = StackContextSelection("riscv64", "riscv", RISCV64_INTEGER, "ok")
+    assert (
+        selected_saved_pc_layout(rv64_sel, (4, 1, 1), 8, None, has_exit_path=True)
+        is None
+    )
+    assert selected_saved_pc_layout(
+        rv64_sel, (4, 1, 1), 8, 0x8000_0060, has_exit_path=False
+    ) == (
+        SavedPcLayout(0, 8, "rv64_jal"),
+        0x8000_0060,
+    )
+
+    unverified_rv64 = StackContextSelection(
+        "riscv64",
+        "riscv",
+        replace(RISCV64_INTEGER, validation="synthetic"),
+        "unverified",
+    )
+    assert (
+        selected_saved_pc_layout(
+            unverified_rv64, (4, 1, 1), 8, 0x8000_0060, has_exit_path=True
+        )
+        is None
+    )
+    assert (
+        selected_saved_pc_layout(
+            StackContextSelection("riscv64", "riscv", None, "none"),
+            (4, 1, 1),
+            8,
+            0x8000_0060,
+            has_exit_path=True,
+        )
+        is None
+    )
+    assert (
+        selected_saved_pc_layout(
+            StackContextSelection("armv7-m", "arm", None, "none"),
+            (4, 1, 1),
+            4,
+            0x0800_1000,
+            has_exit_path=True,
+        )
+        is None
+    )
+    assert (
+        selected_saved_pc_layout(
+            StackContextSelection("armv7-a", "arm", None, "none"),
+            (5, 0, 0),
+            4,
+            0x6008_90D0,
+            has_exit_path=True,
+        )
+        is None
+    )
+    assert saved_pc_layout((3, 1, 5), 8) is None
+    assert saved_pc_layout((4, 0, 5), 16) is None
+
+
+def test_calls_switch_and_decode_saved_pc_edge_cases():
+    """calls_switch rejects undecodable RISC-V words; decode_saved_pc handles switch_addr=None."""
+    at = 0x8000_1636
+    assert not calls_switch("rv64_jal", b"\x00\x00\x00\x00", at, RV64_SWITCH, "little")
+
+    sp = 0x600A_0000
+    interrupted = 0x6001_2255  # odd thumb-like address -> clears bit 0 for symbolised()
+    layout = SavedPcLayout(68, 4, "arm_bl")
+    memory = _Memory({sp + 68: struct.pack("<I", interrupted)})
+    decoded = decode_saved_pc(
+        sp,
+        0,
+        layout,
+        read=memory,
+        switch_addr=None,
+        symbolised=_symbolised({interrupted & ~1}),
+    )
+    assert decoded is not None
+    assert (decoded.pc, decoded.how) == (interrupted, "interrupt")
+
+    # Non-zero sp=1 and pc=1 / entry=1 are accepted (guards against == 0 vs == 1 mutations).
+    dec_sp1 = decode_saved_pc(
+        1,
+        1,
+        layout,
+        read=_Memory({1 + 68: struct.pack("<I", 1)}),
+        switch_addr=None,
+        symbolised=_symbolised(set()),
+    )
+    assert dec_sp1 is not None and (dec_sp1.pc, dec_sp1.how) == (1, "started")
+
+
+def test_decode_verified_saved_pc_fail_closed_and_unreadable_paths():
+    """decode_verified_saved_pc fails closed on invalid inputs and unreadable slots."""
+    from dataclasses import replace
+
+    from core.stack_frame_parser import StackContextSelection
+    from rtthread.backtrace.unwind import (
+        ARMV7EM_FPU,
+        ARMV7EM_INTEGER,
+        ARMV7M_INTEGER,
+        ARMV8M_MAINLINE_FPU,
+        ARMV8M_MAINLINE_INTEGER,
+    )
+    from rtthread.stackpc import decode_verified_saved_pc
+
+    sp = 0x2800_2000
+    pc = 0x1000_2400
+
+    cm3_sel = StackContextSelection("armv7-m", "arm", ARMV7M_INTEGER, "ok")
+    assert (
+        decode_verified_saved_pc(
+            0, 0, cm3_sel, read=_Memory({}), symbolised=_symbolised({pc})
+        )
+        is None
+    )
+    assert (
+        decode_verified_saved_pc(
+            sp,
+            0,
+            StackContextSelection("armv7-m", "arm", None, "none"),
+            read=_Memory({}),
+            symbolised=_symbolised({pc}),
+        )
+        is None
+    )
+    assert (
+        decode_verified_saved_pc(
+            sp,
+            0,
+            StackContextSelection(
+                "armv7-m",
+                "arm",
+                replace(ARMV7M_INTEGER, validation="synthetic"),
+                "unverified",
+            ),
+            read=_Memory({sp + 56: struct.pack("<I", pc)}),
+            symbolised=_symbolised({pc}),
+        )
+        is None
+    )
+
+    # Unreadable FPU flag (armv7e-m) and unreadable EXC_RETURN (armv8-m.mainline).
+    cm4f_sel = StackContextSelection(
+        "armv7e-m", "arm", ARMV7EM_INTEGER, "ok", alt_context=ARMV7EM_FPU
+    )
+    assert (
+        decode_verified_saved_pc(
+            sp, 0, cm4f_sel, read=_Memory({}), symbolised=_symbolised({pc})
+        )
+        is None
+    )
+    cm33_sel = StackContextSelection(
+        "armv8-m.mainline",
+        "arm",
+        ARMV8M_MAINLINE_INTEGER,
+        "ok",
+        alt_context=ARMV8M_MAINLINE_FPU,
+    )
+    assert (
+        decode_verified_saved_pc(
+            sp, 0, cm33_sel, read=_Memory({}), symbolised=_symbolised({pc})
+        )
+        is None
+    )
+
+    # Verified alt_context on another ISA falls through directly to primary context slot.
+    other_alt_sel = StackContextSelection(
+        "armv7-m", "arm", ARMV7M_INTEGER, "ok", alt_context=ARMV7EM_FPU
+    )
+    other_mem = _Memory(
+        {
+            sp + 56: struct.pack("<I", pc),
+            sp + 60: struct.pack("<I", 0x0100_0000),
+        }
+    )
+    dec_other = decode_verified_saved_pc(
+        sp, 0, other_alt_sel, read=other_mem, symbolised=_symbolised({pc})
+    )
+    assert dec_other is not None and dec_other.pc == pc
+
+    # Unreadable PC slot, zero PC slot, and unsymbolised PC all return None.
+    assert (
+        decode_verified_saved_pc(
+            sp, 0, cm3_sel, read=_Memory({}), symbolised=_symbolised({pc})
+        )
+        is None
+    )
+    assert (
+        decode_verified_saved_pc(
+            sp,
+            0,
+            cm3_sel,
+            read=_Memory({sp + 56: struct.pack("<I", 1)}),
+            symbolised=_symbolised({0}),
+        )
+        is None
+    )
+    assert (
+        decode_verified_saved_pc(
+            sp,
+            0,
+            cm3_sel,
+            read=_Memory({sp + 56: struct.pack("<I", pc)}),
+            symbolised=_symbolised(set()),
+        )
+        is None
+    )
+    # Unreadable xpsr slot also fails closed.
+    assert (
+        decode_verified_saved_pc(
+            sp,
+            0,
+            cm3_sel,
+            read=_Memory({sp + 56: struct.pack("<I", pc)}),
+            symbolised=_symbolised({pc}),
+        )
+        is None
+    )
+
+    # Non-zero sp=1 works, non-matching entry returns "interrupt", Thumb entry matches slot.
+    dec_sp1 = decode_verified_saved_pc(
+        1,
+        pc + 0x100,
+        cm3_sel,
+        read=_Memory(
+            {
+                1 + 56: struct.pack("<I", pc),
+                1 + 60: struct.pack("<I", 0x0100_0000),
+            }
+        ),
+        symbolised=_symbolised({pc}),
+    )
+    assert dec_sp1 is not None and (dec_sp1.pc, dec_sp1.how) == (pc, "interrupt")
+
+    dec_thumb_entry = decode_verified_saved_pc(
+        sp,
+        pc | 1,
+        cm3_sel,
+        read=_Memory({sp + 56: struct.pack("<I", pc | 1)}),
+        symbolised=_symbolised(set()),
+    )
+    assert dec_thumb_entry is not None and (
+        dec_thumb_entry.pc,
+        dec_thumb_entry.how,
+    ) == (pc, "started")

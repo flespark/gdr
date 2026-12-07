@@ -1266,6 +1266,7 @@ def test_riscv_11_3_swapped_header_seed_and_frame_match():
 def test_riscv_runtime_switch_classification():
     from dataclasses import replace
 
+    from freertos.backtrace.riscv_scheduler_switch import RiscvSchedulerStage
     from freertos.backtrace.switch_runtime import resolve_riscv_switch_runtime_stage
 
     elf = _build_rv_elf(32)
@@ -1321,7 +1322,14 @@ def test_riscv_runtime_switch_classification():
         elf=elf,
         find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
     )
-    assert not isinstance(before_res, str) and before_res.name == "switch-before-update"
+    assert before_res == RiscvSchedulerStage(
+        "switch-before-update",
+        "old",
+        "saved-tcb",
+        pending.pc,
+        "vTaskSwitchContext",
+        "vTaskSwitchContext before pxCurrentTCB update (runtime CSR/frame match)",
+    )
 
     # 2. ECALL after pxCurrentTCB update: current_tcb == _NEW_TCB, distinct outgoing _OLD_TCB holds mepc + 4.
     snap_ecall = _snap(
@@ -1349,14 +1357,995 @@ def test_riscv_runtime_switch_classification():
         elf=elf,
         find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
     )
-    assert not isinstance(after_res, str) and after_res.name == "switch-after-update"
+    assert after_res == RiscvSchedulerStage(
+        "switch-after-update",
+        "new",
+        "saved-tcb",
+        pending.pc,
+        "vTaskSwitchContext",
+        "vTaskSwitchContext after pxCurrentTCB update (distinct outgoing task matched)",
+    )
 
-    # 3. Conflicting/ambiguous outgoing owner fails closed.
-    bad_res = resolve_riscv_switch_runtime_stage(
+    # 3. Conflicting/ambiguous outgoing owner and guard clauses fail closed.
+    def _call_rv(**overrides):
+        kwargs = {
+            "snapshot": snap_ecall,
+            "read": mem.read,
+            "context": ctx,
+            "endian": "little",
+            "task_tcb": _NEW_TCB,
+            "task_top": _NEW_TOP,
+            "task_low": _NEW_LOW,
+            "task_high": _NEW_HIGH,
+            "current_tcb": _NEW_TCB,
+            "exit_pc": _EXIT_PC,
+            "is_entry": lambda a: a == _TASK_ENTRY_PC,
+            "irq_bounds": (_ISR_LOW, _ISR_HIGH),
+            "elf": elf,
+            "find_interrupted_task": lambda *_a: (_OLD_TCB, _OLD_TOP),
+        }
+        kwargs.update(overrides)
+        return resolve_riscv_switch_runtime_stage(runtime_profile, pending, **kwargs)
+
+    assert _call_rv(
+        find_interrupted_task=lambda *_a: "exception-task-context-conflict"
+    ) == ("scheduler-stage-ambiguous:vTaskSwitchContext")
+    assert _call_rv(find_interrupted_task=None) == (
+        "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    assert _call_rv(find_interrupted_task=lambda *_a: (_NEW_TCB, _NEW_TOP)) == (
+        "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    assert _call_rv(task_top=_NEW_HIGH + 0x10) == (
+        "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    assert (
+        _call_rv(
+            snapshot=replace(
+                _snap(
+                    runtime_profile,
+                    pending.pc,
+                    sp=_ISR_SP,
+                    mcause=11,
+                    mepc=_TASK_LEAF_PC + 4,
+                ),
+                xlen=64,
+            )
+        )
+        == "scheduler-profile-unsupported-image"
+    )
+    assert _call_rv(context=RISCV64_INTEGER) == "scheduler-profile-unsupported-image"
+    assert _call_rv(current_tcb=_OLD_TCB) == "scheduler-current-tcb-mismatch"
+    assert _call_rv(task_top=0) == "scheduler-saved-context-unavailable"
+    assert (
+        _call_rv(
+            snapshot=_snap(
+                runtime_profile,
+                pending.pc,
+                sp=_ISR_SP,
+                mcause=0,
+                mepc=_TASK_LEAF_PC + 4,
+            )
+        )
+        == "exception-frame-type-unproven"
+    )
+    assert _call_rv(irq_bounds=None) == "exception-stack-bounds-unavailable"
+    assert (
+        _call_rv(
+            snapshot=_snap(
+                runtime_profile,
+                pending.pc,
+                sp=_ISR_LOW - 4,
+                mcause=11,
+                mepc=_TASK_LEAF_PC + 4,
+            )
+        )
+        == "exception-stack-outside-bounds"
+    )
+    assert (
+        _call_rv(
+            snapshot=_snap(
+                runtime_profile,
+                pending.pc,
+                sp=_ISR_HIGH + 4,
+                mcause=11,
+                mepc=_TASK_LEAF_PC + 4,
+            )
+        )
+        == "exception-stack-outside-bounds"
+    )
+    assert (
+        _call_rv(
+            snapshot=_snap(
+                runtime_profile,
+                pending.pc,
+                sp=_ISR_LOW,
+                mcause=11,
+                mepc=_TASK_LEAF_PC + 4,
+            )
+        )
+        == after_res
+    )
+    assert (
+        _call_rv(
+            snapshot=_snap(
+                runtime_profile,
+                pending.pc,
+                sp=_ISR_HIGH,
+                mcause=11,
+                mepc=_TASK_LEAF_PC + 4,
+            )
+        )
+        == after_res
+    )
+    assert (
+        _call_rv(
+            snapshot=_snap(
+                runtime_profile, pending.pc, sp=_ISR_SP, mcause=(1 << 31) | 7, mepc=0
+            )
+        )
+        == "exception-context-unproven"
+    )
+    assert _call_rv(task_top=1, task_low=1, task_high=0x100) == (
+        "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    # An EPC that resumes at a null address is refused before any frame compare.
+    assert (
+        _call_rv(
+            snapshot=_snap(
+                runtime_profile, pending.pc, sp=_ISR_SP, mcause=11, mepc=0xFFFFFFFC
+            )
+        )
+        == "exception-context-unproven"
+    )
+
+    # Interrupt cause 11 vs synchronous ECALL 11 verifies is_interrupt and cause_code forwarding.
+    snap_irq11 = _snap(
         runtime_profile,
-        pending,
-        snapshot=snap_ecall,
+        pending.pc,
+        sp=_ISR_SP,
+        mcause=(1 << 31) | 11,
+        mepc=_TASK_LEAF_PC + 8,
+    )
+    assert (
+        resolve_riscv_switch_runtime_stage(
+            runtime_profile,
+            pending,
+            snapshot=snap_irq11,
+            read=mem.read,
+            context=ctx,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == _TASK_ENTRY_PC,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=elf,
+            find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
+        )
+        == before_res
+    )
+    snap_ecall_before = _snap(
+        runtime_profile,
+        pending.pc,
+        sp=_ISR_SP,
+        mcause=11,
+        mepc=_TASK_LEAF_PC + 4,
+    )
+    assert (
+        resolve_riscv_switch_runtime_stage(
+            runtime_profile,
+            pending,
+            snapshot=snap_ecall_before,
+            read=mem.read,
+            context=ctx,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == _TASK_ENTRY_PC,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=elf,
+            find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
+        )
+        == before_res
+    )
+
+    # Unstarted _NEW_TOP requires allow_unstarted=True, is_entry, exit_pc, and valid stack bounds;
+    # find_interrupted_task receives exact (snapshot, context, mstatus_offset, exit_pc).
+    unstarted_mem = _Mem(4)
+    unstarted_mem.write_frame(
+        _NEW_TOP, epc=_TASK_ENTRY_PC, ra=_EXIT_PC, fill=0xA5A5A5A5, unstarted=True
+    )
+    seen_args: list[tuple[object, ...]] = []
+
+    def _check_find_args(s, c, mo, ep):
+        seen_args.append((s, c, mo, ep))
+        return (_OLD_TCB, _OLD_TOP)
+
+    assert (
+        resolve_riscv_switch_runtime_stage(
+            runtime_profile,
+            pending,
+            snapshot=snap_ecall,
+            read=unstarted_mem.read,
+            context=ctx,
+            endian="little",
+            task_tcb=_NEW_TCB,
+            task_top=_NEW_TOP,
+            task_low=_NEW_LOW,
+            task_high=_NEW_HIGH,
+            current_tcb=_NEW_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == _TASK_ENTRY_PC,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=elf,
+            find_interrupted_task=_check_find_args,
+        )
+        == after_res
+    )
+    assert seen_args == [(snap_ecall, ctx, runtime_profile.mstatus_offset, _EXIT_PC)]
+    assert (
+        resolve_riscv_switch_runtime_stage(
+            runtime_profile,
+            pending,
+            snapshot=snap_ecall,
+            read=unstarted_mem.read,
+            context=ctx,
+            endian="little",
+            task_tcb=_NEW_TCB,
+            task_top=_NEW_TOP,
+            task_low=_NEW_LOW,
+            task_high=_NEW_HIGH,
+            current_tcb=_NEW_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=elf,
+            find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
+        )
+        == after_res
+    )
+    assert _call_rv(task_low=_NEW_TOP + 4) == (
+        "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    assert _call_rv(task_high=_NEW_TOP + 4) == (
+        "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+
+    # Vectored mtvec trampoline in ELF .text verifies elf forwarding to _riscv_trap_csrs_ok.
+    vec_elf_base = _TEXT_BASE + 0x2000
+    vec_elf_bytes = bytearray(0x40)
+    vec_slot = vec_elf_base + 4 * 7
+    vec_elf_bytes[4 * 7 : 4 * 7 + 4] = _enc_j(
+        0, profile.trap_start - vec_slot
+    ).to_bytes(4, "little")
+    vec_elf = ElfImage(
+        pointer_size=elf.pointer_size,
+        endian=elf.endian,
+        machine=elf.machine,
+        sections=(
+            *elf.sections,
+            ElfSection(".vec", vec_elf_base, bytes(vec_elf_bytes), SHF_EXECINSTR, 1),
+        ),
+        symbols=elf.symbols,
+        anchors=elf.anchors,
+    )
+    assert (
+        resolve_riscv_switch_runtime_stage(
+            runtime_profile,
+            pending,
+            snapshot=replace(snap_irq, mtvec=vec_elf_base | 1),
+            read=mem.read,
+            context=ctx,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == _TASK_ENTRY_PC,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=vec_elf,
+            find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
+        )
+        == before_res
+    )
+
+    # Vectored mtvec trampoline in RAM verifies read forwarding to _riscv_trap_csrs_ok,
+    # and v11_3 mstatus_offset=4 verifies mstatus_offset forwarding.
+    from tests.unit.freertos.test_riscv_scheduler_switch import (
+        _synthetic_variant_freertos_elf,
+    )
+
+    v11_3_elf = _synthetic_variant_freertos_elf(xlen=32, variant="v11_3")
+    v11_3_prof, _ = build_riscv_profile(v11_3_elf)
+    assert v11_3_prof is not None and v11_3_prof.mstatus_offset == 4
+    v11_3_ctx = RISCV32_INTEGER
+    v11_3_mem = _Mem(4)
+    for idx in range(31):
+        v11_3_mem.words[_OLD_TOP + idx * 4] = 0x1000 + idx
+    v11_3_mem.words[_OLD_TOP] = _TASK_LEAF_PC + 8
+    v11_3_mem.words[_OLD_TOP + 4] = 0  # invalid mstatus at offset 4!
+    v11_3_mem.words[_OLD_TOP + 8] = _TASK_ENTRY_PC + 12
+    v11_3_mem.words[_OLD_TOP + 30 * 4] = MSTATUS_MPP_MACHINE | 0x80
+    vec_base = _ISR_LOW
+    slot_addr = vec_base + 4 * 7
+    v11_3_mem.words[slot_addr] = _enc_j(0, v11_3_prof.trap_start - slot_addr)
+    v11_3_snap = _snap(
+        v11_3_prof,
+        v11_3_prof.switch_start + 4,
+        sp=_ISR_SP,
+        mcause=(1 << 31) | 7,
+        mepc=_TASK_LEAF_PC + 8,
+        mtvec=vec_base | 1,
+    )
+    assert (
+        resolve_riscv_switch_runtime_stage(
+            v11_3_prof,
+            pending,
+            snapshot=v11_3_snap,
+            read=v11_3_mem.read,
+            context=v11_3_ctx,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == _TASK_ENTRY_PC,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=None,
+            find_interrupted_task=lambda *_a: "none",
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+
+
+def test_riscv_scheduler_seed_edge_guards_and_all_branches() -> None:
+    from dataclasses import replace
+
+    from freertos.backtrace.riscv_scheduler_switch import RiscvSchedulerStage
+    from freertos.backtrace.scheduler_seed import (
+        _riscv_decode_task_frame,
+        _riscv_entry_candidate,
+        _riscv_trap_csrs_ok,
+        riscv_interrupted_frame_matches,
+    )
+
+    elf = _build_rv_elf(32)
+    profile, reason = build_riscv_profile(elf)
+    assert reason == "ok" and profile is not None
+    ctx = RISCV32_INTEGER
+    fill = ctx.fill_word
+    mem = _Mem(4)
+    mem.write_frame(_OLD_TOP, epc=_TASK_LEAF_PC, ra=_TASK_ENTRY_PC + 8, fill=fill)
+    mem.write_frame(
+        _NEW_TOP, epc=_TASK_ENTRY_PC, ra=_EXIT_PC, fill=fill, unstarted=True
+    )
+
+    def _is_entry(addr: int) -> bool:
+        return addr == _TASK_ENTRY_PC
+
+    # Helper unit checks.
+    assert (
+        _riscv_entry_candidate(
+            mem.read,
+            top=0x100,
+            word=4,
+            endian="little",
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            is_entry=_is_entry,
+        )
+        is None
+    )
+    assert (
+        _riscv_entry_candidate(
+            mem.read,
+            top=_NEW_TOP,
+            word=4,
+            endian="little",
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            is_entry=None,
+        )
+        is None
+    )
+    assert _riscv_decode_task_frame(
+        ctx,
+        top=0x100,
         read=mem.read,
+        endian="little",
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        exit_pc=_EXIT_PC,
+        is_entry=_is_entry,
+        allow_unstarted=False,
+    ) == (None, "no-saved-context")
+
+    irq_mcause = (1 << 31) | 7
+    sync_mcause = 2
+
+    def _stage(
+        name: str,
+        pc: int,
+        owner: str = "old",
+        seed: str = "saved-tcb",
+        fn: str = "trap",
+    ) -> RiscvSchedulerStage:
+        return RiscvSchedulerStage(name, owner, seed, pc, fn, name)
+
+    # _riscv_trap_csrs_ok stage/cause cross-checks.
+    assert (
+        _riscv_trap_csrs_ok(
+            profile,
+            _stage("trap-sync-unhandled", profile.handle_exception_pc, seed="runtime"),
+            _snap(profile, profile.handle_exception_pc, sp=_ISR_SP, mcause=irq_mcause),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _riscv_trap_csrs_ok(
+            profile,
+            _stage("trap-sync-unhandled", profile.handle_exception_pc, seed="runtime"),
+            _snap(
+                profile,
+                profile.handle_exception_pc,
+                sp=_ISR_SP,
+                mcause=MCAUSE_EXC_ECALL_M,
+            ),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _riscv_trap_csrs_ok(
+            profile,
+            _stage("trap-dispatch", profile.handle_interrupt_pc),
+            _snap(profile, profile.handle_interrupt_pc, sp=_ISR_SP, mcause=sync_mcause),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _riscv_trap_csrs_ok(
+            profile,
+            _stage("trap-sync-dispatch", profile.handle_exception_pc),
+            _snap(profile, profile.handle_exception_pc, sp=_ISR_SP, mcause=irq_mcause),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _riscv_trap_csrs_ok(
+            profile,
+            _stage(
+                "trap-prologue-tcb-written",
+                profile.sync_epc_store_pc - 4,
+                fn="synchronous_exception",
+            ),
+            _snap(
+                profile, profile.sync_epc_store_pc - 4, sp=_OLD_TOP, mcause=irq_mcause
+            ),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _riscv_trap_csrs_ok(
+            profile,
+            _stage(
+                "trap-prologue-epc-saved",
+                profile.async_epc_store_pc,
+                fn="asynchronous_interrupt",
+            ),
+            _snap(profile, profile.async_epc_store_pc, sp=_OLD_TOP, mcause=sync_mcause),
+        )
+        == "exception-context-unproven"
+    )
+
+    def _seed(
+        stage: RiscvSchedulerStage,
+        snap: RiscvSnapshot,
+        *,
+        prof=profile,
+        m=mem,
+        tcb=_OLD_TCB,
+        top=_OLD_TOP,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        cur_tcb=None,
+        c=ctx,
+        irq_b=(_ISR_LOW, _ISR_HIGH),
+    ):
+        return build_riscv_stage_seed(
+            prof,
+            stage,
+            snapshot=snap,
+            read=m.read,
+            context=c,
+            endian="little",
+            task_tcb=tcb,
+            task_top=top,
+            task_low=low,
+            task_high=high,
+            current_tcb=tcb if cur_tcb is None else cur_tcb,
+            exit_pc=_EXIT_PC,
+            is_entry=_is_entry,
+            irq_bounds=irq_b,
+            elf=elf,
+        )
+
+    # Top-level image / TCB / start-first guards.
+    sf0 = classify_riscv_stage(profile, profile.start_first_start)
+    sf1 = classify_riscv_stage(profile, profile.start_first_sp_load_pc + 4)
+    sf2 = classify_riscv_stage(profile, profile.start_first_ret_pc)
+    assert (
+        isinstance(sf0, RiscvSchedulerStage)
+        and isinstance(sf1, RiscvSchedulerStage)
+        and isinstance(sf2, RiscvSchedulerStage)
+    )
+    assert (
+        _seed(
+            sf0,
+            replace(_snap(profile, sf0.pc, sp=_ISR_SP), xlen=64),
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "scheduler-profile-unsupported-image"
+    )
+    assert (
+        _seed(
+            sf0,
+            _snap(profile, sf0.pc, sp=_ISR_SP),
+            tcb=_NEW_TCB,
+            top=0,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "scheduler-saved-context-unavailable"
+    )
+    # decode_saved_context failure (bad status at offset mstatus) inside start-first.
+    bad_mstatus_mem = _Mem(4)
+    bad_mstatus_mem.write_frame(
+        _NEW_TOP, epc=_TASK_ENTRY_PC, ra=_EXIT_PC, fill=fill, unstarted=True
+    )
+    bad_mstatus_mem.words[_NEW_TOP + 30 * 4] = 0  # MPP=0 -> invalid
+    # Also wrong fill makes source="saved" -> scheduler-first-start-context-unproven.
+    started_new_mem = _Mem(4)
+    started_new_mem.write_frame(
+        _NEW_TOP, epc=_TASK_ENTRY_PC, ra=_EXIT_PC, fill=fill, unstarted=False
+    )
+    assert (
+        _seed(
+            sf0,
+            _snap(profile, sf0.pc, sp=_ISR_SP),
+            m=started_new_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            cur_tcb=_NEW_TCB,
+        )
+        == "scheduler-first-start-context-unproven"
+    )
+    bad_sf_mem = _Mem(4)
+    bad_sf_mem.write_frame(
+        _NEW_TOP, epc=_TASK_ENTRY_PC, ra=_EXIT_PC, fill=fill, unstarted=True
+    )
+    del bad_sf_mem.words[_NEW_TOP + 4]
+    assert (
+        _seed(
+            sf0,
+            _snap(profile, sf0.pc, sp=_ISR_SP),
+            m=bad_sf_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        _seed(
+            sf1,
+            _snap(profile, sf1.pc, sp=_NEW_TOP + 4),
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _seed(
+            sf2,
+            _snap(profile, sf2.pc, sp=_NEW_TOP, regs={1: _TASK_ENTRY_PC}),
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        _seed(
+            sf2,
+            _snap(
+                profile,
+                sf2.pc,
+                sp=_NEW_TOP + profile.frame_bytes,
+                regs={1: _TASK_LEAF_PC},
+            ),
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "scheduler-restore-window-inconsistent"
+    )
+
+    # resume_pc invalid / trap-entry out of bounds.
+    trap0 = classify_riscv_stage(profile, profile.trap_start)
+    assert isinstance(trap0, RiscvSchedulerStage)
+    assert (
+        _seed(
+            trap0,
+            _snap(
+                profile,
+                trap0.pc,
+                sp=_OLD_TOP + profile.frame_bytes,
+                mepc=_TASK_LEAF_PC | 1,
+            ),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _seed(trap0, _snap(profile, trap0.pc, sp=_OLD_LOW - 4, mepc=_TASK_LEAF_PC))
+        == "scheduler-psp-outside-task-stack"
+    )
+
+    # trap-prologue-saving: out-of-bounds, slot read failure, and non-required reg absent from snapshot.registers.
+    t0_done_pc = next(done for reg, _off, done in profile.trap_saved_slots if reg == 5)
+    saving = classify_riscv_stage(profile, t0_done_pc)
+    assert isinstance(saving, RiscvSchedulerStage)
+    assert (
+        _seed(saving, _snap(profile, saving.pc, sp=_OLD_HIGH - 8, mcause=irq_mcause))
+        == "scheduler-frame-outside-task-stack"
+    )
+    hole_mem = _Mem(4)
+    hole_mem.write_frame(_OLD_TOP, epc=_TASK_LEAF_PC, ra=_TASK_ENTRY_PC + 8, fill=fill)
+    del hole_mem.words[
+        _OLD_TOP + next(off for reg, off, _d in profile.trap_saved_slots if reg == 5)
+    ]
+    assert (
+        _seed(
+            saving,
+            _snap(profile, saving.pc, sp=_OLD_TOP, mcause=irq_mcause),
+            m=hole_mem,
+        )
+        == "scheduler-context-unreadable"
+    )
+
+    prof_with_x0 = replace(
+        profile,
+        trap_saved_slots=((0, 0, t0_done_pc + 4), *profile.trap_saved_slots),
+    )
+    snap_no_x0 = _snap(profile, t0_done_pc, sp=_OLD_TOP, mcause=irq_mcause)
+    regs_no_x0 = {k: v for k, v in snap_no_x0.registers.items() if k != 0}
+    res_no_x0 = _seed(
+        saving, replace(snap_no_x0, registers=regs_no_x0), prof=prof_with_x0
+    )
+    assert isinstance(res_no_x0, SchedulerSeed)
+
+    # trap-prologue-tcb-written: bad sp, frame out of stack, slot read failure.
+    tcb_written = classify_riscv_stage(profile, profile.trap_tcb_store_pc + 4)
+    assert isinstance(tcb_written, RiscvSchedulerStage)
+    assert (
+        _seed(
+            tcb_written,
+            _snap(profile, tcb_written.pc, sp=_OLD_TOP + 4, mcause=irq_mcause),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _seed(
+            tcb_written,
+            _snap(profile, tcb_written.pc, sp=_OLD_TOP, mcause=irq_mcause),
+            high=_OLD_TOP + 16,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    assert (
+        _seed(
+            tcb_written,
+            _snap(profile, tcb_written.pc, sp=_OLD_TOP, mcause=irq_mcause),
+            m=hole_mem,
+        )
+        == "scheduler-context-unreadable"
+    )
+
+    # trap-sync-unhandled (saved-tcb) bad sp, trap-prologue-epc-saved bad frame/epc.
+    unhandled_saved = _stage(
+        "trap-sync-unhandled", profile.handle_exception_pc, seed="saved-tcb"
+    )
+    assert (
+        _seed(
+            unhandled_saved,
+            _snap(profile, unhandled_saved.pc, sp=_OLD_TOP + 4, mcause=sync_mcause),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    epc_saved = _stage(
+        "trap-prologue-epc-saved",
+        profile.async_epc_store_pc,
+        fn="asynchronous_interrupt",
+    )
+    assert (
+        _seed(
+            epc_saved,
+            _snap(profile, epc_saved.pc, sp=_OLD_TOP, mcause=irq_mcause),
+            m=bad_sf_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        _seed(
+            epc_saved,
+            _snap(
+                profile,
+                epc_saved.pc,
+                sp=_OLD_TOP,
+                mcause=irq_mcause,
+                mepc=_TASK_ENTRY_PC,
+            ),
+        )
+        == "exception-context-unproven"
+    )
+
+    # switch-before-update / switch-after-update error paths.
+    sw_before = classify_riscv_stage(profile, profile.switch_start)
+    sw_after_pc = profile.switch_after_update_pc
+    assert sw_after_pc is not None
+    sw_after = classify_riscv_stage(profile, sw_after_pc)
+    assert isinstance(sw_before, RiscvSchedulerStage) and isinstance(
+        sw_after, RiscvSchedulerStage
+    )
+    assert (
+        _seed(
+            sw_before,
+            _snap(profile, sw_before.pc, sp=_ISR_SP, mcause=irq_mcause),
+            m=bad_sf_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        _seed(
+            sw_before,
+            _snap(
+                profile,
+                sw_before.pc,
+                sp=_ISR_SP,
+                mcause=irq_mcause,
+                mepc=_TASK_ENTRY_PC,
+            ),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _seed(
+            sw_after,
+            _snap(profile, sw_after.pc, sp=_ISR_SP, mcause=irq_mcause),
+            irq_b=None,
+        )
+        == "exception-stack-bounds-unavailable"
+    )
+    assert (
+        _seed(sw_after, _snap(profile, sw_after.pc, sp=_ISR_LOW - 4, mcause=irq_mcause))
+        == "exception-stack-outside-bounds"
+    )
+    assert (
+        _seed(
+            sw_after,
+            _snap(profile, sw_after.pc, sp=_ISR_SP, mcause=irq_mcause),
+            m=bad_sf_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "saved-context-unreadable"
+    )
+
+    # restore-sp-loaded and restore-sp-popped on both unstarted and running tasks + guards.
+    rest_loaded = classify_riscv_stage(profile, profile.restore_load_sp_pc + 4)
+    rest_popped = classify_riscv_stage(profile, profile.restore_mret_pc)
+    assert isinstance(rest_loaded, RiscvSchedulerStage) and isinstance(
+        rest_popped, RiscvSchedulerStage
+    )
+    assert (
+        _seed(
+            rest_loaded,
+            _snap(profile, rest_loaded.pc, sp=_OLD_TOP + 4, mcause=irq_mcause),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _seed(
+            rest_loaded,
+            _snap(profile, rest_loaded.pc, sp=_NEW_TOP, mcause=irq_mcause),
+            m=bad_sf_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "saved-context-unreadable"
+    )
+    cur_loaded = _seed(
+        rest_loaded, _snap(profile, rest_loaded.pc, sp=_OLD_TOP, mcause=irq_mcause)
+    )
+    assert isinstance(cur_loaded, SchedulerSeed) and cur_loaded.seed.source == "current"
+
+    assert (
+        _seed(
+            rest_popped, _snap(profile, rest_popped.pc, sp=_OLD_TOP, mcause=irq_mcause)
+        )
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        _seed(
+            rest_popped,
+            _snap(
+                profile,
+                rest_popped.pc,
+                sp=_NEW_TOP + profile.frame_bytes,
+                mcause=irq_mcause,
+            ),
+            m=bad_sf_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        _seed(
+            rest_popped,
+            _snap(
+                profile,
+                rest_popped.pc,
+                sp=_OLD_TOP + profile.frame_bytes,
+                mcause=irq_mcause,
+                mepc=_TASK_ENTRY_PC,
+            ),
+        )
+        == "scheduler-restore-window-inconsistent"
+    )
+    cur_popped = _seed(
+        rest_popped,
+        _snap(
+            profile,
+            rest_popped.pc,
+            sp=_OLD_TOP + profile.frame_bytes,
+            mcause=irq_mcause,
+            mepc=_TASK_LEAF_PC,
+        ),
+    )
+    assert isinstance(cur_popped, SchedulerSeed) and cur_popped.seed.source == "current"
+
+    # Unknown stage name at valid CSRs -> scheduler-stage-ambiguous.
+    assert (
+        _seed(
+            _stage("unknown-stage", profile.handle_interrupt_pc),
+            _snap(profile, profile.handle_interrupt_pc, sp=_ISR_SP, mcause=irq_mcause),
+        )
+        == "scheduler-stage-ambiguous"
+    )
+
+    # riscv_interrupted_frame_matches short-read guard.
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            _OLD_LOW,
+            _OLD_HIGH,
+            _snap(profile, sw_before.pc, sp=_ISR_SP, mcause=irq_mcause),
+            ctx,
+            read=lambda _a, _n: b"\x00\x01",
+            endian="little",
+            expected_epc=_TASK_LEAF_PC,
+        )
+        is False
+    )
+
+    # Filled outside-stack memory, odd-halfword PCs, upper-32 masking, exact SchedulerSeed fields,
+    # irq_bounds inclusive endpoints, and riscv_interrupted_frame_matches invariants.
+    class _FilledRvMem(_Mem):
+        def __init__(self, src: _Mem, *, default: int = 0x5A5A5A5A) -> None:
+            super().__init__(src.word)
+            self.words = dict(src.words)
+            self.default = default
+
+        def read(self, addr: int, size: int) -> bytes | None:
+            out = bytearray()
+            cursor = addr
+            while len(out) < size:
+                aligned = cursor & ~(self.word - 1)
+                val = self.words.get(aligned, self.default)
+                raw = struct.pack(self.fmt, val & ((1 << (self.word * 8)) - 1))
+                off = cursor - aligned
+                take = min(size - len(out), self.word - off)
+                out.extend(raw[off : off + take])
+                cursor += take
+            return bytes(out)
+
+    odd_entry = _TASK_ENTRY_PC | 2
+    odd_leaf = _TASK_LEAF_PC | 2
+    odd_mem = _Mem(4)
+    odd_mem.write_frame(_OLD_TOP, epc=odd_leaf, ra=odd_entry + 4, fill=fill)
+    odd_mem.write_frame(_NEW_TOP, epc=odd_entry, ra=_EXIT_PC, fill=fill, unstarted=True)
+    filled_odd_mem = _FilledRvMem(odd_mem)
+
+    # start-first-* exact SeedFrame, evidence, and _riscv_entry_candidate bounds with filled memory.
+    assert (
+        _riscv_entry_candidate(
+            filled_odd_mem.read,
+            top=_NEW_TOP,
+            word=4,
+            endian="little",
+            low=_NEW_TOP + 4,
+            high=_NEW_HIGH,
+            is_entry=lambda a: a == odd_entry,
+        )
+        is None
+    )
+    assert (
+        _riscv_entry_candidate(
+            filled_odd_mem.read,
+            top=_NEW_TOP,
+            word=4,
+            endian="little",
+            low=_NEW_LOW,
+            high=_NEW_TOP + 2,
+            is_entry=lambda a: a == odd_entry,
+        )
+        is None
+    )
+    assert (
+        _riscv_entry_candidate(
+            filled_odd_mem.read,
+            top=_NEW_TOP,
+            word=4,
+            endian="little",
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            is_entry=lambda a: a == odd_entry,
+        )
+        == odd_entry
+    )
+    sf_seed = build_riscv_stage_seed(
+        profile,
+        sf2,
+        snapshot=_snap(
+            profile, sf2.pc, sp=_NEW_TOP + profile.frame_bytes, regs={1: odd_entry | 1}
+        ),
+        read=filled_odd_mem.read,
         context=ctx,
         endian="little",
         task_tcb=_NEW_TCB,
@@ -1365,9 +2354,496 @@ def test_riscv_runtime_switch_classification():
         task_high=_NEW_HIGH,
         current_tcb=_NEW_TCB,
         exit_pc=_EXIT_PC,
-        is_entry=lambda a: a == _TASK_ENTRY_PC,
+        is_entry=lambda a: a == odd_entry,
         irq_bounds=(_ISR_LOW, _ISR_HIGH),
         elf=elf,
-        find_interrupted_task=lambda *_a: "exception-task-context-conflict",
     )
-    assert bad_res == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    assert isinstance(sf_seed, SchedulerSeed)
+    assert sf_seed.stage == sf2.name and sf_seed.owner == sf2.owner
+    assert f"stage={sf2.name}" in sf_seed.evidence and sf_seed.seed.root_pc == odd_entry
+    assert (
+        sf_seed.seed.root_reason == "task-entry"
+        and sf_seed.seed.sp == _NEW_TOP + ctx.sp_offset
+    )
+    assert sf_seed.seed.regs[5] == fill
+
+    # Omitting reg 1 from start-first-sp-popped uses .get(1, 0) cleanly (refusal, not TypeError/KeyError).
+    sf2_no_ra = _snap(profile, sf2.pc, sp=_NEW_TOP + profile.frame_bytes)
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            sf2,
+            snapshot=replace(
+                sf2_no_ra,
+                registers={k: v for k, v in sf2_no_ra.registers.items() if k != 1},
+            ),
+            read=odd_mem.read,
+            context=ctx,
+            endian="little",
+            task_tcb=_NEW_TCB,
+            task_top=_NEW_TOP,
+            task_low=_NEW_LOW,
+            task_high=_NEW_HIGH,
+            current_tcb=_NEW_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == odd_entry,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=elf,
+        )
+        == "scheduler-restore-window-inconsistent"
+    )
+    assert (
+        _seed(
+            sf0,
+            _snap(profile, sf0.pc, sp=_ISR_SP),
+            tcb=_NEW_TCB,
+            top=-4,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        == "scheduler-saved-context-unavailable"
+    )
+    assert (
+        _seed(
+            sf0,
+            _snap(profile, sf0.pc, sp=_ISR_SP),
+            m=odd_mem,
+            tcb=_NEW_TCB,
+            top=1,
+            low=0,
+            high=0x2000,
+        )
+        != "scheduler-saved-context-unavailable"
+    )
+
+    # trap-entry, trap-prologue-saving, trap-prologue-tcb-written exact upper-32 masking & sp.
+    high_regs = {reg: (1 << 40) | (0x300 + reg) for reg in range(1, 32)}
+    te_seed = _seed(
+        trap0,
+        _snap(
+            profile,
+            trap0.pc,
+            sp=_OLD_TOP + profile.frame_bytes,
+            mcause=MCAUSE_EXC_ECALL_M,
+            mepc=odd_leaf,
+            regs=high_regs,
+        ),
+    )
+    assert isinstance(te_seed, SchedulerSeed)
+    assert (
+        te_seed.stage == "trap-entry"
+        and te_seed.owner == trap0.owner
+        and f"mcause={MCAUSE_EXC_ECALL_M:#x}" in te_seed.evidence
+    )
+    assert (
+        te_seed.seed.pc == odd_leaf + 4
+        and te_seed.seed.sp == _OLD_TOP + profile.frame_bytes
+    )
+    assert (
+        te_seed.seed.regs[2] == _OLD_TOP + profile.frame_bytes
+        and te_seed.seed.regs[5] == 0x305
+    )
+    # ECALL_M resumes at mepc+4 and carries no precise fault diagnostics.
+    assert te_seed.fault is None
+    te_fault_seed = _seed(
+        trap0,
+        _snap(
+            profile,
+            trap0.pc,
+            sp=_OLD_TOP + profile.frame_bytes,
+            mcause=sync_mcause,
+            mepc=odd_leaf,
+            regs=high_regs,
+        ),
+    )
+    assert isinstance(te_fault_seed, SchedulerSeed)
+    assert (
+        te_fault_seed.seed.pc == odd_leaf
+        and f"mcause={sync_mcause:#x}" in te_fault_seed.evidence
+    )
+    assert (
+        te_fault_seed.fault is not None
+        and te_fault_seed.fault.fault == "Exception:IllegalInstruction"
+    )
+
+    sav_seed = _seed(
+        saving,
+        _snap(
+            profile,
+            saving.pc,
+            sp=_OLD_TOP,
+            mcause=irq_mcause,
+            mepc=odd_leaf,
+            regs=high_regs,
+        ),
+        m=filled_odd_mem,
+    )
+    assert isinstance(sav_seed, SchedulerSeed)
+    assert (
+        sav_seed.stage == "trap-prologue-saving"
+        and sav_seed.owner == saving.owner
+        and sav_seed.evidence
+    )
+    assert (
+        sav_seed.seed.sp == _OLD_TOP + profile.frame_bytes
+        and sav_seed.seed.regs[2] == _OLD_TOP + profile.frame_bytes
+    )
+    assert (
+        sav_seed.seed.regs[5]
+        == odd_mem.words[
+            _OLD_TOP + next(o for r, o, _d in profile.trap_saved_slots if r == 5)
+        ]
+    )
+    assert sav_seed.seed.source == "current" and sav_seed.fault is None
+    sav_fault_seed = _seed(
+        saving,
+        _snap(
+            profile,
+            saving.pc,
+            sp=_OLD_TOP,
+            mcause=sync_mcause,
+            mepc=odd_leaf,
+            regs=high_regs,
+        ),
+        m=filled_odd_mem,
+    )
+    assert isinstance(sav_fault_seed, SchedulerSeed)
+    assert sav_fault_seed.fault is not None and sav_fault_seed.fault.precise
+
+    tw_seed = _seed(
+        tcb_written,
+        _snap(profile, tcb_written.pc, sp=_OLD_TOP, mcause=irq_mcause, mepc=odd_leaf),
+        m=filled_odd_mem,
+    )
+    assert isinstance(tw_seed, SchedulerSeed)
+    assert (
+        tw_seed.stage == "trap-prologue-tcb-written"
+        and tw_seed.owner == tcb_written.owner
+        and tw_seed.evidence
+    )
+    assert (
+        tw_seed.seed.sp == _OLD_TOP + profile.frame_bytes
+        and tw_seed.seed.regs[2] == _OLD_TOP + profile.frame_bytes
+    )
+    assert (
+        tw_seed.seed.source == "current"
+        and tw_seed.seed.regs[5] == odd_mem.words[_OLD_TOP + 2 * 4]
+    )
+    tw_fault_seed = _seed(
+        tcb_written,
+        _snap(profile, tcb_written.pc, sp=_OLD_TOP, mcause=sync_mcause, mepc=odd_leaf),
+        m=filled_odd_mem,
+    )
+    assert isinstance(tw_fault_seed, SchedulerSeed)
+    assert tw_fault_seed.fault is not None and tw_fault_seed.fault.precise
+
+    # trap-prologue-epc-saved and switch-before-update decode with entry_pc unproven, so an
+    # unstarted-looking frame stays a saved (running) context, and irq_bounds must accept exact endpoints.
+    unstarted_cur = _Mem(4)
+    unstarted_cur.write_frame(
+        _OLD_TOP, epc=odd_entry, ra=_EXIT_PC, fill=fill, unstarted=True
+    )
+    for st_obj, sp_val in (
+        (epc_saved, _OLD_TOP),
+        (sw_before, _ISR_LOW),
+        (sw_before, _ISR_HIGH),
+    ):
+        r_cur = build_riscv_stage_seed(
+            profile,
+            st_obj,
+            snapshot=_snap(
+                profile, st_obj.pc, sp=sp_val, mcause=irq_mcause, mepc=odd_entry
+            ),
+            read=_FilledRvMem(unstarted_cur).read,
+            context=ctx,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == odd_entry,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=elf,
+        )
+        assert isinstance(r_cur, SchedulerSeed)
+        assert (
+            r_cur.seed.source == "saved"
+            and r_cur.stage == st_obj.name
+            and r_cur.evidence
+        )
+        assert r_cur.seed.pc == odd_entry
+
+    # switch-after-update accepts exact _ISR_LOW/_ISR_HIGH irq_bounds; restore stages check sync non-ecall refusal.
+    for sp_edge in (_ISR_LOW, _ISR_HIGH):
+        r_sw_after = _seed(
+            sw_after,
+            _snap(profile, sw_after.pc, sp=sp_edge, mcause=irq_mcause),
+            m=filled_odd_mem,
+            tcb=_NEW_TCB,
+            top=_NEW_TOP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+        )
+        assert (
+            isinstance(r_sw_after, SchedulerSeed)
+            and r_sw_after.stage == "switch-after-update"
+            and r_sw_after.evidence
+        )
+    for st_obj, sp_val in (
+        (sw_after, _ISR_SP),
+        (rest_loaded, _OLD_TOP),
+        (rest_popped, _OLD_TOP + profile.frame_bytes),
+    ):
+        assert (
+            _seed(st_obj, _snap(profile, st_obj.pc, sp=sp_val, mcause=sync_mcause))
+            == "exception-frame-type-unproven"
+        )
+
+    # restore-sp-popped exact fields (unstarted + current) and bad-mepc odd/bit1 checks + upper mask.
+    r_pop_cur = _seed(
+        rest_popped,
+        _snap(
+            profile,
+            rest_popped.pc,
+            sp=_OLD_TOP + profile.frame_bytes,
+            mcause=irq_mcause,
+            mepc=odd_leaf,
+            regs=high_regs,
+        ),
+        m=filled_odd_mem,
+    )
+    assert (
+        isinstance(r_pop_cur, SchedulerSeed)
+        and r_pop_cur.stage == "restore-sp-popped"
+        and r_pop_cur.evidence
+    )
+    assert (
+        r_pop_cur.seed.sp == _OLD_TOP + profile.frame_bytes
+        and r_pop_cur.seed.regs[2] == _OLD_TOP + profile.frame_bytes
+    )
+    assert r_pop_cur.seed.regs[5] == 0x305 and r_pop_cur.seed.source == "current"
+
+    _unstarted_pop = _Mem(4)
+    _unstarted_pop.write_frame(
+        _NEW_TOP, epc=_TASK_ENTRY_PC, ra=_EXIT_PC, fill=fill, unstarted=True
+    )
+    r_pop_unstarted = _seed(
+        rest_popped,
+        _snap(
+            profile,
+            rest_popped.pc,
+            sp=_NEW_TOP + profile.frame_bytes,
+            mcause=irq_mcause,
+            mepc=_TASK_ENTRY_PC,
+            regs=high_regs,
+        ),
+        m=_FilledRvMem(_unstarted_pop),
+        tcb=_NEW_TCB,
+        top=_NEW_TOP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+    )
+    assert isinstance(r_pop_unstarted, SchedulerSeed)
+    assert (
+        r_pop_unstarted.seed.source == "unstarted"
+        and r_pop_unstarted.seed.root_pc == _TASK_ENTRY_PC
+    )
+    assert (
+        r_pop_unstarted.seed.root_reason == "task-entry"
+        and r_pop_unstarted.seed.sp == _NEW_TOP + profile.frame_bytes
+    )
+    assert (
+        r_pop_unstarted.seed.regs[2] == _NEW_TOP + profile.frame_bytes
+        and r_pop_unstarted.seed.regs[5] == 0x305
+    )
+    assert (
+        _seed(
+            rest_popped,
+            _snap(
+                profile,
+                rest_popped.pc,
+                sp=_OLD_TOP + profile.frame_bytes,
+                mcause=irq_mcause,
+                mepc=_TASK_LEAF_PC,
+            ),
+            m=filled_odd_mem,
+        )
+        == "scheduler-restore-window-inconsistent"
+    )
+
+    # riscv_interrupted_frame_matches: boundaries, populated out-of-range, big-endian, sp_offset=None, mstatus_offset=None, unstarted=False.
+    frame_sz = 31 * 4
+    exact_low = _OLD_TOP
+    exact_high = _OLD_TOP + frame_sz
+    snap_sw = _snap(profile, sw_before.pc, sp=_ISR_SP, mcause=irq_mcause)
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low,
+            exact_high,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_leaf,
+            mstatus_offset=frame_sz - 4,
+            exit_pc=_EXIT_PC,
+        )
+        is True
+    )
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low,
+            exact_high,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_leaf,
+            mstatus_offset=None,
+            exit_pc=_EXIT_PC,
+        )
+        is True
+    )
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low,
+            exact_high,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_leaf,
+            mstatus_offset=0,
+        )
+        is False
+    )  # status=epc fails MPP check safely
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low + 4,
+            exact_high + 4,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_leaf,
+        )
+        is False
+    )
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low,
+            exact_high - 4,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_leaf,
+        )
+        is False
+    )
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low,
+            exact_high,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_leaf,
+            mstatus_offset=-4,
+        )
+        is False
+    )
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low,
+            exact_high,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_leaf,
+            mstatus_offset=frame_sz,
+        )
+        is False
+    )
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            exact_low,
+            exact_high,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=_TASK_LEAF_PC,
+        )
+        is False
+    )  # catches & ~2!
+    assert (
+        riscv_interrupted_frame_matches(
+            _NEW_TOP,
+            _NEW_LOW,
+            _NEW_HIGH,
+            snap_sw,
+            ctx,
+            read=filled_odd_mem.read,
+            endian="little",
+            expected_epc=odd_entry,
+            exit_pc=_EXIT_PC,
+        )
+        is False
+    )  # unstarted returns False!
+
+    # Big-endian frame and top_of_stack=0 / sp_offset=None.
+    be_bytes = bytearray(frame_sz)
+    be_bytes[0:4] = odd_leaf.to_bytes(4, "big")
+    for reg in range(5, 32):
+        be_bytes[(reg - 3) * 4 : (reg - 2) * 4] = (0x1000 + reg).to_bytes(4, "big")
+    be_bytes[4:8] = (odd_entry + 4).to_bytes(4, "big")
+    be_bytes[frame_sz - 4 :] = (MSTATUS_MPP_MACHINE | 0x80).to_bytes(4, "big")
+
+    class _BeMem:
+        def read(self, addr: int, size: int) -> bytes | None:
+            if addr >= _OLD_TOP and addr + size <= _OLD_TOP + frame_sz:
+                off = addr - _OLD_TOP
+                return bytes(be_bytes[off : off + size])
+            if addr >= 0 and addr + size <= frame_sz:
+                return bytes(be_bytes[addr : addr + size])
+            return None
+
+    assert (
+        riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            _OLD_TOP,
+            _OLD_TOP + frame_sz,
+            snap_sw,
+            ctx,
+            read=_BeMem().read,
+            endian="big",
+            expected_epc=odd_leaf,
+        )
+        is True
+    )
+    assert (
+        riscv_interrupted_frame_matches(
+            0,
+            -0x100,
+            0x200,
+            snap_sw,
+            ctx,
+            read=_BeMem().read,
+            endian="big",
+            expected_epc=odd_leaf,
+        )
+        is False
+    )

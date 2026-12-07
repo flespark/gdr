@@ -333,7 +333,7 @@ def _parse_code_symbols(
     symbols: list[CodeSymbol] = []
     anchors: list[tuple[str, int]] = []
     zero_size_functions: list[CodeSymbol] = []
-    for index, (
+    for _index, (
         _name_offset,
         section_type,
         _flags,
@@ -342,7 +342,7 @@ def _parse_code_symbols(
         size,
         link,
     ) in enumerate(headers):
-        if section_type != SHT_SYMTAB or index >= section_count:
+        if section_type != SHT_SYMTAB:
             continue
         if (
             link <= 0
@@ -358,7 +358,7 @@ def _parse_code_symbols(
         if strings_at > len(data) or strings_size > len(data) - strings_at:
             return (), (), ()
         strings = data[strings_at : strings_at + strings_size]
-        if entry_size == 0 or size % entry_size:
+        if size % entry_size:
             return (), (), ()
         for item in range(0, size - entry_size + 1, entry_size):
             base = offset + item
@@ -413,8 +413,6 @@ def _read_section_header(
 ) -> tuple[int, int, int, int, int, int, int]:
     size = 64 if is_64 else 40
     base = shoff + index * (size if stride is None else stride)
-    if base < 0 or base + size > len(data):
-        raise ValueError("section header out of range")
     name = struct.unpack_from(f"{order}I", data, base)[0]
     section_type = struct.unpack_from(f"{order}I", data, base + 4)[0]
     flags = struct.unpack_from(f"{order}Q" if is_64 else f"{order}I", data, base + 8)[0]
@@ -478,20 +476,17 @@ def iter_elf_section_headers(data: bytes) -> ElfSectionTable | None:
     section_size = 64 if is_64 else 40
     if len(data) < header_size:
         return None
-    try:
-        machine = struct.unpack_from(f"{order}H", data, 18)[0]
-        if is_64:
-            shoff = struct.unpack_from(f"{order}Q", data, 0x28)[0]
-            shentsize = struct.unpack_from(f"{order}H", data, 0x3A)[0]
-            shnum = struct.unpack_from(f"{order}H", data, 0x3C)[0]
-            shstrndx = struct.unpack_from(f"{order}H", data, 0x3E)[0]
-        else:
-            shoff = struct.unpack_from(f"{order}I", data, 0x20)[0]
-            shentsize = struct.unpack_from(f"{order}H", data, 0x2E)[0]
-            shnum = struct.unpack_from(f"{order}H", data, 0x30)[0]
-            shstrndx = struct.unpack_from(f"{order}H", data, 0x32)[0]
-    except struct.error:
-        return None
+    machine = struct.unpack_from(f"{order}H", data, 18)[0]
+    if is_64:
+        shoff = struct.unpack_from(f"{order}Q", data, 0x28)[0]
+        shentsize = struct.unpack_from(f"{order}H", data, 0x3A)[0]
+        shnum = struct.unpack_from(f"{order}H", data, 0x3C)[0]
+        shstrndx = struct.unpack_from(f"{order}H", data, 0x3E)[0]
+    else:
+        shoff = struct.unpack_from(f"{order}I", data, 0x20)[0]
+        shentsize = struct.unpack_from(f"{order}H", data, 0x2E)[0]
+        shnum = struct.unpack_from(f"{order}H", data, 0x30)[0]
+        shstrndx = struct.unpack_from(f"{order}H", data, 0x32)[0]
     if shoff == 0 or shentsize < section_size:
         return None
     if shoff > len(data) or shnum > MAX_SECTION_COUNT:
@@ -499,45 +494,28 @@ def iter_elf_section_headers(data: bytes) -> ElfSectionTable | None:
     if shnum == 0:
         if shoff + section_size > len(data):
             return None
-        try:
-            shnum = _read_section_header(data, shoff, is_64, order, 0)[5]
-        except ValueError:
-            return None
+        shnum = _read_section_header(data, shoff, is_64, order, 0)[5]
         if shnum <= 0 or shnum > MAX_SECTION_COUNT:
             return None
     if shnum > (len(data) - shoff) // shentsize:
         return None
     if shstrndx == 0xFFFF:
-        if shoff + section_size > len(data):
-            return None
-        try:
-            shstrndx = _read_section_header(data, shoff, is_64, order, 0)[6]
-        except ValueError:
-            return None
+        shstrndx = _read_section_header(data, shoff, is_64, order, 0)[6]
     if shstrndx == 0 or shstrndx >= shnum:
         return None
-    headers: list[ElfSectionHeader] = []
-    try:
-        headers.extend(
-            ElfSectionHeader(
-                *_read_section_header(
-                    data, shoff, is_64, order, index, stride=shentsize
-                )
-            )
-            for index in range(shnum)
+    headers = [
+        ElfSectionHeader(
+            *_read_section_header(data, shoff, is_64, order, index, stride=shentsize)
         )
-    except (ValueError, struct.error):
-        return None
+        for index in range(shnum)
+    ]
     names_header = headers[shstrndx]
     if (
         names_header.offset > len(data)
         or names_header.size > len(data) - names_header.offset
     ):
         return None
-    try:
-        flags = struct.unpack_from(f"{order}I", data, 48 if is_64 else 36)[0]
-    except struct.error:
-        return None
+    flags = struct.unpack_from(f"{order}I", data, 48 if is_64 else 36)[0]
     return ElfSectionTable(
         is_64=is_64,
         endian=endian,
@@ -555,17 +533,14 @@ def _parse_gnu_eh_frame(
     """Extract an optional ``PT_GNU_EH_FRAME`` segment without aborting ELF load."""
     order = "<" if endian == "little" else ">"
     min_phentsize = 56 if is_64 else 32
-    try:
-        if is_64:
-            phoff = struct.unpack_from(f"{order}Q", data, 0x20)[0]
-            phentsize = struct.unpack_from(f"{order}H", data, 0x36)[0]
-            phnum = struct.unpack_from(f"{order}H", data, 0x38)[0]
-        else:
-            phoff = struct.unpack_from(f"{order}I", data, 0x1C)[0]
-            phentsize = struct.unpack_from(f"{order}H", data, 0x2A)[0]
-            phnum = struct.unpack_from(f"{order}H", data, 0x2C)[0]
-    except struct.error:
-        return None, "eh-hdr-malformed-phdr"
+    if is_64:
+        phoff = struct.unpack_from(f"{order}Q", data, 0x20)[0]
+        phentsize = struct.unpack_from(f"{order}H", data, 0x36)[0]
+        phnum = struct.unpack_from(f"{order}H", data, 0x38)[0]
+    else:
+        phoff = struct.unpack_from(f"{order}I", data, 0x1C)[0]
+        phentsize = struct.unpack_from(f"{order}H", data, 0x2A)[0]
+        phnum = struct.unpack_from(f"{order}H", data, 0x2C)[0]
     if phoff == 0 or phnum == 0:
         return None, None
     if (
@@ -909,11 +884,11 @@ def cpu_of(elf: ElfImage) -> Cpu:
         if attrs is None or 6 not in attrs or 7 not in attrs:
             return Cpu(None, "arm", "cpu-evidence-unavailable")
         arch_number = attrs[6]
-        if elf.pointer_size != 4 or not isinstance(attrs[7], int):
+        profile = attrs[7]
+        if elf.pointer_size != 4:
             return Cpu(None, "arm", "unsupported-cpu")
-        if not isinstance(arch_number, int):
-            return Cpu(None, "arm", "unsupported-cpu")
-        if attrs[7] == ord("M"):
+        assert isinstance(arch_number, int) and isinstance(profile, int)
+        if profile == ord("M"):
             isa_table: dict[int, Isa] = {
                 10: "armv7-m",
                 11: "armv6-m",

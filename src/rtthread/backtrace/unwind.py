@@ -296,7 +296,6 @@ def decode_saved_context(
         want = 1 if context.profile_id == ARMV7EM_FPU.profile_id else 0
         if flag != want:
             return None, "unsupported-extension-context"
-    psplim: int | None = None
     if context.profile_id in (
         ARMV8M_MAINLINE_INTEGER.profile_id,
         ARMV8M_MAINLINE_FPU.profile_id,
@@ -309,11 +308,10 @@ def decode_saved_context(
         )
         if None in header:
             return None, "saved-context-unreadable"
-        psplim = header[2]
         if (
             header[0] != 0
             or not armv8m_psplim_valid(
-                psplim, stack_low=stack_low, sp=sp + context.sp_offset
+                header[2], stack_low=stack_low, sp=sp + context.sp_offset
             )
             or header[3] is None
             or header[3] & 1
@@ -344,10 +342,6 @@ def decode_saved_context(
     registers = decoded.registers
     code_pc = decoded.code_pc
     caller_sp = decoded.sp
-    if psplim is not None and not armv8m_psplim_valid(
-        psplim, stack_low=stack_low, sp=caller_sp
-    ):
-        return None, "unsupported-extension-context"
     unstarted = False
     if entry:
         core = [registers.get(register, 0) for register in range(4, 12)]

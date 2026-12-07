@@ -247,14 +247,14 @@ class RiscvCodeParser:
             raw = self.elf.read_at(pc, 2)
             if raw is None:
                 raise EvidenceError("instruction unavailable")
-            halfword = int.from_bytes(raw, "little")
-            size = 4 if halfword & 3 == 3 else 2
+            size = riscv_instruction_size(raw)
             if pc + size > self.end:
                 raise EvidenceError("instruction outside code range")
-            raw = self.elf.read_at(pc, size)
-            if raw is None:
-                raise EvidenceError("instruction unavailable")
-            op = riscv_code_decoder(int.from_bytes(raw, "little"), size, pc, self.xlen)
+            word_raw = raw if size == 2 else self.elf.read_at(pc, 4)
+            assert word_raw is not None
+            op = riscv_code_decoder(
+                int.from_bytes(word_raw, "little"), size, pc, self.xlen
+            )
             result[pc] = op
             pc += size
             if op[0] in terminal:
@@ -272,13 +272,13 @@ class RiscvCodeParser:
         raw = self.elf.read_at(self._cursor, 2)
         if raw is None:
             raise EvidenceError("instruction unavailable")
-        halfword = int.from_bytes(raw, "little")
-        size = 4 if halfword & 3 == 3 else 2
-        raw = self.elf.read_at(self._cursor, size)
-        if raw is None or self._cursor + size > self.end:
+        size = riscv_instruction_size(raw)
+        if self._cursor + size > self.end:
             raise EvidenceError("instruction unavailable")
+        word_raw = raw if size == 2 else self.elf.read_at(self._cursor, 4)
+        assert word_raw is not None
         op = riscv_code_decoder(
-            int.from_bytes(raw, "little"), size, self._cursor, self.xlen
+            int.from_bytes(word_raw, "little"), size, self._cursor, self.xlen
         )
         self._cursor += size
         return op
@@ -647,9 +647,8 @@ def riscv_decode_until_return(
         size = riscv_instruction_size(raw)
         if pc + size > end:
             raise EvidenceError("instruction outside code range")
-        word_raw = elf.read_at(pc, size)
-        if word_raw is None:
-            raise EvidenceError("instruction unavailable")
+        word_raw = raw if size == 2 else elf.read_at(pc, 4)
+        assert word_raw is not None
         op = riscv_code_decoder(int.from_bytes(word_raw, "little"), size, pc, xlen)
         result[pc] = op
         pc += size

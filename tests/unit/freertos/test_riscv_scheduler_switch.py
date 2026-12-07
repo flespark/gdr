@@ -10,6 +10,7 @@ from core.elf import EM_RISCV, SHF_EXECINSTR, CodeSymbol, ElfImage, ElfSection
 from freertos.backtrace.riscv_scheduler_switch import (
     RV32_PROFILE_ID,
     RV64_PROFILE_ID,
+    RiscvSchedulerProfile,
     RiscvSchedulerStage,
     build_riscv_profile,
     classify_riscv_stage,
@@ -404,6 +405,26 @@ def test_synthetic_freertos_riscv_profile_classifies_all_stages(xlen, expected_i
     assert profile.profile_id == expected_id
     assert profile.xlen == xlen
     assert profile.word_size == xlen // 8
+    word = xlen // 8
+    assert len(profile.fingerprint) == 16 and int(profile.fingerprint, 16) >= 0
+    assert profile.px_current_tcb == _TCB_PTR
+    assert profile.frame_bytes == 31 * word
+    assert profile.mstatus_offset == word * 30
+    assert profile.start_first_start == _TEXT_BASE + 0x100
+    assert profile.start_first_end == profile.start_first_ret_pc + 4
+    assert profile.start_first_sp_pop_pc == profile.start_first_ret_pc - 4
+    assert profile.trap_start == _TEXT_BASE + 0x800
+    assert profile.trap_end == profile.restore_mret_pc + 4
+    assert profile.restore_pop_sp_pc == profile.restore_mret_pc - 4
+    assert profile.switch_start == _TEXT_BASE + 0x400
+    assert profile.switch_static_reason == "ok"
+    assert profile.switch_update_pc is not None
+    assert profile.switch_after_update_pc == profile.switch_update_pc + 4
+    anchors = dict(elf.anchors)
+    assert profile.sync_entry == anchors["synchronous_exception"]
+    assert profile.handle_interrupt_pc == anchors["handle_interrupt"]
+    assert profile.handle_exception_pc == anchors["handle_exception"]
+    assert profile.processed_source_pc == anchors["processed_source"]
 
     expected_stages = {
         "start-first-entry",
@@ -422,67 +443,292 @@ def test_synthetic_freertos_riscv_profile_classifies_all_stages(xlen, expected_i
         "restore-sp-popped",
     }
     assert {stage.name for stage in profile.stages.values()} == expected_stages
+    for pc, stage in profile.stages.items():
+        assert stage.pc == pc and stage.detail and stage.function
+        assert classify_riscv_stage(profile, pc) == stage
 
-    # Verify exact boundary transitions.
-    s_first_load = classify_riscv_stage(profile, profile.start_first_sp_load_pc)
-    assert isinstance(s_first_load, RiscvSchedulerStage)
-    assert s_first_load.name == "start-first-entry"
-    s_first_after = classify_riscv_stage(profile, profile.start_first_sp_load_pc + 4)
-    assert isinstance(s_first_after, RiscvSchedulerStage)
-    assert s_first_after.name == "start-first-sp-loaded"
-    s_first_ret = classify_riscv_stage(profile, profile.start_first_ret_pc)
-    assert isinstance(s_first_ret, RiscvSchedulerStage)
-    assert s_first_ret.name == "start-first-sp-popped"
+    # Verify exact boundary transitions and stage metadata.
+    assert classify_riscv_stage(
+        profile, profile.start_first_start
+    ) == RiscvSchedulerStage(
+        "start-first-entry",
+        "pending",
+        "unstarted",
+        profile.start_first_start,
+        "xPortStartFirstTask",
+        "xPortStartFirstTask before loading first task sp",
+    )
+    assert classify_riscv_stage(
+        profile, profile.start_first_sp_load_pc
+    ) == RiscvSchedulerStage(
+        "start-first-entry",
+        "pending",
+        "unstarted",
+        profile.start_first_sp_load_pc,
+        "xPortStartFirstTask",
+        "xPortStartFirstTask before loading first task sp",
+    )
+    assert classify_riscv_stage(
+        profile, profile.start_first_sp_load_pc + 4
+    ) == RiscvSchedulerStage(
+        "start-first-sp-loaded",
+        "new",
+        "unstarted",
+        profile.start_first_sp_load_pc + 4,
+        "xPortStartFirstTask",
+        "xPortStartFirstTask with sp pointing to initial saved frame",
+    )
+    assert classify_riscv_stage(
+        profile, profile.start_first_sp_pop_pc
+    ) == RiscvSchedulerStage(
+        "start-first-sp-loaded",
+        "new",
+        "unstarted",
+        profile.start_first_sp_pop_pc,
+        "xPortStartFirstTask",
+        "xPortStartFirstTask with sp pointing to initial saved frame",
+    )
+    assert classify_riscv_stage(
+        profile, profile.start_first_ret_pc
+    ) == RiscvSchedulerStage(
+        "start-first-sp-popped",
+        "new",
+        "unstarted",
+        profile.start_first_ret_pc,
+        "xPortStartFirstTask",
+        "xPortStartFirstTask at ret with first task registers restored",
+    )
+    assert classify_riscv_stage(profile, profile.trap_start) == RiscvSchedulerStage(
+        "trap-entry",
+        "old",
+        "trap-entry-live",
+        profile.trap_start,
+        "freertos_risc_v_trap_handler",
+        "trap entry before saving context or decrementing sp",
+    )
+    assert classify_riscv_stage(
+        profile, profile.trap_tcb_store_pc
+    ) == RiscvSchedulerStage(
+        "trap-prologue-saving",
+        "old",
+        "live-prologue",
+        profile.trap_tcb_store_pc,
+        "freertos_risc_v_trap_handler",
+        "trap prologue saving interrupted task GPRs prior to TCB writeback",
+    )
+    assert classify_riscv_stage(
+        profile, profile.trap_tcb_store_pc + 4
+    ) == RiscvSchedulerStage(
+        "trap-prologue-tcb-written",
+        "old",
+        "tcb-live-epc",
+        profile.trap_tcb_store_pc + 4,
+        "freertos_risc_v_trap_handler",
+        "trap prologue with GPR frame on task stack and epc still in mepc CSR",
+    )
+    assert classify_riscv_stage(
+        profile, profile.async_epc_store_pc
+    ) == RiscvSchedulerStage(
+        "trap-prologue-tcb-written",
+        "old",
+        "tcb-live-epc",
+        profile.async_epc_store_pc,
+        "asynchronous_interrupt",
+        "asynchronous trap prologue prior to storing mepc into 0(sp)",
+    )
+    assert classify_riscv_stage(
+        profile, profile.async_epc_store_pc + 4
+    ) == RiscvSchedulerStage(
+        "trap-prologue-epc-saved",
+        "old",
+        "saved-tcb",
+        profile.async_epc_store_pc + 4,
+        "asynchronous_interrupt",
+        "asynchronous trap frame complete on task stack before ISR dispatch",
+    )
+    assert classify_riscv_stage(profile, profile.sync_entry) == RiscvSchedulerStage(
+        "trap-prologue-tcb-written",
+        "old",
+        "tcb-live-epc",
+        profile.sync_entry,
+        "synchronous_exception",
+        "synchronous trap prologue prior to storing epc into 0(sp)",
+    )
+    assert classify_riscv_stage(
+        profile, profile.sync_epc_store_pc
+    ) == RiscvSchedulerStage(
+        "trap-prologue-tcb-written",
+        "old",
+        "tcb-live-epc",
+        profile.sync_epc_store_pc,
+        "synchronous_exception",
+        "synchronous trap prologue prior to storing epc into 0(sp)",
+    )
+    assert classify_riscv_stage(
+        profile, profile.sync_epc_store_pc + 4
+    ) == RiscvSchedulerStage(
+        "trap-prologue-epc-saved",
+        "old",
+        "saved-tcb",
+        profile.sync_epc_store_pc + 4,
+        "synchronous_exception",
+        "synchronous trap frame complete on task stack before exception dispatch",
+    )
+    assert classify_riscv_stage(
+        profile, profile.handle_interrupt_pc
+    ) == RiscvSchedulerStage(
+        "trap-dispatch",
+        "old",
+        "exception-isr",
+        profile.handle_interrupt_pc,
+        "handle_interrupt",
+        "interrupt handler dispatch on ISR stack before context switch",
+    )
+    assert classify_riscv_stage(
+        profile, profile.handle_interrupt_pc + 4
+    ) == RiscvSchedulerStage(
+        "switch-after-update",
+        "new",
+        "saved-tcb",
+        profile.handle_interrupt_pc + 4,
+        "handle_interrupt",
+        "returned from vTaskSwitchContext in interrupt dispatch",
+    )
+    assert classify_riscv_stage(
+        profile, profile.handle_exception_pc
+    ) == RiscvSchedulerStage(
+        "trap-sync-dispatch",
+        "old",
+        "saved-tcb-if-ecall",
+        profile.handle_exception_pc,
+        "handle_exception",
+        "synchronous exception dispatch prior to vTaskSwitchContext return",
+    )
+    assert classify_riscv_stage(
+        profile, profile.handle_exception_pc + 12
+    ) == RiscvSchedulerStage(
+        "switch-after-update",
+        "new",
+        "saved-tcb",
+        profile.handle_exception_pc + 12,
+        "handle_exception",
+        "returned from vTaskSwitchContext in ecall yield dispatch",
+    )
+    assert classify_riscv_stage(
+        profile, profile.switch_update_pc
+    ) == RiscvSchedulerStage(
+        "switch-before-update",
+        "old",
+        "saved-tcb",
+        profile.switch_update_pc,
+        "vTaskSwitchContext",
+        "vTaskSwitchContext before storing new pxCurrentTCB",
+    )
+    switch_after_update_pc = profile.switch_after_update_pc
+    assert switch_after_update_pc is not None
+    assert classify_riscv_stage(profile, switch_after_update_pc) == RiscvSchedulerStage(
+        "switch-after-update",
+        "new",
+        "saved-tcb",
+        switch_after_update_pc,
+        "vTaskSwitchContext",
+        "vTaskSwitchContext after storing new pxCurrentTCB",
+    )
+    assert classify_riscv_stage(
+        profile, profile.processed_source_pc
+    ) == RiscvSchedulerStage(
+        "switch-after-update",
+        "new",
+        "saved-tcb",
+        profile.processed_source_pc,
+        "processed_source",
+        "processed_source prior to loading incoming task sp",
+    )
+    assert classify_riscv_stage(
+        profile, profile.restore_load_sp_pc
+    ) == RiscvSchedulerStage(
+        "switch-after-update",
+        "new",
+        "saved-tcb",
+        profile.restore_load_sp_pc,
+        "processed_source",
+        "processed_source prior to loading incoming task sp",
+    )
+    assert classify_riscv_stage(
+        profile, profile.restore_pop_sp_pc
+    ) == RiscvSchedulerStage(
+        "restore-sp-loaded",
+        "new",
+        "restore-frame",
+        profile.restore_pop_sp_pc,
+        "processed_source",
+        "processed_source restoring incoming task context from intact stack frame",
+    )
+    assert classify_riscv_stage(
+        profile, profile.restore_mret_pc
+    ) == RiscvSchedulerStage(
+        "restore-sp-popped",
+        "new",
+        "live-restore",
+        profile.restore_mret_pc,
+        "processed_source",
+        "processed_source at mret with incoming GPRs and mepc restored",
+    )
+    assert any(
+        s
+        == RiscvSchedulerStage(
+            "trap-sync-unhandled",
+            "old",
+            "refused",
+            s.pc,
+            "application_exception_handler",
+            "non-ecall synchronous exception handler path",
+        )
+        for s in profile.stages.values()
+        if s.name == "trap-sync-unhandled"
+    )
 
-    assert (
-        classify_riscv_stage(profile, profile.trap_start).name  # type: ignore[union-attr]
-        == "trap-entry"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.trap_tcb_store_pc).name  # type: ignore[union-attr]
-        == "trap-prologue-saving"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.async_epc_store_pc).name  # type: ignore[union-attr]
-        == "trap-prologue-tcb-written"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.async_epc_store_pc + 4).name  # type: ignore[union-attr]
-        == "trap-prologue-epc-saved"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.switch_update_pc).name  # type: ignore[union-attr]
-        == "switch-before-update"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.switch_after_update_pc).name  # type: ignore[union-attr]
-        == "switch-after-update"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.restore_load_sp_pc).name  # type: ignore[union-attr]
-        == "switch-after-update"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.restore_pop_sp_pc).name  # type: ignore[union-attr]
-        == "restore-sp-loaded"
-    )
-    assert (
-        classify_riscv_stage(profile, profile.restore_mret_pc).name  # type: ignore[union-attr]
-        == "restore-sp-popped"
-    )
-
-    # Mid-instruction PCs inside transition spans fail closed as ambiguous.
+    # Exact range boundaries for ambiguous and out-of-range PCs.
     assert (
         classify_riscv_stage(profile, profile.trap_start + 2)
         == "scheduler-stage-ambiguous:freertos_risc_v_trap_handler"
     )
     assert (
+        classify_riscv_stage(profile, profile.trap_end - 2)
+        == "scheduler-stage-ambiguous:freertos_risc_v_trap_handler"
+    )
+    assert classify_riscv_stage(profile, profile.trap_end) is None
+    assert (
         classify_riscv_stage(profile, profile.switch_start + 2)
         == "scheduler-stage-ambiguous:vTaskSwitchContext"
     )
     assert (
+        classify_riscv_stage(profile, profile.switch_end - 2)
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    assert classify_riscv_stage(profile, profile.switch_end) is None
+    assert (
         classify_riscv_stage(profile, profile.start_first_start + 2)
         == "scheduler-stage-ambiguous:xPortStartFirstTask"
+    )
+    assert (
+        classify_riscv_stage(profile, profile.start_first_end - 2)
+        == "scheduler-stage-ambiguous:xPortStartFirstTask"
+    )
+    assert classify_riscv_stage(profile, profile.start_first_end) is None
+    # Empty stages triggers ambiguous start boundaries (`start <= pc < end`).
+    empty_stages = replace(profile, stages={}, switch_update_pc=0x1)
+    assert (
+        classify_riscv_stage(empty_stages, profile.start_first_start)
+        == "scheduler-stage-ambiguous:xPortStartFirstTask"
+    )
+    assert (
+        classify_riscv_stage(empty_stages, profile.trap_start)
+        == "scheduler-stage-ambiguous:freertos_risc_v_trap_handler"
+    )
+    assert (
+        classify_riscv_stage(empty_stages, profile.switch_start)
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
     )
     # Unrelated task code returns None.
     assert classify_riscv_stage(profile, _TEXT_BASE) is None
@@ -516,11 +762,26 @@ def test_freertos_riscv_profile_fails_closed_on_mutations():
         prof, reason = build_riscv_profile(_synthetic_freertos_elf(**kwargs))
         assert reason == "ok" and prof is not None
         assert prof.switch_update_pc is None and prof.switch_after_update_pc is None
-        assert fragment in prof.switch_static_reason
+        assert (
+            prof.switch_static_reason
+            == f"scheduler-profile-mismatch:vTaskSwitchContext:{fragment}"
+        )
         assert classify_riscv_stage(prof, prof.trap_start) is not None
         pending = classify_riscv_stage(prof, prof.switch_start)
-        assert isinstance(pending, RiscvSchedulerStage)
-        assert pending.name == "switch-runtime-pending"
+        assert pending == RiscvSchedulerStage(
+            "switch-runtime-pending",
+            "runtime",
+            "saved-tcb",
+            prof.switch_start,
+            "vTaskSwitchContext",
+            "vTaskSwitchContext pending runtime TCB classification",
+        )
+        assert classify_riscv_stage(prof, prof.switch_end) is None
+    base_prof, base_reason = build_riscv_profile(base)
+    assert base_reason == "ok" and base_prof is not None
+    assert base_prof.fingerprint == "6525349d52bb2bfc"
+    nop_prof, _ = build_riscv_profile(_synthetic_freertos_elf(nop_switch_entry=True))
+    assert nop_prof is not None and nop_prof.fingerprint == "57d877188f51144f"
     assert (
         "gpr-slots"
         in build_riscv_profile(_synthetic_freertos_elf(clobber_t0_early=True))[1]
@@ -554,9 +815,14 @@ def test_freertos_riscv_shared_switch_epilogue_keeps_static_partition() -> None:
     assert post.name == "switch-after-update"
     for pc in sorted(shared):
         pending = classify_riscv_stage(profile, pc)
-        assert isinstance(pending, RiscvSchedulerStage)
-        assert pending.name == "switch-runtime-pending"
-        assert pending.owner == "runtime"
+        assert pending == RiscvSchedulerStage(
+            "switch-runtime-pending",
+            "runtime",
+            "saved-tcb",
+            pc,
+            "vTaskSwitchContext",
+            "vTaskSwitchContext shared epilogue pending runtime TCB classification",
+        )
 
 
 def test_freertos_riscv_sized_initializer_bounds_the_decode_span() -> None:
@@ -1023,7 +1289,18 @@ def test_synthetic_freertos_riscv_historical_10_3_30w_profile_and_context(xlen):
     assert slots[1] == word
     assert slots[31] == 28 * word
     unhandled = [s for s in profile.stages.values() if s.name == "trap-sync-unhandled"]
-    assert unhandled and all(stage.seed == "saved-tcb" for stage in unhandled)
+    assert unhandled and all(
+        stage
+        == RiscvSchedulerStage(
+            "trap-sync-unhandled",
+            "old",
+            "saved-tcb",
+            stage.pc,
+            "is_exception",
+            "non-ecall synchronous exception handler path",
+        )
+        for stage in unhandled
+    )
 
     ctx = select_context(elf)
     assert ctx.context is not None and ctx.reason == "ok"
@@ -1034,3 +1311,1878 @@ def test_synthetic_freertos_riscv_historical_10_3_30w_profile_and_context(xlen):
     span = analyze_riscv_trap_profile(elf)
     assert span is not None and span.layout.frame_bytes == 30 * word
     assert riscv_zero_lr_sentinel(elf) is True
+
+
+def _patch_text(elf: ElfImage, offset: int, words: list[int]) -> ElfImage:
+    text, attrs = elf.sections
+    buf = bytearray(text.data)
+    for idx, word_val in enumerate(words):
+        pos = offset + idx * 4
+        buf[pos : pos + 4] = (word_val & 0xFFFFFFFF).to_bytes(4, "little")
+    return replace(elf, sections=(replace(text, data=bytes(buf)), attrs))
+
+
+def _with_switch_body(elf: ElfImage, body_fn) -> ElfImage:
+    sw_off = 0x400
+    sw_base = _TEXT_BASE + sw_off
+    words: list[int] = body_fn(sw_base)
+    patched = _patch_text(elf, sw_off, words)
+    syms = tuple(
+        CodeSymbol("vTaskSwitchContext", sw_base, len(words) * 4)
+        if s.name == "vTaskSwitchContext"
+        else s
+        for s in patched.symbols
+    )
+    return replace(patched, symbols=syms)
+
+
+def test_riscv_switch_profile_start_first_and_symbol_refusals() -> None:
+    from freertos.backtrace.riscv_scheduler_switch import riscv_pc_in_scheduler_symbol
+
+    base = _synthetic_freertos_elf(xlen=32)
+
+    # Ambiguous vTaskSwitchContext symbol.
+    dup_sym = replace(
+        base,
+        symbols=(
+            *base.symbols,
+            CodeSymbol("vTaskSwitchContext", _TEXT_BASE + 0x400, 12),
+        ),
+    )
+    assert build_riscv_profile(dup_sym) == (
+        None,
+        "scheduler-profile-symbol-ambiguous:vTaskSwitchContext",
+    )
+
+    # Overlapping symbol span (switch_end extends past trap_start).
+    overlap_syms = tuple(
+        CodeSymbol("vTaskSwitchContext", _TEXT_BASE + 0x400, 0x408)
+        if s.name == "vTaskSwitchContext"
+        else s
+        for s in base.symbols
+    )
+    assert build_riscv_profile(replace(base, symbols=overlap_syms)) == (
+        None,
+        "scheduler-profile-symbol-overlap:vTaskSwitchContext:freertos_risc_v_trap_handler",
+    )
+
+    # xPortStartFirstTask failure modes: decode, terminal, sp-pop, slots, csr-slots, sequence.
+    sf_off = 0x100
+    assert build_riscv_profile(_patch_text(base, sf_off, [0x00000000])) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:decode",
+    )
+    assert build_riscv_profile(
+        _patch_text(base, sf_off, [_encode_i(103, 0, 0, 1, 0)])
+    ) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:terminal",
+    )
+    assert build_riscv_profile(
+        _patch_text(base, sf_off + 38 * 4, [_encode_i(19, 2, 0, 2, 16)])
+    ) == (None, "scheduler-profile-mismatch:xPortStartFirstTask:sp-pop")
+    assert build_riscv_profile(_patch_text(base, sf_off + 28 * 4, [0x00000013])) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:slots",
+    )
+    assert build_riscv_profile(_patch_text(base, sf_off + 33 * 4, [0x00000013])) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:csr-slots",
+    )
+    # Sequence failures: missing csrw mstatus, missing critical-nesting store, missing sp load.
+    assert build_riscv_profile(_patch_text(base, sf_off + 35 * 4, [0x00000013])) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:sequence",
+    )
+    assert build_riscv_profile(_patch_text(base, sf_off + 32 * 4, [0x00000013])) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:sequence",
+    )
+    assert build_riscv_profile(
+        _patch_text(base, sf_off + 2 * 4, [_encode_i(3, 2, 2, 2, 4)])
+    ) == (None, "scheduler-profile-mismatch:xPortStartFirstTask:sequence")
+
+    # riscv_pc_in_scheduler_symbol hits sized symbol, trap span fallback, and unrelated PC.
+    trap_pc = dict(base.anchors)["freertos_risc_v_trap_handler"]
+    sf_pc = dict(base.anchors)["xPortStartFirstTask"]
+    assert riscv_pc_in_scheduler_symbol(base, _TEXT_BASE + 0x400) is True
+    assert riscv_pc_in_scheduler_symbol(base, _APP_EXC_ADDR) is False
+    assert riscv_pc_in_scheduler_symbol(base, trap_pc + 8) is True
+    assert riscv_pc_in_scheduler_symbol(base, _TEXT_BASE + 0x10) is False
+    # When analyze_riscv_trap_profile returns None, fallback bounds on xPortStartFirstTask and trap apply.
+    broken_trap = _patch_text(base, 0x800, [0x00000000])
+    assert riscv_pc_in_scheduler_symbol(broken_trap, sf_pc) is True
+    assert riscv_pc_in_scheduler_symbol(broken_trap, sf_pc + 0xFF) is True
+    assert riscv_pc_in_scheduler_symbol(broken_trap, sf_pc + 0x100) is False
+    assert riscv_pc_in_scheduler_symbol(broken_trap, trap_pc) is True
+    assert riscv_pc_in_scheduler_symbol(broken_trap, trap_pc + 0x1FF) is True
+    assert riscv_pc_in_scheduler_symbol(broken_trap, trap_pc + 0x200) is False
+
+    # _symbol_span ignores size=0 and accepts size=1.
+    zero_sw = tuple(
+        CodeSymbol("vTaskSwitchContext", _TEXT_BASE + 0x400, 0)
+        if s.name == "vTaskSwitchContext"
+        else s
+        for s in base.symbols
+    )
+    assert build_riscv_profile(replace(base, symbols=zero_sw)) == (
+        None,
+        "scheduler-profile-symbol-missing:vTaskSwitchContext",
+    )
+    one_sw = tuple(
+        CodeSymbol("vTaskSwitchContext", _TEXT_BASE + 0x400, 1)
+        if s.name == "vTaskSwitchContext"
+        else s
+        for s in base.symbols
+    )
+    one_prof, one_reason = build_riscv_profile(replace(base, symbols=one_sw))
+    assert one_reason == "ok" and one_prof is not None
+    assert "decode" in one_prof.switch_static_reason
+
+    # Compressed c.jr ra (0x8082) at end of xPortStartFirstTask computes start_first_end = ret_pc + 2.
+    comp_sf = _patch_text(
+        replace(
+            base,
+            sections=(
+                base.sections[0],
+                replace(base.sections[1], data=_riscv_attributes(32, compressed=True)),
+            ),
+            flags=1,
+        ),
+        sf_off + 39 * 4,
+        [0x00008082],
+    )
+    comp_prof, comp_reason = build_riscv_profile(comp_sf)
+    assert comp_reason == "ok" and comp_prof is not None
+    assert comp_prof.start_first_end == comp_prof.start_first_ret_pc + 2
+
+    # Missing .riscv.attributes triggers cpu_of failure in build_riscv_profile.
+    assert build_riscv_profile(replace(base, sections=(base.sections[0],))) == (
+        None,
+        "scheduler-profile-unsupported-image",
+    )
+
+
+def test_riscv_vtask_switch_copy_propagation_and_cfg_edges() -> None:
+    base64 = _synthetic_freertos_elf(xlen=64)
+    load_fn = 3
+    store_fn = 3
+
+    def _encode_r(fn7: int, rs2: int, rs1: int, fn3: int, rd: int, op: int) -> int:
+        return (
+            ((fn7 & 0x7F) << 25)
+            | ((rs2 & 31) << 20)
+            | ((rs1 & 31) << 15)
+            | ((fn3 & 7) << 12)
+            | ((rd & 31) << 7)
+            | (op & 0x7F)
+        )
+
+    def _add(rd: int, rs1: int, rs2: int) -> int:
+        return _encode_r(0, rs2, rs1, 0, rd, 51)
+
+    def _complex_switch(sw_base: int) -> list[int]:
+        w: list[int] = [
+            _encode_i(19, 2, 0, 2, -16),  # addi sp, sp, -16
+            _encode_s(35, store_fn, 2, 1, 8),  # sd ra, 8(sp)
+            _encode_s(35, 2, 2, 10, 0),  # sw a0, 0(sp) -> non-store_op on RV64
+            _encode_j(1, _APP_EXC_ADDR - (sw_base + 3 * 4)),  # jal ra, external_helper
+            _add(11, 10, 0),  # add a1, a0, x0 (unrelated reg, src1 != 0)
+            _encode_i(19, 12, 0, 11, 0),  # addi a2, a1, 0 (unrelated reg)
+        ]
+        # Diamond CFG before TCB store where fallthrough and branch target coincide in queue.
+        beq_idx = len(w)
+        w.append(0)
+        jal_idx = len(w)
+        w.append(0)
+        join_pc = sw_base + len(w) * 4
+        w[beq_idx] = _encode_b(0, 10, 0, join_pc - (sw_base + beq_idx * 4))
+        w[jal_idx] = _encode_j(0, join_pc - (sw_base + jal_idx * 4))
+        # Load list_item and copy via both `add` (x0 + src) and `addi ..., 0`.
+        _asm_la(w, sw_base, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))  # a5 = list_item
+        w.append(_add(16, 0, 15))  # add a6, x0, a5 (copy list_item via add)
+        w.append(
+            _encode_i(19, 17, 0, 16, 0)
+        )  # addi a7, a6, 0 (copy list_item via addi)
+        # Load owner from copied list_item, copy owner via both `add` and `addi ..., 0`.
+        w.append(_encode_i(3, 14, load_fn, 17, 24))  # a4 = owner
+        w.append(_add(18, 14, 0))  # add s2, a4, x0 (copy owner via add)
+        w.append(_encode_i(19, 19, 0, 18, 0))  # addi s3, s2, 0 (copy owner via addi)
+        # Load _TCB_PTR, copy via both `add` and `addi ..., 0`, then store owner.
+        _asm_la(w, sw_base, 15, _TCB_PTR)
+        w.append(
+            _add(20, 15, 0)
+        )  # add s4, a5, x0 (copy const_addr + tcb_addr_reg via add)
+        w.append(_encode_i(19, 21, 0, 20, 0))  # addi s5, s4, 0 (copy via addi)
+        w.append(_encode_s(35, store_fn, 21, 19, 0))  # sd s3, 0(s5)
+        w.append(_encode_i(3, 1, load_fn, 2, 8))
+        w.append(_encode_i(19, 2, 0, 2, 16))
+        w.append(_encode_i(103, 0, 0, 1, 0))  # ret
+        return w
+
+    prof, reason = build_riscv_profile(_with_switch_body(base64, _complex_switch))
+    assert reason == "ok" and prof is not None
+    assert prof.switch_static_reason == "ok"
+    assert prof.switch_update_pc is not None
+
+    # Refusal paths inside _verify_vtask_switch: indirect-jump, external-tail, external-branch, update-boundary.
+    def _build_refusal(tail_fn) -> str:
+        def _body(sw_base: int) -> list[int]:
+            w: list[int] = [_encode_i(19, 2, 0, 2, -16)]
+            _asm_la(w, sw_base, 14, _READY_LISTS)
+            w.append(_encode_i(3, 15, load_fn, 14, 8))
+            w.append(_encode_i(3, 14, load_fn, 15, 24))
+            _asm_la(w, sw_base, 15, _TCB_PTR)
+            w.append(_encode_s(35, store_fn, 15, 14, 0))
+            tail_fn(sw_base, w)
+            return w
+
+        p, r = build_riscv_profile(_with_switch_body(base64, _body))
+        assert r == "ok" and p is not None and p.switch_update_pc is None
+        return p.switch_static_reason
+
+    # jal ra, external_helper must clear caller-saved owner_regs (a5/x15) so store loses provenance.
+    def _jal_clobber_owner(sw_base: int) -> list[int]:
+        w: list[int] = [_encode_i(19, 2, 0, 2, -16)]
+        _asm_la(w, sw_base, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))  # a5 = list_item
+        w.append(_encode_i(3, 15, load_fn, 15, 24))  # a5 = owner (caller-saved x15)
+        w.append(_encode_j(1, _APP_EXC_ADDR - (sw_base + len(w) * 4)))  # jal ra, helper
+        _asm_la(w, sw_base, 14, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 14, 15, 0))
+        w.append(_encode_i(19, 2, 0, 2, 16))
+        w.append(_encode_i(103, 0, 0, 1, 0))
+        return w
+
+    clobber_prof, clobber_reason = build_riscv_profile(
+        _with_switch_body(base64, _jal_clobber_owner)
+    )
+    assert clobber_reason == "ok" and clobber_prof is not None
+    assert (
+        clobber_prof.switch_static_reason
+        == "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    assert (
+        _build_refusal(
+            lambda _b, w: w.extend(
+                [_encode_i(103, 1, 0, 5, 0), _encode_i(103, 0, 0, 1, 0)]
+            )
+        )
+        == "scheduler-profile-mismatch:vTaskSwitchContext:indirect-jump"
+    )
+    assert (
+        _build_refusal(
+            lambda b, w: w.append(_encode_j(0, _APP_EXC_ADDR - (b + len(w) * 4)))
+        )
+        == "scheduler-profile-mismatch:vTaskSwitchContext:external-tail"
+    )
+    assert (
+        _build_refusal(
+            lambda b, w: w.extend(
+                [
+                    _encode_b(0, 10, 0, _APP_EXC_ADDR - (b + len(w) * 4)),
+                    _encode_i(103, 0, 0, 1, 0),
+                ]
+            )
+        )
+        == "scheduler-profile-mismatch:vTaskSwitchContext:external-branch"
+    )
+    assert (
+        _build_refusal(lambda _b, _w: None)
+        == "scheduler-profile-mismatch:vTaskSwitchContext:update-boundary"
+    )
+
+
+def test_riscv_switch_edge_guards_gp_const_and_padded_trap_bounds() -> None:
+    from freertos.backtrace.riscv_scheduler_switch import riscv_pc_in_scheduler_symbol
+
+    base = _synthetic_freertos_elf(xlen=32)
+    base64 = _synthetic_freertos_elf(xlen=64)
+    base_prof, _ = build_riscv_profile(base)
+    assert base_prof is not None
+    load_fn = 3
+    store_fn = 3
+    sf_off = 0x100
+
+    # xPortStartFirstTask: 5 insns fails terminal while 6 insns passes terminal to slots.
+    assert build_riscv_profile(
+        _patch_text(
+            base,
+            sf_off,
+            [
+                _encode_i(19, 2, 0, 2, 0),
+                _encode_i(19, 2, 0, 2, 0),
+                _encode_i(19, 2, 0, 2, 0),
+                _encode_i(19, 2, 0, 2, 31 * 4),
+                _encode_i(103, 0, 0, 1, 0),
+            ],
+        )
+    ) == (None, "scheduler-profile-mismatch:xPortStartFirstTask:terminal")
+    assert build_riscv_profile(
+        _patch_text(
+            base,
+            sf_off,
+            [
+                _encode_i(19, 2, 0, 2, 0),
+                _encode_i(19, 2, 0, 2, 0),
+                _encode_i(19, 2, 0, 2, 0),
+                _encode_i(19, 2, 0, 2, 0),
+                _encode_i(19, 2, 0, 2, 31 * 4),
+                _encode_i(103, 0, 0, 1, 0),
+            ],
+        )
+    ) == (None, "scheduler-profile-mismatch:xPortStartFirstTask:slots")
+
+    # Overwrite x2 (tcb_reg) with non-tcb load before lw sp, 0(sp) -> tcb_regs.discard(rd).
+    # Overwrite crit_reg (x6) with addi before sw x5, 0(x6) -> written discard clears crit_regs.
+    def _custom_sf(
+        *,
+        clobber_sp_load: bool = False,
+        clobber_crit: bool = False,
+        base_off: int = sf_off,
+    ) -> list[int]:
+        sf_base = _TEXT_BASE + base_off
+        w: list[int] = []
+        _asm_load_sym(w, sf_base, 2, _TCB_PTR, 2)
+        if clobber_sp_load:
+            w.append(_encode_i(3, 2, 2, 0, 0))  # non-tcb lw discards x2 from tcb_regs
+        w.append(_encode_i(3, 2, 2, 2, 0))
+        w.append(_encode_i(3, 1, 2, 2, 0))
+        w.extend(_encode_i(3, reg, 2, 2, (reg - 3) * 4) for reg in range(7, 32))
+        w.append(_encode_i(3, 5, 2, 2, 29 * 4))
+        _asm_load_sym(w, sf_base, 6, _CRIT_PTR, 2)
+        if clobber_crit:
+            w.append(_encode_i(19, 6, 0, 6, 4))  # addi x6 clears x6 from crit_regs
+        w.append(_encode_s(35, 2, 6, 5, 0))
+        w.append(_encode_i(3, 5, 2, 2, 30 * 4))
+        w.append(_encode_i(19, 5, 0, 5, 8))
+        w.append(_encode_i(115, 0, 1, 5, 0x300))
+        w.append(_encode_i(3, 5, 2, 2, 2 * 4))
+        w.append(_encode_i(3, 6, 2, 2, 3 * 4))
+        w.append(_encode_i(19, 2, 0, 2, 31 * 4))
+        w.append(_encode_i(103, 0, 0, 1, 0))
+        return w
+
+    assert build_riscv_profile(
+        _patch_text(base, sf_off, _custom_sf(clobber_sp_load=True))
+    ) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:sequence",
+    )
+    assert build_riscv_profile(
+        _patch_text(base, sf_off, _custom_sf(clobber_crit=True))
+    ) == (
+        None,
+        "scheduler-profile-mismatch:xPortStartFirstTask:sequence",
+    )
+
+    # GP-relative addressing via __global_pointer$ for xPortStartFirstTask and vTaskSwitchContext.
+    gp_addr = _TCB_PTR + 0x100
+    tcb_gp_off = _TCB_PTR - gp_addr
+    crit_gp_off = _CRIT_PTR - gp_addr
+    ready_gp_off = _READY_LISTS - gp_addr
+
+    sf_gp = [
+        _encode_i(3, 2, 2, 3, tcb_gp_off),
+        _encode_i(3, 2, 2, 2, 0),
+        _encode_i(3, 1, 2, 2, 0),
+        *(_encode_i(3, reg, 2, 2, (reg - 3) * 4) for reg in range(7, 32)),
+        _encode_i(3, 5, 2, 2, 29 * 4),
+        _encode_i(3, 6, 2, 3, crit_gp_off),
+        _encode_s(35, 2, 6, 5, 0),
+        _encode_i(3, 5, 2, 2, 30 * 4),
+        _encode_i(19, 5, 0, 5, 8),
+        _encode_i(115, 0, 1, 5, 0x300),
+        _encode_i(3, 5, 2, 2, 2 * 4),
+        _encode_i(3, 6, 2, 2, 3 * 4),
+        _encode_i(19, 2, 0, 2, 31 * 4),
+        _encode_i(103, 0, 0, 1, 0),
+    ]
+    gp_elf = _patch_text(
+        replace(base, anchors=(*base.anchors, ("__global_pointer$", gp_addr))),
+        sf_off,
+        [*sf_gp, *([0x00000013] * (40 - len(sf_gp)))],
+    )
+
+    def _gp_switch(_sw_base: int) -> list[int]:
+        w: list[int] = [
+            _encode_i(19, 2, 0, 2, -16),
+            _encode_i(19, 14, 0, 3, ready_gp_off),
+            _encode_i(3, 15, 2, 14, 8),
+            _encode_i(3, 14, 2, 15, 24),
+            _encode_i(19, 13, 0, 3, tcb_gp_off - 4),
+            _encode_i(19, 15, 0, 13, 4),  # const_addrs[a5] == _TCB_PTR via addi!
+            _encode_s(35, 2, 15, 14, 0),
+            _encode_i(19, 2, 0, 2, 16),
+            _encode_i(103, 0, 0, 1, 0),
+        ]
+        return w
+
+    gp_prof, gp_reason = build_riscv_profile(_with_switch_body(gp_elf, _gp_switch))
+    assert gp_reason == "ok" and gp_prof is not None
+    assert gp_prof.switch_static_reason == "ok"
+
+    def _expect_sw_reason(body_fn, expected: str) -> RiscvSchedulerProfile:
+        p, r = build_riscv_profile(_with_switch_body(base64, body_fn))
+        assert r == "ok" and p is not None
+        assert p.switch_static_reason == expected
+        return p
+
+    # Negative provenance checks inside _verify_vtask_switch:
+    # 1. jalr clears all provenance -> update-source rather than indirect-jump.
+    _expect_sw_reason(
+        lambda b: [
+            _encode_i(19, 2, 0, 2, -16),
+            *(
+                _la_pair := [
+                    _encode_u(23, 14, ((_READY_LISTS - (b + 4)) + 0x800) & ~0xFFF),
+                    _encode_i(
+                        19,
+                        14,
+                        0,
+                        14,
+                        (_READY_LISTS - (b + 4))
+                        - (((_READY_LISTS - (b + 4)) + 0x800) & ~0xFFF),
+                    ),
+                ]
+            ),
+            _encode_i(3, 15, load_fn, 14, 8),
+            _encode_i(3, 14, load_fn, 15, 24),
+            _encode_i(103, 1, 0, 5, 0),  # jalr ra, t0 clears provenance!
+            _encode_u(23, 15, ((_TCB_PTR - (b + 24)) + 0x800) & ~0xFFF),
+            _encode_i(
+                19,
+                15,
+                0,
+                15,
+                (_TCB_PTR - (b + 24)) - (((_TCB_PTR - (b + 24)) + 0x800) & ~0xFFF),
+            ),
+            _encode_s(35, store_fn, 15, 14, 0),
+            _encode_i(19, 2, 0, 2, 16),
+            _encode_i(103, 0, 0, 1, 0),
+        ],
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source",
+    )
+
+    def _switch_with_provenance_break(mutator) -> str:
+        def _body(sw_base: int) -> list[int]:
+            w: list[int] = [_encode_i(19, 2, 0, 2, -16)]
+            mutator(sw_base, w)
+            w.extend([_encode_i(19, 2, 0, 2, 16), _encode_i(103, 0, 0, 1, 0)])
+            return w
+
+        p, r = build_riscv_profile(_with_switch_body(base64, _body))
+        assert r == "ok" and p is not None
+        return p.switch_static_reason
+
+    # 2. Load with imm == 0 or rn == 2 (sp) or base_is_tcb or rt == x0 fails update-source.
+    def _imm_zero_or_bad(imm_val: int, rn_val: int):
+        def _m(b: int, w: list[int]) -> None:
+            _asm_la(w, b, 14, _READY_LISTS)
+            w.append(_encode_i(3, 15, load_fn, 14 if rn_val != 2 else 2, imm_val))
+            w.append(_encode_i(3, 14, load_fn, 15, 24))
+            _asm_la(w, b, 15, _TCB_PTR)
+            w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+        return _m
+
+    assert _switch_with_provenance_break(_imm_zero_or_bad(0, 14)) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+    assert _switch_with_provenance_break(_imm_zero_or_bad(8, 2)) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    # 3. Loading from gp (x3) when gp is NOT a const addr works (proves rn != 2, not rn != 3),
+    # whereas imm == 1 works (proves imm > 0, not imm > 1).
+    def _gp_and_imm1(b: int, w: list[int]) -> None:
+        w.append(_encode_i(3, 15, load_fn, 3, 1))
+        w.append(_encode_i(3, 14, load_fn, 15, 1))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+    assert _switch_with_provenance_break(_gp_and_imm1) == "ok"
+
+    # 4. Loading from base_is_tcb (via tcb_addr_regs AND const_addrs + imm == tcb_ptr) fails update-source.
+    def _base_tcb(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _TCB_PTR - 8)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(3, 14, load_fn, 15, 24))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+    assert _switch_with_provenance_break(_base_tcb) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    # 5. Storing x0 to _TCB_PTR fails update-source (rt != 0), even though _owner check ignores x0.
+    def _store_x0(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 0, 0))
+
+    assert _switch_with_provenance_break(_store_x0) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    # 6. Branch target (`jal x0`) clears owner provenance -> update-source.
+    def _branch_target_clears(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(3, 9, load_fn, 15, 24))  # s1 = owner (callee-saved)
+        w.append(
+            _encode_j(0, 4)
+        )  # jal x0, next insn clears owner_regs at branch target
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 9, 0))
+
+    assert _switch_with_provenance_break(_branch_target_clears) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    # Callee-saved `s1` survives `jal ra, external`, whereas `jal s1, external` clears `op[1]` (s1)!
+    def _jal_s1_clobber(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(3, 9, load_fn, 15, 24))
+        w.append(
+            _encode_j(9, _APP_EXC_ADDR - (b + len(w) * 4))
+        )  # jal s1, helper clears s1
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 9, 0))
+
+    assert _switch_with_provenance_break(_jal_s1_clobber) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    def _with_extra_nops(
+        b: int, *, pre_nop: bool = False, post_nop: bool = False
+    ) -> list[int]:
+        w: list[int] = [_encode_i(19, 2, 0, 2, -16)]
+        if pre_nop:
+            w.append(_encode_i(19, 5, 0, 0, 1))
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, 3, 14, 8))
+        w.append(_encode_i(3, 14, 3, 15, 24))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, 3, 15, 14, 0))
+        if post_nop:
+            w.append(_encode_i(19, 5, 0, 0, 1))
+        w.append(_encode_i(19, 2, 0, 2, 16))
+        w.append(_encode_i(103, 0, 0, 1, 0))
+        return w
+
+    pre_nop_prof = _expect_sw_reason(lambda b: _with_extra_nops(b, pre_nop=True), "ok")
+    post_nop_prof = _expect_sw_reason(
+        lambda b: _with_extra_nops(b, post_nop=True), "ok"
+    )
+    assert pre_nop_prof.fingerprint != post_nop_prof.fingerprint
+
+    # Padded trap handler > 0x200 bytes tests trap_span range in riscv_pc_in_scheduler_symbol.
+    text_sec, attr_sec = base.sections
+    buf = bytearray(text_sec.data)
+    restore_pop_pc = base_prof.restore_pop_sp_pc
+    extra_nops = 96
+    tail_start = restore_pop_pc - _TEXT_BASE
+    tail_bytes = buf[tail_start : base_prof.trap_end - _TEXT_BASE]
+    buf[tail_start : tail_start + extra_nops * 4] = (0x00000013).to_bytes(
+        4, "little"
+    ) * extra_nops
+    buf[tail_start + extra_nops * 4 : tail_start + extra_nops * 4 + len(tail_bytes)] = (
+        tail_bytes
+    )
+    padded_elf = replace(base, sections=(replace(text_sec, data=bytes(buf)), attr_sec))
+    padded_prof, padded_reason = build_riscv_profile(padded_elf)
+    assert padded_reason == "ok" and padded_prof is not None
+    assert padded_prof.trap_end > padded_prof.trap_start + 0x200
+    assert (
+        riscv_pc_in_scheduler_symbol(padded_elf, padded_prof.trap_start + 0x204) is True
+    )
+    assert riscv_pc_in_scheduler_symbol(padded_elf, padded_prof.trap_end) is False
+    assert padded_prof.fingerprint != base_prof.fingerprint
+
+    # Additional build_riscv_profile guards: bad pointer size, missing pxCurrentTCB alone,
+    # exact adjacent switch_end == trap_start, and overlap with xPortStartFirstTask first.
+    assert build_riscv_profile(replace(base, pointer_size=2)) == (
+        None,
+        "scheduler-profile-unsupported-image",
+    )
+    assert build_riscv_profile(
+        replace(
+            base,
+            anchors=tuple(a for a in base.anchors if a[0] != "pxCurrentTCB"),
+        )
+    ) == (None, "scheduler-profile-symbol-missing:kernel-globals")
+    adj_syms = tuple(
+        CodeSymbol("vTaskSwitchContext", _TEXT_BASE + 0x400, 0x400)
+        if s.name == "vTaskSwitchContext"
+        else s
+        for s in base.symbols
+    )
+    adj_prof, adj_reason = build_riscv_profile(replace(base, symbols=adj_syms))
+    assert (
+        adj_reason == "ok"
+        and adj_prof is not None
+        and adj_prof.switch_end == adj_prof.trap_start
+    )
+
+    # Extend vTaskSwitchContext span into [0x400, 0x580) (falling back to runtime)
+    # and place xPortStartFirstTask at 0x500 so ordered checks overlap with xPortStartFirstTask.
+    sf_overlap_start = 0x500
+    sf_words = _custom_sf(base_off=sf_overlap_start)
+    overlap_sf_elf = _patch_text(
+        replace(
+            base,
+            symbols=tuple(
+                CodeSymbol("vTaskSwitchContext", _TEXT_BASE + 0x400, 0x180)
+                if s.name == "vTaskSwitchContext"
+                else s
+                for s in base.symbols
+            ),
+            anchors=tuple(
+                ("xPortStartFirstTask", _TEXT_BASE + sf_overlap_start)
+                if a[0] == "xPortStartFirstTask"
+                else a
+                for a in base.anchors
+            ),
+        ),
+        sf_overlap_start,
+        sf_words,
+    )
+    assert build_riscv_profile(overlap_sf_elf) == (
+        None,
+        "scheduler-profile-symbol-overlap:vTaskSwitchContext:xPortStartFirstTask",
+    )
+
+    # CFG dead tail after ret fails cfg-partition (proves ret closes CFG edges).
+    def _dead_tail_after_ret(sw_base: int) -> list[int]:
+        w = _with_extra_nops(sw_base)
+        w.append(0x00000013)
+        return w
+
+    _expect_sw_reason(
+        _dead_tail_after_ret,
+        "scheduler-profile-mismatch:vTaskSwitchContext:cfg-partition",
+    )
+
+    # beq branch target and internal jal x1 target reset provenance before store.
+    def _beq_clears(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(3, 9, load_fn, 15, 24))
+        w.append(_encode_b(0, 10, 0, 4))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 9, 0))
+
+    assert _switch_with_provenance_break(_beq_clears) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    def _internal_jal_ra_clears(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(3, 9, load_fn, 15, 24))
+        w.append(_encode_j(1, 4))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 9, 0))
+
+    assert _switch_with_provenance_break(_internal_jal_ra_clears) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    # Register x1 (rd/dst == 1) works as owner and copy source/destination.
+    _expect_sw_reason(
+        lambda b: (
+            ((w := [_encode_i(19, 2, 0, 2, -16)]) or True)
+            and (
+                _asm_la(w, b, 14, _READY_LISTS)
+                or w.extend(
+                    [
+                        _encode_i(3, 15, load_fn, 14, 8),
+                        _encode_i(3, 1, load_fn, 15, 24),  # owner in ra (x1): rd=1
+                        _encode_i(19, 1, 0, 1, 0),  # addi x1, x1, 0: src=1
+                        _encode_r_add(1, 1, 0),  # add x1, x1, x0: dst=1
+                    ]
+                )
+                or _asm_la(w, b, 15, _TCB_PTR)
+                or w.extend(
+                    [
+                        _encode_s(35, store_fn, 15, 1, 0),
+                        _encode_i(19, 2, 0, 2, 16),
+                        _encode_i(103, 0, 0, 1, 0),
+                    ]
+                )
+                or w
+            )
+        ),
+        "ok",
+    )
+
+    # Copy tcb_addr_reg via add and addi ..., 0 so load_op sees base_is_tcb; also clear via ori/addi.
+    def _copy_tcb_via_add(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _TCB_PTR)
+        w.append(_encode_r_add(16, 14, 0))
+        w.append(_encode_i(19, 17, 0, 16, 0))
+        w.append(_encode_i(3, 15, load_fn, 17, 8))  # base_is_tcb via tcb_addr_regs
+        w.append(_encode_i(3, 14, load_fn, 15, 24))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+    assert _switch_with_provenance_break(_copy_tcb_via_add) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    # Overwriting list_item / owner / tcb_addr with non-zero addi and ori clears provenance.
+    def _ori_clears_owner(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(3, 14, load_fn, 15, 24))
+        w.append(
+            _encode_i(19, 14, 6, 14, 1)
+        )  # ori a4, a4, 1 clears owner_regs via written
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+    assert _switch_with_provenance_break(_ori_clears_owner) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    def _ori_clears_list(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(
+            _encode_i(19, 15, 6, 15, 1)
+        )  # ori a5, a5, 1 clears list_item_regs via written
+        w.append(_encode_i(3, 14, load_fn, 15, 24))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+    assert _switch_with_provenance_break(_ori_clears_list) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    def _addi_clears_owner(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(3, 14, load_fn, 15, 24))
+        w.append(_encode_i(19, 14, 0, 14, 4))  # addi a4, a4, 4 clears owner_regs
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+    assert _switch_with_provenance_break(_addi_clears_owner) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+    def _addi_clears_list(b: int, w: list[int]) -> None:
+        _asm_la(w, b, 14, _READY_LISTS)
+        w.append(_encode_i(3, 15, load_fn, 14, 8))
+        w.append(_encode_i(19, 15, 0, 15, 4))  # addi a5, a5, 4 clears list_item_regs
+        w.append(_encode_i(3, 14, load_fn, 15, 24))
+        _asm_la(w, b, 15, _TCB_PTR)
+        w.append(_encode_s(35, store_fn, 15, 14, 0))
+
+    assert _switch_with_provenance_break(_addi_clears_list) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
+    )
+
+
+def _encode_r_add(rd: int, rs1: int, rs2: int) -> int:
+    return ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | ((rd & 31) << 7) | 51
+
+
+# --- stack_frame_profile: initializer evaluation and trap analysis edges -----
+
+_INIT_ADDR_OFFSET = 0x1F00
+
+
+def _initializer_elf(
+    program: list[int],
+    *,
+    xlen: int = 32,
+    anchors_extra: tuple[tuple[str, int], ...] = (),
+    symbols_extra: tuple[CodeSymbol, ...] = (),
+    drop_init_anchor: bool = False,
+    drop_start_first_anchor: bool = False,
+) -> ElfImage:
+    """Build a synthetic port image whose pxPortInitialiseStack is *program*."""
+    base = _synthetic_freertos_elf(xlen=xlen)
+    text, attributes = base.sections
+    init_addr = text.address + _INIT_ADDR_OFFSET
+    blob = b"".join((word & 0xFFFFFFFF).to_bytes(4, "little") for word in program)
+    moved = (
+        text.data[:_INIT_ADDR_OFFSET]
+        + blob
+        + text.data[_INIT_ADDR_OFFSET + len(blob) :]
+    )
+    anchors = tuple(
+        anchor
+        for anchor in base.anchors
+        if not (drop_start_first_anchor and anchor[0] == "xPortStartFirstTask")
+    )
+    if not drop_init_anchor:
+        anchors = (*anchors, ("pxPortInitialiseStack", init_addr))
+    symbols = (
+        *base.symbols,
+        CodeSymbol("pxPortInitialiseStack", init_addr, len(blob)),
+        *symbols_extra,
+    )
+    return replace(
+        base,
+        sections=(replace(text, data=moved), attributes),
+        symbols=symbols,
+        anchors=(*anchors, *anchors_extra),
+    )
+
+
+def test_riscv_initial_alu_evaluates_every_value_shape() -> None:
+    from freertos.stack_frame_profile import (
+        MAX_FRAME_READ,
+        _InitialMstatus,
+        _InitialStackAddress,
+        _riscv_initial_alu,
+    )
+
+    mask = 0xFFFFFFFF
+    stack = _InitialStackAddress("task", -8)
+    assert _riscv_initial_alu("add", 5, stack, mask) == _InitialStackAddress("task", -3)
+    assert _riscv_initial_alu("sub", stack, 4, mask) == _InitialStackAddress(
+        "task", -12
+    )
+    assert _riscv_initial_alu("add", stack, -MAX_FRAME_READ - 8, mask) is None
+    assert _riscv_initial_alu("add", 3, 4, mask) == 7
+    assert _riscv_initial_alu("addiw", 0x7FFFFFFF, 1, mask) == 0x80000000
+    assert _riscv_initial_alu("sub", 3, 4, mask) == 0xFFFFFFFF
+    assert _riscv_initial_alu("and", 0b1100, 0b1010, mask) == 0b1000
+    assert _riscv_initial_alu("or", 0b1100, 0b1010, mask) == 0b1110
+    assert _riscv_initial_alu("xor", 0b1100, 0b1010, mask) == 0b0110
+    assert _riscv_initial_alu("slli", 1, 3, mask) == 8
+    assert _riscv_initial_alu("mul", 1, 2, mask) is None
+    assert _riscv_initial_alu("add", 1, None, mask) is None
+    status = _InitialMstatus(0b0110, 0b1001)
+    assert _riscv_initial_alu("xor", status, 0b0001, mask) == _InitialMstatus(
+        0b0110, 0b1000
+    )
+    assert _riscv_initial_alu("xor", status, 0b0101, mask) is None
+
+
+def test_riscv_initial_stack_fails_closed_on_malformed_initializers() -> None:
+    from freertos.stack_frame_profile import _riscv_initial_stack
+
+    def _stack(program: list[int]) -> object:
+        return _riscv_initial_stack(_initializer_elf(program), 4)
+
+    ret = _encode_i(103, 0, 0, 1, 0)
+    # A jump outside the decoded initializer leaves the evaluator without code.
+    assert _stack([_encode_j(0, 0x400)]) is None
+    # Caller-region access below the current local sp.
+    assert (
+        _stack(
+            [
+                _encode_i(19, 2, 0, 2, -16),
+                _encode_i(3, 5, 2, 2, -20),
+                ret,
+            ]
+        )
+        is None
+    )
+    # Caller-region load of a slot the initializer never stored.
+    assert (
+        _stack(
+            [
+                _encode_i(19, 2, 0, 2, -16),
+                _encode_s(35, 2, 2, 11, 0),
+                _encode_i(19, 2, 0, 2, -16),
+                _encode_i(3, 5, 2, 2, 0),
+                ret,
+            ]
+        )
+        is None
+    )
+    # Task-region store from a register with no proven value.
+    assert _stack([_encode_s(35, 2, 10, 20, -4), ret]) is None
+    # Two different sources for one task slot.
+    assert (
+        _stack(
+            [
+                _encode_s(35, 2, 10, 11, -4),
+                _encode_s(35, 2, 10, 12, -4),
+                ret,
+            ]
+        )
+        is None
+    )
+    # Task-region load.
+    assert _stack([_encode_i(3, 5, 2, 10, -4), ret]) is None
+    # Load from an address that is neither a stack slot nor xTaskReturnAddress.
+    assert _stack([_encode_i(3, 5, 2, 0, 0), ret]) is None
+    # Taken bne between two proven integers jumps to a load that fails closed.
+    assert (
+        _stack(
+            [
+                _encode_i(19, 5, 0, 0, 1),
+                _encode_b(1, 5, 0, 8),
+                _encode_i(19, 5, 0, 5, 0),
+                _encode_i(3, 5, 2, 0, 0),
+            ]
+        )
+        is None
+    )
+    # Untaken beq falls through to a ret without a stack decrement.
+    assert (
+        _stack(
+            [
+                _encode_i(19, 5, 0, 0, 1),
+                _encode_b(0, 5, 0, 8),
+                ret,
+            ]
+        )
+        is None
+    )
+    # Branch operands that are not proven integers.
+    assert _stack([_encode_b(0, 10, 0, 8), ret]) is None
+    # Instructions the evaluator refuses outright.
+    assert _stack([0x30200073]) is None
+    # Writing sp from a non-stack value.
+    assert _stack([_encode_i(19, 2, 0, 0, 0), ret]) is None
+    # A bounded initializer whose decoded stream ends without ret.
+    assert _stack([_encode_i(19, 2, 0, 2, -124)]) is None
+    # A pure quiescent stream falls through to the end of the decoded block.
+    assert _stack([_encode_i(19, 5, 0, 5, 0)]) is None
+    # A self-loop exhausts the bounded evaluation budget.
+    assert _stack([_encode_i(19, 0, 0, 0, 0), _encode_j(0, -4)]) is None
+
+
+_TRAP_BASE = _TEXT_BASE + 0x800
+_TRAP_KEEP_PC = (
+    _TRAP_BASE + 0x74
+)  # auipc x5, __global_pointer$ target of xCriticalNesting
+_TRAP_TCB_LOAD_PC = _TRAP_BASE + 0x88  # auipc x5, pxCurrentTCB
+_TRAP_TCB_STORE_PC = _TRAP_BASE + 0x90  # sw x2, 0(x5)
+_TRAP_MCAUSE_PC = _TRAP_BASE + 0x94  # csrr a0, mcause
+_TRAP_MSTATUS_PC = _TRAP_BASE + 0x80  # csrr x5, mstatus
+_TRAP_MSTATUS_STORE_PC = _TRAP_BASE + 0x84  # sw x5, 120(sp)
+_TRAP_BRANCH_PC = _TRAP_BASE + 0x9C  # bge a0, x0, synchronous_exception
+
+
+def _trap_pre_proc(elf: ElfImage) -> dict[int, tuple]:
+    from core.insn_riscv import RiscvCodeParser
+
+    return RiscvCodeParser(
+        elf, "freertos_risc_v_trap_handler", "processed_source"
+    ).instructions()
+
+
+def _trap_restore_code(elf: ElfImage) -> dict[int, tuple]:
+    from core.insn_riscv import RiscvCodeParser
+
+    return RiscvCodeParser(elf, "processed_source").instructions(terminal=("mret",))
+
+
+def _prologue_kwargs(elf: ElfImage) -> dict[str, object]:
+    anchors = dict(elf.anchors)
+    return {
+        "trap_start": anchors["freertos_risc_v_trap_handler"],
+        "proc_pc": anchors["processed_source"],
+        "async_sym": anchors["asynchronous_interrupt"],
+        "sync_sym": anchors["synchronous_exception"],
+        "word": 4,
+        "mask": 0xFFFFFFFF,
+        "tcb_ptr": _TCB_PTR,
+        "crit_val_ptr": _CRIT_VAL,
+        "has_crit_globals": True,
+    }
+
+
+def test_riscv_derive_prologue_slots_refusal_paths() -> None:
+    from freertos.stack_frame_profile import (
+        RiscvTrapAnalysis,
+        RiscvTrapPrologue,
+        _derive_prologue_slots,
+        analyze_riscv_trap_blocks,
+    )
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    prologue_code = _trap_pre_proc(elf)
+    async_pc = dict(elf.anchors)["asynchronous_interrupt"]
+    trap = {pc: op for pc, op in prologue_code.items() if pc < async_pc}
+
+    def _derive(code: dict[int, tuple], *, has_crit: bool = True) -> object:
+        return _derive_prologue_slots(
+            code,
+            word=4,
+            mask=0xFFFFFFFF,
+            tcb_ptr=_TCB_PTR,
+            crit_val_ptr=_CRIT_VAL,
+            has_crit_globals=has_crit,
+        )
+
+    assert isinstance(_derive(trap), RiscvTrapPrologue)
+    # Frame size outside the 30/31-word layouts.
+    bad_frame = dict(trap)
+    bad_frame[_TRAP_BASE] = ("addi", 2, 2, -112)
+    assert _derive(bad_frame) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:frame-size"
+    )
+    # A leading instruction that is not the frame decrement.
+    bad_entry = dict(trap)
+    bad_entry[_TRAP_BASE - 4] = ("nop",)
+    assert _derive(bad_entry) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:entry"
+    )
+    # Critical-nesting register stored at two offsets.
+    crit_conflict = dict(trap)
+    crit_conflict[_TRAP_KEEP_PC] = ("auipc", 6, prologue_code[_TRAP_KEEP_PC][2])
+    crit_conflict[_TRAP_KEEP_PC + 4] = ("lw", 6, 6, prologue_code[_TRAP_KEEP_PC + 4][3])
+    crit_conflict[_TRAP_KEEP_PC + 8] = ("sw", 6, 2, 116)
+    crit_conflict[_TRAP_MSTATUS_PC] = ("sw", 6, 2, 112)
+    assert _derive(crit_conflict) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots"
+    )
+    # mstatus register stored at two offsets.
+    mstatus_conflict = dict(trap)
+    mstatus_conflict[_TRAP_TCB_LOAD_PC] = ("sw", 5, 2, 112)
+    assert _derive(mstatus_conflict) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots"
+    )
+    # A GPR is stored twice (clobbered before its first save).
+    clobbered = dict(trap)
+    clobbered[_TRAP_BASE + 4] = ("addi", 5, 0, 1)
+    clobbered[_TRAP_BASE + 0x74] = ("sw", 5, 2, 72)
+    clobbered[_TRAP_BASE + 0x78] = ("sw", 5, 2, 76)
+    assert _derive(clobbered) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:gpr-slots"
+    )
+    # A missing GPR save leaves 27 of the 28 expected slots.
+    missing_gpr = dict(trap)
+    del missing_gpr[_TRAP_BASE + 8]
+    assert _derive(missing_gpr) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:gpr-slots"
+    )
+    # No mstatus save slot at all.
+    no_mstatus = dict(trap)
+    no_mstatus[_TRAP_MSTATUS_PC] = ("nop",)
+    no_mstatus[_TRAP_MSTATUS_STORE_PC] = ("nop",)
+    assert _derive(no_mstatus) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots"
+    )
+    # A 31-word frame needs the critical-nesting globals proved.
+    assert _derive(trap, has_crit=False) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots"
+    )
+    # A 30-word frame refuses a critical-nesting save slot.
+    old_elf = _synthetic_variant_freertos_elf(xlen=32, variant="v10_3")
+    old_analysis = analyze_riscv_trap_blocks(old_elf)
+    assert isinstance(old_analysis, RiscvTrapAnalysis)
+    old_trap = {
+        pc: op
+        for pc, op in _trap_pre_proc(old_elf).items()
+        if pc < old_analysis.prologue.tcb_store_pc + 4
+    }
+    assert _derive_prologue_slots(
+        old_trap,
+        word=4,
+        mask=0xFFFFFFFF,
+        tcb_ptr=_TCB_PTR,
+        crit_val_ptr=None,
+        has_crit_globals=True,
+    ) == ("scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots")
+    # Nothing writes the running task's SP into pxCurrentTCB.
+    no_tcb_store = dict(trap)
+    no_tcb_store[_TRAP_TCB_STORE_PC] = ("nop",)
+    assert _derive(no_tcb_store) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:prologue"
+    )
+
+
+def test_riscv_analyze_trap_prologue_refusal_paths() -> None:
+    from freertos.stack_frame_profile import _analyze_trap_prologue
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    pre_proc = _trap_pre_proc(elf)
+    kwargs = _prologue_kwargs(elf)
+
+    # Missing mcause/mepc CSR reads.
+    no_mcause = dict(pre_proc)
+    no_mcause[_TRAP_MCAUSE_PC] = ("nop",)
+    assert _analyze_trap_prologue(no_mcause, **kwargs) == (  # type: ignore[arg-type]
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:prologue"
+    )
+    # No async-vs-sync branch.
+    no_branch = dict(pre_proc)
+    no_branch[_TRAP_BRANCH_PC] = ("nop",)
+    assert _analyze_trap_prologue(no_branch, **kwargs) == (  # type: ignore[arg-type]
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:prologue"
+    )
+    # Branch target past the processed_source anchor.
+    assert (
+        _analyze_trap_prologue(  # type: ignore[arg-type]
+            pre_proc,
+            **{**kwargs, "proc_pc": kwargs["async_sym"]},  # type: ignore[dict-item]
+        )
+        == "scheduler-profile-mismatch:freertos_risc_v_trap_handler:prologue"
+    )
+    # Split symbols that disagree with the decoded branch targets.
+    assert (
+        _analyze_trap_prologue(  # type: ignore[arg-type]
+            pre_proc,
+            **{**kwargs, "async_sym": kwargs["async_sym"] + 4},  # type: ignore[operator, dict-item]
+        )
+        == "scheduler-profile-mismatch:freertos_risc_v_trap_handler:prologue"
+    )
+    assert isinstance(_analyze_trap_prologue(pre_proc, **kwargs), tuple)  # type: ignore[arg-type]
+
+
+_DISP_ASYNC_PC = 0x1000
+_DISP_SYNC_PC = 0x1100
+_DISP_PROC_PC = 0x1200
+_DISP_SWITCH_PC = 0x1400
+_DISP_ISR_TOP = 0x2000
+
+
+def _dispatch_code() -> dict[int, tuple]:
+    """Decoded trap dispatch blocks with a provable async/sync EPC store pair."""
+    return {
+        0x1000: ("lui", 6, 0x2000),
+        0x1004: ("lw", 2, 6, 0),
+        0x1008: ("sw", 11, 2, 0),
+        0x100C: ("jal", 1, _DISP_SWITCH_PC),
+        0x1010: ("jal", 0, _DISP_PROC_PC),
+        0x1100: ("addi", 11, 11, 4),
+        0x1104: ("sw", 11, 2, 0),
+        0x1108: ("lui", 6, 0x2000),
+        0x110C: ("lw", 2, 6, 0),
+        0x1110: ("addi", 5, 0, 11),
+        0x1114: ("bne", 10, 5, 0x1120),
+        0x1118: ("jal", 1, _DISP_SWITCH_PC),
+        0x111C: ("jal", 0, _DISP_PROC_PC),
+        0x1120: ("nop",),
+        0x1124: ("jal", 0, 0x1120),
+    }
+
+
+def _dispatch(
+    code: dict[int, tuple],
+    *,
+    split_syms: tuple[int | None, ...] = (None, None, None, None),
+    isr_top: int | None = _DISP_ISR_TOP,
+) -> object:
+    from freertos.stack_frame_profile import _analyze_trap_dispatch
+
+    elf = replace(
+        _synthetic_freertos_elf(xlen=32),
+        anchors=(
+            *_synthetic_freertos_elf(xlen=32).anchors,
+            ("freertos_risc_v_application_exception_handler", _APP_EXC_ADDR),
+        ),
+    )
+    return _analyze_trap_dispatch(
+        elf,
+        code,
+        split_syms=split_syms,
+        proc_pc=_DISP_PROC_PC,
+        async_pc=_DISP_ASYNC_PC,
+        sync_pc=_DISP_SYNC_PC,
+        mcause_reg=10,
+        mepc_reg=11,
+        switch_start=_DISP_SWITCH_PC,
+        isr_top_ptr=isr_top,
+        word=4,
+        mask=0xFFFFFFFF,
+    )
+
+
+def test_riscv_analyze_trap_dispatch_refusal_paths() -> None:
+    from freertos.stack_frame_profile import RiscvTrapDispatch
+
+    base = _dispatch_code()
+    resolved = _dispatch(base)
+    assert isinstance(resolved, tuple)
+    dispatch, refused = resolved
+    assert isinstance(dispatch, RiscvTrapDispatch)
+    assert dispatch.async_epc_store_pc == 0x1008
+    assert dispatch.sync_epc_store_pc == 0x1104
+    assert dispatch.unhandled_sync_pcs == (0x1120, 0x1124)
+    assert dispatch.unhandled_sync_on_isr_stack is False
+    assert dispatch.app_exc_call_pc is None
+    assert dispatch.after_switch_async_pcs == frozenset({0x1010})
+    assert refused == (
+        (0x1010, 0x1100, "scheduler-transition-unproven"),
+        (0x111C, 0x1120, "scheduler-transition-unproven"),
+    )
+
+    # The non-split dispatch needs xISRStackTop to locate the ISR stack switch.
+    assert _dispatch(base, isr_top=None) == (
+        "scheduler-profile-symbol-missing:kernel-globals"
+    )
+    no_async_sp_load = dict(base)
+    del no_async_sp_load[0x1004]
+    assert _dispatch(no_async_sp_load) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:isr-sp"
+    )
+    # Nothing follows the asynchronous ISR stack load.
+    no_post_async = {pc: op for pc, op in base.items() if pc < 0x1008}
+    assert _dispatch(no_post_async) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:isr-sp"
+    )
+    # A missing asynchronous EPC store cannot be routed.
+    no_async_epc = dict(base)
+    del no_async_epc[0x1008]
+    assert _dispatch(no_async_epc) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:epc-store"
+    )
+    # The switch call is the last instruction of the interrupt dispatch block.
+    trailing_call = dict(base)
+    del trailing_call[0x1010]
+    assert _dispatch(trailing_call) == (
+        "scheduler-profile-mismatch:handle_interrupt:switch-ret"
+    )
+    # A second synchronous switch call is ambiguous.
+    duplicate_switch = dict(base)
+    duplicate_switch[0x1120] = ("jal", 1, _DISP_SWITCH_PC)
+    assert _dispatch(duplicate_switch) == (
+        "scheduler-profile-mismatch:handle_exception:switch-call"
+    )
+    # No ecall branch and no ecall immediate.
+    no_ecall = dict(base)
+    no_ecall[0x1110] = ("nop",)
+    no_ecall[0x1114] = ("nop",)
+    assert _dispatch(no_ecall) == (
+        "scheduler-profile-mismatch:handle_exception:structure"
+    )
+    # No ecall branch but the ecall immediate survives: the non-split path needs the branch.
+    branch_elsewhere = dict(base)
+    branch_elsewhere[0x1114] = ("beq", 12, 5, 0x1120)
+    assert _dispatch(branch_elsewhere) == (
+        "scheduler-profile-mismatch:handle_exception:structure"
+    )
+    # The unhandled synchronous target lies outside the exception block.
+    far_target = dict(base)
+    far_target[0x1114] = ("bne", 10, 5, 0x2000)
+    assert _dispatch(far_target) == (
+        "scheduler-profile-mismatch:handle_exception:structure"
+    )
+    # No synchronous ISR stack load to partition on.
+    no_sync_sp_load = {pc: op for pc, op in base.items() if pc not in (0x1108, 0x110C)}
+    assert _dispatch(no_sync_sp_load) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:isr-sp"
+    )
+    # The synchronous switch call runs before the ISR stack load.
+    early_switch = dict(base)
+    early_switch[0x1108] = ("jal", 1, _DISP_SWITCH_PC)
+    early_switch[0x110C] = ("jal", 0, _DISP_PROC_PC)
+    early_switch[0x1118] = ("lui", 6, 0x2000)
+    early_switch[0x111C] = ("lw", 2, 6, 0)
+    assert _dispatch(early_switch) == (
+        "scheduler-profile-mismatch:handle_exception:structure"
+    )
+    # Split-symbol layout without a trailing application-exception call.
+    split_code = {
+        0x1000: ("lui", 6, 0x2000),
+        0x1004: ("lw", 2, 6, 0),
+        0x1008: ("sw", 11, 2, 0),
+        0x1100: ("addi", 11, 11, 4),
+        0x1104: ("sw", 11, 2, 0),
+        0x1120: ("jal", 1, _DISP_SWITCH_PC),
+        0x1124: ("jal", 0, _DISP_PROC_PC),
+        0x1140: ("addi", 5, 0, 11),
+        0x1144: ("bne", 10, 5, 0x1150),
+        0x1148: ("jal", 1, _DISP_SWITCH_PC),
+        0x114C: ("jal", 0, _DISP_PROC_PC),
+        0x1150: ("nop",),
+    }
+    assert _dispatch(split_code, split_syms=(0x1000, 0x1100, 0x1120, 0x1140)) == (
+        "scheduler-profile-mismatch:handle_exception:app-handler"
+    )
+    # A split-symbol layout whose exception block calls the application handler.
+    app_code = dict(split_code)
+    app_code[0x1144] = ("bne", 10, 5, 0x1160)
+    app_code[0x1150] = ("jal", 1, _APP_EXC_ADDR)
+    app_code[0x1154] = ("jal", 0, _DISP_PROC_PC)
+    app_code[0x1160] = ("nop",)
+    split_prof = _dispatch(app_code, split_syms=(0x1000, 0x1100, 0x1120, 0x1140))
+    assert isinstance(split_prof, tuple)
+    split_dispatch, _refused = split_prof
+    assert split_dispatch.unhandled_sync_on_isr_stack is True
+    assert split_dispatch.sync_dispatch_start == 0x1140
+    assert split_dispatch.app_exc_call_pc == 0x1150
+
+
+def test_riscv_analyze_trap_restore_refusal_paths() -> None:
+    from freertos.stack_frame_profile import (
+        RiscvTrapAnalysis,
+        RiscvTrapRestore,
+        _analyze_trap_restore,
+        analyze_riscv_trap_blocks,
+    )
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    analysis = analyze_riscv_trap_blocks(elf)
+    assert isinstance(analysis, RiscvTrapAnalysis)
+    restore = _trap_restore_code(elf)
+    restore_pcs = sorted(restore)
+
+    def _restore(code: dict[int, tuple], *, tcb_ptr: int | None = _TCB_PTR) -> object:
+        return _analyze_trap_restore(
+            code,
+            proc_pc=analysis.restore.proc_pc,
+            word=4,
+            mask=0xFFFFFFFF,
+            prologue=analysis.prologue,
+            tcb_ptr=tcb_ptr,
+        )
+
+    resolved = _restore(restore)
+    assert isinstance(resolved, RiscvTrapRestore)
+    assert resolved.pop_pc == restore_pcs[-2]
+    # A stream that does not terminate in mret is refused.
+    assert _restore({pc: op for pc, op in restore.items() if op[0] != "mret"}) == (
+        "scheduler-profile-mismatch:processed_source:terminal"
+    )
+    # The SP pop must add exactly the prologue frame size.
+    bad_pop = dict(restore)
+    bad_pop[restore_pcs[-2]] = ("addi", 2, 2, analysis.prologue.frame_bytes - 4)
+    assert _restore(bad_pop) == ("scheduler-profile-mismatch:processed_source:sp-pop")
+    # Every saved GPR must be restored from its own slot.
+    missing_gpr_slot = {pc: op for pc, op in restore.items() if op != ("lw", 5, 2, 8)}
+    assert _restore(missing_gpr_slot) == (
+        "scheduler-profile-mismatch:processed_source:slots"
+    )
+    # The mstatus slot must be reloaded.
+    no_mstatus_reload = {
+        pc: op
+        for pc, op in restore.items()
+        if op != ("lw", 5, 2, analysis.prologue.mstatus_offset)
+    }
+    assert _restore(no_mstatus_reload) == (
+        "scheduler-profile-mismatch:processed_source:csr-slots"
+    )
+    # The mstatus value must be written back to the CSR.
+    no_mstatus_write = {
+        pc: op for pc, op in restore.items() if op != ("csrw", 0x300, 5)
+    }
+    assert _restore(no_mstatus_write) == (
+        "scheduler-profile-mismatch:processed_source:csr-slots"
+    )
+    # Without a proven TCB load the incoming task SP cannot be identified.
+    assert _restore(restore, tcb_ptr=None) == (
+        "scheduler-profile-mismatch:processed_source:sp-load"
+    )
+
+
+def test_riscv_analyze_trap_blocks_and_switch_verification_edges() -> None:
+    from freertos.stack_frame_profile import (
+        RiscvTrapAnalysis,
+        _riscv_verify_context_switch,
+        _riscv_verify_switch_parts,
+        analyze_riscv_trap_blocks,
+        riscv_zero_lr_sentinel,
+    )
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    assert analyze_riscv_trap_blocks(replace(elf, machine=40)) == (
+        "scheduler-profile-unsupported-image"
+    )
+    analysis = analyze_riscv_trap_blocks(elf)
+    assert isinstance(analysis, RiscvTrapAnalysis)
+    # Without pxPortInitialiseStack the initializer proof fails closed.
+    assert _riscv_verify_switch_parts(elf, analysis) is False
+    assert _riscv_verify_context_switch(elf) is False
+    assert riscv_zero_lr_sentinel(elf) is False
+    ok_elf = _compiled_initializer_elf(32, _COMPILED_INITIALIZERS[32, "optimized"])
+    ok_analysis = analyze_riscv_trap_blocks(ok_elf)
+    assert isinstance(ok_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(ok_elf, ok_analysis) is True
+    assert _riscv_verify_context_switch(ok_elf) is True
+
+    # A trap handler whose epilogue lost its mret cannot decode the restore block.
+    no_mret = _patch_text(elf, analysis.restore.mret_pc - _TEXT_BASE, [0x00000013])
+    assert analyze_riscv_trap_blocks(no_mret) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:decode"
+    )
+    assert _riscv_verify_context_switch(no_mret) is False
+    # A wrong SP pop in the epilogue refuses the whole trap analysis.
+    bad_pop = _patch_text(
+        elf,
+        analysis.restore.pop_pc - _TEXT_BASE,
+        [_encode_i(19, 2, 0, 2, analysis.prologue.frame_bytes - 4)],
+    )
+    assert analyze_riscv_trap_blocks(bad_pop) == (
+        "scheduler-profile-mismatch:processed_source:sp-pop"
+    )
+
+    # A port image whose initializer frame does not match the trap layout is refused.
+    no_initializer = replace(
+        ok_elf,
+        anchors=tuple(a for a in ok_elf.anchors if a[0] != "pxPortInitialiseStack"),
+    )
+    assert _riscv_verify_switch_parts(no_initializer, ok_analysis) is False
+
+    # An initializer that returns a different frame size is refused.
+    wrong_size = _initializer_elf(
+        [
+            _encode_i(19, 10, 0, 10, -120),
+            _encode_i(103, 0, 0, 1, 0),
+        ]
+    )
+    wrong_size_analysis = analyze_riscv_trap_blocks(wrong_size)
+    assert isinstance(wrong_size_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(wrong_size, wrong_size_analysis) is False
+
+    # Storing a wrong initial argument slot is refused.
+    wrong_slots = _initializer_elf(
+        [
+            _encode_i(19, 10, 0, 10, -124),
+            _encode_s(35, 2, 10, 13, 0),
+            ret := _encode_i(103, 0, 0, 1, 0),
+        ]
+    )
+    wrong_slots_analysis = analyze_riscv_trap_blocks(wrong_slots)
+    assert isinstance(wrong_slots_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(wrong_slots, wrong_slots_analysis) is False
+    del ret
+
+    # The initial mstatus must propagate the documented bits.
+    wrong_status = _initializer_elf(
+        [
+            _encode_i(19, 10, 0, 10, -124),
+            _encode_s(35, 2, 10, 11, 0),
+            _encode_s(35, 2, 10, 0, 4),
+            _encode_s(35, 2, 10, 12, 28),
+            _encode_i(115, 5, 2, 0, 0x300),
+            _encode_s(35, 2, 10, 5, 120),
+            _encode_s(35, 2, 10, 0, 116),
+            _encode_i(103, 0, 0, 1, 0),
+        ]
+    )
+    wrong_status_analysis = analyze_riscv_trap_blocks(wrong_status)
+    assert isinstance(wrong_status_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(wrong_status, wrong_status_analysis) is False
+
+    # A valid initializer without the xPortStartFirstTask anchor raises inside the proof.
+    valid_initializer = _compiled_initializer_elf(
+        32, _COMPILED_INITIALIZERS[32, "optimized"]
+    )
+    no_start_first = replace(
+        valid_initializer,
+        anchors=tuple(
+            a for a in valid_initializer.anchors if a[0] != "xPortStartFirstTask"
+        ),
+    )
+    no_start_first_analysis = analyze_riscv_trap_blocks(no_start_first)
+    assert isinstance(no_start_first_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(no_start_first, no_start_first_analysis) is False
+
+    # An unwritable code anchor makes the zero-LR sentinel proof fail closed.
+    assert riscv_zero_lr_sentinel(None) is False
+    assert riscv_zero_lr_sentinel(replace(elf, machine=40)) is False
+    bad_anchor = replace(elf, anchors=(*elf.anchors, ("pxPortInitialiseStack", 0)))
+    assert riscv_zero_lr_sentinel(bad_anchor) is False
+
+
+def test_riscv_decode_trap_sections_and_selection_edges() -> None:
+    from core.elf import Cpu
+    from freertos.stack_frame_profile import (
+        _decode_trap_sections,
+        _select_riscv_context,
+        analyze_riscv_trap_blocks,
+        select_context,
+    )
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    anchors = dict(elf.anchors)
+    assert _decode_trap_sections(
+        replace(
+            elf,
+            anchors=tuple(a for a in elf.anchors if a[0] != "processed_source"),
+        ),
+        None,
+    ) == ("scheduler-profile-symbol-missing:freertos_risc_v_trap_handler")
+    # Split symbols must stay ordered between the trap entry and processed_source.
+    swapped = tuple(
+        ("asynchronous_interrupt", anchors["processed_source"] + 8)
+        if name == "asynchronous_interrupt"
+        else (name, value)
+        for name, value in elf.anchors
+    )
+    assert _decode_trap_sections(replace(elf, anchors=swapped), None) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:order"
+    )
+    # Partially present split symbols are refused.
+    partial = tuple(a for a in elf.anchors if a[0] != "handle_exception")
+    assert _decode_trap_sections(replace(elf, anchors=partial), None) == (
+        "scheduler-profile-symbol-missing:freertos_risc_v_trap_handler"
+    )
+    # Without a vTaskSwitchContext symbol the static switch entry is unresolvable.
+    assert _decode_trap_sections(replace(elf, symbols=()), None) == (
+        "scheduler-profile-symbol-missing:vTaskSwitchContext"
+    )
+    assert analyze_riscv_trap_blocks(replace(elf, symbols=()), switch_start=None) == (
+        "scheduler-profile-symbol-missing:vTaskSwitchContext"
+    )
+
+    # RISC-V context selection refuses unsupported extension modes and non-RISC-V CPUs.
+    riscv_cpu = Cpu("riscv32", "riscv", "ok")
+    assert (
+        _select_riscv_context(
+            elf, Cpu(None, "riscv", "ok"), smp=False, mpu=False
+        ).reason
+        == "unverified-port"
+    )
+    assert (
+        _select_riscv_context(elf, riscv_cpu, smp=True, mpu=False).reason
+        == "unsupported-extension-context"
+    )
+    assert select_context(elf, smp=True).reason == "unsupported-extension-context"
+    assert select_context(elf, mpu=True).reason == "unsupported-extension-context"
+
+
+def test_riscv_initial_stack_accepts_compressed_nop() -> None:
+    from freertos.stack_frame_profile import _riscv_initial_stack
+
+    elf = _compiled_initializer_elf(32, "f8450513 0001 8082")
+    assert _riscv_initial_stack(elf, 4) == (124, {})
+
+
+def test_riscv_derive_prologue_slots_store_classification() -> None:
+    from freertos.stack_frame_profile import _derive_prologue_slots
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    async_pc = dict(elf.anchors)["asynchronous_interrupt"]
+    trap = {pc: op for pc, op in _trap_pre_proc(elf).items() if pc < async_pc}
+
+    def _derive(code: dict[int, tuple]) -> object:
+        return _derive_prologue_slots(
+            code,
+            word=4,
+            mask=0xFFFFFFFF,
+            tcb_ptr=_TCB_PTR,
+            crit_val_ptr=_CRIT_VAL,
+            has_crit_globals=True,
+        )
+
+    from freertos.stack_frame_profile import RiscvTrapPrologue
+
+    # Stores outside the frame, of non-saved registers, and duplicates are ignored.
+    extra = dict(trap)
+    extra[_TRAP_BASE + 2] = ("sw", 7, 2, 200)
+    assert isinstance(_derive(extra), RiscvTrapPrologue)
+    non_gpr = dict(trap)
+    non_gpr[_TRAP_BASE + 6] = ("sw", 4, 2, 8)
+    assert isinstance(_derive(non_gpr), RiscvTrapPrologue)
+    duplicate = dict(trap)
+    duplicate[_TRAP_BASE + 0xA] = ("sw", 5, 2, 8)
+    assert isinstance(_derive(duplicate), RiscvTrapPrologue)
+
+
+def test_riscv_verify_switch_parts_start_first_refusals() -> None:
+    from core.insn_riscv import RiscvCodeParser
+    from freertos.stack_frame_profile import (
+        RiscvTrapAnalysis,
+        _riscv_verify_switch_parts,
+        analyze_riscv_trap_blocks,
+    )
+
+    elf = _compiled_initializer_elf(32, _COMPILED_INITIALIZERS[32, "optimized"])
+    analysis = analyze_riscv_trap_blocks(elf)
+    assert isinstance(analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(elf, analysis) is True
+    first = RiscvCodeParser(elf, "xPortStartFirstTask").instructions(terminal=("ret",))
+
+    def _patched(match: tuple, replacement: tuple) -> ElfImage:
+        pc = next(pc for pc, op in first.items() if op == match)
+        words = {
+            "lw": lambda op: _encode_i(3, op[1], 2, op[2], op[3]),
+            "addi": lambda op: _encode_i(19, op[1], 0, op[2], op[3]),
+            "sw": lambda op: _encode_s(35, 2, op[2], op[1], op[3]),
+        }
+        return _patch_text(elf, pc - _TEXT_BASE, [words[replacement[0]](replacement)])
+
+    ra_load = next(op for op in first.values() if op[0] == "lw" and op[1] == 1)
+    gpr_load = next(op for op in first.values() if op[0] == "lw" and op[1] == 7)
+    status_load = next(
+        op
+        for op in first.values()
+        if op[0] == "lw" and op[1] == 5 and op[3] == analysis.prologue.mstatus_offset
+    )
+    sp_pop = next(
+        op
+        for op in first.values()
+        if op[0] == "addi" and op[1] == 2 and op[3] == analysis.prologue.frame_bytes
+    )
+    # A saved GPR without its restore load.
+    missing_gpr = _patched(gpr_load, ("addi", 7, 7, 0))
+    missing_gpr_analysis = analyze_riscv_trap_blocks(missing_gpr)
+    assert isinstance(missing_gpr_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(missing_gpr, missing_gpr_analysis) is False
+    # A missing return-address restore load.
+    missing_ra = _patched(ra_load, ("addi", 1, 1, 0))
+    missing_ra_analysis = analyze_riscv_trap_blocks(missing_ra)
+    assert isinstance(missing_ra_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(missing_ra, missing_ra_analysis) is False
+    # A missing mstatus restore load.
+    missing_status = _patched(status_load, ("addi", 5, 5, 0))
+    missing_status_analysis = analyze_riscv_trap_blocks(missing_status)
+    assert isinstance(missing_status_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(missing_status, missing_status_analysis) is False
+    # The first-task restore must pop the frame it loaded.
+    wrong_pop = _patched(sp_pop, ("addi", 2, 2, analysis.prologue.frame_bytes - 4))
+    wrong_pop_analysis = analyze_riscv_trap_blocks(wrong_pop)
+    assert isinstance(wrong_pop_analysis, RiscvTrapAnalysis)
+    assert _riscv_verify_switch_parts(wrong_pop, wrong_pop_analysis) is False
+
+
+def test_riscv_dispatch_follows_other_app_exception_calls() -> None:
+    from freertos.stack_frame_profile import RiscvTrapDispatch
+
+    code = {
+        0x1000: ("lui", 6, 0x2000),
+        0x1004: ("lw", 2, 6, 0),
+        0x1008: ("sw", 11, 2, 0),
+        0x1100: ("addi", 11, 11, 4),
+        0x1104: ("sw", 11, 2, 0),
+        0x1120: ("jal", 1, _DISP_SWITCH_PC),
+        0x1124: ("jal", 0, _DISP_PROC_PC),
+        0x1140: ("addi", 5, 0, 11),
+        0x1144: ("bne", 10, 5, 0x1160),
+        0x1148: ("jal", 1, 0x1500),
+        0x114C: ("jal", 1, _DISP_SWITCH_PC),
+        0x1150: ("jal", 0, _DISP_PROC_PC),
+        0x1160: ("jal", 1, _APP_EXC_ADDR),
+        0x1164: ("jal", 0, _DISP_PROC_PC),
+    }
+    resolved = _dispatch(code, split_syms=(0x1000, 0x1100, 0x1120, 0x1140))
+    assert isinstance(resolved, tuple)
+    dispatch, _refused = resolved
+    assert isinstance(dispatch, RiscvTrapDispatch)
+    assert dispatch.app_exc_call_pc == 0x1160
+    assert dispatch.unhandled_sync_pcs == (0x1160, 0x1164)
+
+
+def test_riscv_analyze_trap_profile_exact_span() -> None:
+    from freertos.stack_frame_profile import (
+        RiscvTrapAnalysis,
+        RiscvTrapFrameLayout,
+        RiscvTrapSpan,
+        analyze_riscv_trap_blocks,
+        analyze_riscv_trap_profile,
+    )
+
+    elf = _synthetic_variant_freertos_elf(xlen=32, variant="v11_3")
+    analysis = analyze_riscv_trap_blocks(elf)
+    assert isinstance(analysis, RiscvTrapAnalysis)
+    span = analyze_riscv_trap_profile(elf)
+    assert span == RiscvTrapSpan(
+        entry=analysis.trap_start,
+        save_complete=analysis.dispatch.intr_dispatch_start,
+        call_start=analysis.dispatch.intr_dispatch_start,
+        call_end=analysis.restore.proc_pc,
+        exit_end=analysis.trap_end,
+        layout=RiscvTrapFrameLayout(
+            frame_bytes=analysis.prologue.frame_bytes,
+            total_frame_bytes=analysis.prologue.frame_bytes,
+            reg_offsets=analysis.prologue.gpr_offsets,
+            epc_offset=0,
+            mstatus_offset=analysis.prologue.mstatus_offset,
+            epc_sync_addend=4,
+        ),
+        refused_spans=analysis.refused_spans,
+        evidence=(
+            f"trap=freertos_risc_v_trap_handler@{analysis.trap_start:#x}",
+            f"dispatch={analysis.dispatch.intr_dispatch_start:#x}..{analysis.restore.proc_pc:#x}",
+        ),
+    )
+    assert analyze_riscv_trap_profile(replace(elf, machine=40)) is None
+
+
+def test_riscv_select_context_exact_evidence() -> None:
+    from freertos.stack_frame_profile import select_context
+
+    riscv = select_context(_synthetic_variant_freertos_elf(xlen=32, variant="v11_3"))
+    assert riscv.reason == "ok"
+    assert riscv.evidence == (
+        ".riscv.attributes",
+        "ELF e_flags",
+        "compiled save/restore/initial context",
+    )
+    assert riscv.abi == "ilp32"
+
+
+def test_riscv_trap_sections_symbol_boundaries() -> None:
+    from freertos.stack_frame_profile import _decode_trap_sections
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    anchors = dict(elf.anchors)
+    # trap_start must strictly precede processed_source.
+    level = tuple(
+        ("processed_source", anchors["freertos_risc_v_trap_handler"])
+        if name == "processed_source"
+        else (name, value)
+        for name, value in elf.anchors
+    )
+    assert _decode_trap_sections(replace(elf, anchors=level), None) == (
+        "scheduler-profile-symbol-missing:freertos_risc_v_trap_handler"
+    )
+    # Adjacent split symbols are not strictly ordered.
+    for left, right in (
+        ("asynchronous_interrupt", "synchronous_exception"),
+        ("synchronous_exception", "handle_interrupt"),
+        ("handle_interrupt", "handle_exception"),
+        ("handle_exception", "processed_source"),
+    ):
+        collapsed = tuple(
+            (name, anchors[left]) if name == right else (name, value)
+            for name, value in elf.anchors
+        )
+        assert _decode_trap_sections(replace(elf, anchors=collapsed), None) == (
+            "scheduler-profile-mismatch:freertos_risc_v_trap_handler:order"
+        )
+
+
+def test_riscv_initial_stack_alu_operations() -> None:
+    from freertos.stack_frame_profile import _InitialValue, _riscv_initial_stack
+
+    def _slots(program: list[int]) -> tuple[int, dict[int, _InitialValue]] | None:
+        return _riscv_initial_stack(_initializer_elf(program), 4)
+
+    ret = _encode_i(103, 0, 0, 1, 0)
+    # Each ALU form stores its own result into the initial frame.
+    for fn3, expected in (
+        (0, 9),  # add x5, x6, x7
+        (4, 5),  # xor x5, x6, x7
+        (6, 7),  # or x5, x6, x7
+        (7, 2),  # and x5, x6, x7
+    ):
+        program = [
+            _encode_i(19, 6, 0, 0, 6),
+            _encode_i(19, 7, 0, 0, 3),
+            _encode_i(51, 5, fn3, 6, 7),
+            _encode_i(19, 10, 0, 10, -124),
+            _encode_s(35, 2, 10, 5, 0),
+            ret,
+        ]
+        slots = _slots(program)
+        assert slots is not None and slots[1][0] == expected
+    # The evaluator refuses an ALU form it cannot model.
+    assert (
+        _slots(
+            [
+                _encode_i(19, 6, 0, 0, 6),
+                _encode_i(19, 7, 0, 0, 3),
+                _encode_i(51, 5, 3, 6, 7),  # sltu x5, x6, x7
+                ret,
+            ]
+        )
+        is None
+    )
+
+
+def test_riscv_initial_stack_rejects_clobbered_return_register() -> None:
+    from freertos.stack_frame_profile import _riscv_initial_stack
+
+    elf = _initializer_elf(
+        [
+            _encode_i(19, 10, 0, 10, -124),
+            _encode_j(1, 8),  # jal ra, +8 rewrites the link register
+            _encode_i(19, 0, 0, 0, 0),
+            _encode_i(103, 0, 0, 1, 0),
+        ]
+    )
+    assert _riscv_initial_stack(elf, 4) is None
+
+
+def test_riscv_initial_alu_boundaries() -> None:
+    from freertos.stack_frame_profile import (
+        MAX_FRAME_READ,
+        _InitialMstatus,
+        _InitialStackAddress,
+        _riscv_initial_alu,
+    )
+
+    mask = 0xFFFFFFFF
+    # `add x, x0, src` returns the source unchanged.
+    assert _riscv_initial_alu("add", 0, 7, mask) == 7
+    assert _riscv_initial_alu(
+        "add", 0, _InitialStackAddress("task", -8), mask
+    ) == _InitialStackAddress("task", -8)
+    # Both frame-read limits are inclusive.
+    assert _riscv_initial_alu(
+        "add", _InitialStackAddress("task", 0), -MAX_FRAME_READ, mask
+    ) == _InitialStackAddress("task", -MAX_FRAME_READ)
+    assert _riscv_initial_alu(
+        "add", _InitialStackAddress("task", 0), MAX_FRAME_READ, mask
+    ) == _InitialStackAddress("task", MAX_FRAME_READ)
+    assert (
+        _riscv_initial_alu(
+            "add", _InitialStackAddress("task", 0), MAX_FRAME_READ + 4, mask
+        )
+        is None
+    )
+    # mstatus propagation accepts the status on either side of `and`/`or`/`xor`.
+    status = _InitialMstatus(0b0110, 0b1001)
+    assert _riscv_initial_alu("and", 0b1100, status, mask) == _InitialMstatus(
+        0b0100, 0b1000
+    )
+    assert _riscv_initial_alu("or", 0b0001, status, mask) == _InitialMstatus(
+        0b0110, 0b1001
+    )
+    assert _riscv_initial_alu("xor", 0b0001, status, mask) == _InitialMstatus(
+        0b0110, 0b1000
+    )
+
+
+def test_riscv_unique_port_span_size_boundaries() -> None:
+    from freertos.stack_frame_profile import _MAX_PORT_SPAN_BYTES, _unique_port_span
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    start = _TEXT_BASE + 0x400
+
+    def _sized(size: int) -> ElfImage:
+        return replace(
+            elf,
+            symbols=tuple(
+                CodeSymbol("vTaskSwitchContext", start, size)
+                if symbol.name == "vTaskSwitchContext"
+                else symbol
+                for symbol in elf.symbols
+            ),
+        )
+
+    assert _unique_port_span(elf, "vTaskSwitchContext", start) == 48
+    assert _unique_port_span(_sized(0), "vTaskSwitchContext", start) is None
+    assert _unique_port_span(_sized(1), "vTaskSwitchContext", start) == 1
+    assert (
+        _unique_port_span(_sized(_MAX_PORT_SPAN_BYTES), "vTaskSwitchContext", start)
+        == _MAX_PORT_SPAN_BYTES
+    )
+    assert (
+        _unique_port_span(_sized(_MAX_PORT_SPAN_BYTES + 1), "vTaskSwitchContext", start)
+        is None
+    )
+    assert _unique_port_span(_sized(4), "vTaskSwitchContext", start + 4) is None
+
+
+def test_riscv_trap_blocks_kernel_global_evidence() -> None:
+    from freertos.stack_frame_profile import analyze_riscv_trap_blocks
+
+    elf = _synthetic_freertos_elf(xlen=32)
+    # An explicit static switch entry bypasses the vTaskSwitchContext symbol lookup.
+    anchored = replace(
+        elf,
+        anchors=tuple(a for a in elf.anchors if a[0] != "vTaskSwitchContext"),
+    )
+    no_switch_symbol = replace(anchored, symbols=())
+    assert analyze_riscv_trap_blocks(no_switch_symbol) == (
+        "scheduler-profile-symbol-missing:vTaskSwitchContext"
+    )
+    switch_start = dict(elf.anchors)["vTaskSwitchContext"]
+    assert not isinstance(
+        analyze_riscv_trap_blocks(no_switch_symbol, switch_start=switch_start), str
+    )
+    # A 31-word frame needs both critical-nesting symbols to be present.
+    no_crit_ptr = replace(
+        elf, anchors=tuple(a for a in elf.anchors if a[0] != "pxCriticalNesting")
+    )
+    assert analyze_riscv_trap_blocks(no_crit_ptr) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots"
+    )

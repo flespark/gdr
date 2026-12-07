@@ -596,3 +596,653 @@ def test_armv8m_nonzero_psplim_without_stack_low_refuses():
         memory,
         endian="little",
     ) == (None, "unsupported-extension-context")
+
+
+def test_unreadable_and_mismatched_extension_headers_fail_closed():
+    empty = _Memory()
+    top = 0x3000
+    assert decode_armv7em_saved_context(
+        top,
+        empty,
+        basic=ARMV7EM_INTEGER,
+        fpu=ARMV7EM_FPU,
+        endian="little",
+    ) == (None, "saved-context-unreadable")
+    assert decode_armv8m_mainline_saved_context(
+        top,
+        empty,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+    ) == (None, "saved-context-unreadable")
+    assert decode_saved_context(
+        ARMV7EM_INTEGER,
+        top,
+        empty,
+        endian="little",
+    ) == (None, "saved-context-unreadable")
+
+    mismatch = _Memory()
+    _armv7em_fpu_context(mismatch, top)
+    assert decode_saved_context(
+        ARMV7EM_INTEGER,
+        top,
+        mismatch,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=0x4000,
+    ) == (None, "unsupported-extension-context")
+
+
+def test_apply_hardfault_trampoline_edge_and_error_branches():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from typing import cast
+
+    from core.backtrace.unwind import SeedFrame, UnwindMetadata
+    from core.backtrace.unwind_segments import (
+        ExceptionTransitionContext,
+        StackSegment,
+    )
+    from core.elf import ElfImage
+    from rtthread.backtrace.unwind import apply_hardfault_trampoline
+    from rtthread.stack_frame_profile import HardFaultTrampolineProfile
+
+    meta = UnwindMetadata(
+        elf=cast(ElfImage, SimpleNamespace(pointer_size=4, endian="little")),
+        arch="arm",
+        cfi_tables=(),
+        ehabi=None,
+        return_register=14,
+        frame_pointer_register=7,
+    )
+    seed = SeedFrame(
+        0x5B09,
+        0x20003FD0,
+        {13: 0x20003FD0, 14: 0x5B09},
+        source="current",
+        process_sp=0x20001000,
+        exception_number=3,
+    )
+    task_seg = StackSegment(
+        ident="task:0x100",
+        owner="worker",
+        low=0x20000800,
+        high=0x20001800,
+        source="task-recorded",
+        stack="process",
+        kind="task",
+    )
+    exc_seg = StackSegment(
+        ident="exception:3",
+        owner="exception:3",
+        low=0x20003000,
+        high=0x20004000,
+        source="linker",
+        stack="main",
+        kind="exception",
+    )
+
+    def sentinel_hook(_ctx: ExceptionTransitionContext):
+        return "base-hook-sentinel"
+
+    # When analyzer returns None, original metadata and base_hook are returned unchanged.
+    m0, h0 = apply_hardfault_trampoline(
+        seed, meta, "exception:3", sentinel_hook, analyzer=lambda _elf: None
+    )
+    assert m0 is meta and h0 is sentinel_hook
+
+    profile = HardFaultTrampolineProfile(
+        start=0x5ADC,
+        end=0x5B40,
+        msr_psp_after_pc=0x5B00,
+        push_lr_after_pc=0x5B04,
+        pop_lr_after_pc=0x5B10,
+        software_bytes=36,
+        r4_offset=4,
+    )
+    _, hook = apply_hardfault_trampoline(
+        seed, meta, "exception:3", sentinel_hook, analyzer=lambda _elf: profile
+    )
+
+    sw_bytes = b"".join(
+        w.to_bytes(4, "little") for w in [0xFFFFFFFD, *(0x40 + i for i in range(8))]
+    )
+    base_ctx = ExceptionTransitionContext(
+        value=0xFFFFFFFD,
+        registers={14: 0xFFFFFFFD},
+        frame_sp=0x20003FE0,
+        current_segment=exc_seg,
+        segments={"task:0x100": task_seg, "exception:3": exc_seg},
+        process_sp=0x20001000,
+        read=lambda addr, size: sw_bytes if addr == 0x20001000 and size == 36 else None,
+        stkalign=True,
+        remaining_exception_bytes=256,
+    )
+
+    # Non-matching segment ident delegates to base_hook.
+    assert hook(replace(base_ctx, current_segment=task_seg)) == "base-hook-sentinel"
+    # Missing unique task process segment returns explicit reason.
+    assert hook(replace(base_ctx, segments={"exception:3": exc_seg})) == (
+        "exception-target-segment-missing"
+    )
+    # Unreadable or short software frame returns explicit reason.
+    assert hook(replace(base_ctx, read=lambda _addr, _size: None)) == (
+        "exception-frame-unreadable"
+    )
+    assert hook(replace(base_ctx, read=lambda _addr, _size: b"\x00" * 4)) == (
+        "exception-frame-unreadable"
+    )
+    # Non-ExceptionTransitionResult from base_hook passes through unmodified.
+    assert hook(base_ctx) == "base-hook-sentinel"
+
+
+def test_context_profile_factories_match_exported_constants():
+    from rtthread.backtrace import unwind as rt_unwind
+
+    assert (
+        rt_unwind._arm_integer("armv6-m", validation="live") == rt_unwind.ARMV6M_INTEGER
+    )
+    assert (
+        rt_unwind._arm_integer("armv7-m", validation="live") == rt_unwind.ARMV7M_INTEGER
+    )
+    assert rt_unwind._arm_integer("armv6-m") != rt_unwind.ARMV6M_INTEGER
+    assert rt_unwind._armv7em(validation="live") == rt_unwind.ARMV7EM_INTEGER
+    assert rt_unwind._armv7em() != rt_unwind.ARMV7EM_INTEGER
+    assert rt_unwind._armv7em_fpu(validation="live") == rt_unwind.ARMV7EM_FPU
+    assert rt_unwind._armv7em_fpu() != rt_unwind.ARMV7EM_FPU
+    assert (
+        rt_unwind._armv8m_mainline(validation="live")
+        == rt_unwind.ARMV8M_MAINLINE_INTEGER
+    )
+    assert rt_unwind._armv8m_mainline() != rt_unwind.ARMV8M_MAINLINE_INTEGER
+    assert rt_unwind._armv8m_mainline_fpu() == rt_unwind.ARMV8M_MAINLINE_FPU
+    assert (
+        rt_unwind._armv8m_mainline_fpu(validation="synthetic")
+        != rt_unwind.ARMV8M_MAINLINE_FPU
+    )
+    assert rt_unwind._armv7a(lwp=False) == rt_unwind.ARMV7A_INTEGER
+    assert rt_unwind._armv7a(lwp=True) == rt_unwind.ARMV7A_LWP_INTEGER
+    assert (
+        rt_unwind._riscv("riscv32", 4, validation="live") == rt_unwind.RISCV32_INTEGER
+    )
+    assert (
+        rt_unwind._riscv("riscv64", 8, validation="live") == rt_unwind.RISCV64_INTEGER
+    )
+
+
+def test_apply_hardfault_trampoline_and_switch_return_exact_contracts():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from typing import cast
+
+    from core.backtrace.unwind import SeedFrame, UnwindMetadata
+    from core.backtrace.unwind_cfi import CfaRule, RegisterRule
+    from core.backtrace.unwind_segments import (
+        ExceptionTransitionContext,
+        ExceptionTransitionResult,
+        StackSegment,
+    )
+    from core.elf import ElfImage
+    from rtthread.backtrace.unwind import (
+        apply_hardfault_trampoline,
+        apply_switch_return_cfi,
+    )
+    from rtthread.stack_frame_profile import HardFaultTrampolineProfile
+
+    elf = cast(ElfImage, SimpleNamespace(pointer_size=4, endian="little"))
+    meta = UnwindMetadata(
+        elf=elf,
+        arch="arm",
+        cfi_tables=(),
+        ehabi=None,
+        return_register=14,
+        frame_pointer_register=7,
+    )
+    profile = HardFaultTrampolineProfile(
+        start=0x5ADC,
+        end=0x5B40,
+        msr_psp_after_pc=0x5B00,
+        push_lr_after_pc=0x5B04,
+        pop_lr_after_pc=0x5B10,
+        software_bytes=36,
+        r4_offset=4,
+    )
+    non_hf = SeedFrame(
+        0x5B09, 0x20003FD0, {13: 0x20003FD0}, source="current", exception_number=11
+    )
+    assert (
+        apply_hardfault_trampoline(
+            non_hf, meta, "exception:3", lambda _c: None, analyzer=lambda _e: profile
+        )[0]
+        is meta
+    )
+    hf = SeedFrame(
+        0x5B09,
+        0x20003FD0,
+        {13: 0x20003FD0, 14: 0x5B09},
+        source="current",
+        process_sp=0x20001000,
+        exception_number=3,
+    )
+    assert (
+        apply_hardfault_trampoline(
+            hf, None, "exception:3", lambda _c: None, analyzer=lambda _e: profile
+        )[0]
+        is None
+    )
+
+    seen_elf = []
+    task_seg = StackSegment(
+        ident="task:0x100",
+        owner="worker",
+        low=0x20000800,
+        high=0x20001800,
+        source="task-recorded",
+        stack="process",
+        kind="task",
+    )
+    other_proc = StackSegment(
+        ident="other:1",
+        owner="other",
+        low=0x20002000,
+        high=0x20002800,
+        source="linker",
+        stack="process",
+        kind="exception",
+    )
+    other_task = StackSegment(
+        ident="other:2",
+        owner="other",
+        low=0x20002800,
+        high=0x20003000,
+        source="linker",
+        stack="main",
+        kind="task",
+    )
+    exc_seg = StackSegment(
+        ident="exception:3",
+        owner="exception:3",
+        low=0x20003000,
+        high=0x20004000,
+        source="linker",
+        stack="main",
+        kind="exception",
+    )
+    delegated = []
+    adjusted_seen = []
+
+    def base_hook(ctx: ExceptionTransitionContext):
+        delegated.append(ctx)
+        return ExceptionTransitionResult(
+            segment=task_seg,
+            pc=0x1234,
+            sp=(ctx.process_sp or 0) + 32,
+            registers=ctx.registers,
+            method="exception",
+            source="armv7m-exception-frame",
+            value=ctx.value,
+            bytes_read=32,
+        )
+
+    updated_meta, hook = apply_hardfault_trampoline(
+        hf,
+        meta,
+        "exception:3",
+        base_hook,
+        analyzer=lambda e: (seen_elf.append(e), profile)[1],
+    )
+    assert seen_elf == [elf]
+    assert updated_meta is not None
+    table = updated_meta.cfi_tables[0]
+    assert table.address_size == 4 and table.endian == "little"
+    r0 = table.row_for(0x5ADC)
+    r1 = table.row_for(0x5B04)
+    r2 = table.row_for(0x5B10)
+    assert r0 is not None and r0.cfa == CfaRule(13, 0) and r0.return_register == 14
+    assert r1 is not None and r1.cfa == CfaRule(13, 4) and r1.return_register == 14
+    assert r1.registers[14] == RegisterRule("offset", -4)
+    assert r2 is not None and r2.cfa == CfaRule(13, 0) and r2.return_register == 14
+
+    sw_bytes = b"".join(
+        w.to_bytes(4, "little") for w in [0xFFFFFFFD, *(0x40 + i for i in range(8))]
+    )
+    base_ctx = ExceptionTransitionContext(
+        value=0xFFFFFFFD,
+        registers={14: 0xFFFFFFFD},
+        frame_sp=0x20003FE0,
+        current_segment=exc_seg,
+        segments={
+            "task:0x100": task_seg,
+            "other:1": other_proc,
+            "other:2": other_task,
+            "exception:3": exc_seg,
+        },
+        process_sp=0x20001000,
+        read=lambda addr, size: sw_bytes if addr == 0x20001000 and size == 36 else None,
+        stkalign=True,
+        remaining_exception_bytes=36,
+    )
+
+    def capturing_hook(ctx: ExceptionTransitionContext):
+        adjusted_seen.append(ctx)
+        return base_hook(ctx)
+
+    # Exact budget == software_bytes succeeds and decrements remaining_exception_bytes to 0.
+    _, cap_hook = apply_hardfault_trampoline(
+        replace(hf, pc=profile.msr_psp_after_pc | 1),
+        meta,
+        "exception:3",
+        capturing_hook,
+        analyzer=lambda _e: profile,
+    )
+    res = cap_hook(base_ctx)
+    assert isinstance(res, ExceptionTransitionResult)
+    assert adjusted_seen[-1].remaining_exception_bytes == 0
+    assert sorted(adjusted_seen[-1].registers) == [4, 5, 6, 7, 8, 9, 10, 11, 14]
+
+    # Budget one byte short refuses; process_sp near segment end refuses.
+    assert task_seg.high is not None
+    assert cap_hook(replace(base_ctx, remaining_exception_bytes=35)) == (
+        "exception-read-budget-exceeded"
+    )
+    assert cap_hook(replace(base_ctx, process_sp=task_seg.high - 4)) == (
+        "exception-frame-outside-bounds"
+    )
+
+    # process_sp=None or pc at trampoline.start delegates exact context to base_hook.
+    _, start_hook = apply_hardfault_trampoline(
+        replace(hf, pc=profile.start | 1),
+        meta,
+        "exception:3",
+        base_hook,
+        analyzer=lambda _e: profile,
+    )
+    none_sp_ctx = replace(base_ctx, process_sp=None)
+    hook(none_sp_ctx)
+    assert delegated[-1] is none_sp_ctx
+    start_hook(base_ctx)
+    assert delegated[-1] is base_ctx
+
+    # Odd-halfword start checks bit-0 clearing (& ~1) rather than & ~2.
+    odd_hw_profile = replace(profile, start=0x5ADE)
+    _, odd_hw_hook = apply_hardfault_trampoline(
+        replace(hf, pc=0x5ADF),
+        meta,
+        "exception:3",
+        base_hook,
+        analyzer=lambda _e: odd_hw_profile,
+    )
+    odd_hw_hook(base_ctx)
+    assert delegated[-1] is base_ctx
+
+    # apply_switch_return_cfi covers exact Thumb PC clearing, end boundary, and metadata.
+    sw_dec = SimpleNamespace(
+        stage="switch-return",
+        owner="old",
+        seed=SimpleNamespace(pc=0x2001),
+    )
+    sw_meta = apply_switch_return_cfi(meta, sw_dec)
+    assert sw_meta is not None and len(sw_meta.cfi_tables) == 1
+    sw_tbl = sw_meta.cfi_tables[0]
+    assert sw_tbl.address_size == 4 and sw_tbl.endian == "little"
+    sw_row = sw_tbl.row_for(0x2000)
+    assert (
+        sw_row is not None
+        and sw_row.cfa == CfaRule(13, 0)
+        and sw_row.return_register == 14
+    )
+    assert sw_tbl.row_for(0x2002) is None
+
+
+def test_decode_saved_context_bounds_system_mode_and_unstarted_registers():
+    # Bounds passed into decode_armv7em_saved_context and decode_armv8m_mainline_saved_context.
+    mem = _Memory()
+    top = 0x3000
+    _armv7em_fpu_context(mem, top)
+    assert decode_armv7em_saved_context(
+        top,
+        mem,
+        basic=ARMV7EM_INTEGER,
+        fpu=ARMV7EM_FPU,
+        endian="little",
+        stack_low=top + 4,
+        stack_high=0x4000,
+    ) == (None, "saved-context-unreadable")
+    assert decode_armv7em_saved_context(
+        top,
+        mem,
+        basic=ARMV7EM_INTEGER,
+        fpu=ARMV7EM_FPU,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=top + 132,
+    ) == (None, "saved-stack-overflow")
+    # Unstarted detection propagates entry through decode_armv7em_saved_context.
+    for index in range(8):
+        mem.word(top + 4 + index * 4, 0xDEADBEEF)
+    s7, r7 = decode_armv7em_saved_context(
+        top,
+        mem,
+        basic=ARMV7EM_INTEGER,
+        fpu=ARMV7EM_FPU,
+        endian="little",
+        entry=0x1235,
+        stack_low=0x2000,
+        stack_high=0x4000,
+    )
+    assert r7 == "ok" and s7 is not None and s7.source == "unstarted"
+
+    # Armv8-M Mainline checks header[0] != 0 and header[3] & 1 independently and forwards bounds.
+    v8 = _Memory()
+    _armv8m_mainline_fpu_context(v8, top)
+    v8.word(top, 1)
+    assert decode_armv8m_mainline_saved_context(
+        top,
+        v8,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=0x4000,
+    ) == (None, "unsupported-extension-context")
+    v8.word(top, 0)
+    v8.word(top + 12, 1)
+    assert decode_armv8m_mainline_saved_context(
+        top,
+        v8,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=0x4000,
+    ) == (None, "unsupported-extension-context")
+    v8.word(top + 12, 0)
+    assert decode_armv8m_mainline_saved_context(
+        top,
+        v8,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=top + 4,
+        stack_high=0x4000,
+    ) == (None, "saved-context-unreadable")
+    assert decode_armv8m_mainline_saved_context(
+        top,
+        v8,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=top + 144,
+    ) == (None, "saved-stack-overflow")
+    for index in range(8):
+        v8.word(top + 16 + index * 4, 0xDEADBEEF)
+    s8, r8 = decode_armv8m_mainline_saved_context(
+        top,
+        v8,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        entry=0x1235,
+        stack_low=0x2000,
+        stack_high=0x4000,
+    )
+    assert r8 == "ok" and s8 is not None and s8.source == "unstarted"
+
+    # decode_saved_context: CPSR System mode (0x1F) is valid; saved Thumb entry clears bit 0 for root_pc.
+    a9 = _Memory()
+    a9.word(top, 0x1F)
+    for reg in range(13):
+        a9.word(top + 4 + reg * 4, reg)
+    a9.word(top + 56, 0x1100)
+    a9.word(top + 60, 0x1000)
+    sa9, ra9 = decode_saved_context(
+        ARMV7A_INTEGER,
+        top,
+        a9,
+        endian="little",
+        entry=0x1000,
+        stack_low=top,
+        stack_high=top + 0x200,
+    )
+    assert (
+        ra9 == "ok"
+        and sa9 is not None
+        and sa9.source == "saved"
+        and sa9.root_pc == 0x1000
+    )
+
+    # ARM unstarted checks r4..r11 (clearing r4 drops back to "saved").
+    m3 = _Memory()
+    _m3_context(m3, top, fill=True)
+    m3.word(top, 0)
+    sm3, rm3 = decode_saved_context(
+        ARMV7M_INTEGER,
+        top,
+        m3,
+        endian="little",
+        entry=0x1001,
+        stack_low=0x1000,
+        stack_high=0x4000,
+    )
+    assert (
+        rm3 == "ok"
+        and sm3 is not None
+        and sm3.source == "saved"
+        and sm3.root_pc == 0x1000
+    )
+
+    # RISC-V unstarted checks every callee-saved register in (5..9, 18..27), ignoring r28.
+    def _rv32_fill_mem(break_reg: int | None = None) -> _Memory:
+        rmem = _Memory()
+        rmem.word(top, 0x80000120)
+        for reg in range(1, 32):
+            if reg in (2, 3):
+                continue
+            val = 0x11111111 if reg == break_reg else 0xDEADBEEF
+            rmem.word(top + reg * 4, val)
+        return rmem
+
+    srv_ok, rrv_ok = decode_saved_context(
+        RISCV32_INTEGER,
+        top,
+        _rv32_fill_mem(break_reg=28),
+        endian="little",
+        entry=0x80000121,
+        stack_low=top,
+        stack_high=top + 0x200,
+    )
+    assert rrv_ok == "ok" and srv_ok is not None and srv_ok.source == "unstarted"
+
+    # RISC-V bit-1 differences and unstarted root_pc preserve exact code_pc.
+    rmem_b1 = _rv32_fill_mem(break_reg=28)
+    rmem_b1.word(top, 0x80000123)
+    srv_b1, rrv_b1 = decode_saved_context(
+        RISCV32_INTEGER,
+        top,
+        rmem_b1,
+        endian="little",
+        entry=0x80000122,
+        stack_low=top,
+        stack_high=top + 0x200,
+    )
+    assert rrv_b1 == "ok" and srv_b1 is not None and srv_b1.source == "unstarted"
+    assert srv_b1.root_pc == 0x80000123
+
+    # Direct stack_low/stack_high checks on decode_saved_context and wrappers.
+    assert decode_armv7em_saved_context(
+        top,
+        mem,
+        basic=ARMV7EM_INTEGER,
+        fpu=ARMV7EM_FPU,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=top + 2,
+    ) == (None, "saved-context-unreadable")
+    assert decode_armv8m_mainline_saved_context(
+        top,
+        v8,
+        basic=ARMV8M_MAINLINE_INTEGER,
+        fpu=ARMV8M_MAINLINE_FPU,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=top + 12,
+    ) == (None, "saved-context-unreadable")
+    assert decode_saved_context(
+        ARMV7EM_FPU,
+        top,
+        mem,
+        endian="little",
+        stack_low=top + 4,
+        stack_high=0x4000,
+    ) == (None, "saved-context-unreadable")
+    assert decode_saved_context(
+        ARMV7EM_FPU,
+        top,
+        mem,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=top + 2,
+    ) == (None, "saved-context-unreadable")
+    assert decode_saved_context(
+        ARMV8M_MAINLINE_FPU,
+        top,
+        v8,
+        endian="little",
+        stack_low=0x2000,
+        stack_high=top + 12,
+    ) == (None, "saved-context-unreadable")
+    assert decode_saved_context(
+        ARMV7M_INTEGER,
+        top,
+        m3,
+        endian="little",
+        stack_low=top + 4,
+        stack_high=0x4000,
+    ) == (None, "saved-context-unreadable")
+    m3.word(top + 56, 0x1002)
+    for index in range(8):
+        m3.word(top + index * 4, 0xDEADBEEF)
+    sm3_b1, rm3_b1 = decode_saved_context(
+        ARMV7M_INTEGER,
+        top,
+        m3,
+        endian="little",
+        entry=0x1003,
+        stack_low=0x1000,
+        stack_high=0x4000,
+    )
+    assert rm3_b1 == "ok" and sm3_b1 is not None and sm3_b1.source == "unstarted"
+    assert sm3_b1.root_pc == 0x1002
+    for reg in (5, 6, 7, 8, 9, 18, 27):
+        srv_bad, rrv_bad = decode_saved_context(
+            RISCV32_INTEGER,
+            top,
+            _rv32_fill_mem(break_reg=reg),
+            endian="little",
+            entry=0x80000121,
+            stack_low=top,
+            stack_high=top + 0x200,
+        )
+        assert rrv_bad == "ok" and srv_bad is not None and srv_bad.source == "saved"

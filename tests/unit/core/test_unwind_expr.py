@@ -197,6 +197,13 @@ def test_deref_size_rejects_widths_above_the_address_size():
     )
 
 
+def test_deref_size_eight_reads_a_full_64_bit_word():
+    memory = _Memory({0x2000: b"\x78\x56\x34\x12\xef\xcd\xab\x89"})
+    assert _expr(b"\x0a\x00\x20\x94\x08", read=memory, address_size=8) == (
+        0x89ABCDEF12345678
+    )
+
+
 def test_deref_checks_the_32_bit_address_space_before_reading():
     calls = []
 
@@ -368,7 +375,7 @@ def test_dwarf_forbidden_cfi_operators_are_rejected(opcode):
 
 
 @pytest.mark.parametrize(
-    "opcode", [0x18, 0x91, 0x9B, 0x9D, 0x9E, 0xA0, 0xA3, 0xA7, 0xE0]
+    "opcode", [0x18, 0x91, 0x93, 0x95, 0x9B, 0x9D, 0x9E, 0xA0, 0xA3, 0xA7, 0xE0]
 )
 def test_unsupported_expression_operators_are_not_guessed(opcode):
     assert _expr(bytes([opcode])) == "cfi-expression-unsupported"
@@ -382,7 +389,8 @@ def test_nop_stack_value_addr_and_breg():
 
 
 @pytest.mark.parametrize(
-    "blob", [b"\x51", b"\x90\x01", b"\x51\x31\x22", b"\x90\x01\x31\x22"]
+    "blob",
+    [b"\x50", b"\x6f", b"\x51", b"\x90\x01", b"\x51\x31\x22", b"\x90\x01\x31\x22"],
 )
 def test_register_location_operators_are_not_integer_values(blob):
     assert _expr(blob, registers={1: 0x2010}) == "cfi-expression-register-location"
@@ -401,7 +409,9 @@ def test_stack_value_is_rejected_in_address_and_cfa_contexts():
     assert _expr(b"\x31\x9f", purpose="value") == 1
 
 
-@pytest.mark.parametrize("blob", [b"\x70\x00", b"\x92\x01\x7c"])
+@pytest.mark.parametrize(
+    "blob", [b"\x70\x00", b"\x8f\x00", b"\x92\x01\x7c", b"\x92\x1f\x00"]
+)
 def test_missing_expression_registers_are_not_zero(blob):
     assert _expr(blob) == "cfi-expression-register-missing"
 
@@ -419,6 +429,11 @@ def test_expression_registers_outside_the_architecture_are_rejected(
     assert _expr(blob, registers=registers, register_limit=limit) == (
         "cfi-expression-register-unsupported"
     )
+
+
+def test_register_zero_is_inside_the_architecture():
+    assert _expr(b"\x70\x00", registers={0: 0x1234}, register_limit=1) == 0x1234
+    assert _expr(b"\x92\x00\x00", registers={0: 0x1234}, register_limit=1) == 0x1234
 
 
 def test_register_failure_preserves_the_prior_invalidation_reason():
@@ -449,6 +464,197 @@ def test_expression_stack_and_bytecode_limits():
     assert _expr(b"\x31" * 1025) == "cfi-expression-too-long"
     assert _expr(b"\x31", address_size=2) == "cfi-expression-address-size"
     assert _expr(b"\x31", max_steps=0) == "cfi-expression-step-limit"
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        b"\x06",
+        b"\x12",
+        b"\x19",
+        b"\x1a",
+        b"\x1b",
+        b"\x1d",
+        b"\x1f",
+        b"\x20",
+        b"\x21",
+        b"\x23\x01",
+        b"\x24",
+        b"\x26",
+        b"\x29",
+        b"\x2e",
+        b"\x94\x01",
+    ],
+)
+def test_operand_shortfalls_are_stack_underflows(blob):
+    assert _expr(blob) == "cfi-expression-stack-underflow"
+
+
+def test_expression_stack_limit_is_checked_before_the_next_instruction():
+    assert _expr(b"\x31\x32\x33", max_stack=1) == "cfi-expression-stack-limit"
+    assert _expr(b"\x31", initial_stack=(7, 8), max_stack=1) == (
+        "cfi-expression-stack-limit"
+    )
+    assert _expr(b"\x31", initial_stack=(7,), max_stack=2) == 1
+    assert _expr(b"\x31\x32", max_stack=2) == 2
+    assert _expr(b"\x31\x32\x13", max_stack=2) == 1
+    assert _expr(b"\x31\x32", max_stack=1) == "cfi-expression-stack-limit"
+
+
+def test_expression_length_limit_admits_the_exact_byte_budget():
+    assert _expr(b"\x96" * 1023 + b"\x31") == 1
+    assert _expr(b"\x96" * 1024 + b"\x31") == "cfi-expression-too-long"
+
+
+def test_expression_step_budget_is_inclusive():
+    assert _expr(b"\x31", max_steps=1) == 1
+    assert _expr(b"\x31\x32", max_steps=1) == "cfi-expression-step-limit"
+
+
+@pytest.mark.parametrize(
+    "blob,expected",
+    [
+        (b"\x31\x31\x29", 1),
+        (b"\x31\x32\x29", 0),
+        (b"\x32\x31\x2a", 1),
+        (b"\x31\x32\x2a", 0),
+        (b"\x32\x31\x2b", 1),
+        (b"\x31\x32\x2b", 0),
+        (b"\x31\x32\x2c", 1),
+        (b"\x32\x31\x2c", 0),
+        (b"\x31\x32\x2d", 1),
+        (b"\x32\x31\x2d", 0),
+        (b"\x31\x32\x2e", 1),
+        (b"\x31\x31\x2e", 0),
+        (b"\x31\x31\x2a", 1),
+        (b"\x31\x31\x2b", 0),
+        (b"\x31\x31\x2c", 1),
+        (b"\x31\x31\x2d", 0),
+        (b"\x09\xff\x08\x01\x2a", 0),
+        (b"\x09\xff\x08\x01\x2c", 1),
+    ],
+)
+def test_integer_comparisons_push_zero_or_one(blob, expected):
+    assert _expr(blob) == expected
+
+
+def test_signed_constants_sign_extend_to_the_target_width():
+    assert _expr(b"\x09\xff", address_size=8) == 0xFFFFFFFFFFFFFFFF
+    assert _expr(b"\x0b\xff\xff", address_size=8) == 0xFFFFFFFFFFFFFFFF
+    assert _expr(b"\x0d\xff\xff\xff\xff", address_size=8) == 0xFFFFFFFFFFFFFFFF
+    assert _expr(b"\x0f" + b"\xff" * 8, address_size=8) == 0xFFFFFFFFFFFFFFFF
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        b"\x03\x00\x00",
+        b"\x0a\x00",
+        b"\x10\x80",
+        b"\x11\x80",
+        b"\x15",
+        b"\x23\x80",
+        b"\x28\x00",
+        b"\x2f",
+        b"\x70\x80",
+        b"\x92\x80",
+        b"\x92\x01\x80",
+        b"\x94",
+    ],
+)
+def test_truncated_operands_reject_the_expression(blob):
+    assert _expr(blob) == "cfi-expression-truncated"
+
+
+def test_deref_reads_accept_the_exact_stack_span_and_a_low_address():
+    calls = []
+
+    def read(address, size):
+        calls.append((address, size))
+        return b"\x00" * size
+
+    assert _expr(b"\x30\x06", read=read) == "cfi-expression-read-error"
+    assert calls == []
+    assert _expr(b"\x31\x06", read=read) == 0
+    assert calls == [(1, 4)]
+    calls.clear()
+    assert (
+        _expr(b"\x0a\x00\x20\x06", read=read, stack_low=0x2000, stack_high=0x2004) == 0
+    )
+    assert calls == [(0x2000, 4)]
+    calls.clear()
+    assert _expr(b"\x0a\x01\x20\x06", read=read, stack_high=0x2004) == (
+        "cfi-expression-read-error"
+    )
+    assert calls == []
+
+
+def test_deref_read_budgets_allow_exactly_their_budget():
+    memory = _Memory(
+        {
+            0x2000: (0x2010).to_bytes(4, "little"),
+            0x2010: (0x2020).to_bytes(4, "little"),
+            0x2020: b"\x11\x22\x33\x44",
+        }
+    )
+    blob = b"\x0a\x00\x20\x06\x06\x06"
+    assert _expr(blob, read=memory) == 0x44332211
+    assert _expr(blob, read=memory, max_reads=3) == 0x44332211
+    assert _expr(blob, read=memory, max_reads=2) == "cfi-expression-read-limit"
+    assert _expr(blob, read=memory, max_read_bytes=12) == 0x44332211
+    assert _expr(blob, read=memory, max_read_bytes=11) == "cfi-expression-read-limit"
+
+
+@pytest.mark.parametrize(
+    "blob,expected",
+    [
+        (b"\x30\x31\x22", 1),
+        (b"\x70\x02\x31\x22", 8),
+        (b"\x03\x00\x20\x00\x00\x31\x22", 0x2001),
+        (b"\x0a\x00\x20\x06\x31\x22", 6),
+        (b"\x08\x05\x31\x22", 6),
+        (b"\x10\x05\x31\x22", 6),
+        (b"\x11\x05\x31\x22", 6),
+        (b"\x31\x12\x31\x22", 2),
+        (b"\x31\x13\x32", 2),
+        (b"\x31\x32\x14\x33", 3),
+        (b"\x31\x35\x15\x00\x32", 2),
+        (b"\x31\x32\x16\x33", 3),
+        (b"\x31\x32\x33\x17\x34", 4),
+        (b"\x09\xf9\x19\x31\x22", 8),
+        (b"\x36\x33\x1a\x31\x22", 3),
+        (b"\x36\x33\x1b\x31\x22", 3),
+        (b"\x31\x32\x1c\x31\x22", 0),
+        (b"\x37\x33\x1d\x31\x22", 2),
+        (b"\x36\x33\x1e\x31\x22", 19),
+        (b"\x31\x1f\x31\x22", 0),
+        (b"\x31\x20\x31\x22", 0xFFFFFFFF),
+        (b"\x36\x33\x21\x31\x22", 8),
+        (b"\x36\x33\x22\x31\x22", 10),
+        (b"\x31\x23\x01\x31\x22", 3),
+        (b"\x37\x38\x24\x31\x22", 0x701),
+        (b"\x38\x31\x25\x31\x22", 5),
+        (b"\x09\xf8\x31\x26\x31\x22", 0xFFFFFFFD),
+        (b"\x31\x31\x29\x31\x22", 2),
+        (b"\x92\x01\x7c\x31\x22", 0x1231),
+        (b"\x0a\x00\x20\x94\x02\x31\x22", 6),
+        (b"\x31\x96\x32", 2),
+    ],
+)
+def test_every_handler_continues_with_the_next_instruction(blob, expected):
+    memory = _Memory({0x2000: b"\x05\x00\x00\x00\x78\x56"})
+    assert _expr(blob, registers={0: 5, 1: 0x1234}, read=memory) == expected
+
+
+def test_stack_value_alone_has_no_result_value():
+    assert _expr(b"\x9f") == "cfi-expression-invalid-result"
+
+
+def test_swap_and_rot_keep_the_lower_stack_entries():
+    assert _expr(b"\x31\x32\x33\x34\x16\x15\x02") == 2
+    assert _expr(b"\x31\x32\x33\x34\x16\x15\x01") == 4
+    assert _expr(b"\x31\x32\x33\x34\x17\x15\x03") == 1
+    assert _expr(b"\x31\x32\x33\x15\x80") == "cfi-expression-stack-underflow"
 
 
 def _driver_row(

@@ -523,3 +523,1064 @@ def test_cached_firmware_hardfault_trampoline_matches_m3_m4_m33_lanes(path):
         assert profile.software_bytes == 52 and profile.r4_offset == 20
     else:
         assert profile is None
+
+
+def test_select_context_and_span_edge_guards():
+    """Cover ISA-guard, _code_span, _is_return, _port_instructions, and _operand edges."""
+    from core.elf import EM_RISCV, Cpu
+    from core.insn_thumb import ThumbInstruction, decode_thumb
+    from rtthread.stack_frame_profile import (
+        _is_return,
+        _operand,
+        _port_instructions,
+        _riscv_verify_context_switch,
+        _select_arm_context,
+        _select_riscv_context,
+    )
+
+    image, _ = _image("armv7-m")
+    assert (
+        _select_arm_context(image, Cpu(None, "arm", "ok")).reason == "unverified-port"
+    )
+    assert (
+        _select_riscv_context(image, Cpu(None, "riscv", "ok")).reason
+        == "unverified-port"
+    )
+    assert select_context(_vfp_image(17)).reason == "unrecognizable-stack-frame-layout"
+    assert not _riscv_verify_context_switch(
+        ElfImage(
+            pointer_size=2,
+            endian="little",
+            machine=EM_RISCV,
+            sections=(),
+            symbols=(),
+            anchors=(),
+        )
+    )
+
+    # _code_span: missing symbol and non-code end address (within 1024-byte span)
+    assert _code_span(image, "missing_symbol") is None
+    bad_end_elf = replace(
+        image,
+        symbols=(),
+        anchors=(("bad_fn", 0x1000), ("bad_end", 0x1110)),
+    )
+    assert _code_span(bad_end_elf, "bad_fn", "bad_end") is None
+
+    # _is_return and _operand
+    nop = ThumbInstruction(0x1000, 2, "nop", {})
+    assert _operand(nop, "rd") is None
+    assert not _is_return(nop)
+    assert _is_return(ThumbInstruction(0x1000, 2, "bx", {"rm": 14}))
+    assert not _is_return(ThumbInstruction(0x1000, 2, "bx", {"rm": 0}))
+    assert _is_return(ThumbInstruction(0x1000, 2, "pop", {"reglist": 0x110}))
+    assert not _is_return(ThumbInstruction(0x1000, 2, "pop", {"reglist": 0x10}))
+    assert not _is_return(ThumbInstruction(0x1000, 2, "pop", {"reglist": 0x01}))
+    assert not _is_return(ThumbInstruction(0x1000, 2, "pop", {}))
+
+    # _port_instructions: 256 instructions passes, 257+ fails; stop_at_return hitting bx lr vs missing return
+    long_text = struct.pack("<260H", *([_THUMB_NOP] * 260))
+    long_elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, long_text, _SHT_PROGBITS, _SHF_CODE),
+                SectionSpec(
+                    ".ARM.attributes",
+                    0,
+                    attributes_blob(b"aeabi", ((5, "7-M"), (6, 10), (7, "M"))),
+                    _SHT_ATTRIBUTES,
+                    0,
+                ),
+            ),
+            symbols=(
+                SymbolSpec("exact_256", 0x1000, 512, 2),
+                SymbolSpec("too_long", 0x1000, len(long_text), 2),
+                SymbolSpec("no_ret", 0x1000, 8, 2),
+                SymbolSpec("has_ret", 0x1000, 12, 2),
+            ),
+        )
+    )
+    assert long_elf is not None
+    exact_256 = _port_instructions(long_elf, "exact_256", None, decode_thumb)
+    assert exact_256 is not None and len(exact_256) == 256
+    assert _port_instructions(long_elf, "too_long", None, decode_thumb) is None
+    assert (
+        _port_instructions(long_elf, "no_ret", None, decode_thumb, stop_at_return=True)
+        is None
+    )
+    ret_elf = _mutate(long_elf, 0x1004, struct.pack("<H", 0x4770))
+    ret_insns = _port_instructions(
+        ret_elf, "has_ret", None, decode_thumb, stop_at_return=True
+    )
+    assert ret_insns is not None and len(ret_insns) == 3
+
+
+def test_mprofile_verifiers_and_fpu_ports_synthetic():
+    """Exercise Armv6-M, Armv7-M clobber, Armv7E-M FPU, and Armv8-M FPU verifiers."""
+    from core.insn_thumb import ThumbInstruction
+    from rtthread.stack_frame_profile import _armv7m_psp_geometry
+    from tests.unit.rtthread.test_scheduler_switch import (
+        _CM0_SWITCH,
+        _CM4F_SWITCH,
+        _CM33_FPU_SWITCH,
+    )
+
+    # _armv7m_psp_geometry: missing rd/rn and clobbered saved register
+    assert not _armv7m_psp_geometry(
+        (
+            ThumbInstruction(0, 4, "mrs", {"sysm": 9}),
+            ThumbInstruction(4, 4, "msr", {"sysm": 9}),
+        )
+    )
+    image_m3, _ = _image("armv7-m")
+    # Insert `movs r1, #0` (0x2100) right over str r1, [r0, #0] at +0x28 so saved r1 is overwritten
+    clobbered_m3 = _mutate(image_m3, 0x1028, struct.pack("<H", 0x2100))
+    assert select_context(clobbered_m3).reason == "unrecognizable-stack-frame-layout"
+
+    def _build_m_port_elf(
+        *,
+        blob: bytes,
+        base: int,
+        pendsv_off: int,
+        switch_to_off: int,
+        attrs: tuple[tuple[int, int | str], ...],
+        tz: int | None = None,
+        with_init: bool = True,
+    ) -> ElfImage:
+        init_off = (len(blob) + 3) & ~3
+        padded = (
+            blob
+            + (b"\x00" * (init_off - len(blob)))
+            + struct.pack("<HH", 0x6008, 0x4770)
+        )
+        syms = [
+            SymbolSpec("rt_hw_context_switch", base, pendsv_off, 2),
+            SymbolSpec(
+                "PendSV_Handler", base + pendsv_off, switch_to_off - pendsv_off, 2
+            ),
+            SymbolSpec("rt_hw_context_switch_to", base + switch_to_off, 0, 2),
+        ]
+        if with_init:
+            syms.append(SymbolSpec("rt_hw_stack_init", base + init_off, 4, 2))
+        data = build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", base, padded, _SHT_PROGBITS, _SHF_CODE),
+                SectionSpec(
+                    ".ARM.attributes",
+                    0,
+                    attributes_blob(b"aeabi", attrs),
+                    _SHT_ATTRIBUTES,
+                    0,
+                ),
+            ),
+            symbols=tuple(syms),
+        )
+        elf = ElfImage.from_bytes(data)
+        assert elf is not None
+        if tz is not None:
+            elf = replace(
+                elf, anchors=(*elf.anchors, ("rt_trustzone_current_context", tz))
+            )
+        return elf
+
+    # Armv6-M (_CM0_SWITCH)
+    cm0_attrs = ((5, "6-M"), (6, 12), (7, "M"))
+    cm0_elf = _build_m_port_elf(
+        blob=_CM0_SWITCH,
+        base=0x5B2A,
+        pendsv_off=0x1C,
+        switch_to_off=0x70,
+        attrs=cm0_attrs,
+    )
+    sel_cm0 = select_context(cm0_elf)
+    assert sel_cm0.reason == "ok" and sel_cm0.isa == "armv6-m"
+    assert sel_cm0.evidence == (
+        ".ARM.attributes",
+        "compiled libcpu save/restore/initial context",
+    )
+    # Unsized assembly symbols also verify end_name fallback across all ARM M-profile verifiers
+    assert select_context(replace(cm0_elf, symbols=())).reason == "ok"
+    assert select_context(replace(image_m3, symbols=())).evidence == (
+        ".ARM.attributes",
+        "compiled libcpu save/restore/initial context",
+    )
+    # High-reg mov with rm not in 8..11 (`mov r4, r0` -> 0x4604) fails _m_profile_verify_context
+    assert (
+        select_context(
+            _mutate(cm0_elf, 0x5B2A + 0x42, struct.pack("<H", 0x4604))
+        ).context
+        is None
+    )
+
+    # Armv7-M _armv7m_psp_geometry: str_post (`_post`), add on saved reg, and ldr overwriting saved reg
+    from rtthread.stack_frame_profile import _m_profile_verify_context
+
+    assert select_context(_vfp_image(10)).evidence == ("aapcs32-vfp ABI",)
+    assert select_context(_vfp_image(17)).evidence == ("aapcs32-vfp ABI",)
+    assert select_context(_vfp_image(13)).evidence == ("aapcs32-vfp ABI",)
+    assert (
+        select_context(
+            _mutate(image_m3, 0x1028, struct.pack("<HH", 0xF840, 0x1B04))
+        ).context
+        is None
+    )  # str r1, [r0], #4 (str_post)
+    assert (
+        select_context(_mutate(image_m3, 0x1028, struct.pack("<H", 0x3104))).context
+        is None
+    )  # adds r1, #4
+    assert (
+        select_context(_mutate(image_m3, 0x1028, struct.pack("<H", 0x6801))).context
+        is None
+    )  # ldr r1, [r0, #0]
+    assert not _m_profile_verify_context(replace(image_m3, endian="big"), "armv7-m")
+
+    # Armv6-M negative branches: missing mrs psp (+0x36), missing low-reg save (+0x40), missing high-reg mov (+0x42), missing str (+0x3e)
+    assert (
+        select_context(
+            _mutate(cm0_elf, 0x5B2A + 0x36, struct.pack("<HH", _THUMB_NOP, _THUMB_NOP))
+        ).context
+        is None
+    )
+    assert (
+        select_context(
+            _mutate(cm0_elf, 0x5B2A + 0x40, struct.pack("<H", _THUMB_NOP))
+        ).context
+        is None
+    )
+    assert (
+        select_context(
+            _mutate(cm0_elf, 0x5B2A + 0x42, struct.pack("<H", _THUMB_NOP))
+        ).context
+        is None
+    )
+    assert (
+        select_context(
+            _mutate(
+                _mutate(cm0_elf, 0x5B2A + 0x3E, struct.pack("<H", _THUMB_NOP)),
+                0x5B2A + 0x2C,
+                struct.pack("<H", _THUMB_NOP),
+            )
+        ).context
+        is None
+    )
+
+    # Armv7E-M FPU (_CM4F_SWITCH)
+    cm4f_attrs = ((5, "7E-M"), (6, 13), (7, "M"), (10, 6), (28, 1))
+    cm4f_elf = _build_m_port_elf(
+        blob=_CM4F_SWITCH,
+        base=0x57DE,
+        pendsv_off=0x20,
+        switch_to_off=0x8C,
+        attrs=cm4f_attrs,
+    )
+    sel_cm4f = select_context(cm4f_elf)
+    assert (
+        sel_cm4f.reason == "ok"
+        and sel_cm4f.alt_context is not None
+        and sel_cm4f.alt_context.fpu
+    )
+    assert sel_cm4f.evidence == (".ARM.attributes", "compiled libcpu FPU save/restore")
+    assert select_context(replace(cm4f_elf, symbols=())).reason == "ok"
+
+    # Armv7E-M FPU negative branches: missing init, missing PendSV, bad PendSV sequence, missing str_imm in request
+    assert not _armv7em_fpu_verify_context(
+        _build_m_port_elf(
+            blob=_CM4F_SWITCH,
+            base=0x57DE,
+            pendsv_off=0x20,
+            switch_to_off=0x8C,
+            attrs=cm4f_attrs,
+            with_init=False,
+        )
+    )
+    assert not _armv7em_fpu_verify_context(
+        replace(
+            cm4f_elf,
+            symbols=tuple(s for s in cm4f_elf.symbols if s.name != "PendSV_Handler"),
+            anchors=tuple(a for a in cm4f_elf.anchors if a[0] != "PendSV_Handler"),
+        )
+    )
+    assert not _armv7em_fpu_verify_context(
+        _mutate(cm4f_elf, 0x57DE + 0x34, struct.pack("<8H", *([_THUMB_NOP] * 8)))
+    )
+    assert not _armv7em_fpu_verify_context(
+        _mutate(cm4f_elf, 0x57DE, struct.pack("<16H", *([_THUMB_NOP] * 16)))
+    )
+
+    # Armv8-M Mainline FPU (_CM33_FPU_SWITCH)
+    cm33_attrs = ((5, "8-M"), (6, 17), (7, "M"), (10, 6), (28, 1))
+    cm33_elf = _build_m_port_elf(
+        blob=_CM33_FPU_SWITCH,
+        base=0x10005876,
+        pendsv_off=0x20,
+        switch_to_off=0xE0,
+        attrs=cm33_attrs,
+        tz=0x28009350,
+    )
+    sel_cm33 = select_context(cm33_elf)
+    assert (
+        sel_cm33.reason == "ok"
+        and sel_cm33.alt_context is not None
+        and sel_cm33.alt_context.fpu
+    )
+    assert sel_cm33.evidence == (".ARM.attributes", "compiled libcpu FPU save/restore")
+    assert select_context(replace(cm33_elf, symbols=())).reason == "ok"
+
+    # Armv8-M Mainline FPU negative branches: missing init, missing PendSV, mutated save, missing tz, missing request str
+    assert not _armv8m_mainline_fpu_verify_context(
+        _build_m_port_elf(
+            blob=_CM33_FPU_SWITCH,
+            base=0x10005876,
+            pendsv_off=0x20,
+            switch_to_off=0xE0,
+            attrs=cm33_attrs,
+            tz=0x28009350,
+            with_init=False,
+        )
+    )
+    assert not _armv8m_mainline_fpu_verify_context(
+        replace(
+            cm33_elf,
+            symbols=tuple(s for s in cm33_elf.symbols if s.name != "PendSV_Handler"),
+            anchors=tuple(a for a in cm33_elf.anchors if a[0] != "PendSV_Handler"),
+        )
+    )
+    assert not _armv8m_mainline_fpu_verify_context(
+        _mutate(cm33_elf, 0x10005876 + 0x68, struct.pack("<16H", *([_THUMB_NOP] * 16)))
+    )
+    assert not _armv8m_mainline_fpu_verify_context(
+        _build_m_port_elf(
+            blob=_CM33_FPU_SWITCH,
+            base=0x10005876,
+            pendsv_off=0x20,
+            switch_to_off=0xE0,
+            attrs=cm33_attrs,
+            tz=None,
+        )
+    )
+    assert not _armv8m_mainline_fpu_verify_context(
+        _mutate(cm33_elf, 0x10005876, struct.pack("<16H", *([_THUMB_NOP] * 16)))
+    )
+
+    # Armv8-M integer missing rt_trustzone_current_context -> False (line 715)
+    from rtthread.stack_frame_profile import (
+        _armv7a_verify_context,
+        _armv8m_mainline_verify_context,
+    )
+    from tests.unit.rtthread.test_integer_port_profiles import _arm_image
+
+    cm33_int_elf, _ = _arm_image()
+    assert select_context(replace(cm33_int_elf, symbols=())).reason == "ok"
+    a32_elf, _ = _image("armv7-a")
+    assert select_context(replace(a32_elf, symbols=())).reason == "ok"
+    assert not _armv8m_mainline_verify_context(
+        replace(
+            cm33_int_elf,
+            symbols=tuple(
+                s
+                for s in cm33_int_elf.symbols
+                if s.name != "rt_trustzone_current_context"
+            ),
+            anchors=tuple(
+                a
+                for a in cm33_int_elf.anchors
+                if a[0] != "rt_trustzone_current_context"
+            ),
+        )
+    )
+
+    # Armv7-A negative checks for individual instructions and operands
+    a32_elf, _ = _image("armv7-a")
+    assert not _armv7a_verify_context(
+        replace(
+            a32_elf,
+            symbols=tuple(s for s in a32_elf.symbols if s.name != "rt_hw_stack_init"),
+            anchors=tuple(a for a in a32_elf.anchors if a[0] != "rt_hw_stack_init"),
+        )
+    )
+    assert not _armv7a_verify_context(
+        replace(
+            a32_elf,
+            symbols=tuple(
+                s for s in a32_elf.symbols if s.name != "rt_hw_context_switch"
+            ),
+            anchors=tuple(a for a in a32_elf.anchors if a[0] != "rt_hw_context_switch"),
+        )
+    )
+    # sub r0, sp, #8 (wrong rd) / sub sp, sp, #4 (wrong imm) / str r1, [r0, #0] / str sp, [r0, #4] / ldr r1, [r1, #0] / ldr sp, [r1, #4] / nop over mrs / stm instead of stmdb
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1010, struct.pack("<I", 0xE24D0008))
+    )
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1010, struct.pack("<I", 0xE24DD004))
+    )
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1014, struct.pack("<I", 0xE5801000))
+    )
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1014, struct.pack("<I", 0xE580D004))
+    )
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1018, struct.pack("<I", 0xE5911000))
+    )
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1018, struct.pack("<I", 0xE591D004))
+    )
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1008, struct.pack("<I", 0xE1A00000))
+    )
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1008, struct.pack("<I", 0xE14F4000))
+    )  # mrs r4, spsr
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1000, struct.pack("<I", 0xE8AD4000))
+    )  # stmia is not in ("stmdb", "stm")
+    assert not _armv7a_verify_context(
+        _mutate(a32_elf, 0x1000, struct.pack("<I", 0xE1A00000))
+    )
+
+    # Armv8-M Mainline & FPU: wrong rt_trustzone_current_context address fails resolved_literal check
+    assert not _armv8m_mainline_fpu_verify_context(
+        replace(
+            cm33_elf,
+            anchors=tuple(
+                (n, 0x28009354 if n == "rt_trustzone_current_context" else a)
+                for n, a in cm33_elf.anchors
+            ),
+        )
+    )
+    assert not _armv8m_mainline_verify_context(
+        replace(
+            cm33_int_elf,
+            symbols=tuple(
+                replace(s, start=s.start + 4)
+                if s.name == "rt_trustzone_current_context"
+                else s
+                for s in cm33_int_elf.symbols
+            ),
+            anchors=tuple(
+                (n, a + 4 if n == "rt_trustzone_current_context" else a)
+                for n, a in cm33_int_elf.anchors
+            ),
+        )
+    )
+    # Armv7E-M FPU: mutate only restore or only fixup
+    assert not _armv7em_fpu_verify_context(
+        _mutate(cm4f_elf, 0x57DE + 0x5C, struct.pack("<4H", *([_THUMB_NOP] * 4)))
+    )
+    assert not _armv7em_fpu_verify_context(
+        _mutate(cm4f_elf, 0x57DE + 0x7A, struct.pack("<3H", *([_THUMB_NOP] * 3)))
+    )
+
+
+def test_analyze_riscv_trap_profile_valid_and_rejection_paths():
+    """Cover analyze_riscv_trap_profile stacked/deferred modes and all fail-closed checks."""
+    from rtthread.stack_frame_profile import analyze_riscv_trap_profile
+    from tests.unit.rtthread.test_riscv_scheduler_switch import (
+        _TEXT_BASE,
+        _encode_i,
+        _encode_r,
+        _synthetic_rtthread_elf,
+    )
+
+    def _fill_nops_before_exit(elf: ElfImage) -> ElfImage:
+        buf = bytearray(elf.sections[0].data)
+        for off in range(0x080, 0x200, 4):
+            if int.from_bytes(buf[off : off + 4], "little") == 0:
+                buf[off : off + 4] = (0x00000013).to_bytes(4, "little")
+        return replace(
+            elf, sections=(replace(elf.sections[0], data=bytes(buf)), *elf.sections[1:])
+        )
+
+    # Valid stacked-epc (32-bit, mstatus_offset=8) and deferred-mepc (64-bit, mstatus_offset=None)
+    elf32 = _fill_nops_before_exit(
+        _synthetic_rtthread_elf(xlen=32, epc_mode="stacked-epc")
+    )
+    sel32 = select_context(elf32)
+    assert sel32.reason == "ok"
+    assert sel32.evidence == (
+        ".riscv.attributes",
+        "ELF e_flags",
+        "compiled libcpu integer save/restore",
+    )
+    span32 = analyze_riscv_trap_profile(elf32)
+    assert span32 is not None
+    assert span32.entry == _TEXT_BASE + 0x400
+    assert span32.save_complete == span32.call_start
+    assert span32.call_start < span32.call_end < span32.exit_end
+    assert span32.layout.frame_bytes == 128 and span32.layout.total_frame_bytes == 128
+    assert span32.layout.epc_offset == 0 and span32.layout.mstatus_offset == 8
+    assert (
+        span32.layout.epc_sync_addend == 0 and span32.layout.frame_pointer_register == 8
+    )
+    assert span32.layout.reg_offsets == {1: 4, **{r: r * 4 for r in range(4, 32)}}
+    assert span32.refused_spans == (
+        (span32.entry + 4, span32.call_start, "exception-frame-incomplete"),
+        (span32.call_end, span32.exit_end, "scheduler-transition-unproven"),
+    )
+    assert span32.evidence == (
+        f"trap=trap_entry@{span32.entry:#x}",
+        f"dispatch={span32.call_start:#x}..{span32.call_end:#x}",
+        "epc=stacked",
+    )
+    assert span32.exit_end == next(
+        a for n, a in elf32.anchors if n == "spurious_interrupt"
+    )
+
+    elf64_def = _fill_nops_before_exit(
+        _synthetic_rtthread_elf(xlen=64, epc_mode="deferred-mepc")
+    )
+    # Remove spurious_interrupt anchor to exercise exit_end = pcs[-1] + 4 fallback
+    elf64_no_spur = replace(
+        elf64_def,
+        anchors=tuple(a for a in elf64_def.anchors if a[0] != "spurious_interrupt"),
+    )
+    span64 = analyze_riscv_trap_profile(elf64_no_spur)
+    assert span64 is not None
+    assert span64.layout.epc_offset is None and span64.layout.mstatus_offset is None
+    assert span64.evidence[-1] == "epc=deferred-mepc"
+    assert span64.exit_end == span64.call_end + (len(span64.refused_spans) * 0) + (
+        span64.exit_end - span64.call_end
+    )
+
+    def _patch(elf: ElfImage, offset: int, words: list[int]) -> ElfImage:
+        buf = bytearray(elf.sections[0].data)
+        for i, w in enumerate(words):
+            buf[offset + i * 4 : offset + (i + 1) * 4] = (w & 0xFFFFFFFF).to_bytes(
+                4, "little"
+            )
+        return replace(
+            elf, sections=(replace(elf.sections[0], data=bytes(buf)), *elf.sections[1:])
+        )
+
+    nop = _encode_i(19, 0, 0, 0, 0)
+    assert analyze_riscv_trap_profile(replace(elf32, pointer_size=2)) is None
+    assert (
+        analyze_riscv_trap_profile(
+            replace(
+                elf32,
+                anchors=tuple(
+                    a for a in elf32.anchors if a[0] != "rt_hw_context_switch"
+                ),
+            )
+        )
+        is None
+    )
+    assert (
+        analyze_riscv_trap_profile(
+            replace(
+                elf32, anchors=tuple(a for a in elf32.anchors if a[0] != "trap_entry")
+            )
+        )
+        is None
+    )
+    assert (
+        analyze_riscv_trap_profile(
+            _fill_nops_before_exit(_synthetic_rtthread_elf(bad_opcode=True))
+        )
+        is None
+    )
+    # < 4 insns in trap_entry (mret at +0x408)
+    assert analyze_riscv_trap_profile(_patch(elf32, 0x408, [0x30200073])) is None
+    # Missing mv_s0_pc
+    mv_s0_off = next(
+        off
+        for off in range(0x400, 0x500, 4)
+        if int.from_bytes(elf32.sections[0].data[off : off + 4], "little")
+        == (_encode_r(0, 2, 0, 0, 8, 51) & 0xFFFFFFFF)
+    )
+    assert analyze_riscv_trap_profile(_patch(elf32, mv_s0_off, [nop])) is None
+    # Missing mv_sp_pc
+    mv_sp_off = next(
+        off
+        for off in range(mv_s0_off + 4, 0x540, 4)
+        if int.from_bytes(elf32.sections[0].data[off : off + 4], "little")
+        == (_encode_r(0, 8, 0, 0, 2, 51) & 0xFFFFFFFF)
+    )
+    assert analyze_riscv_trap_profile(_patch(elf32, mv_sp_off, [nop])) is None
+    # Missing dispatch_jals
+    assert (
+        analyze_riscv_trap_profile(_patch(elf32, mv_s0_off + 12, [nop, nop, nop]))
+        is None
+    )
+    # Wrong frame_size (< 128 or unaligned)
+    assert (
+        analyze_riscv_trap_profile(_patch(elf32, 0x400, [_encode_i(19, 2, 0, 2, -64)]))
+        is None
+    )
+    # Missing pre_s0 GPR store (sw ra, 4(sp))
+    assert analyze_riscv_trap_profile(_patch(elf32, 0x404, [nop])) is None
+    # Missing pre_s0 mstatus-slot store (sw ..., 8(sp))
+    assert analyze_riscv_trap_profile(_patch(elf32, 0x40C, [nop])) is None
+    # Missing pre_s0 gp (reg 4) store (sw x4, 16(sp) at 0x418)
+    assert analyze_riscv_trap_profile(_patch(elf32, 0x418, [nop])) is None
+    # Larger 16-aligned frame_size (144B) passes; unaligned (136B) fails
+    span_144 = analyze_riscv_trap_profile(
+        _patch(elf32, 0x400, [_encode_i(19, 2, 0, 2, -144)])
+    )
+    assert span_144 is not None and span_144.layout.total_frame_bytes == 144
+    assert (
+        analyze_riscv_trap_profile(_patch(elf32, 0x400, [_encode_i(19, 2, 0, 2, -136)]))
+        is None
+    )
+    # addi s0, sp, 0 and addi sp, s0, 0 variant
+    addi_mv_elf = _patch(
+        _patch(elf32, mv_s0_off, [_encode_i(19, 8, 0, 2, 0)]),
+        mv_sp_off,
+        [_encode_i(19, 2, 0, 8, 0)],
+    )
+    assert analyze_riscv_trap_profile(addi_mv_elf) is not None
+    # Missing epc store in both pre_call and post_call
+    assert (
+        analyze_riscv_trap_profile(
+            _fill_nops_before_exit(_synthetic_rtthread_elf(missing_epc_store=True))
+        )
+        is None
+    )
+
+
+def test_analyze_hardfault_trampoline_synthetic_variants_and_rejections():
+    """Cover analyze_hardfault_trampoline on M3/M4F/M33 sequences and fail-closed checks."""
+
+    def _hf_elf(
+        halfwords: list[int], *, endian: str = "little", code: bool = True
+    ) -> ElfImage:
+        raw = struct.pack(f"<{'H' * len(halfwords)}", *halfwords)
+        flags = _SHF_CODE if code else 0
+        elf = ElfImage.from_bytes(
+            build_elf(
+                is_64=False,
+                endian="little",
+                machine=40,
+                sections=(
+                    SectionSpec(".text", 0x1000, raw, _SHT_PROGBITS, flags),
+                    SectionSpec(
+                        ".ARM.attributes",
+                        0,
+                        attributes_blob(b"aeabi", ((5, "7-M"), (6, 10), (7, "M"))),
+                        _SHT_ATTRIBUTES,
+                        0,
+                    ),
+                ),
+                symbols=(SymbolSpec("HardFault_Handler", 0x1000, len(raw), 2),),
+            )
+        )
+        assert elf is not None
+        return replace(elf, endian=endian)  # type: ignore[arg-type]
+
+    # Valid M33-like trampoline with extra pre-r4 str_pre, post-r4 stmdb, post-r4 str_pre (52B, r4_offset=20)
+    # 0: mrs r0, psp        (F3EF 8009)
+    # 4: stmdb r0!, {r1}    (E920 0002) -- r4_pushed=False branch on stmdb
+    # 8: str r1, [r0, #-4]! (F840 1D04) -- r4_pushed=False branch on str_pre
+    # 12: stmdb r0!, {r4-r11} (E920 0FF0) -- sets r4_pushed=True, r4_offset=0
+    # 16: stmdb r0!, {r1-r3, r12} (E920 100E) -- increments r4_offset += 16
+    # 20: str lr, [r0, #-4]! (F840 ED04) -- increments r4_offset += 4 (=20), last_r0_store_rt=14
+    # 24: msr psp, r0        (F380 8809) -- msr_psp_after_pc = 0x101C
+    # 28: push {lr}          (B500)      -- push_lr_after_pc = 0x101E
+    # 30: bl +0              (F000 F800) -- saw_call = True
+    # 34: ldr lr, [sp], #4   (F85D EB04) -- pop_lr_after_pc = 0x1026
+    # 38: bx lr              (4770)      -- end = 0x1028
+    valid_words = [
+        0xF3EF,
+        0x8009,
+        0xE920,
+        0x0002,
+        0xF840,
+        0x1D04,
+        0xE920,
+        0x0FF0,
+        0xE920,
+        0x100E,
+        0xF840,
+        0xED04,
+        0xF380,
+        0x8809,
+        0xB500,
+        0xF000,
+        0xF800,
+        0xF85D,
+        0xEB04,
+        0x4770,
+    ]
+    prof = analyze_hardfault_trampoline(_hf_elf(valid_words))
+    assert prof is not None
+    assert (
+        prof.start,
+        prof.end,
+        prof.msr_psp_after_pc,
+        prof.push_lr_after_pc,
+        prof.pop_lr_after_pc,
+        prof.software_bytes,
+        prof.r4_offset,
+    ) == (0x1000, 0x1028, 0x101C, 0x101E, 0x1026, 60, 20)
+
+    # Second stmdb after r4-r11 verifies r4_offset += size (cumulative, not assignment)
+    two_stmdb = valid_words[:10] + [0xE920, 0x000C] + valid_words[10:]
+    prof_two = analyze_hardfault_trampoline(_hf_elf(two_stmdb))
+    assert prof_two is not None and (prof_two.software_bytes, prof_two.r4_offset) == (
+        68,
+        28,
+    )
+
+    # Error / fail-closed cases:
+    assert (
+        analyze_hardfault_trampoline(
+            replace(_hf_elf(valid_words), anchors=(), symbols=())
+        )
+        is None
+    )
+    assert analyze_hardfault_trampoline(_hf_elf(valid_words, endian="big")) is None
+    assert analyze_hardfault_trampoline(_hf_elf(valid_words, code=False)) is None
+    assert analyze_hardfault_trampoline(_hf_elf([_THUMB_UDF])) is None
+    # > 128 bytes without bx lr
+    assert analyze_hardfault_trampoline(_hf_elf([_THUMB_NOP] * 70)) is None
+    # msr psp, r0 before r4_pushed (software_bytes < 36)
+    assert (
+        analyze_hardfault_trampoline(_hf_elf([0xF3EF, 0x8009, 0xF380, 0x8809, 0x4770]))
+        is None
+    )
+    # r4_pushed=True and software_bytes >= 36, but last_r0_store_rt != 14 (`str r1, [r0, #-4]!` -> F840 1D04)
+    bad_rt = list(valid_words)
+    bad_rt[11] = 0x1D04
+    assert analyze_hardfault_trampoline(_hf_elf(bad_rt)) is None
+    # Missing bl or missing ldr_post
+    no_bl = valid_words[:15] + valid_words[17:]
+    assert analyze_hardfault_trampoline(_hf_elf(no_bl)) is None
+    no_pop = valid_words[:17] + valid_words[19:]
+    assert analyze_hardfault_trampoline(_hf_elf(no_pop)) is None
+    # Missing push {lr}
+    no_push = [w for i, w in enumerate(valid_words) if i != 14]
+    assert analyze_hardfault_trampoline(_hf_elf(no_push)) is None
+    # Test extra harmless insn before mrs psp, between mrs/msr, and after msr_psp_after_pc
+    with_extra = (
+        [_THUMB_NOP]
+        + valid_words[:2]
+        + [_THUMB_NOP]
+        + valid_words[2:14]
+        + [_THUMB_NOP]
+        + valid_words[14:]
+    )
+    assert analyze_hardfault_trampoline(_hf_elf(with_extra)) is not None
+
+    # Minimal 36-byte trampoline (r4-r11 + str lr = 36B) kills <= 36 and < 37 boundary mutants
+    minimal_36 = [
+        0xF3EF,
+        0x8009,  # mrs r0, psp
+        0xE920,
+        0x0FF0,  # stmdb r0!, {r4-r11} (32B)
+        0xF840,
+        0xED04,  # str lr, [r0, #-4]! (4B) -> software_bytes=36, r4_offset=4
+        0xF380,
+        0x8809,  # msr psp, r0
+        0xB500,  # push {lr}
+        0xF000,
+        0xF800,  # bl +0
+        0xF85D,
+        0xEB04,  # ldr lr, [sp], #4
+        0x4770,  # bx lr
+    ]
+    prof_36 = analyze_hardfault_trampoline(_hf_elf(minimal_36))
+    assert prof_36 is not None and (prof_36.software_bytes, prof_36.r4_offset) == (
+        36,
+        4,
+    )
+
+    # Exact 128-byte limit boundary: bx lr at start+128 must not be decoded
+    pad_128 = [_THUMB_NOP] * ((128 - len(minimal_36) * 2 + 2) // 2)
+    at_128_limit = minimal_36[:-1] + pad_128 + [0x4770]
+    assert analyze_hardfault_trampoline(_hf_elf(at_128_limit)) is None
+
+    # Distractor instructions that must be rejected when replacing required ones:
+    # bx r0 (rm != 14) before bx lr stays inside trampoline; replacing final bx lr fails
+    bx_r0_only = minimal_36[:-1] + [0x4700]
+    assert analyze_hardfault_trampoline(_hf_elf(bx_r0_only)) is None
+    # mrs r1, psp (rd != 0) or stmdb sp! (rn != 0) or stmdb r0 (wback=False)
+    mrs_r1 = [0xF3EF, 0x8109, *minimal_36[2:]]
+    assert analyze_hardfault_trampoline(_hf_elf(mrs_r1)) is None
+    stmdb_sp = [*minimal_36[:2], 0xE92D, 0x0FF0, *minimal_36[4:]]
+    assert analyze_hardfault_trampoline(_hf_elf(stmdb_sp)) is None
+    stmdb_nowb = [*minimal_36[:2], 0xE900, 0x0FF0, *minimal_36[4:]]
+    assert analyze_hardfault_trampoline(_hf_elf(stmdb_nowb)) is None
+    # str r1, [r0, #-8]! (imm=-8) after str lr resets nothing unless replacing str lr -> fails
+    str_imm8_sp = [*minimal_36[:4], 0xF84D, 0xED04, 0xF840, 0xED08, *minimal_36[6:]]
+    assert analyze_hardfault_trampoline(_hf_elf(str_imm8_sp)) is None
+    # msr msp, r0 (sysm=8) and msr psp, r1 (rn=1) instead of msr psp, r0
+    assert (
+        analyze_hardfault_trampoline(
+            _hf_elf([*minimal_36[:6], 0xF380, 0x8808, *minimal_36[8:]])
+        )
+        is None
+    )
+    assert (
+        analyze_hardfault_trampoline(
+            _hf_elf([*minimal_36[:6], 0xF381, 0x8809, *minimal_36[8:]])
+        )
+        is None
+    )
+    # push {r4} (reglist != 0x100) before push {lr}, or ldr wrong rt/rn/imm
+    assert (
+        analyze_hardfault_trampoline(
+            _hf_elf([*minimal_36[:8], 0xB410, *minimal_36[9:]])
+        )
+        is None
+    )
+    assert (
+        analyze_hardfault_trampoline(
+            _hf_elf([*minimal_36[:11], 0xF85D, 0x0B04, 0x4770])
+        )
+        is None
+    )
+    assert (
+        analyze_hardfault_trampoline(
+            _hf_elf([*minimal_36[:11], 0xF851, 0xEB04, 0x4770])
+        )
+        is None
+    )
+    assert (
+        analyze_hardfault_trampoline(
+            _hf_elf([*minimal_36[:11], 0xF85D, 0xEB08, 0x4770])
+        )
+        is None
+    )
+    # A second push {lr} after ldr lr, [sp], #4 does not overwrite push_lr_after_pc
+    extra_push_after_pop = [*minimal_36[:-1], 0xB500, 0x4770]
+    prof_extra_push = analyze_hardfault_trampoline(_hf_elf(extra_push_after_pop))
+    assert (
+        prof_extra_push is not None
+        and prof_extra_push.push_lr_after_pc == prof_36.push_lr_after_pc
+    )
+
+
+def test_mutant_killers_psp_geometry_code_span_and_riscv_trap() -> None:
+    """Kill boundary and operand mutants in _armv7m_psp_geometry, _code_span, and RISC-V trap analysis."""
+    # _armv7m_psp_geometry mutations via armv7-m ELF
+    arm_attrs = attributes_blob(b"aeabi", ((5, "7-M"), (6, 10), (7, "M"), (9, 2)))
+
+    def _with_pend(halfwords: tuple[int, ...]) -> ElfImage:
+        buf = bytearray(b"\x00" * 0x100)
+        buf[0x00:0x02] = struct.pack("<H", 0x6010)  # request: str r0, [r2, #0]
+        raw = b"".join(struct.pack("<H", w) for w in halfwords)
+        buf[0x20 : 0x20 + len(raw)] = raw
+        buf[0x80:0x84] = struct.pack("<I", 0x6008)
+        syms = (
+            SymbolSpec("rt_hw_context_switch", 0x1000, 0x20, 2),
+            SymbolSpec("PendSV_Handler", 0x1020, 0, 2),
+            SymbolSpec("rt_hw_context_switch_to", 0x1020 + len(raw), 0x20, 2),
+            SymbolSpec("rt_hw_stack_init", 0x1080, 4, 2),
+        )
+        raw_elf = build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, bytes(buf), _SHT_PROGBITS, _SHF_CODE),
+                SectionSpec(".ARM.attributes", 0, arm_attrs, _SHT_ATTRIBUTES, 0),
+            ),
+            symbols=syms,
+        )
+        elf = ElfImage.from_bytes(raw_elf)
+        assert elf is not None
+        return elf
+
+    # Minimal PendSV: mrs r1, psp; stmdb r1!; str r1, [r0]; ldr r1, [r2]; ldmia r1!; msr psp, r1; bx lr
+    assert select_context(_with_pend(_THUMB_PENDSV)).reason == "ok"
+    # Wrong ldr rt (ldr r3, [r2, #0] = 0x6813) or non-zero imm (ldr r1, [r2, #4] = 0x6851)
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:5], 0x6813, *_THUMB_PENDSV[6:]))
+        ).reason
+        != "ok"
+    )
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:5], 0x6851, *_THUMB_PENDSV[6:]))
+        ).reason
+        != "ok"
+    )
+    # Unpermitted str r1, [r1, #0] (rn == saved, 0x6009)
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:4], 0x6009, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )
+    # Pre/post indexed or add/sub on saved/restored register (placed after str r1, [r0] so only line 537..547 catches them)
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:4], 0xF841, 0x2D04, 0x6001, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:5], 0x3104, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )  # adds r1, #4
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:5], 0x3904, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )  # subs r1, #4
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:5], 0xF101, 0x0104, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )  # add r1, r1, #4
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:5], 0xF1A1, 0x0104, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )  # sub r1, r1, #4
+    # vstm/vldm on saved register rejected in integer armv7-m geometry (ED21 0A02 / ECB1 0A02)
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:4], 0xED21, 0x0A02, 0x6001, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:4], 0xECB1, 0x0A02, 0x6001, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )
+    # ldr r2, [r0, #0] (unrelated rt) before str r1, [r0, #0] allowed; ldr r1, [r0, #0] rejected
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:4], 0x6802, 0x6001, *_THUMB_PENDSV[5:]))
+        ).reason
+        == "ok"
+    )
+    assert (
+        select_context(
+            _with_pend((*_THUMB_PENDSV[:4], 0x6801, 0x6001, *_THUMB_PENDSV[5:]))
+        ).reason
+        != "ok"
+    )
+    # Missing str r1, [r0] in middle, with str r1, [r0] placed AFTER msr psp, r1 -> must fail
+    assert (
+        select_context(
+            _with_pend(
+                (*_THUMB_PENDSV[:4], _THUMB_NOP, *_THUMB_PENDSV[5:-1], 0x6001, 0x4770)
+            )
+        ).reason
+        != "ok"
+    )
+
+    # _code_span boundaries: size=0/1/1024/1025, end_name boundaries, end_in_rodata
+    span_elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, b"\x00" * 1028, _SHT_PROGBITS, _SHF_CODE),
+                SectionSpec(".rodata", 0x1404, b"\x00" * 64, _SHT_PROGBITS, 0),
+            ),
+            symbols=(
+                SymbolSpec("zero_sz", 0x1000, 0, 2),
+                SymbolSpec("one_sz", 0x1000, 1, 2),
+                SymbolSpec("exact_1024", 0x1000, 1024, 2),
+                SymbolSpec("over_1024", 0x1000, 1025, 2),
+                SymbolSpec("start_fn", 0x1000, 0, 2),
+                SymbolSpec("end_1024", 0x1400, 0, 2),
+            ),
+        )
+    )
+    assert span_elf is not None
+    span_elf = replace(
+        span_elf,
+        anchors=(
+            *span_elf.anchors,
+            ("end_1", 0x1001),
+            ("end_1025", 0x1401),
+            ("end_in_rodata", 0x1405),
+        ),
+    )
+    assert _code_span(span_elf, "zero_sz") is None
+    assert _code_span(span_elf, "one_sz") == (0x1000, 0x1001)
+    assert _code_span(span_elf, "exact_1024") == (0x1000, 0x1400)
+    assert _code_span(span_elf, "over_1024") is None
+    assert _code_span(span_elf, "over_1024", "end_1") == (0x1000, 0x1001)
+    assert _code_span(span_elf, "start_fn", "start_fn") is None
+    assert _code_span(span_elf, "start_fn", "end_1") == (0x1000, 0x1001)
+    assert _code_span(span_elf, "start_fn", "end_1024") == (0x1000, 0x1400)
+    assert _code_span(span_elf, "start_fn", "end_1025") is None
+    assert _code_span(span_elf, "start_fn", "end_in_rodata") is None
+
+    # analyze_riscv_trap_profile epc/mstatus/spurious_interrupt boundary checks
+    from tests.unit.rtthread.test_riscv_scheduler_switch import (
+        _TEXT_BASE,
+        _encode_s,
+        _synthetic_rtthread_elf,
+    )
+
+    def _fill_nops(elf: ElfImage) -> ElfImage:
+        buf = bytearray(elf.sections[0].data)
+        for off in range(0x080, 0x200, 4):
+            if int.from_bytes(buf[off : off + 4], "little") == 0:
+                buf[off : off + 4] = (0x00000013).to_bytes(4, "little")
+        return replace(
+            elf, sections=(replace(elf.sections[0], data=bytes(buf)), *elf.sections[1:])
+        )
+
+    def _patch_rv(elf: ElfImage, offset: int, words: list[int]) -> ElfImage:
+        buf = bytearray(elf.sections[0].data)
+        for i, w in enumerate(words):
+            buf[offset + i * 4 : offset + (i + 1) * 4] = (w & 0xFFFFFFFF).to_bytes(
+                4, "little"
+            )
+        return replace(
+            elf, sections=(replace(elf.sections[0], data=bytes(buf)), *elf.sections[1:])
+        )
+
+    from rtthread.stack_frame_profile import analyze_riscv_trap_profile
+
+    elf32 = _fill_nops(_synthetic_rtthread_elf(xlen=32, epc_mode="stacked-epc"))
+    elf32_def = _fill_nops(_synthetic_rtthread_elf(xlen=32, epc_mode="deferred-mepc"))
+    elf32_no_spur = replace(
+        elf32_def,
+        anchors=tuple(a for a in elf32_def.anchors if a[0] != "spurious_interrupt"),
+    )
+    span32_no_spur = analyze_riscv_trap_profile(elf32_no_spur)
+    assert span32_no_spur is not None and span32_no_spur.exit_end == _TEXT_BASE + 0x564
+    # spurious_interrupt before trap_entry (spurious_pc < pcs[-1]) falls back to pcs[-1] + 4;
+    # spurious_interrupt past mret (spurious_pc > pcs[-1]) extends exit_end to spurious_pc.
+    elf32_spur_before = replace(
+        elf32_def,
+        anchors=tuple(
+            (n, _TEXT_BASE + 0x3FC if n == "spurious_interrupt" else a)
+            for n, a in elf32_def.anchors
+        ),
+    )
+    span_before = analyze_riscv_trap_profile(elf32_spur_before)
+    assert span_before is not None and span_before.exit_end == _TEXT_BASE + 0x564
+    elf32_spur_after = replace(
+        elf32_def,
+        anchors=tuple(
+            (n, span32_no_spur.exit_end + 4 if n == "spurious_interrupt" else a)
+            for n, a in elf32_def.anchors
+        ),
+    )
+    span_after = analyze_riscv_trap_profile(elf32_spur_after)
+    assert span_after is not None and span_after.exit_end == span32_no_spur.exit_end + 4
+
+    # len(pcs) == 4 (mret at +0x40C) returns None (< 5 mutant)
+    assert analyze_riscv_trap_profile(_patch_rv(elf32, 0x40C, [0x30200073])) is None
+    # Replace mstatus store (`sw x5, 8(sp)` at 0x40C) with non-mstatus CSR (`csrr t1, 0x340; sw t1, 8(sp)`) -> mstatus_offset=None
+    # (and verify _riscv_verify_context_switch / analyze_riscv_trap_profile distinguish mstatus offset != 8)
+    bad_mstatus_csr = _patch_rv(elf32, 0x408, [0x34002373, _encode_s(35, 2, 6, 2, 8)])
+    assert analyze_riscv_trap_profile(bad_mstatus_csr) is None
+    # Replace mepc store (`sw a0, 0(sp)`) in elf32_def with `sw a0, 4(sp)` -> neither pre_call nor post_call stores mepc at 0(sp)
+    bad_mepc_imm4 = _patch_rv(elf32_def, 0x4B4, [_encode_s(35, 2, 10, 2, 4)])
+    assert analyze_riscv_trap_profile(bad_mepc_imm4) is None

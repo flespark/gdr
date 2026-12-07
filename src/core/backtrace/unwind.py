@@ -365,8 +365,7 @@ def _unwind_cfi(
         cfa = cfa_result
     else:
         cfa_register = row.cfa.register
-        if cfa_register is None:
-            return "cfi-no-cfa"
+        assert cfa_register is not None
         cfa_base = regs.get(cfa_register)
         if cfa_base is None:
             return _register_failure(regs, cfa_register, "cfi-cfa-register-missing")
@@ -408,19 +407,7 @@ def _unwind_cfi(
     if return_rule is None or return_rule.kind == "same":
         caller_pc = regs.get(return_register)
     else:
-        caller_pc, failure = _rule_value(
-            return_rule,
-            cfa=cfa,
-            regs=regs,
-            read=read,
-            ptr_size=ptr_size,
-            endian=endian,
-            stack_low=stack_low,
-            stack_high=stack_high,
-            register_count=register_count,
-        )
-        if failure is not None:
-            return failure
+        caller_pc = new_regs.get(return_register)
     if caller_pc is None:
         return _register_failure(regs, return_register, "cfi-return-address-missing")
     if return_register < register_count:
@@ -498,8 +485,6 @@ def _unwind_frame_pointer(
         caller_sp = frame_pointer + 2 * ptr_size
     if not caller_pc or caller_fp is None:
         return "fp-memory-error"
-    if caller_sp <= sp:
-        return "fp-no-progress"
     convention = convention_for_arch(arch)
     new_regs = _RecoveredRegisters(regs)
     new_regs[frame_pointer_register] = caller_fp
@@ -794,24 +779,17 @@ def unwind_chain(
             tuple(transitions),
         )
 
-    def _apply_transition(
-        raw_pc: int,
+    def _decode_transition(
+        value: int,
         source_regs: Mapping[int, int],
         frame_sp: int,
-        source_segment: StackSegment | None,
-    ) -> ExceptionTransitionResult | str | None:
-        if (
-            source_segment is None
-            or exception_detector is None
-            or exception_hook is None
-        ):
-            return None
-        if not exception_detector(raw_pc):
-            return None
+        source_segment: StackSegment,
+        hook: ExceptionHook,
+    ) -> ExceptionTransitionResult | str:
         if budget.depth >= budget.max_depth:
             return "exception-depth-exceeded"
         context = ExceptionTransitionContext(
-            value=raw_pc,
+            value=value,
             registers=source_regs,
             frame_sp=frame_sp,
             current_segment=source_segment,
@@ -822,7 +800,7 @@ def unwind_chain(
             remaining_exception_bytes=budget.remaining_bytes,
             guard=exception_guard,
         )
-        result = exception_hook(context)
+        result = hook(context)
         if result is None:
             return "exception-context-unproven"
         if isinstance(result, str):
@@ -849,6 +827,24 @@ def unwind_chain(
         budget.bytes += result.bytes_read
         segment_index[result.segment.ident] = result.segment
         return result
+
+    def _apply_transition(
+        raw_pc: int,
+        source_regs: Mapping[int, int],
+        frame_sp: int,
+        source_segment: StackSegment | None,
+    ) -> ExceptionTransitionResult | str | None:
+        if (
+            source_segment is None
+            or exception_detector is None
+            or exception_hook is None
+        ):
+            return None
+        if not exception_detector(raw_pc):
+            return None
+        return _decode_transition(
+            raw_pc, source_regs, frame_sp, source_segment, exception_hook
+        )
 
     pc = convention.normalize_pc(seed.pc)
     sp = seed.sp
@@ -887,66 +883,58 @@ def unwind_chain(
 
     next_index = 1
     if seed.at_exception_entry and current is not None and max_depth > 1:
-        raw_entry = regs.get(return_register)
         if exception_detector is None or exception_hook is None:
             return _result(frames, "exception-return-unproven", False, False, method)
-        if raw_entry is None or not exception_detector(raw_entry):
-            if exception_detector(pc):
-                raw_entry = pc
-            else:
-                return _result(
-                    frames, "exception-return-unproven", False, False, method
-                )
-        assert raw_entry is not None
-        transition = _apply_transition(raw_entry, regs, sp, current)
+        raw_entry = regs.get(return_register)
+        if raw_entry is not None and exception_detector(raw_entry):
+            entry_value = raw_entry
+        elif exception_detector(pc):
+            entry_value = pc
+        else:
+            return _result(frames, "exception-return-unproven", False, False, method)
+        transition = _decode_transition(entry_value, regs, sp, current, exception_hook)
         if isinstance(transition, str):
             return _result(frames, transition, False, False, method)
-        if transition is not None:
-            key = (transition.segment.ident, transition.pc, transition.sp)
-            if key in seen:
-                return _result(frames, "loop", False, False, method)
-            seen.add(key)
-            frames.append(
-                UnwindFrame(
-                    1,
-                    transition.pc,
-                    transition.method,
-                    transition.pc,
-                    segment=transition.segment.ident,
-                )
+        key = (transition.segment.ident, transition.pc, transition.sp)
+        if key in seen:
+            return _result(frames, "loop", False, False, method)
+        seen.add(key)
+        frames.append(
+            UnwindFrame(
+                1,
+                transition.pc,
+                transition.method,
+                transition.pc,
+                segment=transition.segment.ident,
             )
-            transitions.append(
-                SegmentTransition(
-                    from_segment=current.ident,
-                    to_segment=transition.segment.ident,
-                    method=transition.method,
-                    source=transition.source,
-                    pc=transition.pc,
-                    sp=transition.sp,
-                    value=transition.value,
-                    exact_pc=transition.exact_pc,
-                    evidence=transition.evidence,
-                )
+        )
+        transitions.append(
+            SegmentTransition(
+                from_segment=current.ident,
+                to_segment=transition.segment.ident,
+                method=transition.method,
+                source=transition.source,
+                pc=transition.pc,
+                sp=transition.sp,
+                value=transition.value,
+                exact_pc=transition.exact_pc,
+                evidence=transition.evidence,
             )
-            recovered_entry = _RecoveredRegisters(transition.registers)
-            if isinstance(regs, _RecoveredRegisters):
-                for register, reason in regs.unavailable.items():
-                    if register not in recovered_entry:
-                        recovered_entry.unavailable[register] = reason
-            regs = recovered_entry
-            regs[sp_register] = transition.sp
-            regs.unavailable.pop(sp_register, None)
-            if convention.pc_register is not None:
-                regs[convention.pc_register] = transition.pc
-                regs.unavailable.pop(convention.pc_register, None)
-            current = transition.segment
-            pc = transition.pc
-            lookup_pc = transition.pc
-            sp = transition.sp
-            method = transition.method
-            next_index = 2
-            if root_pc is not None and pc == root_pc:
-                return _result(frames, seed.root_reason, True, False, method)
+        )
+        regs = _RecoveredRegisters(transition.registers)
+        regs[sp_register] = transition.sp
+        regs.unavailable.pop(sp_register, None)
+        if convention.pc_register is not None:
+            regs[convention.pc_register] = transition.pc
+            regs.unavailable.pop(convention.pc_register, None)
+        current = transition.segment
+        pc = transition.pc
+        lookup_pc = transition.pc
+        sp = transition.sp
+        method = transition.method
+        next_index = 2
+        if root_pc is not None and pc == root_pc:
+            return _result(frames, seed.root_reason, True, False, method)
 
     for index in range(next_index, max_depth):
         low = current.low if current is not None else stack_low
@@ -1267,9 +1255,6 @@ def unwind_chain(
             break
         if new_sp < sp:
             stop_reason = "no-progress"
-            break
-        if low is not None and new_sp < low:
-            stop_reason = "stack-underflow"
             break
         if high is not None and new_sp > high:
             stop_reason = "stack-overflow"

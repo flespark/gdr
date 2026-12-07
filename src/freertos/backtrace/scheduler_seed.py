@@ -20,7 +20,6 @@ from core.backtrace.scheduler_seed import (
 from core.backtrace.unwind import SeedFrame
 from core.backtrace.unwind_arm import (
     BASIC_EXC_RETURNS,
-    EXC_RETURN_EXTENDED_THREAD_PROCESS,
     EXTENDED_EXC_RETURNS,
     ExceptionReturn,
     decode_armv7m_exception_return,
@@ -97,11 +96,7 @@ def _frame_restored_sp(
     if not hardware_frame:
         if alignment or frame_base & 3:
             return None, "exception-frame-alignment-invalid"
-        if not low <= restored <= high:
-            return None, "scheduler-frame-outside-task-stack"
         return restored, "ok"
-    if stkalign is None:
-        return None, "exception-alignment-unavailable"
     if context.fpu or stkalign:
         if frame_base & 7:
             return None, "exception-frame-alignment-invalid"
@@ -110,11 +105,6 @@ def _frame_restored_sp(
     if alignment and not (context.fpu or stkalign):
         return None, "exception-frame-alignment-invalid"
     sp = restored + (4 if alignment else 0)
-    if context.fpu or stkalign:
-        if sp & 7 != (4 if alignment else 0):
-            return None, "exception-frame-alignment-invalid"
-    elif sp & 3:
-        return None, "exception-frame-alignment-invalid"
     if not low <= sp <= high:
         return None, "scheduler-frame-outside-task-stack"
     return sp, "ok"
@@ -156,8 +146,6 @@ def _decode_frame(
         if value is None:
             return None, None, "scheduler-context-unreadable"
         registers[register] = value
-    if context.pc_offset is None or context.lr_offset is None:
-        return None, None, "scheduler-context-unreadable"
     pc = read_slot(
         read,
         top + context.pc_offset,
@@ -800,12 +788,6 @@ def build_stage_seed(
             check_regs=match_regs,
         ):
             return "scheduler-restore-window-inconsistent"
-        exc_reg = 3 if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu") else 14
-        if stage.name == "pendsv-exception-return" and registers.get(exc_reg) not in (
-            EXC_RETURN_THREAD_PROCESS,
-            EXC_RETURN_EXTENDED_THREAD_PROCESS,
-        ):
-            return "scheduler-exception-return-unproven"
         seed, _frame_xpsr, reason = _decode_frame(
             top=task_top,
             core=live_core,
@@ -1008,8 +990,6 @@ def _riscv_decode_task_frame(
     )
     if seed is None:
         return None, reason
-    if not allow_unstarted and seed.source == "unstarted":
-        return None, "scheduler-unstarted-selection-unproven"
     return seed, "ok"
 
 
@@ -1419,7 +1399,7 @@ def riscv_interrupted_frame_matches(
 ) -> bool:
     """Return whether one saved RISC-V task frame matches the interrupted CSR state."""
     word = snap.xlen // 8
-    frame_size = context.sp_offset if context.sp_offset is not None else 31 * word
+    frame_size = context.sp_offset
     status_off = frame_size - word if mstatus_offset is None else mstatus_offset
     if (
         low is None

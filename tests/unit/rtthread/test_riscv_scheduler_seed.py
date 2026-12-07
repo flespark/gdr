@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,7 @@ from core.elf import (
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import Thread
 from rtthread.backtrace.riscv_scheduler_switch import (
+    RiscvSchedulerStage,
     build_riscv_profile,
     classify_riscv_stage,
 )
@@ -670,6 +672,7 @@ def test_build_riscv_stage_seed_covers_all_rtthread_stages(xlen, epc_mode):
         assert isinstance(res_rst, SchedulerSeed), res_rst
         assert res_rst.owner == "new" and res_rst.seed.source == "unstarted"
         assert res_rst.seed.pc == _NEW_ENTRY
+        assert res_rst.seed.root_pc == _NEW_ENTRY
 
 
 def test_build_riscv_stage_seed_fails_closed_on_conflicts():
@@ -1129,3 +1132,1936 @@ def test_rtthread_riscv_sync_fault_in_trap_prologue_saving_attaches_fault():
         nest_count=0,
     )
     assert bad == "exception-frame-type-unproven"
+
+
+def test_build_riscv_stage_seed_covers_all_fail_closed_and_edge_paths():
+    elf32 = _build_rtt_elf(xlen=32, epc_mode="deferred-mepc")
+    p32, _ = build_riscv_profile(elf32)
+    assert p32 is not None
+    sel32 = _selection(32)
+    ctx32 = sel32.context
+    assert ctx32 is not None
+    mem32 = _Mem(4)
+    mem32.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx32.fill_word
+    )
+    mem32.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx32.fill_word, unstarted=True
+    )
+    mem32.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx32.fill_word
+    )
+
+    elf64 = _build_rtt_elf(xlen=64, epc_mode="stacked-epc")
+    p64, _ = build_riscv_profile(elf64)
+    assert p64 is not None
+    sel64 = _selection(64)
+    ctx64 = sel64.context
+    assert ctx64 is not None
+    mem64 = _Mem(8)
+    mem64.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx64.fill_word
+    )
+    mem64.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx64.fill_word, unstarted=True
+    )
+    mem64.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx64.fill_word
+    )
+
+    def call32(
+        st,
+        *,
+        sel=sel32,
+        flag: int | None = 0,
+        from_ptr: int | None = _OLD_ADDR + _SP_OFFSET,
+        to_ptr: int | None = _NEW_ADDR + _SP_OFFSET,
+        tcb=_OLD_ADDR,
+        t_sp=_OLD_SP,
+        entry: int | None = _OLD_ENTRY,
+        current: int | None = _NEW_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        sp_off: int | None = _SP_OFFSET,
+        read=mem32.read,
+        snap=None,
+        nest=0,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        live_a0=None,
+        live_a1=None,
+    ):
+        return build_riscv_stage_seed(
+            p32,
+            sel,
+            st,
+            flag_value=flag,
+            from_ptr=from_ptr,
+            to_ptr=to_ptr,
+            sp_offset=sp_off,
+            thread_addr=tcb,
+            thread_sp=t_sp,
+            thread_entry=entry,
+            current_addr=current,
+            low=low,
+            high=high,
+            endian="little",
+            read=read,
+            snapshot=_snap(
+                p32,
+                st.pc if isinstance(st, RiscvSchedulerStage) else _OLD_LEAF,
+                sp=t_sp,
+            )
+            if snap is None
+            else snap,
+            nest_count=nest,
+            irq_bounds=irq_bounds,
+            live_a0=live_a0,
+            live_a1=live_a1,
+        )
+
+    # 1. Top-level validation, flag=0 & stage=None, ambiguous string stage, unknown stage fallback
+    st_entry = classify_riscv_stage(p32, p32.trap_start)
+    assert isinstance(st_entry, RiscvSchedulerStage)
+    assert (
+        call32(st_entry, sel=StackContextSelection("riscv32", "riscv", None, "bad"))
+        == "scheduler-profile-unsupported-image"
+    )
+    assert (
+        call32(
+            st_entry,
+            sel=StackContextSelection(
+                "riscv32", "riscv", replace(ctx32, validation="synthetic"), "bad"
+            ),
+        )
+        == "scheduler-profile-unsupported-image"
+    )
+    assert call32(st_entry, sel=sel64) == "scheduler-profile-unsupported-image"
+    assert (
+        call32(st_entry, snap=_snap(p64, st_entry.pc, sp=_OLD_SP))
+        == "scheduler-profile-unsupported-image"
+    )
+    assert call32(st_entry, flag=None) == "scheduler-state-unavailable"
+    assert call32(st_entry, from_ptr=None) == "scheduler-state-unavailable"
+    assert call32(st_entry, to_ptr=None) == "scheduler-state-unavailable"
+    assert call32(st_entry, sp_off=None) == "scheduler-state-unavailable"
+    assert call32(None, flag=0) is None
+    ambiguous = classify_riscv_stage(p32, p32.switch_to_start + 2)
+    assert isinstance(ambiguous, str)
+    assert call32(ambiguous, flag=1) == ambiguous  # type: ignore[arg-type]
+    assert (
+        call32(
+            RiscvSchedulerStage(
+                "unknown-stage", "old", "current", p32.trap_start, "trap_entry", "u"
+            )
+        )
+        == "scheduler-transition-unproven"
+    )
+
+    # 2. _riscv_saved_seed error via "other" thread with OOB sp
+    assert (
+        call32(
+            st_entry,
+            flag=0,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_LOW - 4,
+            low=_OTHER_LOW,
+            high=_OTHER_HIGH,
+            current=_OLD_ADDR,
+        )
+        == "no-saved-context"
+    )
+
+    # 3. trap-entry / trap-dispatch / stage=None
+    st_disp = RiscvSchedulerStage(
+        "trap-dispatch", "old", "current", _HANDLE_ADDR, "handle_trap", "dispatch"
+    )
+    assert call32(st_disp, irq_bounds=None) == "exception-stack-bounds-unavailable"
+    assert (
+        call32(
+            st_disp,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+            snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_LOW - 4),
+        )
+        == "exception-stack-outside-bounds"
+    )
+    assert (
+        call32(st_disp, nest=2, snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP))
+        == "nested-trap-epc-unproven"
+    )
+    assert (
+        call32(st_disp, snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP, mcause=11))
+        == "scheduler-transition-unproven"
+    )
+    # flag != 0 bad owners and valid "new" / "other"
+    for bad_kw in (
+        {"from_ptr": 0},
+        {"to_ptr": 0},
+        {"to_ptr": _OLD_ADDR + _SP_OFFSET},
+        {"current": None},
+        {"current": _OLD_ADDR},
+    ):
+        assert call32(None, flag=1, **bad_kw) == "scheduler-owner-inconsistent"  # type: ignore[arg-type]
+    seed_disp_other = call32(
+        None, flag=1, tcb=_OTHER_ADDR, t_sp=_OTHER_SP, low=_OTHER_LOW, high=_OTHER_HIGH
+    )
+    assert (
+        isinstance(seed_disp_other, SchedulerSeed) and seed_disp_other.owner == "other"
+    )
+    # flag == 0 in trap-entry / trap-dispatch
+    assert call32(st_entry, flag=0, current=None) == "scheduler-owner-inconsistent"
+    other_disp = call32(
+        st_disp,
+        flag=0,
+        current=_OLD_ADDR,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP),
+    )
+    assert isinstance(other_disp, SchedulerSeed) and other_disp.owner == "other"
+    snap_missing_ra = _snap(p32, _HANDLE_ADDR, sp=_IRQ_SP)
+    snap_missing_ra.registers.pop(1)
+    assert (
+        call32(st_disp, flag=0, current=_OLD_ADDR, snap=snap_missing_ra)
+        == "live-registers-unavailable"
+    )
+    assert (
+        call32(
+            st_disp,
+            flag=0,
+            current=_OLD_ADDR,
+            snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP, mepc=0),
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        call32(
+            st_disp,
+            flag=0,
+            current=_OLD_ADDR,
+            snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP, mepc=_OLD_LEAF | 1),
+        )
+        == "exception-context-unproven"
+    )
+    ok_disp = call32(
+        st_disp,
+        flag=0,
+        current=_OLD_ADDR,
+        entry=None,
+        snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP),
+    )
+    assert (
+        isinstance(ok_disp, SchedulerSeed)
+        and ok_disp.owner == "old"
+        and ok_disp.seed.root_pc is None
+    )
+
+    # 4. switch-to-entry / switch-to-sp-loaded failures
+    st_to_entry = classify_riscv_stage(p32, p32.switch_to_start)
+    st_to_sp = classify_riscv_stage(p32, p32.switch_to_start + 4)
+    assert isinstance(st_to_entry, RiscvSchedulerStage) and isinstance(
+        st_to_sp, RiscvSchedulerStage
+    )
+    assert call32(st_to_entry, flag=1) == "scheduler-transition-unproven"
+    assert call32(st_to_entry, current=None) == "scheduler-owner-inconsistent"
+    res_to_other = call32(
+        st_to_entry,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        entry=_OTHER_ENTRY | 1,
+    )
+    assert isinstance(res_to_other, SchedulerSeed) and res_to_other.owner == "other"
+    assert (
+        call32(
+            st_to_entry,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_to_entry.pc, sp=_IRQ_SP, regs={10: _OLD_ADDR}),
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        call32(
+            st_to_sp,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_to_sp.pc, sp=_NEW_SP + 4),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        call32(
+            st_to_sp,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_LOW - 4,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_to_sp.pc, sp=_NEW_LOW - 4),
+        )
+        == "no-saved-context"
+    )
+    assert (
+        call32(
+            st_to_sp,
+            tcb=_OLD_ADDR,
+            t_sp=_OLD_SP,
+            current=_OLD_ADDR,
+            snap=_snap(p32, st_to_sp.pc, sp=_OLD_SP),
+        )
+        == "scheduler-first-start-context-unproven"
+    )
+
+    # 5. _riscv_resolve_context_switch failures and edge branches
+    st_sw_entry = classify_riscv_stage(p32, p32.switch_start)
+    st_sw_post_store = classify_riscv_stage(p32, p32.switch_store_from_pc + 4)
+    st_sw_sav = classify_riscv_stage(p32, p32.switch_load_to_pc)
+    st_sw_loaded = classify_riscv_stage(p32, p32.switch_load_to_pc + 4)
+    assert isinstance(st_sw_entry, RiscvSchedulerStage)
+    assert isinstance(st_sw_post_store, RiscvSchedulerStage)
+    assert isinstance(st_sw_sav, RiscvSchedulerStage)
+    assert isinstance(st_sw_loaded, RiscvSchedulerStage)
+    assert call32(st_sw_entry, flag=1) == "scheduler-transition-unproven"
+    assert call32(st_sw_entry, current=None) == "scheduler-owner-inconsistent"
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_sw_loaded.pc, sp=_NEW_SP + 4),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_LOW - 4,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_sw_loaded.pc, sp=_NEW_LOW - 4),
+        )
+        == "no-saved-context"
+    )
+    ok_loaded_other = call32(
+        st_sw_loaded, tcb=_OTHER_ADDR, t_sp=_OTHER_SP, low=_OTHER_LOW, high=_OTHER_HIGH
+    )
+    assert (
+        isinstance(ok_loaded_other, SchedulerSeed) and ok_loaded_other.owner == "other"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_LOW - 4,
+            low=_OTHER_LOW,
+            high=_OTHER_HIGH,
+        )
+        == "no-saved-context"
+    )
+    assert (
+        call32(st_sw_entry, live_a1=_OLD_ADDR + _SP_OFFSET)
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        call32(
+            st_sw_entry, live_a0=_NEW_ADDR + _SP_OFFSET, live_a1=_NEW_ADDR + _SP_OFFSET
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        call32(
+            st_sw_post_store,
+            tcb=_OLD_ADDR,
+            t_sp=_OLD_SP,
+            snap=_snap(p32, st_sw_post_store.pc, sp=_OLD_SP),
+            live_a0=_OTHER_ADDR + _SP_OFFSET,
+            live_a1=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+
+    # stage.pc <= switch_store_from_pc with live a0 missing -> falls back to stack_ok and thread_addr != current_addr
+    st_sw_at_store = classify_riscv_stage(p32, p32.switch_store_from_pc)
+    assert isinstance(st_sw_at_store, RiscvSchedulerStage)
+    snap_no_a0 = _snap(
+        p32,
+        st_sw_at_store.pc,
+        sp=_OLD_SP,
+        regs={1: _OLD_LEAF + 8, 11: _NEW_ADDR + _SP_OFFSET},
+    )
+    snap_no_a0.registers.pop(10)
+    ok_no_a0 = call32(st_sw_at_store, t_sp=_OLD_SP, snap=snap_no_a0)
+    assert isinstance(ok_no_a0, SchedulerSeed) and ok_no_a0.owner == "old"
+    assert (
+        call32(
+            st_sw_entry,
+            t_sp=_OLD_LOW - 4,
+            snap=_snap(
+                p32,
+                st_sw_entry.pc,
+                sp=_OLD_LOW - 4,
+                regs={10: _OLD_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+            ),
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    snap_sw_missing_reg = _snap(
+        p32,
+        st_sw_entry.pc,
+        sp=_OLD_SP + p32.frame_bytes,
+        regs={10: _OLD_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+    )
+    snap_sw_missing_reg.registers.pop(5)
+    assert call32(st_sw_entry, snap=snap_sw_missing_reg) == "live-registers-unavailable"
+    assert (
+        call32(
+            st_sw_entry,
+            snap=_snap(
+                p32,
+                st_sw_entry.pc,
+                sp=_OLD_SP + p32.frame_bytes,
+                regs={1: 0, 10: _OLD_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+            ),
+        )
+        == "scheduler-save-window-inconsistent"
+    )
+
+    # context-switch-saving _riscv_read_slots failure and ra==0 failure + other decode error
+    assert (
+        call32(
+            st_sw_sav,
+            snap=_snap(
+                p32, st_sw_sav.pc, sp=_OLD_SP, regs={11: _NEW_ADDR + _SP_OFFSET}
+            ),
+            read=lambda _a, _s: None,
+        )
+        == "saved-context-unreadable"
+    )
+    mem32_zero_ra = _Mem(4)
+    mem32_zero_ra.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=0, fill=ctx32.fill_word)
+    assert (
+        call32(
+            st_sw_sav,
+            snap=_snap(
+                p32, st_sw_sav.pc, sp=_OLD_SP, regs={11: _NEW_ADDR + _SP_OFFSET}
+            ),
+            read=mem32_zero_ra.read,
+        )
+        == "scheduler-save-window-inconsistent"
+    )
+    assert (
+        call32(
+            st_sw_entry,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_LOW - 4,
+            low=_OTHER_LOW,
+            high=_OTHER_HIGH,
+            snap=_snap(
+                p32,
+                st_sw_entry.pc,
+                sp=_OLD_SP + p32.frame_bytes,
+                regs={10: _OLD_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+            ),
+        )
+        == "no-saved-context"
+    )
+
+    # 6. trap-prologue-saving failures
+    st_pr_pre = classify_riscv_stage(p32, p32.trap_start + 8)
+    st_pr_post = classify_riscv_stage(p32, p32.trap_call_start - 4)
+    assert isinstance(st_pr_pre, RiscvSchedulerStage) and isinstance(
+        st_pr_post, RiscvSchedulerStage
+    )
+    assert call32(st_pr_pre, flag=1) == "scheduler-transition-unproven"
+    assert call32(st_pr_pre, current=None) == "scheduler-owner-inconsistent"
+    assert call32(st_pr_pre, nest=1) == "nested-trap-epc-unproven"
+    ok_pr_other = call32(
+        st_pr_pre,
+        current=_OLD_ADDR,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+    )
+    assert isinstance(ok_pr_other, SchedulerSeed) and ok_pr_other.owner == "other"
+    snap_no_s0 = _snap(p32, st_pr_post.pc, sp=_IRQ_HIGH)
+    snap_no_s0.registers.pop(8)
+    assert (
+        call32(st_pr_post, current=_OLD_ADDR, snap=snap_no_s0)
+        == "live-registers-unavailable"
+    )
+    assert (
+        call32(
+            st_pr_pre, current=_OLD_ADDR, snap=_snap(p32, st_pr_pre.pc, sp=_OLD_LOW - 4)
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    assert (
+        call32(
+            st_pr_pre,
+            current=_OLD_ADDR,
+            snap=_snap(p32, st_pr_pre.pc, sp=_OLD_SP, mepc=0),
+        )
+        == "exception-context-unproven"
+    )
+
+    # 7. trap-epilogue-before-switch-store / load failures & inactive-switch path
+    st_ep_clear = classify_riscv_stage(p32, p32.trap_clear_flag_pc)
+    st_ep_mv = classify_riscv_stage(p32, p32.trap_mv_sp_pc)
+    st_ep_store = classify_riscv_stage(p32, p32.trap_store_from_pc)
+    st_ep_load = classify_riscv_stage(p32, p32.trap_load_to_pc)
+    assert isinstance(st_ep_clear, RiscvSchedulerStage)
+    assert isinstance(st_ep_mv, RiscvSchedulerStage)
+    assert isinstance(st_ep_store, RiscvSchedulerStage)
+    assert isinstance(st_ep_load, RiscvSchedulerStage)
+    assert call32(st_ep_store, flag=1) == "scheduler-transition-unproven"
+    snap_mv_no_s0 = _snap(p32, st_ep_mv.pc, sp=_IRQ_HIGH)
+    snap_mv_no_s0.registers.pop(8)
+    assert call32(st_ep_mv, flag=1, snap=snap_mv_no_s0) == "live-registers-unavailable"
+    # switch_active == False at trap_clear_flag_pc with flag=0
+    assert call32(st_ep_clear, flag=0, current=None) == "scheduler-owner-inconsistent"
+    ok_ep_inactive_other = call32(
+        st_ep_clear,
+        flag=0,
+        current=_OLD_ADDR,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+    )
+    assert (
+        isinstance(ok_ep_inactive_other, SchedulerSeed)
+        and ok_ep_inactive_other.owner == "other"
+    )
+    ok_ep_inactive_cur = call32(
+        st_ep_clear,
+        flag=0,
+        current=_OLD_ADDR,
+        snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP),
+    )
+    assert (
+        isinstance(ok_ep_inactive_cur, SchedulerSeed)
+        and ok_ep_inactive_cur.owner == "old"
+    )
+    assert (
+        call32(
+            st_ep_clear,
+            flag=0,
+            current=_OLD_ADDR,
+            snap=_snap(p32, st_ep_clear.pc, sp=_OLD_LOW - 4),
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    # switch_active == True owner/sp/restore errors
+    assert call32(st_ep_store, flag=0, current=None) == "scheduler-owner-inconsistent"
+    assert (
+        call32(
+            st_ep_load,
+            flag=0,
+            t_sp=_OLD_SP + 4,
+            snap=_snap(p32, st_ep_load.pc, sp=_OLD_SP),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        call32(st_ep_store, flag=0, snap=_snap(p32, st_ep_store.pc, sp=_OLD_LOW - 4))
+        == "scheduler-frame-outside-task-stack"
+    )
+
+    # 8. trap-epilogue-after-switch-load / restore-window / restore-sp-popped
+    assert p32.spurious_mret_pc is not None
+    st_after_load = classify_riscv_stage(p32, p32.trap_load_to_pc + 4)
+    st_spur = classify_riscv_stage(p32, p32.spurious_start)
+    st_pop = classify_riscv_stage(p32, p32.spurious_mret_pc)
+    assert isinstance(st_after_load, RiscvSchedulerStage)
+    assert isinstance(st_spur, RiscvSchedulerStage)
+    assert isinstance(st_pop, RiscvSchedulerStage)
+    assert call32(st_spur, nest=1) == "nested-trap-epc-unproven"
+    assert call32(st_spur, current=None) == "scheduler-owner-inconsistent"
+    ok_spur_other = call32(
+        st_spur, tcb=_OTHER_ADDR, t_sp=_OTHER_SP, low=_OTHER_LOW, high=_OTHER_HIGH
+    )
+    assert isinstance(ok_spur_other, SchedulerSeed) and ok_spur_other.owner == "other"
+    assert (
+        call32(
+            st_after_load,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_after_load.pc, sp=_NEW_SP + 4),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        call32(
+            st_spur,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_spur.pc, sp=_NEW_LOW - 4),
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    assert (
+        call32(
+            st_spur,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            read=lambda _a, _s: None,
+            snap=_snap(p32, st_spur.pc, sp=_NEW_SP),
+        )
+        == "saved-context-unreadable"
+    )
+
+    assert call32(st_pop, nest=1) == "nested-trap-epc-unproven"
+    assert call32(st_pop, current=None) == "scheduler-owner-inconsistent"
+    ok_pop_other = call32(
+        st_pop, tcb=_OTHER_ADDR, t_sp=_OTHER_SP, low=_OTHER_LOW, high=_OTHER_HIGH
+    )
+    assert isinstance(ok_pop_other, SchedulerSeed) and ok_pop_other.owner == "other"
+    assert (
+        call32(
+            st_pop,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_pop.pc, sp=_NEW_LOW - 4),
+        )
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        call32(
+            st_pop,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_pop.pc, sp=_NEW_SP + p32.frame_bytes, mepc=0),
+        )
+        == "exception-context-unproven"
+    )
+    snap_pop_missing = _snap(
+        p32, st_pop.pc, sp=_NEW_SP + p32.frame_bytes, mepc=_NEW_ENTRY
+    )
+    snap_pop_missing.registers.pop(10)
+    assert (
+        call32(
+            st_pop,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=snap_pop_missing,
+        )
+        == "live-registers-unavailable"
+    )
+
+    # 9. 64-bit stacked-epc _riscv_restore_from_frame decoded pc <= 0 / odd check + switch_saved_slots read_slot fail
+    st64_exit = classify_riscv_stage(p64, p64.exit_start + 4)
+    assert isinstance(st64_exit, RiscvSchedulerStage)
+    mem64_bad_epc = _Mem(8)
+    mem64_bad_epc.write_frame(_NEW_SP, epc=0, ra=_THREAD_EXIT, fill=ctx64.fill_word)
+    assert (
+        build_riscv_stage_seed(
+            p64,
+            sel64,
+            st64_exit,
+            flag_value=0,
+            from_ptr=_OLD_ADDR + _SP_OFFSET,
+            to_ptr=_NEW_ADDR + _SP_OFFSET,
+            sp_offset=_SP_OFFSET,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            thread_entry=_NEW_ENTRY,
+            current_addr=_NEW_ADDR,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            endian="little",
+            read=mem64_bad_epc.read,
+            snapshot=_snap(p64, st64_exit.pc, sp=_NEW_SP),
+        )
+        == "no-saved-context"
+    )
+    mem64_odd_epc = _Mem(8)
+    mem64_odd_epc.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY | 1, ra=_THREAD_EXIT, fill=ctx64.fill_word
+    )
+    assert (
+        build_riscv_stage_seed(
+            p64,
+            sel64,
+            st64_exit,
+            flag_value=0,
+            from_ptr=_OLD_ADDR + _SP_OFFSET,
+            to_ptr=_NEW_ADDR + _SP_OFFSET,
+            sp_offset=_SP_OFFSET,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            thread_entry=_NEW_ENTRY,
+            current_addr=_NEW_ADDR,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            endian="little",
+            read=mem64_odd_epc.read,
+            snapshot=_snap(p64, st64_exit.pc, sp=_NEW_SP),
+        )
+        == "exception-context-unproven"
+    )
+
+    # 10. Mutant-killer invariants: strict [low, high] backing-memory enforcement, exact boundaries, masks, evidence, fault
+    # 10a. Bounded backing memory where words exist outside [sub_low, sub_high]
+    sub_low, sub_high = _OLD_LOW + 0x80, _OLD_LOW + 0x280
+    oob_sp_below = sub_low - 4  # in backing mem32? write_frame into mem_bound:
+    mem_bound = _Mem(4)
+    for sp_b in (oob_sp_below, sub_high - p32.frame_bytes + 4, sub_low + 0x20):
+        mem_bound.write_frame(
+            sp_b, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx32.fill_word
+        )
+
+    assert (
+        call32(
+            st_disp,
+            flag=1,
+            tcb=_OTHER_ADDR,
+            t_sp=oob_sp_below,
+            low=sub_low,
+            high=sub_high,
+            read=mem_bound.read,
+            snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP),
+        )
+        == "no-saved-context"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_NEW_ADDR,
+            t_sp=oob_sp_below,
+            low=sub_low,
+            high=sub_high,
+            read=mem_bound.read,
+            snap=_snap(p32, st_sw_loaded.pc, sp=oob_sp_below),
+        )
+        == "no-saved-context"
+    )
+    # _riscv_read_slots must reject OOB frame slots inside sub_low..sub_high even when readable in backing store
+    st_sw_sav_mid = classify_riscv_stage(p32, p32.switch_load_to_pc)
+    assert isinstance(st_sw_sav_mid, RiscvSchedulerStage)
+    # _riscv_restore_from_frame must enforce [low, high] via decode_profile_slots even when frame fits in backing store
+    assert (
+        call32(
+            st_spur,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=sub_low,
+            high=sub_high,
+            read=mem_bound.read,
+            snap=_snap(p32, st_spur.pc, sp=oob_sp_below),
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+
+    # 10b. _riscv_read_slots exact done_pc boundary (>= vs >) + XLEN bitmasking on live_regs
+    done_reg, _done_off, done_pc = p32.trap_saved_slots[0]
+    st_at_done = classify_riscv_stage(p32, done_pc)
+    assert isinstance(st_at_done, RiscvSchedulerStage)
+    assert st_at_done.name == "trap-prologue-saving"
+    snap_done = _snap(
+        p32,
+        done_pc,
+        sp=_OLD_SP,
+        mcause=2,
+        regs={done_reg: 0xDEAD0000, 18: (1 << 33) | 0xCAFE},
+    )
+    snap_done = replace(snap_done, mtval=0x1234)
+    res_done = call32(
+        st_at_done,
+        current=_OLD_ADDR,
+        entry=_OLD_ENTRY | 1,
+        snap=snap_done,
+    )
+    assert isinstance(res_done, SchedulerSeed)
+    assert (
+        res_done.seed.regs[done_reg] == _OLD_ENTRY + 12
+    )  # read from mem at exact done_pc
+    assert res_done.seed.regs[18] == 0xCAFE  # masked to 32-bit
+    assert res_done.seed.regs[2] == _OLD_SP + p32.frame_bytes
+    assert res_done.seed.root_pc == _OLD_ENTRY and res_done.seed.source == "current"
+    assert (
+        res_done.fault is not None
+        and res_done.fault.fault == "Exception:IllegalInstruction"
+    )
+    assert res_done.fault.evidence == f"mcause=0x2 mepc={_OLD_LEAF + 8:#x} mtval=0x1234"
+
+    # 10c. trap-dispatch exact irq_bounds [low, high] inclusive, evidence formatting, stage=None evidence
+    for edge_irq in (_IRQ_LOW, _IRQ_HIGH):
+        ok_irq = call32(
+            st_disp,
+            flag=0,
+            current=_OLD_ADDR,
+            entry=_OLD_ENTRY | 1,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+            snap=_snap(
+                p32,
+                _HANDLE_ADDR,
+                sp=edge_irq,
+                mcause=2,
+                mepc=_OLD_LEAF + 8,
+                regs={5: (1 << 32) | 0x55},
+            ),
+        )
+        assert isinstance(ok_irq, SchedulerSeed)
+        assert ok_irq.owner == "old" and ok_irq.stage == "trap-dispatch"
+        assert ok_irq.seed.sp == edge_irq and ok_irq.seed.regs[2] == edge_irq
+        assert ok_irq.seed.regs[5] == 0x55 and ok_irq.seed.root_pc == _OLD_ENTRY
+        assert (
+            ok_irq.fault is not None
+            and ok_irq.fault.fault == "Exception:IllegalInstruction"
+        )
+        assert "stage=trap-dispatch seed=current" in ok_irq.evidence
+        assert (
+            f"pc={_HANDLE_ADDR:#x} profile={p32.profile_id}@{p32.fingerprint}"
+            in ok_irq.evidence
+        )
+        assert f"sp={edge_irq:#x} mcause=0x2 mepc={_OLD_LEAF + 8:#x}" in ok_irq.evidence
+    assert (
+        call32(
+            st_disp,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+            snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_HIGH + 4),
+        )
+        == "exception-stack-outside-bounds"
+    )
+
+    ok_none_stage = call32(
+        None,
+        flag=1,
+        tcb=_OLD_ADDR,
+        entry=_OLD_ENTRY | 1,
+        snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP),
+    )
+    assert isinstance(ok_none_stage, SchedulerSeed)
+    assert ok_none_stage.stage == "pending-before-trap-epilogue"
+    assert ok_none_stage.owner == "old"
+    assert "seed=exception-isr" in ok_none_stage.evidence
+    assert ok_none_stage.seed.root_pc == _OLD_ENTRY
+
+    # 10d. context-switch exact boundaries: entry sp == high, saving need_bytes = frame_bytes, exact switch_a0_clobber_pc, wait live_a0=None
+    ok_sw_edge = call32(
+        st_sw_entry,
+        snap=_snap(
+            p32,
+            st_sw_entry.pc,
+            sp=_OLD_HIGH,
+            regs={
+                1: _OLD_LEAF + 8,
+                5: (1 << 33) | 0x77,
+                10: _OLD_ADDR + _SP_OFFSET,
+                11: _NEW_ADDR + _SP_OFFSET,
+            },
+        ),
+        entry=_OLD_ENTRY | 1,
+    )
+    assert isinstance(ok_sw_edge, SchedulerSeed)
+    assert ok_sw_edge.seed.sp == _OLD_HIGH and ok_sw_edge.seed.regs[2] == _OLD_HIGH
+    assert ok_sw_edge.seed.regs[5] == 0x77 and ok_sw_edge.seed.root_pc == _OLD_ENTRY
+    assert (
+        ok_sw_edge.stage == "context-switch-entry"
+        and "seed=live-current" in ok_sw_edge.evidence
+    )
+
+    assert (
+        call32(
+            st_sw_at_store,
+            snap=_snap(
+                p32,
+                st_sw_at_store.pc,
+                sp=_OLD_HIGH - 4,
+                regs={10: _OLD_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+            ),
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    st_clobber = classify_riscv_stage(p32, p32.switch_a0_clobber_pc)
+    assert isinstance(st_clobber, RiscvSchedulerStage)
+    assert (
+        call32(
+            st_clobber,
+            snap=_snap(
+                p32,
+                st_clobber.pc,
+                sp=_OLD_SP,
+                regs={10: _NEW_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+            ),
+        )
+        == "scheduler-owner-inconsistent"
+    )
+
+    # 10e. trap-prologue-saving exact trap_mv_s0_pc (without s0 ok vs +4 missing s0 fail), trap-epilogue clear_flag_pc & epc_store_pc
+    st_mv_s0 = classify_riscv_stage(p32, p32.trap_mv_s0_pc)
+    assert isinstance(st_mv_s0, RiscvSchedulerStage)
+    snap_at_mv_s0 = _snap(p32, st_mv_s0.pc, sp=_OLD_SP)
+    snap_at_mv_s0.registers.pop(8)
+    ok_at_mv_s0 = call32(st_mv_s0, current=_OLD_ADDR, snap=snap_at_mv_s0)
+    assert (
+        isinstance(ok_at_mv_s0, SchedulerSeed)
+        and ok_at_mv_s0.seed.sp == _OLD_SP + p32.frame_bytes
+    )
+
+    ep_clear_old = call32(
+        st_ep_clear, flag=1, snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP)
+    )
+    assert isinstance(ep_clear_old, SchedulerSeed) and ep_clear_old.owner == "old"
+    assert p32.trap_epc_store_pc is not None
+    mem32_epc_split = _Mem(4)
+    mem32_epc_split.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 4, ra=_OLD_ENTRY + 12, fill=ctx32.fill_word
+    )
+    st_epc_store = classify_riscv_stage(p32, p32.trap_epc_store_pc)
+    st_after_epc_store = classify_riscv_stage(p32, p32.trap_epc_store_pc + 4)
+    assert isinstance(st_epc_store, RiscvSchedulerStage) and isinstance(
+        st_after_epc_store, RiscvSchedulerStage
+    )
+    seed_at_epc_store = call32(
+        st_epc_store,
+        flag=0,
+        read=mem32_epc_split.read,
+        snap=_snap(p32, st_epc_store.pc, sp=_OLD_SP, mepc=_OLD_LEAF + 16),
+    )
+    assert (
+        isinstance(seed_at_epc_store, SchedulerSeed)
+        and seed_at_epc_store.seed.pc == _OLD_LEAF + 16
+    )
+    seed_after_epc_store = call32(
+        st_after_epc_store,
+        flag=0,
+        read=mem32_epc_split.read,
+        snap=_snap(p32, st_after_epc_store.pc, sp=_OLD_SP, mepc=_OLD_LEAF + 16),
+    )
+    assert (
+        isinstance(seed_after_epc_store, SchedulerSeed)
+        and seed_after_epc_store.seed.pc == _OLD_LEAF + 4
+    )
+
+    # 10f. epc=2 threshold + _riscv_restore_from_frame / restore-sp-popped unstarted/entry=None/partial-fill checks
+    ok_epc2 = call32(
+        st_spur,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=None,
+        snap=_snap(p32, st_spur.pc, sp=_NEW_SP, mepc=2),
+    )
+    assert isinstance(ok_epc2, SchedulerSeed)
+    assert (
+        ok_epc2.seed.pc == 2
+        and ok_epc2.seed.root_pc is None
+        and ok_epc2.seed.source == "saved"
+    )
+    assert ok_epc2.seed.sp == _NEW_SP + p32.frame_bytes
+
+    ok_64_epc2 = build_riscv_stage_seed(
+        p64,
+        sel64,
+        st64_exit,
+        flag_value=0,
+        from_ptr=_OLD_ADDR + _SP_OFFSET,
+        to_ptr=_NEW_ADDR + _SP_OFFSET,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=None,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        endian="little",
+        read=lambda a, s: (
+            (2).to_bytes(8, "little") if a == _NEW_SP else mem64.read(a, s)
+        ),
+        snapshot=_snap(p64, st64_exit.pc, sp=_NEW_SP),
+    )
+    assert (
+        isinstance(ok_64_epc2, SchedulerSeed)
+        and ok_64_epc2.seed.pc == 2
+        and ok_64_epc2.seed.root_pc is None
+    )
+
+    # restore-sp-popped: partial fill (one callee fill reg overwritten) -> current, not unstarted; entry=None -> root_pc=None
+    pop_regs_partial = dict.fromkeys((5, 6, 7, 8, 9, *range(18, 28)), ctx32.fill_word)
+    pop_regs_partial[27] = 0x1234
+    seed_pop_partial = call32(
+        st_pop,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=_NEW_ENTRY | 1,
+        snap=_snap(
+            p32,
+            st_pop.pc,
+            sp=_NEW_SP + p32.frame_bytes,
+            mepc=_NEW_ENTRY,
+            regs=pop_regs_partial,
+        ),
+    )
+    assert isinstance(seed_pop_partial, SchedulerSeed)
+    assert (
+        seed_pop_partial.seed.source == "current"
+        and seed_pop_partial.seed.root_pc == _NEW_ENTRY
+    )
+    seed_pop_no_entry = call32(
+        st_pop,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=None,
+        snap=_snap(
+            p32,
+            st_pop.pc,
+            sp=_NEW_SP + p32.frame_bytes,
+            mepc=_NEW_ENTRY,
+            regs=pop_regs_partial,
+        ),
+    )
+    assert (
+        isinstance(seed_pop_no_entry, SchedulerSeed)
+        and seed_pop_no_entry.seed.root_pc is None
+    )
+
+    # 10g. Second RISC-V mutant sweep: high bounds on all readers, stacked-epc trap_epilogue, trap_mv_s0+4,
+    # to_ptr==1, switch "other" / "new" + a0/a1 exact boundaries, restore-sp-popped sp==high & mepc=2
+    oob_top_high = sub_high - 12
+    assert (
+        call32(
+            st_disp,
+            flag=1,
+            tcb=_OTHER_ADDR,
+            t_sp=oob_top_high,
+            low=sub_low,
+            high=sub_high,
+            read=mem_bound.read,
+            snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP),
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_NEW_ADDR,
+            t_sp=oob_top_high,
+            low=sub_low,
+            high=sub_high,
+            read=mem_bound.read,
+            snap=_snap(p32, st_sw_loaded.pc, sp=oob_top_high),
+        )
+        == "saved-context-unreadable"
+    )
+    # _riscv_read_slots inside bounded mem (low=sub_low, high=sub_high) with frame overlapping below sub_low / above sub_high
+    # Wait: frame_in_bounds guards switch & trap_prologue, whereas trap-dispatch/"other" use _riscv_saved_seed/_riscv_decode_saved
+    # to check low/high directly. Assert exact stage/evidence/root_pc on all "new"/"other"/trap paths!
+    ok_sw_entry_new = call32(
+        st_sw_entry,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=_NEW_ENTRY | 1,
+        snap=_snap(
+            p32,
+            st_sw_entry.pc,
+            sp=_OLD_SP + p32.frame_bytes,
+            regs={10: _OLD_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+        ),
+    )
+    assert isinstance(ok_sw_entry_new, SchedulerSeed)
+    assert (
+        ok_sw_entry_new.owner == "new"
+        and ok_sw_entry_new.stage == "context-switch-entry"
+    )
+    assert "stage=context-switch-entry" in ok_sw_entry_new.evidence
+    assert ok_sw_entry_new.seed.root_pc == _NEW_ENTRY
+
+    ok_sw_entry_other = call32(
+        st_sw_entry,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        entry=_OTHER_ENTRY | 1,
+        snap=_snap(
+            p32,
+            st_sw_entry.pc,
+            sp=_OLD_SP + p32.frame_bytes,
+            regs={10: _OLD_ADDR + _SP_OFFSET, 11: _NEW_ADDR + _SP_OFFSET},
+        ),
+    )
+    assert isinstance(ok_sw_entry_other, SchedulerSeed)
+    assert (
+        ok_sw_entry_other.owner == "other"
+        and ok_sw_entry_other.stage == "context-switch-entry"
+    )
+    assert "stage=context-switch-entry" in ok_sw_entry_other.evidence
+    assert ok_sw_entry_other.seed.root_pc == _OTHER_ENTRY
+
+    ok_sw_loaded_new = call32(
+        st_sw_loaded,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=_NEW_ENTRY | 1,
+        snap=_snap(p32, st_sw_loaded.pc, sp=_NEW_SP),
+    )
+    assert isinstance(ok_sw_loaded_new, SchedulerSeed)
+    assert (
+        ok_sw_loaded_new.owner == "new"
+        and ok_sw_loaded_new.stage == "context-switch-sp-loaded"
+    )
+    assert "stage=context-switch-sp-loaded" in ok_sw_loaded_new.evidence
+    assert ok_sw_loaded_new.seed.root_pc == _NEW_ENTRY
+    assert (
+        ok_loaded_other.stage == "context-switch-sp-loaded"
+        and "stage=context-switch-sp-loaded" in ok_loaded_other.evidence
+    )
+
+    # _riscv_resolve_context_switch exact a0/a1 & clobber PC boundaries & live_a1=None & ra=2 & stage_pc done check
+    snap_bad_a1 = _snap(
+        p32,
+        st_sw_entry.pc,
+        sp=_OLD_SP + p32.frame_bytes,
+        regs={1: _OLD_LEAF + 8, 10: _OLD_ADDR + _SP_OFFSET, 11: _OTHER_ADDR},
+    )
+    assert (
+        call32(st_sw_entry, snap=snap_bad_a1, live_a1=None)
+        == "scheduler-owner-inconsistent"
+    )
+    # Kill switch_a0_clobber_pc <= -> < on both line 962 (new thread a0==a1) and line 980 (old thread a0 != target_sp_ptr)
+    assert (
+        call32(
+            st_clobber,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snap=_snap(p32, st_clobber.pc, sp=_OLD_SP),
+            live_a0=_NEW_ADDR + _SP_OFFSET,
+            live_a1=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        call32(
+            st_clobber,
+            tcb=_OLD_ADDR,
+            t_sp=_OLD_SP,
+            snap=_snap(p32, st_clobber.pc, sp=_OLD_SP),
+            live_a0=_OTHER_ADDR,
+            live_a1=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    # context-switch-saving exact done_pc read + ra=2 + entry=None + full seed assertions
+    sw_done_reg, _sw_off, sw_done_pc = p32.switch_saved_slots[0]
+    st_sw_at_done = classify_riscv_stage(p32, sw_done_pc)
+    assert isinstance(st_sw_at_done, RiscvSchedulerStage)
+    mem32_ra2 = _Mem(4)
+    mem32_ra2.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=2, fill=ctx32.fill_word)
+    res_sw_ra2 = call32(
+        st_sw_at_done,
+        entry=None,
+        read=mem32_ra2.read,
+        snap=_snap(
+            p32,
+            sw_done_pc,
+            sp=_OLD_SP,
+            regs={
+                sw_done_reg: 0xDEAD0000,
+                18: (1 << 32) | 0x22,
+                10: _OLD_ADDR + _SP_OFFSET,
+                11: _NEW_ADDR + _SP_OFFSET,
+            },
+        ),
+    )
+    assert isinstance(res_sw_ra2, SchedulerSeed)
+    assert res_sw_ra2.seed.pc == 2 and res_sw_ra2.seed.sp == _OLD_SP + p32.frame_bytes
+    assert (
+        res_sw_ra2.seed.regs[2] == res_sw_ra2.seed.sp
+        and res_sw_ra2.seed.regs[18] == 0x22
+    )
+    assert res_sw_ra2.seed.source == "current" and res_sw_ra2.seed.root_pc is None
+    assert (
+        res_sw_ra2.stage == "context-switch-saving"
+        and "stage=context-switch-saving" in res_sw_ra2.evidence
+    )
+
+    # trap-dispatch with mepc=2 & entry=_OLD_ENTRY | 1 & stage=None with fault + root_pc=None
+    ok_disp_mepc2 = call32(
+        st_disp,
+        flag=0,
+        current=_OLD_ADDR,
+        entry=None,
+        snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP, mcause=2, mepc=2),
+    )
+    assert isinstance(ok_disp_mepc2, SchedulerSeed)
+    assert (
+        ok_disp_mepc2.seed.pc == 2
+        and ok_disp_mepc2.seed.source == "current"
+        and ok_disp_mepc2.seed.root_pc is None
+    )
+
+    ok_none_no_entry = call32(
+        None,
+        flag=1,
+        tcb=_OLD_ADDR,
+        entry=None,
+        snap=replace(
+            _snap(p32, _HANDLE_ADDR, sp=_IRQ_SP, mcause=2, mepc=_OLD_LEAF + 8),
+            mtval=0x5678,
+        ),
+    )
+    assert isinstance(ok_none_no_entry, SchedulerSeed)
+    assert (
+        ok_none_no_entry.seed.root_pc is None
+        and ok_none_no_entry.seed.source == "current"
+    )
+    assert (
+        ok_none_no_entry.fault is not None
+        and ok_none_no_entry.fault.evidence
+        == f"mcause=0x2 mepc={_OLD_LEAF + 8:#x} mtval=0x5678"
+    )
+    ok_none_new = call32(
+        None,
+        flag=1,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=_NEW_ENTRY | 1,
+    )
+    assert (
+        isinstance(ok_none_new, SchedulerSeed)
+        and ok_none_new.owner == "new"
+        and ok_none_new.seed.root_pc == _NEW_ENTRY
+    )
+
+    # Valid to_ptr == 1 / from_ptr == 1 when sp_offset=0 (kills in (1, from_ptr) / == 1 mutants)
+    ok_ptr1 = call32(
+        None,
+        flag=1,
+        from_ptr=2,
+        to_ptr=1,
+        sp_off=0,
+        tcb=1,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        current=1,
+    )
+    assert isinstance(ok_ptr1, SchedulerSeed) and ok_ptr1.owner == "new"
+    ok_ep_ptr1 = call32(
+        st_ep_clear,
+        flag=1,
+        from_ptr=1,
+        to_ptr=2,
+        sp_off=0,
+        tcb=1,
+        current=2,
+        snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP),
+    )
+    assert isinstance(ok_ep_ptr1, SchedulerSeed) and ok_ep_ptr1.owner == "old"
+
+    # switch-to-entry live_a0=None fallback uses snapshot.registers[10]
+    assert (
+        call32(
+            st_to_entry,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            live_a0=None,
+            snap=_snap(p32, st_to_entry.pc, sp=_IRQ_SP, regs={10: _OLD_ADDR}),
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        res_to_other.stage == "switch-to-entry"
+        and "stage=switch-to-entry" in res_to_other.evidence
+        and res_to_other.seed.root_pc == _OTHER_ENTRY
+    )
+
+    # trap-prologue-saving mcause=11 (allow_ecall=False -> True mutant) & mepc=2 & entry=None & other evidence
+    assert (
+        call32(
+            st_pr_pre,
+            current=_OLD_ADDR,
+            snap=_snap(p32, st_pr_pre.pc, sp=_OLD_SP, mcause=11),
+        )
+        == "scheduler-transition-unproven"
+    )
+    ok_pr_mepc2 = call32(
+        st_pr_pre,
+        current=_OLD_ADDR,
+        entry=None,
+        snap=_snap(p32, st_pr_pre.pc, sp=_OLD_SP, mcause=2, mepc=2),
+    )
+    assert (
+        isinstance(ok_pr_mepc2, SchedulerSeed)
+        and ok_pr_mepc2.seed.pc == 2
+        and ok_pr_mepc2.seed.root_pc is None
+    )
+    assert (
+        ok_pr_other.stage == "trap-prologue-saving"
+        and "stage=trap-prologue-saving" in ok_pr_other.evidence
+    )
+    assert (
+        ok_at_mv_s0.stage == "trap-prologue-saving"
+        and "stage=trap-prologue-saving" in ok_at_mv_s0.evidence
+    )
+
+    # trap-epilogue stacked-epc (64-bit) vs deferred-mepc (32-bit) at clear_flag_pc (flag=0) & store_from_pc (flag=0)
+    st64_ep_clear = classify_riscv_stage(p64, p64.trap_clear_flag_pc)
+    st64_ep_store = classify_riscv_stage(p64, p64.trap_store_from_pc)
+    assert isinstance(st64_ep_clear, RiscvSchedulerStage) and isinstance(
+        st64_ep_store, RiscvSchedulerStage
+    )
+    ok64_inactive = build_riscv_stage_seed(
+        p64,
+        sel64,
+        st64_ep_clear,
+        flag_value=0,
+        from_ptr=_OLD_ADDR + _SP_OFFSET,
+        to_ptr=_NEW_ADDR + _SP_OFFSET,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=_OLD_ENTRY | 1,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem64.read,
+        snapshot=_snap(p64, st64_ep_clear.pc, sp=_OLD_SP, mepc=0xDEAD0000),
+        nest_count=0,
+    )
+    assert isinstance(ok64_inactive, SchedulerSeed)
+    assert (
+        ok64_inactive.seed.pc == _OLD_LEAF + 8
+        and ok64_inactive.seed.root_pc == _OLD_ENTRY
+    )
+    assert (
+        ok64_inactive.stage == st64_ep_clear.name
+        and f"stage={st64_ep_clear.name}" in ok64_inactive.evidence
+    )
+
+    ok64_active_old = build_riscv_stage_seed(
+        p64,
+        sel64,
+        st64_ep_store,
+        flag_value=0,
+        from_ptr=_OLD_ADDR + _SP_OFFSET,
+        to_ptr=_NEW_ADDR + _SP_OFFSET,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=_OLD_ENTRY | 1,
+        current_addr=_NEW_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem64.read,
+        snapshot=_snap(p64, st64_ep_store.pc, sp=_OLD_SP, mepc=0xDEAD0000),
+        nest_count=0,
+    )
+    assert (
+        isinstance(ok64_active_old, SchedulerSeed)
+        and ok64_active_old.seed.pc == _OLD_LEAF + 8
+    )
+
+    # trap-epilogue-before-switch-store active other/new & restore/pop evidence/sp==high/mepc=2
+    ok_ep_active_other = call32(
+        st_ep_store,
+        flag=0,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        snap=_snap(p32, st_ep_store.pc, sp=_OLD_SP),
+    )
+    assert (
+        isinstance(ok_ep_active_other, SchedulerSeed)
+        and ok_ep_active_other.owner == "other"
+        and f"stage={st_ep_store.name}" in ok_ep_active_other.evidence
+    )
+    ok_ep_active_new = call32(
+        st_ep_store,
+        flag=0,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snap=_snap(p32, st_ep_store.pc, sp=_OLD_SP),
+    )
+    assert (
+        isinstance(ok_ep_active_new, SchedulerSeed)
+        and ok_ep_active_new.owner == "new"
+        and f"stage={st_ep_store.name}" in ok_ep_active_new.evidence
+    )
+    assert (
+        ok_ep_inactive_other.stage == st_ep_clear.name
+        and f"stage={st_ep_clear.name}" in ok_ep_inactive_other.evidence
+    )
+    assert (
+        ok_spur_other.stage == st_spur.name
+        and f"stage={st_spur.name}" in ok_spur_other.evidence
+    )
+    assert ok_epc2.stage == st_spur.name and f"stage={st_spur.name}" in ok_epc2.evidence
+    assert (
+        ok_pop_other.stage == st_pop.name
+        and f"stage={st_pop.name}" in ok_pop_other.evidence
+    )
+
+    ok_pop_mepc2_high = call32(
+        st_pop,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=_NEW_ENTRY | 1,
+        snap=_snap(p32, st_pop.pc, sp=_NEW_HIGH, mepc=2, regs={5: (1 << 32) | 0x33}),
+    )
+    assert isinstance(ok_pop_mepc2_high, SchedulerSeed)
+    assert ok_pop_mepc2_high.seed.pc == 2 and ok_pop_mepc2_high.seed.sp == _NEW_HIGH
+    assert (
+        ok_pop_mepc2_high.seed.regs[2] == _NEW_HIGH
+        and ok_pop_mepc2_high.seed.regs[5] == 0x33
+    )
+    assert (
+        ok_pop_mepc2_high.stage == st_pop.name
+        and f"stage={st_pop.name}" in ok_pop_mepc2_high.evidence
+    )
+    assert (
+        seed_pop_partial.stage == st_pop.name
+        and f"stage={st_pop.name}" in seed_pop_partial.evidence
+    )
+    assert (
+        seed_pop_partial.seed.sp == _NEW_SP + p32.frame_bytes
+        and seed_pop_partial.seed.regs[2] == _NEW_SP + p32.frame_bytes
+    )
+
+    # 10h. Final mutant killers for build_riscv_stage_seed & _riscv_resolve_context_switch
+    # trap-entry/dispatch: other high bound, from_ptr full SeedFrame fields, flag=0 regs[2]=sp, guard args
+    assert (
+        call32(
+            st_disp,
+            flag=1,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_SP,
+            low=_OTHER_LOW,
+            high=_OTHER_SP + 8,
+            snap=_snap(p32, _HANDLE_ADDR, sp=_IRQ_SP),
+        )
+        == "saved-context-unreadable"
+    )
+    ok_trap_from = call32(
+        st_entry,
+        flag=1,
+        tcb=_OLD_ADDR,
+        entry=_OLD_ENTRY | 1,
+        snap=_snap(p32, st_entry.pc, sp=_OLD_SP, regs={4: 0x4444}),
+    )
+    assert (
+        isinstance(ok_trap_from, SchedulerSeed)
+        and ok_trap_from.seed.regs[4] == 0x4444
+        and ok_trap_from.seed.root_pc == _OLD_ENTRY
+    )
+    ok_trap_flag0 = call32(
+        st_entry,
+        flag=0,
+        current=_OLD_ADDR,
+        entry=_OLD_ENTRY | 1,
+        snap=_snap(
+            p32,
+            st_entry.pc,
+            sp=_OLD_SP,
+            mepc=_OLD_LEAF + 8,
+            regs={2: _OLD_SP + 8, 4: 0x5555},
+        ),
+    )
+    assert (
+        isinstance(ok_trap_flag0, SchedulerSeed)
+        and ok_trap_flag0.seed.regs[2] == _OLD_SP
+        and ok_trap_flag0.seed.sp == _OLD_SP
+    )
+    st64_entry = classify_riscv_stage(p64, p64.trap_start)
+    st64_pr_pre = classify_riscv_stage(p64, p64.trap_start + 4)
+    assert isinstance(st64_entry, RiscvSchedulerStage) and isinstance(
+        st64_pr_pre, RiscvSchedulerStage
+    )
+    ok64_entry = build_riscv_stage_seed(
+        p64,
+        sel64,
+        st64_entry,
+        flag_value=0,
+        from_ptr=_OLD_ADDR + _SP_OFFSET,
+        to_ptr=_NEW_ADDR + _SP_OFFSET,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=_OLD_ENTRY,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem64.read,
+        snapshot=_snap(p64, st64_entry.pc, sp=_OLD_SP, mcause=(1 << 63) | 7),
+        nest_count=0,
+    )
+    assert isinstance(ok64_entry, SchedulerSeed) and ok64_entry.owner == "old"
+    assert (
+        call32(
+            st_entry,
+            flag=0,
+            current=_OLD_ADDR,
+            snap=_snap(p32, st_entry.pc, sp=_OLD_SP, mcause=11),
+        )
+        == "scheduler-transition-unproven"
+    )
+
+    # switch-to-entry / switch-to-sp-loaded: other stage, live_a0!=None override, low/high bounds, sp-loaded stage/evidence
+    other_to = call32(
+        st_to_entry, tcb=_OTHER_ADDR, t_sp=_OTHER_SP, low=_OTHER_LOW, high=_OTHER_HIGH
+    )
+    assert isinstance(other_to, SchedulerSeed) and other_to.stage == "switch-to-entry"
+    ok_live_a0 = call32(
+        st_to_entry,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=_NEW_ENTRY,
+        live_a0=_NEW_ADDR + _SP_OFFSET,
+        snap=_snap(p32, st_to_entry.pc, sp=_IRQ_SP, regs={10: _OLD_ADDR}),
+    )
+    assert (
+        isinstance(ok_live_a0, SchedulerSeed) and ok_live_a0.stage == "switch-to-entry"
+    )
+    assert (
+        call32(
+            st_to_entry,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_SP + 4,
+            high=_NEW_HIGH,
+            entry=_NEW_ENTRY,
+            live_a0=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "no-saved-context"
+    )
+    assert (
+        call32(
+            st_to_entry,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_SP + 8,
+            entry=_NEW_ENTRY,
+            live_a0=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "saved-context-unreadable"
+    )
+    ok_to_loaded = call32(
+        st_to_sp,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        entry=_NEW_ENTRY,
+        snap=_snap(p32, st_to_sp.pc, sp=_NEW_SP),
+    )
+    assert (
+        isinstance(ok_to_loaded, SchedulerSeed)
+        and ok_to_loaded.stage == "switch-to-sp-loaded"
+        and "stage=switch-to-sp-loaded" in ok_to_loaded.evidence
+    )
+
+    # trap-prologue-saving: other stage & 64-bit interrupt guard (kills xlen=snapshot.xlen)
+    ok_pr_other_chk = call32(
+        st_pr_pre,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        current=_OLD_ADDR,
+        snap=_snap(p32, st_pr_pre.pc, sp=_OLD_SP),
+    )
+    assert (
+        isinstance(ok_pr_other_chk, SchedulerSeed)
+        and ok_pr_other_chk.stage == "trap-prologue-saving"
+    )
+    ok64_pr_pre = build_riscv_stage_seed(
+        p64,
+        sel64,
+        st64_pr_pre,
+        flag_value=0,
+        from_ptr=_OLD_ADDR + _SP_OFFSET,
+        to_ptr=_NEW_ADDR + _SP_OFFSET,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=_OLD_ENTRY,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem64.read,
+        snapshot=_snap(p64, st64_pr_pre.pc, sp=_OLD_SP, mcause=(1 << 63) | 7),
+        nest_count=0,
+    )
+    assert (
+        isinstance(ok64_pr_pre, SchedulerSeed)
+        and ok64_pr_pre.stage == "trap-prologue-saving"
+    )
+
+    # trap-epilogue-before-switch-store / after-switch-load / restore-sp-popped:
+    # other stage, p32 deferred-mepc on flag=0 & flag=1 (with entry & bit 1), ptr=1 with to_ptr=1 vs from_ptr=1, sp-popped regs[2], unstarted bit 1
+    ok_ep_inact_other = call32(
+        st_ep_clear,
+        flag=0,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP),
+    )
+    assert (
+        isinstance(ok_ep_inact_other, SchedulerSeed)
+        and ok_ep_inact_other.stage == st_ep_clear.name
+    )
+    ok_ep_inact_mepc = call32(
+        st_ep_clear,
+        flag=0,
+        current=_OLD_ADDR,
+        entry=_OLD_ENTRY | 1,
+        snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP, mepc=0x80003335),
+    )
+    assert (
+        isinstance(ok_ep_inact_mepc, SchedulerSeed)
+        and ok_ep_inact_mepc.seed.pc == 0x80003334
+        and ok_ep_inact_mepc.seed.root_pc == _OLD_ENTRY
+    )
+    ok_ep_act_mepc = call32(
+        st_ep_clear,
+        flag=1,
+        entry=_OLD_ENTRY | 1,
+        snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP, mepc=0x80003337),
+    )
+    assert (
+        isinstance(ok_ep_act_mepc, SchedulerSeed)
+        and ok_ep_act_mepc.seed.pc == 0x80003336
+        and ok_ep_act_mepc.seed.root_pc == _OLD_ENTRY
+    )
+    assert (
+        ok_ep_act_mepc.stage == st_ep_clear.name
+        and f"stage={st_ep_clear.name}" in ok_ep_act_mepc.evidence
+    )
+    assert (
+        call32(
+            st_ep_clear,
+            flag=1,
+            from_ptr=1,
+            to_ptr=0,
+            sp_off=0,
+            tcb=1,
+            current=None,
+            snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP),
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    ok_ep_to1 = call32(
+        st_ep_clear,
+        flag=1,
+        from_ptr=2,
+        to_ptr=1,
+        sp_off=0,
+        tcb=1,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        current=1,
+        snap=_snap(p32, st_ep_clear.pc, sp=_OLD_SP),
+    )
+    assert (
+        isinstance(ok_ep_to1, SchedulerSeed)
+        and ok_ep_to1.owner == "new"
+        and ok_ep_to1.stage == st_ep_clear.name
+    )
+    ok_after_other = call32(
+        st_after_load,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        snap=_snap(p32, st_after_load.pc, sp=_OLD_SP),
+    )
+    assert (
+        isinstance(ok_after_other, SchedulerSeed)
+        and ok_after_other.stage == st_after_load.name
+    )
+    ok_pop_other2 = call32(
+        st_pop,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        snap=_snap(p32, st_pop.pc, sp=_NEW_SP),
+    )
+    assert (
+        isinstance(ok_pop_other2, SchedulerSeed) and ok_pop_other2.stage == st_pop.name
+    )
+
+    # _riscv_resolve_context_switch: missing a0/a1 triggers is_from edge booleans, other/new high bounds & entry, full SeedFrame fields in entry & saving
+    snap_sw_new_in = _snap(p32, st_sw_entry.pc, sp=_NEW_SP, regs={2: _NEW_SP + 8})
+    snap_sw_new_in.registers.pop(10, None)
+    snap_sw_new_in.registers.pop(11, None)
+    ok_sw_new_no_a0 = call32(
+        st_sw_entry,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        current=_NEW_ADDR,
+        live_a0=None,
+        live_a1=None,
+        entry=_NEW_ENTRY | 1,
+        snap=snap_sw_new_in,
+    )
+    assert (
+        isinstance(ok_sw_new_no_a0, SchedulerSeed)
+        and ok_sw_new_no_a0.owner == "new"
+        and ok_sw_new_no_a0.seed.root_pc == _NEW_ENTRY
+    )
+
+    snap_post_new_in = _snap(
+        p32, st_sw_post_store.pc, sp=_NEW_SP, regs={2: _NEW_SP + 8}
+    )
+    snap_post_new_in.registers.pop(10, None)
+    snap_post_new_in.registers.pop(11, None)
+    ok_post_new = call32(
+        st_sw_post_store,
+        tcb=_NEW_ADDR,
+        t_sp=_NEW_SP,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        current=_NEW_ADDR,
+        live_a0=None,
+        live_a1=None,
+        entry=_NEW_ENTRY,
+        snap=snap_post_new_in,
+    )
+    assert isinstance(ok_post_new, SchedulerSeed) and ok_post_new.owner == "new"
+
+    snap_post_other = _snap(p32, st_sw_post_store.pc, sp=_OTHER_SP + 4)
+    snap_post_other.registers.pop(10, None)
+    snap_post_other.registers.pop(11, None)
+    ok_post_other = call32(
+        st_sw_post_store,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        current=_NEW_ADDR,
+        live_a0=None,
+        live_a1=None,
+        snap=snap_post_other,
+    )
+    assert isinstance(ok_post_other, SchedulerSeed) and ok_post_other.owner == "other"
+
+    assert (
+        call32(
+            st_sw_entry,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_SP,
+            low=_OTHER_LOW,
+            high=_OTHER_SP + 8,
+            live_a0=_OLD_ADDR + _SP_OFFSET,
+            live_a1=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        call32(
+            st_sw_post_store,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_SP,
+            low=_OTHER_LOW,
+            high=_OTHER_SP + 8,
+            live_a0=_OLD_ADDR + _SP_OFFSET,
+            live_a1=_NEW_ADDR + _SP_OFFSET,
+            snap=_snap(p32, st_sw_post_store.pc, sp=_OLD_SP),
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        call32(
+            st_sw_entry,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_SP + 4,
+            high=_NEW_HIGH,
+            entry=_NEW_ENTRY,
+            live_a0=_OLD_ADDR + _SP_OFFSET,
+            live_a1=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "no-saved-context"
+    )
+    assert (
+        call32(
+            st_sw_entry,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_SP + 8,
+            entry=_NEW_ENTRY,
+            live_a0=_OLD_ADDR + _SP_OFFSET,
+            live_a1=_NEW_ADDR + _SP_OFFSET,
+        )
+        == "saved-context-unreadable"
+    )
+
+    sw_loaded_pc = p32.switch_load_to_pc + 4
+    st_sw_loaded = classify_riscv_stage(p32, sw_loaded_pc)
+    assert (
+        isinstance(st_sw_loaded, RiscvSchedulerStage)
+        and st_sw_loaded.name == "context-switch-sp-loaded"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_SP,
+            low=_OTHER_LOW,
+            high=_OTHER_SP + 8,
+            snap=_snap(p32, sw_loaded_pc, sp=_NEW_SP),
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_SP + 8,
+            entry=_NEW_ENTRY,
+            snap=_snap(p32, sw_loaded_pc, sp=_NEW_SP),
+        )
+        == "saved-context-unreadable"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_SP + 4,
+            high=_NEW_HIGH,
+            entry=_NEW_ENTRY,
+            snap=_snap(p32, sw_loaded_pc, sp=_NEW_SP),
+        )
+        == "no-saved-context"
+    )
+    assert (
+        call32(
+            st_sw_loaded,
+            tcb=_OTHER_ADDR,
+            t_sp=_OTHER_SP,
+            low=_OTHER_SP + 4,
+            high=_OTHER_HIGH,
+            snap=_snap(p32, sw_loaded_pc, sp=_NEW_SP),
+        )
+        == "no-saved-context"
+    )
+
+    ok_sw_entry_old = call32(
+        st_sw_entry,
+        entry=(_OLD_ENTRY | 2) | 1,
+        live_a0=_OLD_ADDR + _SP_OFFSET,
+        live_a1=_NEW_ADDR + _SP_OFFSET,
+        snap=_snap(
+            p32, st_sw_entry.pc, sp=_OLD_SP, regs={1: _OLD_LEAF + 3, 2: _OLD_SP + 12}
+        ),
+    )
+    assert isinstance(ok_sw_entry_old, SchedulerSeed)
+    assert (
+        ok_sw_entry_old.seed.pc == _OLD_LEAF + 2
+        and ok_sw_entry_old.seed.regs[2] == _OLD_SP
+    )
+    assert (
+        ok_sw_entry_old.seed.source == "current"
+        and ok_sw_entry_old.seed.root_pc == (_OLD_ENTRY | 2)
+    )
+
+    ok_sw_sav_old = call32(
+        st_sw_sav,
+        entry=(_OLD_ENTRY | 2) | 1,
+        live_a0=_OLD_ADDR + _SP_OFFSET,
+        live_a1=_NEW_ADDR + _SP_OFFSET,
+        snap=_snap(
+            p32, st_sw_sav.pc, sp=_OLD_SP, regs={1: _OLD_LEAF + 3, 2: _OLD_SP + 12}
+        ),
+    )
+    assert isinstance(ok_sw_sav_old, SchedulerSeed)
+    assert (
+        ok_sw_sav_old.seed.root_pc == (_OLD_ENTRY | 2)
+        and ok_sw_sav_old.seed.regs[2] == _OLD_SP + p32.frame_bytes
+    )
+    sw_sav_no_entry = call32(
+        st_sw_sav,
+        entry=None,
+        live_a0=_OLD_ADDR + _SP_OFFSET,
+        live_a1=_NEW_ADDR + _SP_OFFSET,
+        snap=_snap(p32, st_sw_sav.pc, sp=_OLD_SP),
+    )
+    assert isinstance(sw_sav_no_entry, SchedulerSeed)
+    assert sw_sav_no_entry.seed.root_pc is None
+
+    # context-switch-sp-loaded valid other + entry & restore-window high bound
+    ok_sw_loaded_other = call32(
+        st_sw_loaded,
+        tcb=_OTHER_ADDR,
+        t_sp=_OTHER_SP,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        entry=_OTHER_ENTRY | 1,
+        snap=_snap(p32, sw_loaded_pc, sp=_NEW_SP),
+    )
+    assert (
+        isinstance(ok_sw_loaded_other, SchedulerSeed)
+        and ok_sw_loaded_other.owner == "other"
+        and ok_sw_loaded_other.seed.root_pc == _OTHER_ENTRY
+    )
+    assert (
+        call32(
+            st_after_load,
+            tcb=_NEW_ADDR,
+            t_sp=_NEW_SP,
+            low=_NEW_LOW,
+            high=_NEW_SP + 8,
+            snap=_snap(p32, st_after_load.pc, sp=_NEW_SP),
+        )
+        == "scheduler-frame-outside-task-stack"
+    )

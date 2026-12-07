@@ -224,6 +224,79 @@ def test_fpu_selection_uses_exc_return_for_cm33_and_cm4f():
     )
 
 
+def test_saved_pc_layout_for_task_rejects_unverified_missing_or_unreadable_exc_slot():
+    """Guard clauses in saved_pc_layout_for_task fail closed and fall back when alt is unverified."""
+    top = 0x2000_1000
+    no_ctx = StackContextSelection("armv7-m", "arm", None, "missing")
+    assert saved_pc_layout_for_task(top, no_ctx, read=_Memory({})) is None
+
+    unverified_ctx = SavedStackContext(
+        profile_id="test/unverified",
+        pointer_size=4,
+        registers=((4, 0),),
+        pc_offset=56,
+        lr_offset=52,
+        status_offset=60,
+        sp_offset=64,
+        context_span=(0, 64),
+        validation="file-only",
+    )
+    unverified_sel = StackContextSelection(
+        "armv7-m", "arm", unverified_ctx, "unverified"
+    )
+    assert saved_pc_layout_for_task(top, unverified_sel, read=_Memory({})) is None
+
+    verified_sel = StackContextSelection(
+        "armv7-m", "arm", ARMV7M_INTEGER, "ok", alt_context=unverified_ctx
+    )
+    assert saved_pc_layout_for_task(0, verified_sel, read=_Memory({})) is None
+    assert saved_pc_layout_for_task(1, verified_sel, read=_Memory({})) == pc_layout(
+        ARMV7M_INTEGER
+    )
+
+    fpu_sel = StackContextSelection(
+        "armv7e-m", "arm", ARMV7M_CM4F_BASIC, "ok", alt_context=ARMV7M_CM4F_FPU
+    )
+    assert saved_pc_layout_for_task(top, fpu_sel, read=_Memory({})) is None
+
+
+def test_decode_saved_pc_handles_zero_pc_unaligned_entry_and_missing_xpsr():
+    """Zero PCs, missing xPSR words, and Thumb-bit entries follow strict proof rules."""
+    top = 0x2000_4000
+    layout = pc_layout(ARMV7M_INTEGER)
+
+    # Zero code slot is rejected even when entry=0 and symbolised accepts 0.
+    zero_mem = _Memory({top + 56: struct.pack("<I", 0)})
+    assert (
+        decode_saved_pc(top, 0, layout, read=zero_mem, symbolised=lambda _: True)
+        is None
+    )
+
+    # Thumb bit cleared only with ~1 so entry with bit 1 set still matches.
+    entry = 0x0000_0203
+    entry_mem = _Memory({top + 56: struct.pack("<I", 0x0000_0202)})
+    decoded_entry = decode_saved_pc(
+        top, entry, layout, read=entry_mem, symbolised=_code(set())
+    )
+    assert decoded_entry is not None
+    assert (decoded_entry.pc, decoded_entry.how) == (0x0000_0202, "unstarted")
+
+    # Non-zero top=1 still reads memory cleanly rather than short-circuiting.
+    one_mem = _Memory({1 + 56: struct.pack("<I", 0x0000_0400)})
+    assert (
+        decode_saved_pc(1, 0x0000_0400, layout, read=one_mem, symbolised=_code(set()))
+        is not None
+    )
+
+    # Missing xPSR read fails closed even when PC is symbolised.
+    pc = 0x0000_0DB6
+    no_xpsr_mem = _Memory({top + 56: struct.pack("<I", pc)})
+    assert (
+        decode_saved_pc(top, None, layout, read=no_xpsr_mem, symbolised=_code({pc}))
+        is None
+    )
+
+
 def test_cm33_fpu_without_prv_setup_fpu_still_drives_saved_pc_layout():
     from core.elf import ElfImage
     from freertos.stack_frame_profile import select_context

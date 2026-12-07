@@ -320,3 +320,593 @@ def test_helper_maps_project_frame_accesses_and_loads():
         (("target", 0x2008),),
     )
     assert riscv_target_loads(anchored, code) == {10: "target"}
+
+
+def test_read_slot_and_read_block_enforce_bounds_and_width():
+    from core.elf import ARM_CONVENTION, MAX_FRAME_READ, RISCV_CONVENTION, Cpu
+    from core.stack_frame_parser import (
+        SavedStackContext,
+        StackContextSelection,
+        read_block,
+        read_slot,
+    )
+
+    data = bytes(range(1, 33))
+
+    def read(address: int, size: int) -> bytes | None:
+        if address < 0x2000 or address + size > 0x2020:
+            return None
+        off = address - 0x2000
+        return data[off : off + size]
+
+    assert read_slot(read, 0x2000, 0, "little") is None
+    assert read_slot(read, 0x2000, 9, "little") is None
+    assert read_slot(read, 0, 4, "little") is None
+    assert read_slot(read, 0x2000, 4, "little", stack_low=0x2004) is None
+    assert read_slot(read, 0x201E, 4, "little", stack_high=0x2020) is None
+    assert (
+        read_slot(read, 0x2000, 4, "little", stack_low=0x2000, stack_high=0x2004)
+        == 0x04030201
+    )
+    assert read_slot(read, 0x2000, 8, "big") == 0x0102030405060708
+    assert read_slot(lambda _a, _s: b"\x01\x02", 0x2000, 4, "little") is None
+
+    assert read_block(read, 0x2000, 0) is None
+    assert read_block(read, 0x2000, MAX_FRAME_READ + 1) is None
+    assert read_block(read, 0, 4) is None
+    assert read_block(read, 0x2000, 4, stack_low=0x2004) is None
+    assert read_block(read, 0x201D, 4, stack_high=0x2020) is None
+    assert read_block(lambda _a, _s: None, 0x2000, 4) is None
+    assert read_block(lambda _a, _s: b"\x01\x02", 0x2000, 4) is None
+    assert (
+        read_block(read, 0x2000, 4, stack_low=0x2000, stack_high=0x2004)
+        == b"\x01\x02\x03\x04"
+    )
+
+    unknown_sel = StackContextSelection(None, "unknown", None, "unsupported-cpu")
+    assert unknown_sel.convention is None
+    arm_cpu = Cpu("armv7-m", "arm", "ok", "aapcs32")
+    arm_sel = StackContextSelection.from_cpu(arm_cpu, None, "ok", ("attr",))
+    assert arm_sel.convention == ARM_CONVENTION
+    assert arm_sel.abi == "aapcs32" and arm_sel.evidence == ("attr",)
+
+    riscv_ctx = SavedStackContext(
+        profile_id="test/rv32",
+        pointer_size=4,
+        registers=((5, 0),),
+        pc_offset=4,
+        lr_offset=8,
+        status_offset=None,
+        sp_offset=12,
+        context_span=(0, 12),
+    )
+    assert riscv_ctx.convention == RISCV_CONVENTION
+
+
+def test_decode_profile_slots_bounds_tcb_riscv_and_psplim():
+    from core.stack_frame_parser import (
+        SavedStackContext,
+        armv8m_psplim_valid,
+        decode_profile_slots,
+    )
+
+    arm_ctx = SavedStackContext(
+        profile_id="test/arm",
+        pointer_size=4,
+        registers=((4, 0),),
+        pc_offset=4,
+        lr_offset=8,
+        status_offset=12,
+        sp_offset=16,
+        context_span=(0, 16),
+    )
+    tcb_ctx = SavedStackContext(
+        profile_id="test/tcb",
+        pointer_size=4,
+        registers=((4, 0),),
+        pc_offset=4,
+        lr_offset=8,
+        status_offset=12,
+        sp_offset=16,
+        sp_slot_offset=16,
+        sp_slot_bias=4,
+        context_in_tcb=True,
+        context_span=(0, 20),
+    )
+    rv_ctx = SavedStackContext(
+        profile_id="test/rv",
+        pointer_size=4,
+        registers=((5, 0),),
+        pc_offset=4,
+        lr_offset=8,
+        status_offset=None,
+        sp_offset=12,
+        context_span=(0, 12),
+    )
+
+    def make_reader(mem: dict[int, int]):
+        def read(address: int, size: int) -> bytes | None:
+            word = mem.get(address)
+            if word is None:
+                return None
+            return word.to_bytes(size, "little")
+
+        return read
+
+    assert decode_profile_slots(arm_ctx, 0, make_reader({}), endian="little") == (
+        None,
+        "no-saved-context",
+    )
+    assert decode_profile_slots(tcb_ctx, 0x3000, make_reader({}), endian="little") == (
+        None,
+        "context-bounds-unavailable",
+    )
+    assert decode_profile_slots(
+        tcb_ctx, 0x3000, make_reader({}), endian="little", context_low=0x3000
+    ) == (None, "context-bounds-unavailable")
+
+    assert decode_profile_slots(
+        arm_ctx, 0x2000, make_reader({0x2004: 0x1001}), endian="little"
+    ) == (None, "saved-context-unreadable")
+
+    assert decode_profile_slots(
+        tcb_ctx,
+        0x3000,
+        make_reader({0x3000: 0x44, 0x3004: 0x1001}),
+        endian="little",
+        context_low=0x3000,
+        context_high=0x3014,
+    ) == (None, "saved-context-unreadable")
+
+    tcb_ok, reason = decode_profile_slots(
+        tcb_ctx,
+        0x3000,
+        make_reader(
+            {
+                0x3000: 0x44,
+                0x3004: 0x1001,
+                0x3008: 0x1201,
+                0x300C: 0x01000000,
+                0x3010: 0x2020,
+            }
+        ),
+        endian="little",
+        stack_low=0x2000,
+        stack_high=0x2100,
+        context_low=0x3000,
+        context_high=0x3014,
+    )
+    assert reason == "ok" and tcb_ok is not None
+    assert tcb_ok.sp == 0x2024 and tcb_ok.registers[13] == 0x2024
+
+    assert decode_profile_slots(
+        arm_ctx,
+        0x2000,
+        make_reader({0x2000: 1, 0x2004: 0x1001}),
+        endian="little",
+        stack_low=0x2020,
+        context_low=0x2000,
+        context_high=0x2010,
+    ) == (None, "saved-stack-underflow")
+
+    assert decode_profile_slots(
+        arm_ctx,
+        0x2000,
+        make_reader({0x2000: 1, 0x2004: 0x1001}),
+        endian="little",
+        stack_high=0x200C,
+        context_low=0x2000,
+        context_high=0x2010,
+    ) == (None, "saved-stack-overflow")
+
+    assert decode_profile_slots(
+        arm_ctx,
+        0x2000,
+        make_reader({0x2000: 1, 0x2004: 0x1001, 0x2008: 0x1201}),
+        endian="little",
+    ) == (None, "saved-context-unreadable")
+
+    assert decode_profile_slots(
+        arm_ctx,
+        0x2000,
+        make_reader({0x2000: 1, 0x2004: 0x1001, 0x2008: 0x1201, 0x200C: 0x01000200}),
+        endian="little",
+        stack_high=0x2010,
+    ) == (None, "saved-stack-overflow")
+
+    unchecked, reason = decode_profile_slots(
+        arm_ctx,
+        0x2000,
+        make_reader({0x2000: 1, 0x2004: 0x1001, 0x200C: 0x01000213}),
+        endian="little",
+        check_ipsr_and_align=False,
+    )
+    assert reason == "ok" and unchecked is not None
+    assert unchecked.lr is None and 14 not in unchecked.registers
+    assert unchecked.sp == 0x2010 and unchecked.status == 0x01000213
+
+    assert decode_profile_slots(
+        arm_ctx,
+        0x2000,
+        make_reader({0x2000: 1, 0x2004: 1, 0x2008: 0x1201, 0x200C: 0x01000000}),
+        endian="little",
+    ) == (None, "saved-context-unreadable")
+
+    rv_decoded, rv_reason = decode_profile_slots(
+        rv_ctx,
+        0x2000,
+        make_reader({0x2000: 0xAA, 0x2004: 0x1000, 0x2008: 0x1200}),
+        endian="little",
+    )
+    assert rv_reason == "ok" and rv_decoded is not None
+    assert rv_decoded.status is None and rv_decoded.code_pc == 0x1000
+    assert rv_decoded.registers == {5: 0xAA, 1: 0x1200, 2: 0x200C}
+
+    assert not armv8m_psplim_valid(None, stack_low=0x2000, sp=0x2010)
+    assert not armv8m_psplim_valid(-8, stack_low=0x2000, sp=0x2010)
+    assert not armv8m_psplim_valid(0x2004, stack_low=0x2000, sp=0x2010)
+    assert armv8m_psplim_valid(0, stack_low=None, sp=None)
+    assert not armv8m_psplim_valid(0x2000, stack_low=None, sp=0x2010)
+    assert not armv8m_psplim_valid(0x2000, stack_low=0x2000, sp=None)
+    assert not armv8m_psplim_valid(0x1FF8, stack_low=0x2000, sp=0x2010)
+    assert not armv8m_psplim_valid(0x2018, stack_low=0x2000, sp=0x2010)
+    assert armv8m_psplim_valid(0x2000, stack_low=0x2000, sp=0x2010)
+    assert armv8m_psplim_valid(0x2010, stack_low=0x2000, sp=0x2010)
+
+
+def test_stack_frame_parser_contracts_and_boundary_assertions():
+    from core.elf import MAX_FRAME_READ, Cpu
+    from core.stack_frame_parser import (
+        DecodedProfileSlots,
+        SavedStackContext,
+        StackContextSelection,
+        decode_profile_slots,
+        read_block,
+        read_slot,
+    )
+
+    # read_slot & read_block exact boundaries
+    def unbounded_read(address: int, size: int) -> bytes:
+        return bytes((address + i) & 0xFF for i in range(size))
+
+    assert read_slot(unbounded_read, 1, 1, "little") == 1
+    assert read_slot(unbounded_read, 0x2000, 8, "little") == int.from_bytes(
+        unbounded_read(0x2000, 8), "little"
+    )
+    assert (
+        read_slot(
+            unbounded_read, 0x2000, 4, "little", stack_low=0x2000, stack_high=0x2004
+        )
+        == 0x03020100
+    )
+    assert read_block(unbounded_read, 1, 1) == b"\x01"
+    assert read_block(unbounded_read, 0x2000, MAX_FRAME_READ) == unbounded_read(
+        0x2000, MAX_FRAME_READ
+    )
+    assert (
+        read_block(unbounded_read, 0x2000, 4, stack_low=0x2000, stack_high=0x2004)
+        == b"\x00\x01\x02\x03"
+    )
+
+    # SavedStackContext exact validation messages and edge cases
+    def make_ctx(**overrides):
+        base = {
+            "profile_id": "p",
+            "pointer_size": 4,
+            "registers": ((4, 0),),
+            "pc_offset": 4,
+            "lr_offset": 8,
+            "status_offset": 12,
+            "sp_offset": 16,
+            "context_span": (0, 16),
+        }
+        base.update(overrides)
+        return SavedStackContext(**base)
+
+    invalid_cases = (
+        ({"pointer_size": 2}, "invalid saved-context profile"),
+        ({"profile_id": ""}, "invalid saved-context profile"),
+        ({"validation": "bad"}, "invalid saved-context validation"),
+        ({"status_kind": "bad"}, "invalid saved-context status kind"),
+        (
+            {"status_kind": "cpsr", "status_offset": None},
+            "CPSR requires a saved status slot",
+        ),
+        (
+            {
+                "registers": ((4, 0), (4, 4)),
+                "pc_offset": 8,
+                "lr_offset": 12,
+                "status_offset": 16,
+                "context_span": (0, 20),
+            },
+            "duplicate saved-context register",
+        ),
+        ({"registers": ((-1, 0),)}, "invalid saved-context register map"),
+        ({"sp_offset": 2}, "unaligned saved-context slot"),
+        (
+            {
+                "pointer_size": 8,
+                "registers": ((4, 0),),
+                "pc_offset": 8,
+                "lr_offset": 16,
+                "status_offset": 24,
+                "sp_offset": 32,
+                "context_span": (0, 32),
+            },
+            "invalid Arm status slot",
+        ),
+        ({"context_in_tcb": True}, "TCB context requires a saved task SP"),
+        ({"initial_registers": (1,) * 7}, "invalid initial-register proof"),
+        ({"fill_word": 1 << 32}, "saved-context value exceeds slot width"),
+        ({"context_span": (0, 0)}, "invalid saved-context span"),
+        ({"pc_offset": 16}, "saved-context slot outside span"),
+        ({"slot_aliases": (("pc", "pc"),)}, "invalid saved-context slot alias"),
+        (
+            {"registers": ((4, 0), (5, 0))},
+            "overlapping saved-context slots require an alias",
+        ),
+    )
+    for overrides, expected_msg in invalid_cases:
+        with pytest.raises(ValueError) as exc_info:
+            make_ctx(**overrides)
+        assert str(exc_info.value) == expected_msg
+
+    # StackContextSelection.from_cpu preserves every field
+    alt = make_ctx(profile_id="alt", fpu=True)
+    main = make_ctx(profile_id="main")
+    cpu = Cpu("armv7e-m", "arm", "ok", "aapcs32-vfp")
+    sel = StackContextSelection.from_cpu(cpu, main, "ok", ("ev",), alt)
+    assert sel == StackContextSelection(
+        isa="armv7e-m",
+        family="arm",
+        context=main,
+        reason="ok",
+        evidence=("ev",),
+        abi="aapcs32-vfp",
+        alt_context=alt,
+    )
+
+    # decode_profile_slots: top==1 works, bounds checked per slot, exact DecodedProfileSlots
+    one_ctx = SavedStackContext(
+        profile_id="p1",
+        pointer_size=4,
+        registers=((4, 4),),
+        pc_offset=0,
+        lr_offset=8,
+        status_offset=12,
+        sp_offset=16,
+        context_span=(0, 16),
+    )
+
+    def map_reader(mem: dict[int, int]):
+        def read(address: int, size: int) -> bytes | None:
+            val = mem.get(address)
+            return val.to_bytes(size, "little") if val is not None else None
+
+        return read
+
+    # top == 1 succeeds when readable
+    ok1, r1 = decode_profile_slots(
+        one_ctx,
+        1,
+        map_reader({1: 0x1001, 5: 0x44, 9: 0x1201, 13: 0x01000000}),
+        endian="little",
+    )
+    assert r1 == "ok" and ok1 == DecodedProfileSlots(
+        pc=0x1001,
+        code_pc=0x1000,
+        sp=17,
+        lr=0x1201,
+        status=0x01000000,
+        registers={4: 0x44, 14: 0x1201, 13: 17, 15: 0x1001},
+    )
+
+    # TCB context_low/context_high override stack_low/stack_high for reads;
+    # and enforce read_low/read_high on each slot individually.
+    tcb_ctx = SavedStackContext(
+        profile_id="tcb",
+        pointer_size=4,
+        registers=((4, 4),),
+        pc_offset=0,
+        lr_offset=8,
+        status_offset=12,
+        sp_offset=16,
+        sp_slot_offset=16,
+        sp_slot_bias=0,
+        context_in_tcb=True,
+        context_span=(0, 20),
+    )
+    tcb_mem = {
+        0x1000: 0x2001,
+        0x1004: 0x44,
+        0x1008: 0x2201,
+        0x100C: 0x01000000,
+        0x1010: 0x4000,
+    }
+    res, reason = decode_profile_slots(
+        tcb_ctx,
+        0x1000,
+        map_reader(tcb_mem),
+        endian="little",
+        stack_low=0x4000,
+        stack_high=0x4000,
+        context_low=0x1000,
+        context_high=0x1014,
+    )
+    assert reason == "ok" and res == DecodedProfileSlots(
+        pc=0x2001,
+        code_pc=0x2000,
+        sp=0x4000,
+        lr=0x2201,
+        status=0x01000000,
+        registers={4: 0x44, 14: 0x2201, 13: 0x4000, 15: 0x2001},
+    )
+
+    # Bound failures via context_low / context_high for pc, reg, sp_slot, lr, status
+    assert decode_profile_slots(
+        tcb_ctx,
+        0x1000,
+        map_reader(tcb_mem),
+        endian="little",
+        context_low=0x1004,
+        context_high=0x1014,
+    ) == (None, "no-saved-context")
+    assert decode_profile_slots(
+        tcb_ctx,
+        0x1000,
+        map_reader(tcb_mem),
+        endian="little",
+        context_low=0x1000,
+        context_high=0x1004,
+        pc_override=0x2001,
+    ) == (None, "saved-context-unreadable")
+    assert decode_profile_slots(
+        tcb_ctx,
+        0x1000,
+        map_reader(tcb_mem),
+        endian="little",
+        context_low=0x1000,
+        context_high=0x1008,
+        pc_override=0x2001,
+    ) == (None, "saved-context-unreadable")
+    assert decode_profile_slots(
+        tcb_ctx,
+        0x1000,
+        map_reader(tcb_mem),
+        endian="little",
+        context_low=0x1000,
+        context_high=0x1010,
+    ) == (None, "saved-context-unreadable")
+
+    # lr clipped by read_low / read_high becomes None while rest decodes (if status readable)
+    lr_low_ctx = SavedStackContext(
+        profile_id="lr_low",
+        pointer_size=4,
+        registers=((4, 4),),
+        pc_offset=8,
+        lr_offset=0,
+        status_offset=12,
+        sp_offset=16,
+        context_span=(0, 16),
+    )
+    lr_low_mem = {0x1000: 0x2201, 0x1004: 0x44, 0x1008: 0x2001, 0x100C: 0x01000000}
+    lr_clipped, r_lr = decode_profile_slots(
+        lr_low_ctx,
+        0x1000,
+        map_reader(lr_low_mem),
+        endian="little",
+        context_low=0x1004,
+        context_high=0x1010,
+    )
+    assert r_lr == "ok" and lr_clipped is not None and lr_clipped.lr is None
+
+    lr_high_ctx = SavedStackContext(
+        profile_id="lr_high",
+        pointer_size=4,
+        registers=((4, 4),),
+        pc_offset=0,
+        lr_offset=12,
+        status_offset=8,
+        sp_offset=16,
+        context_span=(0, 16),
+    )
+    lr_high_mem = {0x1000: 0x2001, 0x1004: 0x44, 0x1008: 0x01000000, 0x100C: 0x2201}
+    lr_clipped2, r_lr2 = decode_profile_slots(
+        lr_high_ctx,
+        0x1000,
+        map_reader(lr_high_mem),
+        endian="little",
+        context_low=0x1000,
+        context_high=0x100C,
+    )
+    assert r_lr2 == "ok" and lr_clipped2 is not None and lr_clipped2.lr is None
+
+    # status clipped by read_low / read_high fails
+    st_low_ctx = SavedStackContext(
+        profile_id="st_low",
+        pointer_size=4,
+        registers=((4, 4),),
+        pc_offset=8,
+        lr_offset=12,
+        status_offset=0,
+        sp_offset=16,
+        context_span=(0, 16),
+    )
+    assert decode_profile_slots(
+        st_low_ctx,
+        0x1000,
+        map_reader({0x1000: 0x01000000, 0x1004: 0x44, 0x1008: 0x2001, 0x100C: 0x2201}),
+        endian="little",
+        context_low=0x1004,
+        context_high=0x1010,
+    ) == (None, "saved-context-unreadable")
+    assert decode_profile_slots(
+        one_ctx,
+        0x1000,
+        map_reader({0x1000: 0x2001, 0x1004: 0x44, 0x1008: 0x2201, 0x100C: 0x01000000}),
+        endian="little",
+        context_low=0x1000,
+        context_high=0x100C,
+    ) == (None, "saved-context-unreadable")
+
+    # xPSR bit 9 alignment exact boundary: sp + 4 == stack_high passes
+    aligned_ok, r_align = decode_profile_slots(
+        one_ctx,
+        0x1000,
+        map_reader({0x1000: 0x2001, 0x1004: 0x44, 0x1008: 0x2201, 0x100C: 0x01000200}),
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x1014,
+    )
+    assert r_align == "ok" and aligned_ok is not None and aligned_ok.sp == 0x1014
+
+    # All valid CPSR modes are accepted
+    cpsr_ctx = SavedStackContext(
+        profile_id="cpsr",
+        pointer_size=4,
+        registers=((4, 4),),
+        pc_offset=0,
+        lr_offset=8,
+        status_offset=12,
+        sp_offset=16,
+        context_span=(0, 16),
+        status_kind="cpsr",
+    )
+    for mode in (0x10, 0x11, 0x12, 0x13, 0x16, 0x17, 0x1A, 0x1B, 0x1F):
+        cpsr_res, cpsr_reason = decode_profile_slots(
+            cpsr_ctx,
+            0x1000,
+            map_reader({0x1000: 0x2000, 0x1004: 0x44, 0x1008: 0x2200, 0x100C: mode}),
+            endian="little",
+        )
+        assert cpsr_reason == "ok" and cpsr_res is not None and cpsr_res.status == mode
+
+    # sp_slot_offset read failure via low bound (context_low > top + sp_slot_offset)
+    sp_low_ctx = SavedStackContext(
+        profile_id="sp_low",
+        pointer_size=4,
+        registers=((4, 4),),
+        pc_offset=8,
+        lr_offset=12,
+        status_offset=16,
+        sp_offset=20,
+        sp_slot_offset=0,
+        context_span=(0, 20),
+    )
+    assert decode_profile_slots(
+        sp_low_ctx,
+        0x1000,
+        map_reader(
+            {
+                0x1000: 0x4000,
+                0x1004: 0x44,
+                0x1008: 0x2001,
+                0x100C: 0x2201,
+                0x1010: 0x01000000,
+            }
+        ),
+        endian="little",
+        context_low=0x1004,
+        context_high=0x1014,
+    ) == (None, "saved-context-unreadable")

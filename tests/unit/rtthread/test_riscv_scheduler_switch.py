@@ -378,11 +378,209 @@ def test_synthetic_rtthread_riscv_profile_classifies_all_stages(
     assert isinstance(
         classify_riscv_stage(profile, profile.trap_start), RiscvSchedulerStage
     )
+    assert classify_riscv_stage(profile, profile.trap_end) is None
+    assert (
+        classify_riscv_stage(replace(profile, stages={}), profile.trap_start)
+        == "scheduler-stage-ambiguous:trap_entry"
+    )
+    assert classify_riscv_stage(replace(profile, stages={}), profile.trap_end) is None
     assert (
         classify_riscv_stage(profile, profile.switch_start + 2)
         == "scheduler-stage-ambiguous:rt_hw_context_switch"
     )
+    assert (
+        classify_riscv_stage(profile, profile.switch_to_start + 2)
+        == "scheduler-stage-ambiguous:rt_hw_context_switch_to"
+    )
+    assert (
+        classify_riscv_stage(profile, profile.exit_start + 2)
+        == "scheduler-stage-ambiguous:rt_hw_context_switch_exit"
+    )
     assert classify_riscv_stage(profile, _TEXT_BASE) is None
+
+    # Verify every stage dataclass field (owner, seed, pc, function, detail) and profile fields.
+    assert profile.xlen == xlen and profile.word_size == xlen // 8
+    assert profile.frame_bytes == 32 * (xlen // 8)
+    assert (
+        profile.flag_symbol,
+        profile.from_symbol,
+        profile.to_symbol,
+        profile.current_thread_symbol,
+    ) == (
+        _FLAG_ADDR,
+        _FROM_ADDR,
+        _TO_ADDR,
+        _CUR_ADDR,
+    )
+    assert len(profile.fingerprint) == 16
+    assert len(profile.switch_saved_slots) == 14 and len(profile.trap_saved_slots) == 14
+    assert profile.switch_to_end == profile.switch_to_start + 16
+    assert profile.switch_end == profile.switch_load_to_pc + 8
+    assert profile.exit_end == profile.exit_mret_pc + 4
+    assert profile.trap_end == profile.spurious_end
+    assert profile.switch_a0_clobber_pc > profile.switch_store_from_pc
+    assert profile.trap_mv_s0_pc < profile.trap_call_start < profile.trap_mv_sp_pc
+    assert (
+        profile.trap_mv_sp_pc
+        < profile.trap_clear_flag_pc
+        < profile.trap_store_from_pc
+        < profile.trap_load_to_pc
+    )
+    if epc_mode == "deferred-mepc":
+        assert profile.trap_epc_store_pc is not None
+        assert (
+            profile.trap_clear_flag_pc
+            < profile.trap_epc_store_pc
+            < profile.trap_store_from_pc
+        )
+    else:
+        assert profile.trap_epc_store_pc is None
+
+    def _assert_stage(
+        pc: int, name: str, owner: str, seed: str, function: str, detail: str
+    ) -> None:
+        st = profile.stages[pc]
+        assert (st.name, st.owner, st.seed, st.pc, st.function, st.detail) == (
+            name,
+            owner,
+            seed,
+            pc,
+            function,
+            detail,
+        )
+
+    _assert_stage(
+        profile.switch_to_start,
+        "switch-to-entry",
+        "new",
+        "unstarted",
+        "rt_hw_context_switch_to",
+        "rt_hw_context_switch_to before loading first thread sp from a0",
+    )
+    _assert_stage(
+        profile.switch_to_start + 4,
+        "switch-to-sp-loaded",
+        "new",
+        "unstarted",
+        "rt_hw_context_switch_to",
+        "rt_hw_context_switch_to with sp pointing to initial thread frame",
+    )
+    _assert_stage(
+        profile.switch_start,
+        "context-switch-entry",
+        "old",
+        "live-current",
+        "rt_hw_context_switch",
+        "rt_hw_context_switch entry on outgoing thread stack (rt_current_thread already updated)",
+    )
+    _assert_stage(
+        profile.switch_store_from_pc,
+        "context-switch-saving",
+        "old",
+        "live-prologue",
+        "rt_hw_context_switch",
+        "rt_hw_context_switch saving outgoing GPRs prior to loading incoming sp",
+    )
+    _assert_stage(
+        profile.switch_load_to_pc + 4,
+        "context-switch-sp-loaded",
+        "new",
+        "restore-frame",
+        "rt_hw_context_switch",
+        "rt_hw_context_switch loaded incoming sp prior to rt_hw_context_switch_exit",
+    )
+    _assert_stage(
+        profile.exit_pop_sp_pc,
+        "restore-window",
+        "new",
+        "restore-frame",
+        "rt_hw_context_switch_exit",
+        "rt_hw_context_switch_exit restoring context from intact stack frame",
+    )
+    _assert_stage(
+        profile.exit_mret_pc,
+        "restore-sp-popped",
+        "new",
+        "live-restore",
+        "rt_hw_context_switch_exit",
+        "rt_hw_context_switch_exit at mret with incoming GPRs and mepc restored",
+    )
+    _assert_stage(
+        profile.trap_start,
+        "trap-entry",
+        "old",
+        "trap-entry-live",
+        "trap_entry",
+        "trap_entry before saving context or decrementing sp",
+    )
+    _assert_stage(
+        profile.trap_start + 4,
+        "trap-prologue-saving",
+        "old",
+        "live-prologue",
+        "trap_entry",
+        "trap_entry prologue saving GPRs and switching to IRQ stack",
+    )
+    _assert_stage(
+        profile.trap_call_start,
+        "trap-dispatch",
+        "old",
+        "exception-isr",
+        "trap_entry",
+        "trap_entry ISR C dispatch on IRQ stack",
+    )
+    _assert_stage(
+        profile.trap_mv_sp_pc,
+        "trap-epilogue-before-switch-store",
+        "old",
+        "epilogue-from",
+        "trap_entry",
+        "trap_entry epilogue on outgoing frame before *rt_interrupt_from_thread store",
+    )
+    _assert_stage(
+        profile.trap_store_from_pc + 4,
+        "trap-epilogue-before-switch-load",
+        "old",
+        "epilogue-from",
+        "trap_entry",
+        "trap_entry epilogue after *rt_interrupt_from_thread store and before loading incoming sp",
+    )
+    if epc_mode == "deferred-mepc":
+        _assert_stage(
+            profile.trap_load_to_pc + 4,
+            "trap-epilogue-after-switch-load",
+            "new",
+            "restore-frame",
+            "trap_entry",
+            "trap_entry epilogue with incoming thread sp loaded",
+        )
+        assert profile.spurious_mret_pc is not None
+        _assert_stage(
+            profile.spurious_start,
+            "restore-window",
+            "new",
+            "restore-frame:deferred-mepc",
+            "spurious_interrupt",
+            "spurious_interrupt restoring frame (deferred-mepc)",
+        )
+        _assert_stage(
+            profile.spurious_mret_pc,
+            "restore-sp-popped",
+            "new",
+            "live-restore",
+            "spurious_interrupt",
+            "spurious_interrupt at mret with GPRs and mepc restored",
+        )
+    else:
+        assert profile.spurious_mret_pc is None
+        _assert_stage(
+            profile.spurious_start,
+            "restore-window",
+            "new",
+            "restore-frame:stacked-epc",
+            "spurious_interrupt",
+            "spurious_interrupt restoring frame (stacked-epc)",
+        )
 
 
 def test_rtthread_riscv_profile_fails_closed_on_smp_fpu_and_mutations():
@@ -408,30 +606,566 @@ def test_rtthread_riscv_profile_fails_closed_on_smp_fpu_and_mutations():
         )
 
     assert (
-        "call"
-        in build_riscv_profile(_synthetic_rtthread_elf(smp_call_in_switch_to=True))[1]
+        build_riscv_profile(_synthetic_rtthread_elf(smp_call_in_switch_to=True))[1]
+        == "scheduler-profile-mismatch:rt_hw_context_switch_to:call"
     )
     assert (
-        "preserved-slots"
-        in build_riscv_profile(_synthetic_rtthread_elf(clobber_s1_before_save=True))[1]
+        build_riscv_profile(_synthetic_rtthread_elf(clobber_s1_before_save=True))[1]
+        == "scheduler-profile-mismatch:trap_entry:preserved-slots"
     )
     assert (
-        "epc-policy"
-        in build_riscv_profile(_synthetic_rtthread_elf(missing_epc_store=True))[1]
+        build_riscv_profile(_synthetic_rtthread_elf(missing_epc_store=True))[1]
+        == "scheduler-profile-mismatch:trap_entry:epc-policy"
     )
     assert (
-        "epilogue"
-        in build_riscv_profile(_synthetic_rtthread_elf(missing_flag_clear=True))[1]
+        build_riscv_profile(_synthetic_rtthread_elf(missing_flag_clear=True))[1]
+        == "scheduler-profile-mismatch:trap_entry:epilogue"
     )
     assert (
-        "tail"
-        in build_riscv_profile(
+        build_riscv_profile(
             _synthetic_rtthread_elf(
                 xlen=64, epc_mode="stacked-epc", bad_spurious_tail=True
             )
         )[1]
+        == "scheduler-profile-mismatch:spurious_interrupt:tail"
     )
-    assert "decode" in build_riscv_profile(_synthetic_rtthread_elf(bad_opcode=True))[1]
+    assert (
+        build_riscv_profile(_synthetic_rtthread_elf(bad_opcode=True))[1]
+        == "scheduler-profile-mismatch:trap_entry:decode"
+    )
+
+
+def test_rtthread_riscv_profile_exhaustive_verifier_rejections_and_64bit_deferred():
+    """Cover every verifier mismatch path, 64-bit deferred-mepc, overlap, and symbol helper."""
+    from rtthread.backtrace.riscv_scheduler_switch import riscv_pc_in_scheduler_symbol
+
+    assert not riscv_pc_in_scheduler_symbol(None, _TEXT_BASE)
+
+    # 64-bit deferred-mepc covers post_call ld non-sp path.
+    elf64_def = _synthetic_rtthread_elf(xlen=64, epc_mode="deferred-mepc")
+    p64_def, r64_def = build_riscv_profile(elf64_def)
+    assert r64_def == "ok" and p64_def is not None
+
+    base = _synthetic_rtthread_elf(xlen=32, epc_mode="deferred-mepc")
+
+    def _patch_text(elf: ElfImage, offset: int, words: list[int]) -> ElfImage:
+        text_sec = elf.sections[0]
+        buf = bytearray(text_sec.data)
+        for i, insn in enumerate(words):
+            buf[offset + i * 4 : offset + (i + 1) * 4] = (insn & 0xFFFFFFFF).to_bytes(
+                4, "little"
+            )
+        return replace(
+            elf,
+            sections=(replace(text_sec, data=bytes(buf)), *elf.sections[1:]),
+        )
+
+    # Malformed .riscv.attributes -> cpu.reason != "ok"
+    bad_attr = replace(
+        base,
+        sections=(
+            base.sections[0],
+            ElfSection(".riscv.attributes", 0, b"\x00", 0, 0x70000003),
+        ),
+    )
+    assert build_riscv_profile(bad_attr)[1] == "scheduler-profile-unsupported-image"
+
+    # Helper to replace an anchor
+    def _with_anchor(elf: ElfImage, name: str, addr: int | None) -> ElfImage:
+        anchors = tuple((n, a) for n, a in elf.anchors if n != name)
+        if addr is not None:
+            anchors = (*anchors, (name, addr))
+        return replace(elf, anchors=anchors)
+
+    # Overlap between trap_entry (0x400..0x6xx) and rt_hw_context_switch_exit placed inside trap_entry's dispatch window.
+    # Build a synthetic ELF where exit instructions sit right inside trap_entry between dispatch_jals and mv_sp_pc.
+    word = 4
+    frame_bytes = 32 * word
+    ov_text = bytearray(0x2000)
+
+    def _emit_at(off: int, words: list[int]) -> None:
+        for i, insn in enumerate(words):
+            ov_text[off + i * 4 : off + (i + 1) * 4] = (insn & 0xFFFFFFFF).to_bytes(
+                4, "little"
+            )
+
+    ex_words: list[int] = [
+        _encode_i(3, 10, 2, 2, 0),
+        _encode_i(115, 0, 1, 10, 0x341),
+        _encode_i(3, 1, 2, 2, word),
+        _encode_i(3, 10, 2, 2, 2 * word),
+        _encode_i(115, 0, 2, 10, 0x300),
+        *(_encode_i(3, reg, 2, 2, reg * word) for reg in range(4, 32)),
+        _encode_i(19, 2, 0, 2, frame_bytes),
+        0x30200073,
+    ]
+    tr_base_ov = _TEXT_BASE + 0x400
+    tr_ov: list[int] = [
+        _encode_i(19, 2, 0, 2, -frame_bytes),
+        _encode_s(35, 2, 2, 1, word),
+        _encode_i(115, 1, 2, 0, 0x300),
+        _encode_s(35, 2, 2, 1, 2 * word),
+        _encode_i(115, 1, 2, 0, 0x341),
+        _encode_s(35, 2, 2, 1, 0),
+        *(_encode_s(35, 2, 2, reg, reg * word) for reg in range(4, 32)),
+        _encode_r(0, 2, 0, 0, 8, 51),
+    ]
+    _asm_la(tr_ov, tr_base_ov, 2, _IRQ_STACK_ADDR)
+    tr_ov.append(_encode_j(1, _ENTER_ADDR - (tr_base_ov + len(tr_ov) * 4)))
+    exit_off_ov = 0x400 + len(tr_ov) * 4
+    exit_base_ov = _TEXT_BASE + exit_off_ov
+    tr_ov.extend(ex_words)
+    tr_ov.append(_encode_r(0, 8, 0, 0, 2, 51))
+    _asm_la(tr_ov, tr_base_ov, 8, _FLAG_ADDR)
+    tr_ov.append(_encode_i(3, 18, 2, 8, 0))
+    beq_idx_ov = len(tr_ov)
+    tr_ov.append(0)
+    tr_ov.append(_encode_s(35, 2, 8, 0, 0))
+    _asm_la(tr_ov, tr_base_ov, 8, _FROM_ADDR)
+    tr_ov.append(_encode_i(3, 9, 2, 8, 0))
+    tr_ov.append(_encode_s(35, 2, 9, 2, 0))
+    _asm_la(tr_ov, tr_base_ov, 8, _TO_ADDR)
+    tr_ov.append(_encode_i(3, 9, 2, 8, 0))
+    tr_ov.append(_encode_i(3, 2, 2, 9, 0))
+    spur_ov = tr_base_ov + len(tr_ov) * 4
+    tr_ov[beq_idx_ov] = _encode_b(0, 18, 0, spur_ov - (tr_base_ov + beq_idx_ov * 4))
+    tr_ov.append(_encode_j(0, exit_base_ov - (tr_base_ov + len(tr_ov) * 4)))
+    _emit_at(0x400, tr_ov)
+    # Copy switch_to and switch from base_stacked, retargeting their tail jal to exit_base_ov.
+    st_ov = [
+        _encode_i(3, 2, 2, 10, 0),
+        _encode_i(3, 10, 2, 2, 2 * word),
+        _encode_i(115, 0, 1, 10, 0x300),
+        _encode_j(0, exit_base_ov - (_TEXT_BASE + 0x040 + 12)),
+    ]
+    _emit_at(0x040, st_ov)
+    sw_ov = [
+        _encode_i(19, 2, 0, 2, -frame_bytes),
+        _encode_s(35, 2, 10, 2, 0),
+        _encode_s(35, 2, 2, 1, 0),
+        _encode_s(35, 2, 2, 1, word),
+        _encode_i(115, 10, 2, 0, 0x300),
+        _encode_i(19, 10, 7, 10, 8),
+        _encode_i(19, 10, 0, 0, 0x80),
+        _encode_s(35, 2, 2, 10, 2 * word),
+        *(_encode_s(35, 2, 2, reg, reg * word) for reg in range(4, 32)),
+        _encode_i(3, 2, 2, 11, 0),
+    ]
+    sw_ov.append(_encode_j(0, exit_base_ov - (_TEXT_BASE + 0x080 + len(sw_ov) * 4)))
+    _emit_at(0x080, sw_ov)
+    overlap_elf = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=EM_RISCV,
+        sections=(
+            ElfSection(".text", _TEXT_BASE, bytes(ov_text), SHF_EXECINSTR, 1),
+            ElfSection(".riscv.attributes", 0, _riscv_attributes(32), 0, 0x70000003),
+        ),
+        symbols=(),
+        anchors=(
+            ("rt_hw_context_switch_to", _TEXT_BASE + 0x040),
+            ("rt_hw_context_switch", _TEXT_BASE + 0x080),
+            ("rt_hw_context_switch_exit", exit_base_ov),
+            ("trap_entry", tr_base_ov),
+            ("spurious_interrupt", spur_ov),
+            ("rt_thread_switch_interrupt_flag", _FLAG_ADDR),
+            ("rt_interrupt_from_thread", _FROM_ADDR),
+            ("rt_interrupt_to_thread", _TO_ADDR),
+            ("rt_current_thread", _CUR_ADDR),
+        ),
+    )
+    assert build_riscv_profile(overlap_elf) == (
+        None,
+        "scheduler-profile-symbol-overlap:trap_entry:rt_hw_context_switch_exit",
+    )
+
+    nop = _encode_i(19, 0, 0, 0, 0)
+    exit_base = _TEXT_BASE + 0x200
+
+    # --- _verify_switch_to rejections ---
+    # 1. decode (bad opcode)
+    assert build_riscv_profile(_patch_text(base, 0x040, [0x00000000]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_to:decode"
+    )
+    # 2. length (< 3)
+    assert (
+        build_riscv_profile(
+            _patch_text(
+                base, 0x040, [nop, _encode_j(0, exit_base - (_TEXT_BASE + 0x044))]
+            )
+        )[1]
+        == "scheduler-profile-mismatch:rt_hw_context_switch_to:length"
+    )
+    # 3. entry (first insn != ld/lw sp, 0(a0))
+    assert build_riscv_profile(_patch_text(base, 0x040, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_to:entry"
+    )
+    # 4. tail (jal x0 target != exit_start)
+    assert (
+        build_riscv_profile(_patch_text(base, 0x04C, [_encode_j(0, 0)]))[1]
+        == "scheduler-profile-mismatch:rt_hw_context_switch_to:tail"
+    )
+    # 5. mstatus-load (missing ld/lw ?, 2*word(sp))
+    assert build_riscv_profile(_patch_text(base, 0x044, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_to:mstatus-load"
+    )
+    # 6. mstatus-csr (missing csrw mstatus)
+    assert build_riscv_profile(_patch_text(base, 0x048, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_to:mstatus-csr"
+    )
+
+    # --- _verify_context_switch rejections ---
+    # 1. decode
+    assert build_riscv_profile(_patch_text(base, 0x084, [0x00000000]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch:decode"
+    )
+    # 2. length (< 10)
+    assert (
+        build_riscv_profile(
+            _patch_text(base, 0x084, [_encode_j(0, exit_base - (_TEXT_BASE + 0x084))])
+        )[1]
+        == "scheduler-profile-mismatch:rt_hw_context_switch:length"
+    )
+    # 3. entry (first insn != addi sp, sp, -128)
+    assert build_riscv_profile(_patch_text(base, 0x080, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch:entry"
+    )
+    # 4. frame-size (extra sp adjust inside rt_hw_context_switch)
+    assert build_riscv_profile(_patch_text(base, 0x098, [_encode_i(19, 2, 0, 2, -4)]))[
+        1
+    ] == ("scheduler-profile-mismatch:rt_hw_context_switch:frame-size")
+    # 5. call (jal ra, ... after >=10 insns so terminal=("jal",) leaves len >= 10)
+    assert build_riscv_profile(_patch_text(base, 0x0B0, [_encode_j(1, 0)]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch:call"
+    )
+    # 6. sequence (missing sw sp, 0(a0) or load_to_pc wrong)
+    assert build_riscv_profile(_patch_text(base, 0x084, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch:sequence"
+    )
+    # 7. slots (missing sw s0, ...)
+    assert build_riscv_profile(_patch_text(base, 0x08C, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch:slots"
+    )
+    # 8. mstatus-slot (missing sw ?, 8(sp) at 0x0A0)
+    assert build_riscv_profile(_patch_text(base, 0x0A0, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch:mstatus-slot"
+    )
+    # 9. preserved-slots (clobber s1 before saving it in rt_hw_context_switch)
+    # Insert `addi s1, zero, 1` over `addi a0, zero, 0x80`? Wait: save of s1 (reg 9) is at 0x0A8 + 5*4 = 0x0BC!
+    # Replace insn at 0x09C (sw x0? no, ori a0, 0x80 is at 0x09C, before reg 9 save at 0x0BC) with addi s1, zero, 1!
+    assert (
+        build_riscv_profile(_patch_text(base, 0x09C, [_encode_i(19, 9, 0, 0, 1)]))[1]
+        == "scheduler-profile-mismatch:rt_hw_context_switch:preserved-slots"
+    )
+
+    # --- _verify_context_switch_exit rejections ---
+    # 1. decode
+    assert build_riscv_profile(_patch_text(base, 0x200, [0x00000000]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:decode"
+    )
+    # 2. terminal (early mret -> len < 10)
+    assert build_riscv_profile(_patch_text(base, 0x200, [0x30200073]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:terminal"
+    )
+    # 3. sp-pop (wrong addi before mret: exit has 33 insns? 5 + 28 + 2 = 35 insns -> pop at +33*4 = +0x84 = 0x284!)
+    assert build_riscv_profile(_patch_text(base, 0x284, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:sp-pop"
+    )
+    # 4. call (jal inside exit)
+    assert build_riscv_profile(_patch_text(base, 0x208, [_encode_j(1, 0)]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:call"
+    )
+    # 5. slots (missing lw ra, 4(sp) at 0x208)
+    assert build_riscv_profile(_patch_text(base, 0x208, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:slots"
+    )
+    # 6. mepc (missing csrw mepc, a0 at 0x204)
+    assert build_riscv_profile(_patch_text(base, 0x204, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:mepc"
+    )
+    # 7. mstatus (missing lw a0, 8(sp) at 0x20C)
+    assert build_riscv_profile(_patch_text(base, 0x20C, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:mstatus"
+    )
+
+    # --- _verify_trap_and_spurious rejections ---
+    # 1. missing trap_entry
+    assert build_riscv_profile(_with_anchor(base, "trap_entry", None))[1] == (
+        "scheduler-profile-symbol-missing:trap_entry"
+    )
+    # 2. length (< 12 in trap_entry)
+    assert (
+        build_riscv_profile(
+            _with_anchor(base, "spurious_interrupt", _TEXT_BASE + 0x410)
+        )[1]
+        == "scheduler-profile-mismatch:trap_entry:length"
+    )
+    # 3. entry (trap_entry[0] != addi sp, sp, -128)
+    assert build_riscv_profile(_patch_text(base, 0x400, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:entry"
+    )
+    # 4. mv-s0 (missing add s0, x0, sp)
+    tr_mv_s0 = next(
+        off
+        for off in range(0x400, 0x500, 4)
+        if int.from_bytes(base.sections[0].data[off - 0x0 : off + 4], "little")
+        == (_encode_r(0, 2, 0, 0, 8, 51) & 0xFFFFFFFF)
+    )
+    assert build_riscv_profile(_patch_text(base, tr_mv_s0, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:mv-s0"
+    )
+    # 5. mv-sp (missing add sp, x0, s0)
+    tr_mv_sp = next(
+        off
+        for off in range(tr_mv_s0 + 4, 0x540, 4)
+        if int.from_bytes(base.sections[0].data[off : off + 4], "little")
+        == (_encode_r(0, 8, 0, 0, 2, 51) & 0xFFFFFFFF)
+    )
+    assert build_riscv_profile(_patch_text(base, tr_mv_sp, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:mv-sp"
+    )
+    # 6. dispatch (replace all 3 dispatch jals with nops)
+    no_disp = _patch_text(base, tr_mv_s0 + 12, [nop, nop, nop])
+    assert build_riscv_profile(no_disp)[1] == (
+        "scheduler-profile-mismatch:trap_entry:dispatch"
+    )
+    # 7. pre_s0 frame-size (insert addi sp, sp, -4 in pre_s0)
+    assert (
+        build_riscv_profile(_patch_text(base, 0x408, [_encode_i(19, 2, 0, 2, -4)]))[1]
+        == "scheduler-profile-mismatch:trap_entry:frame-size"
+    )
+    # 8. pre_s0 gpr-slots (remove sw ra, 4(sp) at 0x404)
+    assert build_riscv_profile(_patch_text(base, 0x404, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:gpr-slots"
+    )
+    # 9. pre_s0 mstatus-slot (remove sw t0, 8(sp) at 0x40C)
+    assert build_riscv_profile(_patch_text(base, 0x40C, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:mstatus-slot"
+    )
+
+    # 10. sw zero, 0(reg) targeting _CUR_ADDR instead of _FLAG_ADDR covers 419->421,
+    # and deferred-epc-order when csrr+sw mepc precedes sw zero, 0(flag)!
+    # Look at trap_entry post_call: right after tr_mv_sp:
+    #   +4,+8: la s0, _FLAG_ADDR
+    #   +12: lw s2, 0(s0)
+    #   +16: beq s2, zero, spurious
+    #   +20: sw zero, 0(s0)  <-- clear_flag_pc
+    #   +24: csrr a0, mepc
+    #   +28: sw a0, 0(sp)    <-- epc_store_pc
+    # Swap (+20) and (+24,+28) so epc_store_pc < clear_flag_pc -> deferred-epc-order!
+    bad_epc_order = _patch_text(
+        base,
+        tr_mv_sp + 20,
+        [
+            _encode_i(115, 10, 2, 0, 0x341),
+            _encode_s(35, 2, 2, 10, 0),
+            _encode_s(35, 2, 8, 0, 0),
+        ],
+    )
+    assert build_riscv_profile(bad_epc_order)[1] == (
+        "scheduler-profile-mismatch:trap_entry:deferred-epc-order"
+    )
+
+    # Also test sw zero, 0(s0) to non-flag addr (_CUR_ADDR) after clear_flag_pc
+    # Overwrite the 2-insn `csrr a0, mepc; sw a0, 0(sp)`? No, we need epc_store_pc valid!
+    # We can put `la s1, _CUR_ADDR; sw zero, 0(s1)` in place of `la s0, ...`? Wait: overwrite +28..+40? No, keep structure valid:
+    # In `test_synthetic_rtthread_riscv_profile_classifies_all_stages`, `stacked-epc` or `deferred-mepc` has room after `load_to_pc`!
+    # Find the exact offset of `csrw mepc, a0` (csrrw x0, mepc, a0 = 0x34151073) in trap_entry:
+    csrw_mepc_off = next(
+        off
+        for off in range(tr_mv_sp, 0x600, 4)
+        if int.from_bytes(base.sections[0].data[off : off + 4], "little")
+        == (_encode_i(115, 0, 1, 10, 0x341) & 0xFFFFFFFF)
+    )
+    sw_non_flag_elf = _patch_text(base, csrw_mepc_off, [_encode_s(35, 2, 8, 0, 4)])
+    assert build_riscv_profile(sw_non_flag_elf)[1] == "ok"
+
+    # 11. spurious_interrupt rejections (deferred-mepc)
+    spur_off = (
+        next(a for n, a in base.anchors if n == "spurious_interrupt") - _TEXT_BASE
+    )
+    # terminal (< 6 insns)
+    assert build_riscv_profile(_patch_text(base, spur_off, [0x30200073]))[1] == (
+        "scheduler-profile-mismatch:spurious_interrupt:terminal"
+    )
+    # sp-pop (wrong addi before mret: spurious has 3 + 28 + 2 = 33 insns -> pop at spur_off + 31*4)
+    assert build_riscv_profile(_patch_text(base, spur_off + 31 * 4, [nop]))[1] == (
+        "scheduler-profile-mismatch:spurious_interrupt:sp-pop"
+    )
+    # slots (missing lw ra, 4(sp) at spur_off)
+    assert build_riscv_profile(_patch_text(base, spur_off, [nop]))[1] == (
+        "scheduler-profile-mismatch:spurious_interrupt:slots"
+    )
+    # mstatus (missing lw t0, 8(sp) at spur_off + 4)
+    assert build_riscv_profile(_patch_text(base, spur_off + 4, [nop]))[1] == (
+        "scheduler-profile-mismatch:spurious_interrupt:mstatus"
+    )
+
+    # _insn_end, addi mv-s0/mv-sp variant, mepc clobber in pre_call, and riscv_pc_in_scheduler_symbol
+    from core.elf import CodeSymbol
+    from rtthread.backtrace.riscv_scheduler_switch import _insn_end
+
+    assert _insn_end(base, _TEXT_BASE + 0x40) == _TEXT_BASE + 0x44
+    c_elf = _patch_text(base, 0x40, [0x00010001])  # c.nop (2-byte compressed insn)
+    assert _insn_end(c_elf, _TEXT_BASE + 0x40) == _TEXT_BASE + 0x42
+    assert _insn_end(base, _TEXT_BASE + 0x9000) == _TEXT_BASE + 0x9002
+
+    # mv_s0 and mv_sp via addi instead of add
+    addi_mv = _patch_text(
+        _patch_text(base, tr_mv_s0, [_encode_i(19, 8, 0, 2, 0)]),
+        tr_mv_sp,
+        [_encode_i(19, 2, 0, 8, 0)],
+    )
+    assert build_riscv_profile(addi_mv)[1] == "ok"
+
+    # Clobber mepc reg in pre_call (`csrr a0, mepc; addi a0, zero, 0; sw a0, 0(sp)`) -> epc-policy
+    stacked32 = _synthetic_rtthread_elf(xlen=32, epc_mode="stacked-epc")
+    stacked_mv_s0 = next(
+        off
+        for off in range(0x400, 0x500, 4)
+        if int.from_bytes(stacked32.sections[0].data[off : off + 4], "little")
+        == (_encode_r(0, 2, 0, 0, 8, 51) & 0xFFFFFFFF)
+    )
+    clobber_mepc = _patch_text(
+        _patch_text(stacked32, 0x410, [nop, nop]),
+        stacked_mv_s0 + 4,
+        [
+            _encode_i(115, 10, 2, 0, 0x341),
+            _encode_i(19, 10, 0, 0, 0),
+            _encode_s(35, 2, 2, 10, 0),
+        ],
+    )
+    assert (
+        build_riscv_profile(clobber_mepc)[1]
+        == "scheduler-profile-mismatch:trap_entry:epc-policy"
+    )
+
+    # riscv_pc_in_scheduler_symbol with CodeSymbol and fallback analyze_riscv_trap_profile
+    buf_sym = bytearray(base.sections[0].data)
+    for off in range(0x080, 0x200, 4):
+        if int.from_bytes(buf_sym[off : off + 4], "little") == 0:
+            buf_sym[off : off + 4] = nop.to_bytes(4, "little")
+    elf_sym = replace(
+        base,
+        sections=(replace(base.sections[0], data=bytes(buf_sym)), *base.sections[1:]),
+        symbols=(
+            CodeSymbol("rt_hw_context_switch", _TEXT_BASE + 0x080, 0x100),
+            CodeSymbol("unrelated_fn", _TEXT_BASE + 0x1000, 0x20),
+        ),
+    )
+    assert riscv_pc_in_scheduler_symbol(elf_sym, _TEXT_BASE + 0x084)
+    assert not riscv_pc_in_scheduler_symbol(elf_sym, _TEXT_BASE + 0x1004)
+    assert build_riscv_profile(replace(base, pointer_size=2))[1] == (
+        "scheduler-profile-unsupported-image"
+    )
+    # 7. slots (missing sw x4, 16(sp) at 0x0A4)
+    assert build_riscv_profile(_patch_text(base, 0x0A4, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch:slots"
+    )
+    # 10-insn switch -> passes len < 10 and fails entry (kills len <= 10 / < 11)
+    assert (
+        build_riscv_profile(
+            _patch_text(
+                base,
+                0x080,
+                [nop] * 9 + [_encode_j(0, exit_base - (_TEXT_BASE + 0x080 + 36))],
+            )
+        )[1]
+        == "scheduler-profile-mismatch:rt_hw_context_switch:entry"
+    )
+    # 10-insn exit -> passes len < 10 and fails sp-pop
+    assert (
+        build_riscv_profile(_patch_text(base, 0x200, [nop] * 9 + [0x30200073]))[1]
+        == "scheduler-profile-mismatch:rt_hw_context_switch_exit:sp-pop"
+    )
+    # Missing x4 restore in exit -> slots
+    assert build_riscv_profile(_patch_text(base, 0x214, [nop]))[1] == (
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:slots"
+    )
+    # 12-insn trap_entry -> passes len < 12 and fails entry
+    assert (
+        build_riscv_profile(
+            _patch_text(base, 0x400, [nop] * 12)
+            if False
+            else _with_anchor(
+                _patch_text(base, 0x400, [nop] * 12),
+                "spurious_interrupt",
+                _TEXT_BASE + 0x430,
+            )
+        )[1]
+        == "scheduler-profile-mismatch:trap_entry:entry"
+    )
+    # Missing beq flag branch alone -> epilogue
+    beq_off = next(
+        off
+        for off in range(tr_mv_sp, 0x600, 4)
+        if (int.from_bytes(base.sections[0].data[off : off + 4], "little") & 0x707F)
+        == 0x0063
+    )
+    assert build_riscv_profile(_patch_text(base, beq_off, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:epilogue"
+    )
+    # Non-zero imm offset (+4) on flag lw and sw -> verifies + imm (not - imm)
+    la_words: list[int] = []
+    _asm_la(la_words, _TEXT_BASE + beq_off - 12, 8, _FLAG_ADDR - 4)
+    imm4_elf = _patch_text(
+        base,
+        beq_off - 12,
+        [la_words[0], la_words[1], _encode_i(3, 18, 2, 8, 4)],
+    )
+    imm4_elf = _patch_text(imm4_elf, beq_off + 4, [_encode_s(35, 2, 8, 0, 4)])
+    assert build_riscv_profile(imm4_elf)[1] == "ok"
+    # 6-insn spurious_interrupt -> passes len < 6 and fails sp-pop
+    assert (
+        build_riscv_profile(_patch_text(base, spur_off, [nop] * 5 + [0x30200073]))[1]
+        == "scheduler-profile-mismatch:spurious_interrupt:sp-pop"
+    )
+    # Without symbols -> falls back to analyze_riscv_trap_profile
+    elf_nosym = replace(elf_sym, symbols=())
+    assert riscv_pc_in_scheduler_symbol(elf_nosym, _TEXT_BASE + 0x400)
+    assert not riscv_pc_in_scheduler_symbol(elf_nosym, _TEXT_BASE + 0x3FC)
+    assert not riscv_pc_in_scheduler_symbol(
+        elf_nosym, next(a for n, a in base.anchors if n == "spurious_interrupt")
+    )
+    assert not riscv_pc_in_scheduler_symbol(
+        replace(base, anchors=()), _TEXT_BASE + 0x400
+    )
+    # spurious_interrupt == trap_start -> missing trap_entry
+    assert build_riscv_profile(
+        _with_anchor(base, "spurious_interrupt", _TEXT_BASE + 0x400)
+    )[1] == ("scheduler-profile-symbol-missing:trap_entry")
+    # Missing sw sp, 0(s1) or lw sp, 0(s1) or wrong imm (!= 0) in trap_entry post-call -> epilogue
+    sw_from_off = next(
+        off
+        for off in range(tr_mv_sp, 0x600, 4)
+        if int.from_bytes(base.sections[0].data[off : off + 4], "little")
+        == (_encode_s(35, 2, 9, 2, 0) & 0xFFFFFFFF)
+    )
+    lw_to_off = next(
+        off
+        for off in range(sw_from_off + 4, 0x600, 4)
+        if int.from_bytes(base.sections[0].data[off : off + 4], "little")
+        == (_encode_i(3, 2, 2, 9, 0) & 0xFFFFFFFF)
+    )
+    assert build_riscv_profile(_patch_text(base, sw_from_off, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:epilogue"
+    )
+    assert build_riscv_profile(_patch_text(base, lw_to_off, [nop]))[1] == (
+        "scheduler-profile-mismatch:trap_entry:epilogue"
+    )
+    assert build_riscv_profile(
+        _patch_text(base, lw_to_off, [_encode_i(3, 2, 2, 9, 4)])
+    )[1] == ("scheduler-profile-mismatch:trap_entry:epilogue")
+    elf64_def = _synthetic_rtthread_elf(xlen=64, epc_mode="deferred-mepc")
+    ld_to_off = next(
+        off
+        for off in range(0x480, 0x640, 4)
+        if int.from_bytes(elf64_def.sections[0].data[off : off + 4], "little")
+        == (_encode_i(3, 2, 3, 9, 0) & 0xFFFFFFFF)
+    )
+    assert build_riscv_profile(
+        _patch_text(elf64_def, ld_to_off, [_encode_i(3, 2, 3, 9, 8)])
+    )[1] == ("scheduler-profile-mismatch:trap_entry:epilogue")
 
 
 _CACHED_RTTHREAD_RISCV_ELFS = tuple(

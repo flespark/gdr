@@ -559,3 +559,29 @@ def test_ehabi_unexecuted_prologue_at_isr_entry_falls_back_to_leaf_return():
     assert result.frames[0].method == "seed"
     assert result.frames[1].method == "exception"
     assert len(result.transitions) == 1
+
+
+def test_stack_segment_contains_and_segment_for_address():
+    from core.backtrace.unwind_segments import StackSegment, segment_for_address
+
+    seg_task = StackSegment("task:1", "t", 0x1000, 0x1100, "task", "process", "task")
+    seg_exc = StackSegment("exc:1", "e", 0x1000, 0x1200, "irq", "main", "exception")
+    seg_no_low = StackSegment("nolow", "x", None, 0x1100, "x")
+    seg_no_high = StackSegment("nohigh", "x", 0x1000, None, "x")
+
+    assert seg_task.contains(0x1000, -1) is False
+    assert seg_task.contains(0x10FF) is True
+    assert seg_task.contains(0x10FF, 2) is False
+    assert seg_no_low.contains(0x1000) is False
+    assert seg_no_high.contains(0x1000) is False
+
+    assert segment_for_address({"t": seg_task}, 0x10FF) == seg_task
+    assert segment_for_address({"t": seg_task}, 0x10FF, size=2) is None
+    assert (
+        segment_for_address({"t": seg_task, "e": seg_exc}, 0x1050, kind="task")
+        == seg_task
+    )
+    assert (
+        segment_for_address({"t": seg_task, "e": seg_exc}, 0x1050, stack="process")
+        == seg_task
+    )

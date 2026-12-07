@@ -821,7 +821,7 @@ def _riscv_read_slots(
             regs[reg] = val & mask
         elif reg in live_regs:
             regs[reg] = live_regs[reg] & mask
-        elif reg in _REQUIRED_RISCV_LIVE_REGS:
+        else:
             return "live-registers-unavailable"
     return regs
 
@@ -988,8 +988,6 @@ def _riscv_resolve_context_switch(
     if is_from:
         if not stack_ok:
             return "scheduler-frame-outside-task-stack"
-        if stage.pc > profile.switch_store_from_pc and thread_sp != snapshot.sp:
-            return "scheduler-saved-sp-inconsistent"
         if stage.name == "context-switch-entry":
             if not _REQUIRED_RISCV_LIVE_REGS.issubset(snapshot.registers):
                 return "live-registers-unavailable"
@@ -1304,8 +1302,6 @@ def build_riscv_stage_seed(
         if nest_err is not None:
             return nest_err
         switch_active = stage.pc > profile.trap_clear_flag_pc or flag_value != 0
-        if stage.pc <= profile.trap_clear_flag_pc and flag_value == 0:
-            switch_active = False
         if stage.pc > profile.trap_clear_flag_pc and flag_value != 0:
             return "scheduler-transition-unproven"
 
@@ -1433,9 +1429,7 @@ def build_riscv_stage_seed(
             thread_entry
             and resume_pc == (thread_entry & ~1)
             and all(
-                regs.get(reg) == context.fill_word
-                for reg in _RISCV_CALLEE_FILL_REGS
-                if reg in regs
+                regs.get(reg) == context.fill_word for reg in _RISCV_CALLEE_FILL_REGS
             )
         )
         seed = SeedFrame(

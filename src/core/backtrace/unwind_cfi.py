@@ -139,6 +139,11 @@ class EhFrameHdr:
 def _build_fdes_index(
     fdes: tuple[_Fde, ...],
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return sorted starts plus the running maximum end of nonzero-start FDEs.
+
+    Zero-address FDEs leave the prefix maximum unchanged, and a lookup stops as
+    soon as that maximum fails to cover the PC, so they are never selected.
+    """
     starts = tuple(fde.start for fde in fdes)
     running = 0
     max_ends: list[int] = []
@@ -207,8 +212,7 @@ class CfiTable:
 
     def _degrade(self, reason: str) -> None:
         self._degraded = True
-        if self._index_error is None:
-            self._index_error = reason
+        self._index_error = self._index_error or reason
         self._cie_cache.clear()
         self._indexed_fdes.clear()
         fdes, error = _parse_cfi_raw(
@@ -329,15 +333,13 @@ class CfiTable:
 
     def _row_for_fdes(self, pc: int) -> CfiRow | None:
         idx = bisect_right(self._starts, pc) - 1
-        if idx < 0 or self._prefix_max_end[idx] <= pc:
+        if idx < 0:
             return None
         chosen: _Fde | None = None
         for pos in range(idx, -1, -1):
             if self._prefix_max_end[pos] <= pc:
                 break
             fde = self._fdes[pos]
-            if fde.start <= 0:
-                continue
             if chosen is not None and fde.start < chosen.start:
                 break
             if fde.start <= pc < fde.end:

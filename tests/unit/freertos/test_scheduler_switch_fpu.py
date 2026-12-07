@@ -406,3 +406,61 @@ def test_cm4f_pendsv_admits_unstarted_basic_task_and_refuses_unproven():
             fpu_context=ARMV7M_CM4F_FPU,
         )
         assert refusal == "scheduler-unstarted-selection-unproven"
+
+
+def test_saved_slot_read_is_bounded_by_the_task_stack():
+    profile = _profile()
+    memory = _Memory()
+    _write_cm4f_basic_block(memory, TASK_TOP)
+    memory.word(TASK_TOP + 32, ED)
+    stage = SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1060)
+    refusal = build_stage_seed(
+        profile,
+        stage,
+        read=memory,
+        context=ARMV7M_CM4F_BASIC,
+        task_tcb=TASK_TCB,
+        task_top=TASK_TOP,
+        task_low=TASK_LOW,
+        task_high=TASK_TOP + 34,
+        psp=TASK_TOP + 36,
+        msp=TASK_HIGH,
+        registers=_registers({14: FD}),
+        xpsr=0x0100000E,
+        stkalign=True,
+        current_tcb=TASK_TCB,
+        exit_pc=EXIT_PC,
+        is_entry=lambda address: address == ENTRY_PC,
+    )
+    assert refusal == "scheduler-context-unreadable"
+
+
+def test_fpu_live_frame_requires_the_extended_frame_inside_the_stack():
+    profile = _profile()
+    memory = _Memory()
+    _write_fpu_block(memory, TASK_TOP)
+    stage = SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000)
+    psp = TASK_HIGH - 0x40
+
+    def _build(context, lr):
+        return build_stage_seed(
+            profile,
+            stage,
+            read=memory,
+            context=context,
+            task_tcb=TASK_TCB,
+            task_top=TASK_TOP,
+            task_low=TASK_LOW,
+            task_high=TASK_HIGH,
+            psp=psp,
+            msp=TASK_HIGH,
+            registers=_registers({14: lr}),
+            xpsr=0x0100000E,
+            stkalign=True,
+            current_tcb=TASK_TCB,
+            exit_pc=EXIT_PC,
+            is_entry=lambda address: address == ENTRY_PC,
+        )
+
+    assert _build(ARMV7M_CM4F_FPU, ED) == "scheduler-psp-outside-task-stack"
+    assert _build(ARMV7M_CM4F_BASIC, FD) == "scheduler-context-unreadable"

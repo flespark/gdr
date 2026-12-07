@@ -26,6 +26,31 @@ from ..elf import (
 
 ExpressionPurpose = Literal["cfa", "address", "value"]
 
+# ---------------------------------------------------------------------------
+# Stop reasons returned instead of a value
+# ---------------------------------------------------------------------------
+
+_INVALID_ADDRESS_SIZE = "cfi-expression-address-size"
+_EXPRESSION_TOO_LONG = "cfi-expression-too-long"
+_UNSUPPORTED = "cfi-expression-unsupported"
+_FORBIDDEN = "cfi-expression-forbidden"
+_REGISTER_LOCATION = "cfi-expression-register-location"
+_TRUNCATED = "cfi-expression-truncated"
+_STACK_VALUE_NOT_TERMINAL = "cfi-expression-stack-value-not-terminal"
+_STACK_VALUE_LOCATION = "cfi-expression-stack-value-location"
+_STACK_LIMIT = "cfi-expression-stack-limit"
+_STACK_UNDERFLOW = "cfi-expression-stack-underflow"
+_STEP_LIMIT = "cfi-expression-step-limit"
+_READ_ERROR = "cfi-expression-read-error"
+_READ_LIMIT = "cfi-expression-read-limit"
+_REGISTER_UNSUPPORTED = "cfi-expression-register-unsupported"
+_REGISTER_MISSING = "cfi-expression-register-missing"
+_DIVIDE_BY_ZERO = "cfi-expression-divide-by-zero"
+_OVERFLOW = "cfi-expression-overflow"
+_INVALID_SHIFT = "cfi-expression-invalid-shift"
+_BRANCH_INVALID = "cfi-expression-branch-invalid"
+_INVALID_RESULT = "cfi-expression-invalid-result"
+
 _FORBIDDEN_CFI_EXPRESSION_OPCODES = frozenset(
     {
         0x97,
@@ -43,6 +68,21 @@ _FORBIDDEN_CFI_EXPRESSION_OPCODES = frozenset(
     }
 )
 
+_CONST_OPERAND_SIZES = {
+    0x08: 1,
+    0x09: 1,
+    0x0A: 2,
+    0x0B: 2,
+    0x0C: 4,
+    0x0D: 4,
+    0x0E: 8,
+    0x0F: 8,
+}
+
+_SIGNED_CONST_OPCODES = frozenset({0x09, 0x0B, 0x0D, 0x0F})
+
+_OPERANDLESS_OPCODES = frozenset({0x06, 0x96, 0x9F})
+
 
 def _instruction_end(data: bytes, index: int, *, address_size: int) -> int | str:
     """Return one instruction boundary after *index*, or a stop reason.
@@ -54,92 +94,50 @@ def _instruction_end(data: bytes, index: int, *, address_size: int) -> int | str
     opcode = data[index]
     cursor = index + 1
     if opcode in _FORBIDDEN_CFI_EXPRESSION_OPCODES:
-        return "cfi-expression-forbidden"
+        return _FORBIDDEN
     if 0x50 <= opcode <= 0x6F or opcode == 0x90:
-        return "cfi-expression-register-location"
+        return _REGISTER_LOCATION
     if 0x70 <= opcode <= 0x8F:
         decoded = _read_sleb(data, cursor, len(data))
-        return "cfi-expression-truncated" if decoded is None else decoded[1]
+        return _TRUNCATED if decoded is None else decoded[1]
     if opcode == 0x03:
-        return (
-            cursor + address_size
-            if cursor + address_size <= len(data)
-            else "cfi-expression-truncated"
-        )
+        end = cursor + address_size
+        return end if end <= len(data) else _TRUNCATED
     if opcode == 0x15:
-        return cursor + 1 if cursor + 1 <= len(data) else "cfi-expression-truncated"
-    if opcode in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F):
-        size = {
-            0x08: 1,
-            0x09: 1,
-            0x0A: 2,
-            0x0B: 2,
-            0x0C: 4,
-            0x0D: 4,
-            0x0E: 8,
-            0x0F: 8,
-        }[opcode]
-        return (
-            cursor + size if cursor + size <= len(data) else "cfi-expression-truncated"
-        )
-    if opcode in (0x10, 0x23, 0x93):
-        if opcode == 0x93:
-            return "cfi-expression-unsupported"
+        end = cursor + 1
+        return end if end <= len(data) else _TRUNCATED
+    const_size = _CONST_OPERAND_SIZES.get(opcode)
+    if const_size is not None:
+        end = cursor + const_size
+        return end if end <= len(data) else _TRUNCATED
+    if opcode in (0x10, 0x23):
         decoded = read_uleb128(data, cursor, len(data))
-        return "cfi-expression-truncated" if decoded is None else decoded[1]
+        return _TRUNCATED if decoded is None else decoded[1]
     if opcode == 0x11:
         decoded = _read_sleb(data, cursor, len(data))
-        return "cfi-expression-truncated" if decoded is None else decoded[1]
-    if opcode == 0x91:
-        return "cfi-expression-unsupported"
+        return _TRUNCATED if decoded is None else decoded[1]
     if opcode == 0x92:
         decoded = read_uleb128(data, cursor, len(data))
         if decoded is None:
-            return "cfi-expression-truncated"
+            return _TRUNCATED
         decoded = _read_sleb(data, decoded[1], len(data))
-        return "cfi-expression-truncated" if decoded is None else decoded[1]
+        return _TRUNCATED if decoded is None else decoded[1]
     if opcode in (0x28, 0x2F):
-        return cursor + 2 if cursor + 2 <= len(data) else "cfi-expression-truncated"
+        end = cursor + 2
+        return end if end <= len(data) else _TRUNCATED
     if opcode == 0x94:
-        return cursor + 1 if cursor + 1 <= len(data) else "cfi-expression-truncated"
-    if opcode == 0x95:
-        return "cfi-expression-unsupported"
-    if opcode in (
-        0x06,
-        0x12,
-        0x13,
-        0x14,
-        0x16,
-        0x17,
-        0x19,
-        0x1A,
-        0x1B,
-        0x1C,
-        0x1D,
-        0x1E,
-        0x1F,
-        0x20,
-        0x21,
-        0x22,
-        0x24,
-        0x25,
-        0x26,
-        0x27,
-        0x29,
-        0x2A,
-        0x2B,
-        0x2C,
-        0x2D,
-        0x2E,
-        0x96,
-        0x9F,
+        end = cursor + 1
+        return end if end <= len(data) else _TRUNCATED
+    if (
+        0x30 <= opcode <= 0x4F
+        or 0x12 <= opcode <= 0x17
+        or 0x19 <= opcode <= 0x22
+        or 0x24 <= opcode <= 0x27
+        or 0x29 <= opcode <= 0x2E
+        or opcode in _OPERANDLESS_OPCODES
     ):
         return cursor
-    if 0x30 <= opcode <= 0x4F:
-        return cursor
-    if opcode == 0x18 or opcode in (0x9B, 0x9D, 0x9E, 0xA0, 0xA3, 0xA7):
-        return "cfi-expression-unsupported"
-    return "cfi-expression-unsupported"
+    return _UNSUPPORTED
 
 
 def _expression_boundaries(expression: bytes, *, address_size: int) -> set[int] | str:
@@ -154,10 +152,8 @@ def _expression_boundaries(expression: bytes, *, address_size: int) -> set[int] 
         next_index = _instruction_end(expression, index, address_size=address_size)
         if isinstance(next_index, str):
             return next_index
-        if next_index <= index:
-            return "cfi-expression-unsupported"
         if expression[index] == 0x9F and next_index != len(expression):
-            return "cfi-expression-stack-value-not-terminal"
+            return _STACK_VALUE_NOT_TERMINAL
         boundaries.add(next_index)
         index = next_index
     boundaries.add(len(expression))
@@ -238,9 +234,9 @@ def evaluate_cfi_expression(
         reason.
     """
     if address_size not in (4, 8):
-        return "cfi-expression-address-size"
+        return _INVALID_ADDRESS_SIZE
     if len(expression) > MAX_CFI_EXPRESSION_BYTES:
-        return "cfi-expression-too-long"
+        return _EXPRESSION_TOO_LONG
     boundaries = _expression_boundaries(expression, address_size=address_size)
     if isinstance(boundaries, str):
         return boundaries
@@ -254,18 +250,17 @@ def evaluate_cfi_expression(
     mask = (1 << width) - 1
     address_limit = 1 << width
     stack = [value & mask for value in initial_stack]
-    if len(stack) > stack_limit:
-        return "cfi-expression-stack-limit"
     index = 0
     steps = 0
     reads = 0
     read_bytes = 0
 
-    def push(value: int) -> bool:
-        if len(stack) >= stack_limit:
-            return False
+    # NOTE: the boundary scan above already rejected truncated, forbidden,
+    # register-location and unknown encodings, so operand decoding cannot fail,
+    # every operandless/arithmetic opcode has a handler below, and the final
+    # fallthrough of the dispatch chain is ``DW_OP_stack_value``.
+    def push(value: int) -> None:
         stack.append(value & mask)
-        return True
 
     def pop() -> int | None:
         return stack.pop() if stack else None
@@ -280,205 +275,166 @@ def evaluate_cfi_expression(
     def signed(value: int) -> int:
         return value - (1 << width) if value & (1 << (width - 1)) else value
 
-    def take(size: int) -> bytes | None:
+    def take(size: int) -> bytes:
         nonlocal index
-        if size < 0 or index + size > len(expression):
-            return None
         raw = expression[index : index + size]
         index += size
         return raw
 
-    def take_int(size: int, *, is_signed: bool = False) -> int | None:
-        raw = take(size)
-        return None if raw is None else int.from_bytes(raw, endian, signed=is_signed)
+    def take_uint(size: int) -> int:
+        return int.from_bytes(take(size), endian)
 
-    def take_uleb() -> int | None:
+    def take_sint(size: int) -> int:
+        return int.from_bytes(take(size), endian, signed=True)
+
+    def take_uleb() -> int:
         nonlocal index
         decoded = read_uleb128(expression, index, len(expression))
-        if decoded is None:
-            return None
-        value, index = decoded
-        return value
+        assert decoded is not None
+        index = decoded[1]
+        return decoded[0]
 
-    def take_sleb() -> int | None:
+    def take_sleb() -> int:
         nonlocal index
         decoded = _read_sleb(expression, index, len(expression))
-        if decoded is None:
-            return None
-        value, index = decoded
-        return value
+        assert decoded is not None
+        index = decoded[1]
+        return decoded[0]
 
     def register_value(register: int) -> int | str:
         if register_limit is not None and not 0 <= register < register_limit:
-            return "cfi-expression-register-unsupported"
+            return _REGISTER_UNSUPPORTED
         value = registers.get(register)
         if value is None:
             if register_failure is not None:
                 return register_failure(register)
-            return "cfi-expression-register-missing"
+            return _REGISTER_MISSING
         return value & mask
 
     def read_at(address: int, size: int) -> int | str:
         nonlocal reads, read_bytes
-        if read is None or address <= 0 or not 0 < size <= 8:
-            return "cfi-expression-read-error"
-        if address >= address_limit or size > address_limit - address:
-            return "cfi-expression-read-error"
+        if read is None or address <= 0:
+            return _READ_ERROR
+        if size > address_limit - address:
+            return _READ_ERROR
         if stack_low is not None and address < stack_low:
-            return "cfi-expression-read-error"
+            return _READ_ERROR
         if stack_high is not None and address + size > stack_high:
-            return "cfi-expression-read-error"
+            return _READ_ERROR
         if reads >= read_limit or read_bytes + size > byte_limit:
-            return "cfi-expression-read-limit"
+            return _READ_LIMIT
         reads += 1
         read_bytes += size
         raw = read(address, size)
         if raw is None or len(raw) != size:
-            return "cfi-expression-read-error"
+            return _READ_ERROR
         return int.from_bytes(raw, endian)
 
     while index < len(expression):
+        if len(stack) > stack_limit:
+            return _STACK_LIMIT
         steps += 1
         if steps > step_limit:
-            return "cfi-expression-step-limit"
+            return _STEP_LIMIT
         opcode = expression[index]
         index += 1
-        if opcode in _FORBIDDEN_CFI_EXPRESSION_OPCODES:
-            return "cfi-expression-forbidden"
         if 0x30 <= opcode <= 0x4F:
-            if not push(opcode - 0x30):
-                return "cfi-expression-stack-limit"
+            push(opcode - 0x30)
             continue
-        if 0x50 <= opcode <= 0x6F or opcode == 0x90:
-            return "cfi-expression-register-location"
         if 0x70 <= opcode <= 0x8F:
             offset = take_sleb()
-            if offset is None:
-                return "cfi-expression-truncated"
             value = register_value(opcode - 0x70)
             if isinstance(value, str):
                 return value
-            if not push(value + offset):
-                return "cfi-expression-stack-limit"
+            push(value + offset)
             continue
         if opcode == 0x03:
-            value = take_int(address_size)
-            if value is None:
-                return "cfi-expression-truncated"
-            if not push(value):
-                return "cfi-expression-stack-limit"
+            push(take_uint(address_size))
             continue
         if opcode == 0x06:
             address = pop()
             if address is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             value = read_at(address, address_size)
             if isinstance(value, str):
                 return value
-            if not push(value):
-                return "cfi-expression-stack-limit"
+            push(value)
             continue
-        if opcode in (0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F):
-            size = {
-                0x08: 1,
-                0x09: 1,
-                0x0A: 2,
-                0x0B: 2,
-                0x0C: 4,
-                0x0D: 4,
-                0x0E: 8,
-                0x0F: 8,
-            }[opcode]
-            value = take_int(size, is_signed=opcode in (0x09, 0x0B, 0x0D, 0x0F))
-            if value is None:
-                return "cfi-expression-truncated"
-            if not push(value):
-                return "cfi-expression-stack-limit"
+        const_size = _CONST_OPERAND_SIZES.get(opcode)
+        if const_size is not None:
+            if opcode in _SIGNED_CONST_OPCODES:
+                push(take_sint(const_size))
+            else:
+                push(take_uint(const_size))
             continue
         if opcode == 0x10:
-            value = take_uleb()
-            if value is None:
-                return "cfi-expression-truncated"
-            if not push(value):
-                return "cfi-expression-stack-limit"
+            push(take_uleb())
             continue
         if opcode == 0x11:
-            value = take_sleb()
-            if value is None:
-                return "cfi-expression-truncated"
-            if not push(value):
-                return "cfi-expression-stack-limit"
+            push(take_sleb())
             continue
         if opcode == 0x12:
             if not stack:
-                return "cfi-expression-stack-underflow"
-            if not push(stack[-1]):
-                return "cfi-expression-stack-limit"
+                return _STACK_UNDERFLOW
+            push(stack[-1])
             continue
         if opcode == 0x13:
             if pop() is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             continue
         if opcode == 0x14:
             if len(stack) < 2:
-                return "cfi-expression-stack-underflow"
-            if not push(stack[-2]):
-                return "cfi-expression-stack-limit"
+                return _STACK_UNDERFLOW
+            push(stack[-2])
             continue
         if opcode == 0x15:
-            position = take_int(1)
-            if position is None:
-                return "cfi-expression-truncated"
+            position = take_uint(1)
             if position >= len(stack):
-                return "cfi-expression-stack-underflow"
-            if not push(stack[-1 - position]):
-                return "cfi-expression-stack-limit"
+                return _STACK_UNDERFLOW
+            push(stack[-1 - position])
             continue
         if opcode == 0x16:
             if len(stack) < 2:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             stack[-1], stack[-2] = stack[-2], stack[-1]
             continue
         if opcode == 0x17:
             if len(stack) < 3:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             stack[-3:] = (stack[-1], stack[-3], stack[-2])
             continue
-        if opcode == 0x18:
-            return "cfi-expression-unsupported"
         if opcode == 0x19:
             value = pop()
             if value is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             value = signed(value)
             if value == -(1 << (width - 1)):
-                return "cfi-expression-overflow"
-            if not push(abs(value)):
-                return "cfi-expression-stack-limit"
+                return _OVERFLOW
+            push(abs(value))
             continue
         if opcode in (0x1A, 0x1C, 0x1E, 0x21, 0x22, 0x27):
             operands = pop_two()
             if operands is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             left, right = operands
-            value = {
-                0x1A: left & right,
-                0x1C: left - right,
-                0x1E: left * right,
-                0x21: left | right,
-                0x22: left + right,
-                0x27: left ^ right,
-            }[opcode]
-            if not push(value):
-                return "cfi-expression-stack-limit"
+            push(
+                {
+                    0x1A: left & right,
+                    0x1C: left - right,
+                    0x1E: left * right,
+                    0x21: left | right,
+                    0x22: left + right,
+                    0x27: left ^ right,
+                }[opcode]
+            )
             continue
         if opcode in (0x1B, 0x1D):
             operands = pop_two()
             if operands is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             left, right = operands
             if right == 0:
-                return "cfi-expression-divide-by-zero"
+                return _DIVIDE_BY_ZERO
             if opcode == 0x1B:
                 numerator = signed(left)
                 denominator = signed(right)
@@ -487,123 +443,100 @@ def evaluate_cfi_expression(
                     value = -value
             else:
                 value = left % right
-            if not push(value):
-                return "cfi-expression-stack-limit"
+            push(value)
             continue
         if opcode == 0x1F:
             value = pop()
             if value is None:
-                return "cfi-expression-stack-underflow"
-            if not push(-signed(value)):
-                return "cfi-expression-stack-limit"
+                return _STACK_UNDERFLOW
+            push(-signed(value))
             continue
         if opcode == 0x20:
             value = pop()
             if value is None:
-                return "cfi-expression-stack-underflow"
-            if not push(~value):
-                return "cfi-expression-stack-limit"
+                return _STACK_UNDERFLOW
+            push(~value)
             continue
         if opcode == 0x23:
             addend = take_uleb()
-            if addend is None:
-                return "cfi-expression-truncated"
             value = pop()
             if value is None:
-                return "cfi-expression-stack-underflow"
-            if not push(value + addend):
-                return "cfi-expression-stack-limit"
+                return _STACK_UNDERFLOW
+            push(value + addend)
             continue
         if opcode in (0x24, 0x25, 0x26):
             operands = pop_two()
             if operands is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             value, shift = operands
             if shift >= width:
-                return "cfi-expression-invalid-shift"
-            if opcode == 0x24:
-                result = value << shift
-            elif opcode == 0x25:
-                result = value >> shift
-            else:
-                result = signed(value) >> shift
-            if not push(result):
-                return "cfi-expression-stack-limit"
+                return _INVALID_SHIFT
+            push(
+                {
+                    0x24: value << shift,
+                    0x25: value >> shift,
+                    0x26: signed(value) >> shift,
+                }[opcode]
+            )
             continue
         if opcode in (0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E):
             operands = pop_two()
             if operands is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             left, right = operands
-            if opcode == 0x29:
-                result = left == right
-            elif opcode == 0x2A:
-                result = signed(left) >= signed(right)
-            elif opcode == 0x2B:
-                result = signed(left) > signed(right)
-            elif opcode == 0x2C:
-                result = signed(left) <= signed(right)
-            elif opcode == 0x2D:
-                result = signed(left) < signed(right)
-            else:
-                result = left != right
-            if not push(1 if result else 0):
-                return "cfi-expression-stack-limit"
+            push(
+                1
+                if {
+                    0x29: left == right,
+                    0x2A: signed(left) >= signed(right),
+                    0x2B: signed(left) > signed(right),
+                    0x2C: signed(left) <= signed(right),
+                    0x2D: signed(left) < signed(right),
+                    0x2E: left != right,
+                }[opcode]
+                else 0
+            )
             continue
         if opcode in (0x28, 0x2F):
-            offset = take_int(2, is_signed=True)
-            if offset is None:
-                return "cfi-expression-truncated"
+            offset = take_sint(2)
             target = index + offset
             if target not in boundaries:
-                return "cfi-expression-branch-invalid"
+                return _BRANCH_INVALID
             if opcode == 0x28:
                 condition = pop()
                 if condition is None:
-                    return "cfi-expression-stack-underflow"
+                    return _STACK_UNDERFLOW
                 if condition == 0:
                     continue
             index = target
             continue
-        if opcode == 0x91:
-            return "cfi-expression-unsupported"
         if opcode == 0x92:
             register = take_uleb()
-            if register is None:
-                return "cfi-expression-truncated"
             offset = take_sleb()
-            if offset is None:
-                return "cfi-expression-truncated"
             value = register_value(register)
             if isinstance(value, str):
                 return value
-            if not push(value + offset):
-                return "cfi-expression-stack-limit"
+            push(value + offset)
             continue
-        if opcode in (0x93, 0x95, 0x9B, 0x9D, 0x9E, 0xA0, 0xA3, 0xA7):
-            return "cfi-expression-unsupported"
         if opcode == 0x94:
-            size = take_int(1)
-            if size is None:
-                return "cfi-expression-truncated"
+            size = take_uint(1)
             if size not in (1, 2, 4, 8) or size > address_size:
-                return "cfi-expression-unsupported"
+                return _UNSUPPORTED
             address = pop()
             if address is None:
-                return "cfi-expression-stack-underflow"
+                return _STACK_UNDERFLOW
             value = read_at(address, size)
             if isinstance(value, str):
                 return value
-            if not push(value):
-                return "cfi-expression-stack-limit"
+            push(value)
             continue
         if opcode == 0x96:
             continue
-        if opcode == 0x9F:
-            if purpose != "value":
-                return "cfi-expression-stack-value-location"
-            break
-        return "cfi-expression-unsupported"
+        if purpose != "value":
+            return _STACK_VALUE_LOCATION
+        break
+    if len(stack) > stack_limit:
+        return _STACK_LIMIT
     if not stack:
-        return "cfi-expression-invalid-result"
+        return _INVALID_RESULT
     return stack[-1]

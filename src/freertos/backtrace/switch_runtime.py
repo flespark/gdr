@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 from core.backtrace.scheduler_seed import frame_in_bounds
 from core.backtrace.unwind import ElfImage, SeedFrame, UnwindMetadata, unwind_chain
@@ -19,14 +20,13 @@ from .scheduler_seed import (
     XPSR_ALIGN_BIT,
     XPSR_T_BIT,
     _resolve_pair_profile,
-    _riscv_decode_task_frame,
     _riscv_resume_pc,
     _riscv_trap_csrs_ok,
     _saved_seed,
     _saved_slot_extended,
     riscv_interrupted_frame_matches,
 )
-from .unwind import CM4F_EXC_RETURN_SLOT, CM33_EXC_RETURN_SLOT
+from .unwind import CM4F_EXC_RETURN_SLOT, CM33_EXC_RETURN_SLOT, decode_saved_context
 
 _AMBIGUOUS_SWITCH_REASON = "scheduler-stage-ambiguous:vTaskSwitchContext"
 
@@ -79,9 +79,7 @@ def resolve_arm_switch_runtime_stage(
                 pc=pc,
                 sp=msp,
                 regs=dict(registers),
-                source="current",
                 root_pc=expected_return,
-                root_reason="scheduler-return",
             ),
             active_metadata,
             read=read,
@@ -98,8 +96,7 @@ def resolve_arm_switch_runtime_stage(
 
     if psp <= 0 or (psp & 3) != 0 or task_top <= 0:
         return _AMBIGUOUS_SWITCH_REASON
-    port = getattr(profile, "port", "arm-cm3")
-    is_cm33 = port in ("arm-cm33", "arm-cm33-fpu")
+    is_cm33 = profile.port in ("arm-cm33", "arm-cm33-fpu")
     if not context.fpu and fpu_context is None:
         evidenced: bool | str = False
     else:
@@ -133,9 +130,8 @@ def resolve_arm_switch_runtime_stage(
             high=task_high,
             exit_pc=exit_pc,
             first_start=False,
-            is_entry=is_entry,
+            is_entry=None,
             stkalign=stkalign,
-            allow_unstarted=False,
         )
         if before_seed is not None:
             return SchedulerStage("switch-before-update", "old", "saved-tcb", pc)
@@ -175,7 +171,7 @@ def resolve_riscv_switch_runtime_stage(
     task_high: int,
     current_tcb: int,
     exit_pc: int | None,
-    is_entry: Callable[[int], bool] | None,
+    is_entry: Callable[[int], bool] | None,  # noqa: ARG001 - Arm/RISC-V resolver API symmetry
     irq_bounds: tuple[int, int] | None,
     elf: ElfImage | None,
     find_interrupted_task: Callable[
@@ -191,14 +187,7 @@ def resolve_riscv_switch_runtime_stage(
         return "scheduler-current-tcb-mismatch"
     if task_top <= 0:
         return "scheduler-saved-context-unavailable"
-    probe_stage = RiscvSchedulerStage(
-        "switch-before-update",
-        "old",
-        "saved-tcb",
-        stage.pc,
-        "vTaskSwitchContext",
-        "",
-    )
+    probe_stage = replace(stage, name="switch-before-update")
     csr_state = _riscv_trap_csrs_ok(profile, probe_stage, snapshot, elf=elf, read=read)
     if isinstance(csr_state, str):
         return csr_state
@@ -226,7 +215,6 @@ def resolve_riscv_switch_runtime_stage(
         endian=endian,
         expected_epc=expected_epc,
         mstatus_offset=profile.mstatus_offset,
-        exit_pc=exit_pc,
     ):
         return RiscvSchedulerStage(
             "switch-before-update",
@@ -237,16 +225,13 @@ def resolve_riscv_switch_runtime_stage(
             "vTaskSwitchContext before pxCurrentTCB update (runtime CSR/frame match)",
         )
 
-    seed, _reason = _riscv_decode_task_frame(
+    seed, _reason = decode_saved_context(
         context,
-        top=task_top,
-        read=read,
+        task_top,
+        read,
         endian=endian,
-        low=task_low,
-        high=task_high,
-        exit_pc=exit_pc,
-        is_entry=is_entry,
-        allow_unstarted=True,
+        stack_low=task_low,
+        stack_high=task_high,
     )
     if seed is not None and find_interrupted_task is not None:
         owner = find_interrupted_task(

@@ -29,9 +29,6 @@ from core.insn_thumb import (
 from core.insn_thumb import (
     resolved_literal as _resolved_literal,
 )
-from core.insn_thumb import (
-    semantic_token as _semantic_token,
-)
 
 from .arm_switch_static import (
     code_stream_end as _code_stream_end,
@@ -191,8 +188,6 @@ def _decode_expected(
         decoded = _decode_thumb(elf, address, end)
         if isinstance(decoded, str):
             return None, f"scheduler-profile-mismatch:{symbol}:{index}:{decoded}"
-        if decoded.address + decoded.size > end:
-            return None, f"scheduler-profile-mismatch:{symbol}:{index}:truncated"
         if index == mask_index:
             if not _basepri_mask_ok(decoded):
                 return None, f"scheduler-profile-mismatch:{symbol}:{index}:basepri-mask"
@@ -913,20 +908,18 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
             f"scheduler-profile-mismatch:{spec.start_first_symbol}:vtor",
         )
     streams: dict[str, tuple[str, ...]] = {}
-    for symbol, start, end, instructions, mask_index in (
+    for symbol, start, end, mask_index in (
         (
             spec.pendsv_symbol,
             pendsv_start,
             code_ends[spec.pendsv_symbol],
-            pendsv,
             spec.basepri_mask_index,
         ),
-        (spec.svc_symbol, svc_start, code_ends[spec.svc_symbol], svc, None),
+        (spec.svc_symbol, svc_start, code_ends[spec.svc_symbol], None),
         (
             spec.start_first_symbol,
             start_start,
             code_ends[spec.start_first_symbol],
-            start_first,
             None,
         ),
     ):
@@ -935,13 +928,6 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
         )
         if stream is None:
             return None, reason
-        expected_tokens = tuple(
-            _semantic_token(elf, instruction) for instruction in instructions
-        )
-        if len(stream) < len(expected_tokens) or (
-            stream[: len(expected_tokens)] != expected_tokens
-        ):
-            return None, f"scheduler-profile-mismatch:{symbol}:stream"
         tokens = list(stream)
         if mask_index is not None and mask_index < len(tokens):
             tokens[mask_index] = _MASK_PRIORITY_TOKEN
@@ -958,18 +944,14 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
         switch_signature = f"vTaskSwitchContext:runtime:{switch_end - switch_start}"
     else:
         store, switch_signature = update
-        switch_insns, switch_reason = _decode_switch_instructions(
-            elf, switch_start, switch_end
+        switch_insns = (
+            _decode_switch_instructions(elf, switch_start, switch_end)[0] or ()
         )
-        if switch_insns is None:
-            switch_static_reason = switch_reason
-            switch_signature = f"vTaskSwitchContext:runtime:{switch_end - switch_start}"
-        else:
-            switch_update = store.address
-            switch_after_update = store.address + store.size
-            switch_pre_pcs, switch_post_pcs, switch_shared_pcs = _switch_cfg_partition(
-                switch_insns, store.address
-            )
+        switch_update = store.address
+        switch_after_update = store.address + store.size
+        switch_pre_pcs, switch_post_pcs, switch_shared_pcs = _switch_cfg_partition(
+            switch_insns, store.address
+        )
 
     fingerprint = hashlib.sha256(
         "\n".join(

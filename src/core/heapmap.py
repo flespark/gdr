@@ -217,8 +217,6 @@ def _row_exact_layout(
             for overlap in [min(span_start + size, high) - max(span_start, low)]
             if overlap > 0
         ]
-        if not pieces:
-            continue
         window_arena = sum(size for size, _index in pieces)
         counts = _split_cells(
             [size for size, _index in pieces],

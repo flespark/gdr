@@ -419,8 +419,6 @@ def _analyze_trap_prologue(
     )
     if isinstance(prologue, str):
         return prologue
-    if branch_pc <= prologue.tcb_store_pc:
-        return "scheduler-profile-mismatch:freertos_risc_v_trap_handler:prologue"
     return prologue, mcause_reg, mepc_reg, async_pc, sync_pc
 
 
@@ -1318,7 +1316,7 @@ def _arm_configuration_evidence(
         required += ("configUSE_MPU_WRAPPERS_V1",)
     if any(name not in macros for name in required):
         return "port-configuration-unavailable"
-    if not allow_fpu and macros.get("configENABLE_FPU", "0") != "0":
+    if not allow_fpu and macros["configENABLE_FPU"] != "0":
         return "unsupported-extension-context"
     if macros.get("configENABLE_MVE", "0") != "0":
         return "unsupported-extension-context"

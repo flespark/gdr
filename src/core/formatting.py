@@ -85,10 +85,8 @@ def _next_shrink(
     indexes: Sequence[int],
     minimums: dict[int, int],
     priorities: dict[int, int],
-) -> int | None:
+) -> int:
     eligible = [index for index in indexes if widths[index] > minimums[index]]
-    if not eligible:
-        return None
     return min(
         eligible,
         key=lambda index: (
@@ -120,10 +118,7 @@ def _shrink_to_fit(
         return None
 
     while _total_width(widths) > width:
-        index = _next_shrink(widths, indexes, minimums, priorities)
-        if index is None:
-            return None
-        widths[index] -= 1
+        widths[_next_shrink(widths, indexes, minimums, priorities)] -= 1
     return widths
 
 

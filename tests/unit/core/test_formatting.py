@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from core.constants import GDR_DEFAULT_TERMINAL_WIDTH as DEFAULT_WIDTH
 from core.formatting import (
+    _resolve_elastic,
+    _truncate_cell,
     fill_watermark,
+    format_address,
+    format_optional_bytes,
+    format_optional_int,
+    format_symbol_or_address,
     format_table,
     format_waiters,
     timer_expires_in,
@@ -63,7 +69,7 @@ def test_waiters_count_is_preserved_before_truncation():
 
 
 def test_multi_column_priority_truncation_shrinks_waiters_before_name():
-    """Waiters shrinks first; a lower-priority Name column keeps its width."""
+    """Waiters shrinks first; Name only shrinks once Waiters hits its floor."""
     rows = [["2:worker,logger", "long-thread-name"]]
     headers = ["Waiters", "Name"]
     out = format_table(rows, headers, elastic=("Waiters", "Name"), width=25)
@@ -72,14 +78,20 @@ def test_multi_column_priority_truncation_shrinks_waiters_before_name():
     assert "long-thread-name" in out
     assert "2:wor.." in out
 
+    # Tighter budget forces Name to shrink after Waiters reaches its header width.
+    tight = format_table(rows, headers, elastic=("Waiters", "Name"), width=23)
+    assert "Waiters" in tight
+    assert "2:wor.." in tight
+    assert "long-thread-.." in tight
+
 
 def test_elastic_order_defines_adapter_owned_shrink_priority():
     """The adapter-provided order, not a core header map, selects first shrink."""
-    rows = [["aaaaaaaa", "bbbbbbbbbb"]]
+    rows = [["aaaaaaaaaa", "bbbbbbbbbb"]]
     headers = ["Callback", "Entry"]
-    out = format_table(rows, headers, elastic=("Entry", "Callback"), width=18)
+    out = format_table(rows, headers, elastic=("Entry", "Callback"), width=20)
     # Entry is first priority and shrinks; the core has no Callback/Entry policy.
-    assert "aaaaaaaa" in out
+    assert "aaaaaaaaaa" in out
     assert "bbbbbb.." in out
 
 
@@ -197,3 +209,109 @@ def test_right_compressed_and_full_elastic_modes_preserve_file_tails():
     )
     assert "SysTick_Handler" in out
     assert "..on_secure/port.c:1078" in out
+
+
+def test_scalar_value_and_address_formatters():
+    assert format_optional_int(None) == "N/A"
+    assert format_optional_int(0) == "0"
+    assert format_optional_int(42) == "42"
+
+    assert format_optional_bytes(None) == "N/A"
+    assert format_optional_bytes(0) == "0 B"
+    assert format_optional_bytes(1024) == "1024 B"
+
+    assert format_address(None) == "N/A"
+    assert format_address(None, show_zero=True) == "N/A"
+    assert format_address(0) == "N/A"
+    assert format_address(0, show_zero=True) == "0x0"
+    assert format_address(1) == "0x1"
+    assert format_address(0x1234) == "0x1234"
+
+    assert format_symbol_or_address(None) == "N/A"
+    assert format_symbol_or_address(0) == "N/A"
+    assert format_symbol_or_address(0, show_zero=True) == "0x0"
+    assert format_symbol_or_address(0x1000) == "0x1000"
+    assert format_symbol_or_address(0x1000, "main") == "<main>"
+    assert format_symbol_or_address(None, "main") == "<main>"
+
+
+def test_rows_shorter_or_longer_than_headers_pad_and_ignore_extra_cells():
+    """Short rows pad with empty cells; extra cells beyond headers are ignored."""
+    out = format_table(
+        [["worker"], ["idle", "3", "ignored-extra-cell"]],
+        ["Name", "Prio"],
+        width=80,
+    )
+    assert out == "Name    Prio\n------  ----\nworker      \nidle    3   \n"
+
+
+def test_duplicate_elastic_headers_shrink_widest_column_first():
+    """Tied elastic priorities shrink the widest column before narrower siblings."""
+    out = format_table(
+        [["123456", "1234567890"]],
+        ["Name", "Name"],
+        elastic=("Name",),
+        width=16,
+    )
+    assert out == "Name    Name    \n------  --------\n123456  123456..\n"
+
+
+def test_elastic_modes_with_sequence_and_mapping_overrides():
+    """Sequence elastic uses elastic_modes (skipping full); mappings accept overrides."""
+    # Sequence + elastic_modes: Name is full (kept untruncated), Note uses default left,
+    # Source uses right.
+    seq_out = format_table(
+        [["long_function_name", "dir/sub/file.c", "long_note_text"]],
+        ["Name", "Source", "Note"],
+        elastic=("Name", "Source", "Note"),
+        elastic_modes={"Name": "full", "Source": "right"},
+        width=40,
+    )
+    assert "long_function_name" in seq_out
+    assert "..le.c" in seq_out
+    assert "long_note_.." in seq_out
+
+    # Mapping + elastic_modes: non-full entries override matching keys; full and
+    # unmapped keys in elastic_modes are ignored.
+    map_out = format_table(
+        [["dir/sub/file.c", "0123456789abcdef", "untouched_extra"]],
+        ["Source", "Detail", "Extra"],
+        elastic={"Source": "left", "Detail": "left"},
+        elastic_modes={"Source": "right", "Detail": "full", "Extra": "right"},
+        width=40,
+    )
+    assert "..le.c" in map_out
+    assert "0123456789abc.." in map_out
+    assert "untouched_extra" in map_out
+
+
+def test_truncate_cell_edge_cases():
+    assert _truncate_cell("abcdef", 4) == "ab.."
+    assert _truncate_cell("abcdef", 4, "full") == "abcdef"
+    assert _truncate_cell("abcdef", 4, "right") == "..ef"
+    assert _truncate_cell("abcdef", 1) == ".."
+    assert _truncate_cell("abcdef", 1, "right") == ".."
+
+
+def test_timer_expires_in_equal_expiry_is_zero_not_overdue():
+    assert timer_expires_in(100, 100, 0xFFFF) == "0"
+
+
+def test_fill_watermark_edge_cases_and_integer_return():
+    assert fill_watermark(b"\xa5\xa5\x00", from_low=True) == 2
+    assert fill_watermark(b"\x00\xa5\xa5", from_low=True) is None
+    assert fill_watermark(b"\xa5\x00\x00", from_low=True) == 1
+    assert fill_watermark(b"\xa5\xa5\x00", from_low=False) is None
+    assert fill_watermark(b"\x00\x00\xa5", from_low=False) == 1
+    assert fill_watermark(b"\x00\x00", from_low=True, require_fill=False) == 0
+    assert fill_watermark(b"\x00\x00", from_low=False, require_fill=False) == 0
+    words = fill_watermark(b"\xa5\xa5\xa5\xa5", from_low=True, word_bytes=4)
+    assert words == 1 and type(words) is int
+
+
+def test_resolve_elastic_returns_explicit_left_modes():
+    assert _resolve_elastic(["A", "B"], ("A",), None) == (("A",), {0: "left"})
+    assert _resolve_elastic(["A", "B"], ("A", "B"), {"B": "right"}) == (
+        ("A", "B"),
+        {0: "left", 1: "right"},
+    )

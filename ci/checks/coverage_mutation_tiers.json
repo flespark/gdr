@@ -73,6 +73,7 @@
     },
     "src/core/backtrace/scheduler_seed.py": {
       "tests": [
+        "tests/unit/core/test_scheduler_seed.py",
         "tests/unit/freertos/test_riscv_scheduler_seed.py",
         "tests/unit/freertos/test_scheduler_switch_ports.py",
         "tests/unit/rtthread/test_scheduler_switch.py",

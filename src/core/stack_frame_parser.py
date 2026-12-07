@@ -348,10 +348,10 @@ def decode_profile_slots(
     if lr is not None:
         registers[convention.return_register] = lr
     registers[convention.sp_register] = sp
+    if convention.pc_register is not None:
+        registers[convention.pc_register] = pc
     status: int | None = None
     if context.status_offset is not None:
-        if convention.pc_register is not None:
-            registers[convention.pc_register] = pc
         status = read_slot(
             read,
             top + context.status_offset,

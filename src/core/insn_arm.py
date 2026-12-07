@@ -138,7 +138,7 @@ def decode_arm_word(address: int, word: int) -> ArmInstruction:
             },
         )
 
-    if word & 0x0DB0F000 == 0x0320F000:
+    if word & 0x0FB0F000 == 0x0320F000:
         return _instruction(
             address,
             "msr",

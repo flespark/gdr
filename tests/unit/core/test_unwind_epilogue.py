@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from struct import pack
 from unittest.mock import Mock, call
 
@@ -22,7 +23,7 @@ from core.backtrace.unwind_epilogue import (
     EpilogueProof,
     unwind_arm_epilogue,
 )
-from core.elf import EM_ARM, EM_RISCV, ElfImage, Method, Reader
+from core.elf import EM_ARM, EM_RISCV, ElfImage, ElfSection, Method, Reader
 from tests.unit.core.test_unwind import _Memory
 
 from .oracle_support import (
@@ -376,6 +377,10 @@ def test_thumb_frame_pointer_teardown_requires_a_known_monotonic_base(
         pytest.param(0xEC9D8B08, id="non-writeback-vldmia"),
         pytest.param(0xE4BDF004, id="ldrt"),
         pytest.param(0xE1A0D407, id="shifted-mov-sp-r7"),
+        pytest.param(0xE1A0D017, id="register-shifted-mov-sp-r7"),
+        pytest.param(0xE1A0D067, id="rrx-mov-sp-r7"),
+        pytest.param(0xE1A0400F, id="mov-r4-pc"),
+        pytest.param(0xE5800000, id="str-r0"),
         pytest.param(0xE1C100B0, id="strh"),
     ],
 )
@@ -794,3 +799,442 @@ def test_riscv_unwind_never_runs_arm_epilogue_lookahead(
         ),
     )
     lookahead.assert_not_called()
+
+
+def test_epilogue_refuses_unsupported_endian_width_and_missing_symbols() -> None:
+    image = _arm_image(_thumb(0xBD10))
+    assert _prove(image, max_instructions=0) is None
+    assert (
+        unwind_arm_epilogue(
+            image,
+            _TEXT,
+            sp=_STACK,
+            regs={},
+            read=_Memory({}),
+            stack_low=_STACK,
+            stack_high=_STACK + 0x100,
+            endian="big",
+        )
+        is None
+    )
+    assert _prove(replace(image, endian="big")) is None
+    assert _prove(image, offset=0x400) is None
+    narrowed = replace(
+        image,
+        sections=(
+            ElfSection(".text", _TEXT, b"\x10\xbd", SHF_ALLOC | SHF_EXECINSTR, 1),
+            *image.sections[1:],
+        ),
+    )
+    read = _Memory({_STACK: _words(0x44, _RETURN)})
+    assert _prove(narrowed, read=read) is not None
+
+
+def test_armv7a_epilogue_needs_a_symbol_instruction_state() -> None:
+    a32 = _arm_image(_words(0xE12FFF1E), thumb=False)
+    assert _prove(a32, regs={14: _CALLER}) == _expected_proof(
+        "armv7-a", 0, 0, 1, _STACK, {14: _CALLER}, pc=_CALLER
+    )
+    unknown = replace(a32, symbols=(replace(a32.symbols[0], thumb=None),))
+    assert _prove(unknown) is None
+
+
+def test_non_armv7a_epilogue_refuses_an_a32_function_symbol() -> None:
+    image = _arm_image(_thumb(0xBD10), arch=11)
+    a32_symbol = replace(image, symbols=(replace(image.symbols[0], thumb=False),))
+    assert _prove(a32_symbol) is None
+
+
+def test_epilogue_requires_alignment_and_a_plausible_stack_pointer() -> None:
+    thumb = _arm_image(_thumb(0xBD10))
+    assert _prove(thumb, sp=0) is None
+    assert _prove(thumb, sp=_STACK + 2) is None
+    assert _prove(thumb, offset=1) is None
+    a32 = _arm_image(_words(0xE12FFF1E), thumb=False)
+    assert _prove(a32, offset=2) is None
+
+
+def test_thumb_it_blocks_hide_a_truncated_covered_instruction() -> None:
+    assert _prove(_arm_image(_thumb(0xBF08, 0xF000)), offset=2) is None
+
+
+def test_thumb_it_blocks_hide_a_covered_instruction_that_straddles_the_pc() -> None:
+    image = _arm_image(_thumb(0xBF08, 0xF3AF, 0x8000))
+    assert _prove(image, offset=4) is None
+
+
+def test_epilogue_scan_stops_at_unreadable_and_non_executable_addresses() -> None:
+    assert _prove(_arm_image(_thumb(0xBF00) + b"\x00")) is None
+    split = _arm_image(
+        _thumb(0xBF00),
+        sections=(
+            SectionSpec(".gap", _TEXT + 2, _thumb(0xBF00)),
+            SectionSpec(
+                ".tail", _TEXT + 4, _thumb(0x4770), flags=SHF_ALLOC | SHF_EXECINSTR
+            ),
+        ),
+        symbols=(SymbolSpec("teardown", _TEXT, 6, 2, thumb=True),),
+    )
+    assert _prove(split, regs={14: _CALLER}) is None
+
+
+def test_bx_without_a_recovered_return_address_refuses_the_epilogue() -> None:
+    image = _arm_image(_thumb(0x4770))
+    assert _prove(image, regs={}) is None
+    assert _prove(image, regs={14: 0}) is None
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param(_thumb(0x4485), id="add-sp-rm"),
+        pytest.param(_thumb(0xEA40, 0x0D00), id="orr-sp-rm"),
+    ],
+)
+def test_sp_writes_without_a_constant_adjustment_refuse_the_epilogue(
+    code: bytes,
+) -> None:
+    image = _arm_image(code + _thumb(0xBD10), arch=11)
+    assert _prove(image, regs={0: _STACK}, read=_Memory({})) is None
+
+
+def test_frame_pointer_offsets_that_are_not_additions_or_subtractions_refuse() -> None:
+    image = _arm_image(_thumb(0xF047, 0x0D04, 0xBD10))
+    assert (
+        _prove(image, regs={7: _STACK + 16}, read=_Memory({_STACK: _words(_RETURN)}))
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param(_thumb(0xBC00), id="pop-empty-list"),
+        pytest.param(_thumb(0xE8BD, 0x2010), id="ldmia-includes-sp"),
+        pytest.param(_thumb(0xF854, 0x4B04), id="load-from-another-base"),
+        pytest.param(_thumb(0xF85D, 0x4B01), id="advance-below-four"),
+        pytest.param(_thumb(0xF85D, 0x4B00), id="advance-zero"),
+        pytest.param(_thumb(0xE8B4, 0x8010), id="ldmia-from-another-base"),
+        pytest.param(_thumb(0xF85D, 0xDB04), id="load-into-sp"),
+    ],
+)
+def test_integer_pop_rejects_unsupported_lists_and_offsets(code: bytes) -> None:
+    image = _arm_image(code + _thumb(0xBD10), arch=11)
+    assert _prove(image, read=_Memory({_STACK: _words(0x44, _RETURN)})) is None
+
+
+def test_a32_pre_indexed_ldr_marks_caller_saved_registers_clobbered() -> None:
+    image = _arm_image(_words(0xE590C004, 0xE5900004, 0xE12FFF1E), thumb=False)
+    assert _prove(image, regs={14: _CALLER}) == _expected_proof(
+        "armv7-a", 0, 8, 3, _STACK, {14: _CALLER}, pc=_CALLER, clobbered=(0, 12)
+    )
+
+
+def test_thumb_it_blocks_hide_a_covered_instruction_the_span_cannot_complete() -> None:
+    image = _arm_image(_thumb(0xBF04, 0xF3AF) + b"\x00")
+    assert _prove(image, offset=4) is None
+
+
+def test_non_arm_images_never_enter_the_arm_epilogue_simulator() -> None:
+    attrs = attributes_blob(b"riscv", ((5, "rv32imac"), (4, 16)))
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=EM_RISCV,
+            sections=(
+                SectionSpec(
+                    ".text", _TEXT, _words(0x00008067), flags=SHF_ALLOC | SHF_EXECINSTR
+                ),
+                SectionSpec(".riscv.attributes", 0, attrs, SHT_ATTRIBUTES),
+            ),
+            symbols=(SymbolSpec("teardown", _TEXT, 4, 2),),
+        )
+    )
+    assert elf is not None
+    assert (
+        unwind_arm_epilogue(
+            elf,
+            _TEXT,
+            sp=_STACK,
+            regs={1: _CALLER},
+            read=_Memory({}),
+            stack_low=_STACK,
+            stack_high=_STACK + 0x100,
+            endian="little",
+        )
+        is None
+    )
+
+
+def test_instruction_limit_counts_a_single_instruction_epilogue() -> None:
+    image = _arm_image(_thumb(0x4770))
+    assert _prove(image, regs={14: _RETURN}, max_instructions=1) == _expected_proof(
+        "armv7-m", 0, 0, 1, _STACK, {14: _RETURN}, pc=_RETURN
+    )
+
+
+def test_little_endian_stack_order_refuses_a_big_endian_image() -> None:
+    attrs = attributes_blob(b"aeabi", ((6, 11), (7, "M")), "big")
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="big",
+            machine=EM_ARM,
+            sections=(
+                SectionSpec(
+                    ".text",
+                    _TEXT,
+                    _thumb(0xBD10, 0xBF00),
+                    flags=SHF_ALLOC | SHF_EXECINSTR,
+                ),
+                SectionSpec(".ARM.attributes", 0, attrs, SHT_ATTRIBUTES),
+            ),
+            symbols=(SymbolSpec("teardown", _TEXT, 4, 2, thumb=True),),
+        )
+    )
+    assert elf is not None
+    assert (
+        unwind_arm_epilogue(
+            elf,
+            _TEXT,
+            sp=_STACK,
+            regs={},
+            read=_Memory({_STACK: _words(0x44, _RETURN)}),
+            stack_low=_STACK,
+            stack_high=_STACK + 0x100,
+            endian="little",
+        )
+        is None
+    )
+
+
+def test_thumb_bytes_on_a_riscv_image_never_prove_an_arm_epilogue() -> None:
+    attrs = attributes_blob(b"riscv", ((5, "rv32imac"), (4, 16)))
+    elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=EM_RISCV,
+            sections=(
+                SectionSpec(
+                    ".text", _TEXT, _thumb(0xBD10), flags=SHF_ALLOC | SHF_EXECINSTR
+                ),
+                SectionSpec(".riscv.attributes", 0, attrs, SHT_ATTRIBUTES),
+            ),
+            symbols=(SymbolSpec("teardown", _TEXT, 2, 2),),
+        )
+    )
+    assert elf is not None
+    assert _prove(elf, read=_Memory({_STACK: _words(0x44, _RETURN)})) is None
+
+
+def test_symbol_span_must_be_code_through_its_last_byte() -> None:
+    image = _arm_image(
+        _thumb(0x4770, 0xBF00),
+        symbols=(SymbolSpec("teardown", _TEXT, 5, 2, thumb=True),),
+    )
+    assert _prove(image, regs={14: _CALLER}) is None
+
+
+def test_armv7a_thumb_symbol_selects_the_thumb_decoder() -> None:
+    image = _arm_image(
+        _thumb(0xBD10),
+        thumb=False,
+        symbols=(SymbolSpec("teardown", _TEXT, 2, 2, thumb=True),),
+    )
+    assert _prove(image, read=_Memory({_STACK: _words(0x44, _RETURN)})) == (
+        _expected_proof("armv7-a", 0, 0, 1, _STACK + 8, {4: 0x44})
+    )
+
+
+def test_a32_symbol_start_must_be_four_byte_aligned() -> None:
+    image = _arm_image(
+        b"\x00\x00\x00\x00" + _words(0xE12FFF1E) + b"\x00\x00\x00\x00",
+        thumb=False,
+        symbols=(SymbolSpec("teardown", _TEXT + 2, 10, 2, thumb=False),),
+    )
+    assert _prove(image, offset=4, regs={14: _CALLER}) is None
+
+
+def test_odd_thumb_pc_cannot_decode_a_hidden_epilogue() -> None:
+    image = _arm_image(_thumb(0xBF00, 0xBF00, 0x1000, 0x00BD), arch=11)
+    assert (
+        _prove(image, offset=5, read=_Memory({_STACK: _words(0x44, _RETURN)})) is None
+    )
+
+
+@pytest.mark.parametrize(
+    "low,high",
+    [
+        pytest.param(_STACK + 8, _STACK + 0x100, id="below-low"),
+        pytest.param(_STACK - 0x100, _STACK - 8, id="above-high"),
+    ],
+)
+def test_entry_stack_pointer_must_lie_inside_the_bounds(low: int, high: int) -> None:
+    image = _arm_image(_thumb(0x4770))
+    assert _prove(image, regs={14: _RETURN}, low=low, high=high) is None
+
+
+@pytest.mark.parametrize(
+    "sp",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(2**32, id="past-4g"),
+        pytest.param(2**32 + 4, id="past-4g-plus-a-word"),
+    ],
+)
+def test_stack_pointer_must_be_a_plausible_word_address(sp: int) -> None:
+    image = _arm_image(_thumb(0x4770))
+    assert _prove(image, sp=sp, regs={14: _RETURN}, low=None, high=None) is None
+
+
+def test_frame_pointer_release_with_a_zero_immediate_keeps_the_stack_pointer() -> None:
+    image = _arm_image(_thumb(0xF107, 0x0D00, 0xBD10))
+    assert _prove(
+        image, regs={7: _STACK}, read=_Memory({_STACK: _words(0x44, _RETURN)})
+    ) == _expected_proof("armv7-m", 0, 4, 2, _STACK + 8, {7: _STACK, 4: 0x44})
+
+
+def test_frame_pointer_release_with_a_plain_add_restores_the_stack_pointer() -> None:
+    image = _arm_image(_thumb(0xF107, 0x0D08, 0xBD10))
+    restored = _Memory({_STACK + 16: _words(0x44, _RETURN)})
+    assert _prove(image, regs={7: _STACK + 8}, read=restored) == _expected_proof(
+        "armv7-m", 0, 4, 2, _STACK + 24, {7: _STACK + 8, 4: 0x44}
+    )
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        pytest.param(_thumb(0xB000), id="add-sp-immediate"),
+        pytest.param(_thumb(0xF10D, 0x0D00), id="add-sp-sp-immediate"),
+    ],
+)
+def test_thumb_zero_immediate_stack_adjustments_refuse_the_epilogue(
+    code: bytes,
+) -> None:
+    image = _arm_image(code + _thumb(0xBD10), arch=11)
+    assert _prove(image, read=_Memory({_STACK: _words(0x44, _RETURN)})) is None
+
+
+def test_thumb_sp_write_from_a_non_frame_pointer_refuses_the_epilogue() -> None:
+    image = _arm_image(_thumb(0x46A5, 0xBD10))
+    read = _Memory({_STACK + 8: _words(0x44, _RETURN)})
+    assert _prove(image, regs={4: _STACK + 8}, read=read) is None
+
+
+def test_frame_pointer_release_below_the_current_stack_pointer_refuses() -> None:
+    image = _arm_image(_thumb(0xF1A7, 0x0D08, 0xBD10))
+    lowered = _Memory({_STACK - 16: _words(0x44, _RETURN)})
+    assert (
+        _prove(image, regs={7: _STACK - 8}, read=lowered, low=None, high=None) is None
+    )
+
+
+def test_frame_pointer_release_above_the_stack_high_bound_refuses() -> None:
+    image = _arm_image(_thumb(0xF107, 0x0D08, 0x4770))
+    assert (
+        _prove(image, regs={7: _STACK + 0x100, 14: _CALLER}, high=_STACK + 0x100)
+        is None
+    )
+
+
+def test_vldmia_single_precision_register_advances_four_bytes() -> None:
+    image = _arm_image(_thumb(0xECBD, 0x0A01, 0xBD10))
+    assert _prove(
+        image, read=_Memory({_STACK + 4: _words(0x44, _RETURN)})
+    ) == _expected_proof("armv7-m", 0, 4, 2, _STACK + 12, {4: 0x44})
+
+
+def test_vldmia_advance_beyond_the_stack_high_bound_refuses() -> None:
+    image = _arm_image(_thumb(0xECBD, 0x8B08, 0x4770))
+    assert _prove(image, regs={14: _RETURN}, high=_STACK + 16) is None
+
+
+def test_popped_return_address_of_one_is_a_proof() -> None:
+    image = _arm_image(_thumb(0xBD10))
+    assert _prove(image, read=_Memory({_STACK: _words(0x44, 1)})) == _expected_proof(
+        "armv7-m", 0, 0, 1, _STACK + 8, {4: 0x44}, pc=1
+    )
+
+
+def test_pop_restores_a_previously_clobbered_register() -> None:
+    image = _arm_image(_thumb(0x2000, 0xBD01))
+    assert _prove(image, read=_Memory({_STACK: _words(0x44, _RETURN)})) == (
+        _expected_proof("armv7-m", 0, 2, 2, _STACK + 8, {0: 0x44})
+    )
+
+
+def test_move_from_an_unavailable_register_marks_the_copy_clobbered() -> None:
+    image = _arm_image(_thumb(0xEA4F, 0x0004, 0x4770), arch=11)
+    assert _prove(image, regs={14: _RETURN}, read=_Memory({})) == _expected_proof(
+        "armv6-m", 0, 4, 2, _STACK, {14: _RETURN}, clobbered=(0,)
+    )
+
+
+def test_move_from_a_popped_register_keeps_the_branch_target() -> None:
+    image = _arm_image(_thumb(0xBC10, 0x4620, 0x4700), arch=11)
+    assert _prove(image, read=_Memory({_STACK: _words(_RETURN)})) == _expected_proof(
+        "armv6-m", 0, 4, 3, _STACK + 4, {4: _RETURN, 0: _RETURN}, pc=_RETURN
+    )
+
+
+def test_a32_moves_from_the_live_stack_pointer_keep_their_source() -> None:
+    image = _arm_image(_words(0xE1A0400D, 0xE1A0500D, 0xE12FFF1E), thumb=False)
+    assert _prove(image, regs={14: _CALLER}, read=_Memory({})) == _expected_proof(
+        "armv7-a", 0, 8, 3, _STACK, {4: _STACK, 5: _STACK, 14: _CALLER}, pc=_CALLER
+    )
+
+
+@pytest.mark.parametrize(
+    "register,pop,branch",
+    [
+        pytest.param(0, 0xBC01, 0x4700, id="r0"),
+        pytest.param(1, 0xBC02, 0x4708, id="r1"),
+        pytest.param(2, 0xBC04, 0x4710, id="r2"),
+    ],
+)
+def test_bx_through_a_popped_low_register_returns(
+    register: int, pop: int, branch: int
+) -> None:
+    image = _arm_image(_thumb(pop, branch), arch=11)
+    assert _prove(image, read=_Memory({_STACK: _words(_RETURN)})) == _expected_proof(
+        "armv6-m", 0, 2, 2, _STACK + 4, {register: _RETURN}, pc=_RETURN
+    )
+
+
+def test_bx_through_a_popped_high_register_refuses_the_epilogue() -> None:
+    image = _arm_image(_thumb(0xE8BD, 0x0100, 0x4740), arch=11)
+    assert _prove(image, read=_Memory({_STACK: _words(_RETURN)})) is None
+
+
+def test_a32_post_indexed_load_with_zero_advance_refuses_the_epilogue() -> None:
+    image = _arm_image(_words(0xE49D4000, 0xE12FFF1E), thumb=False)
+    assert (
+        _prove(image, regs={14: _CALLER}, read=_Memory({_STACK: _words(0x44)})) is None
+    )
+
+
+def test_it_block_with_a_non_power_of_two_mask_hides_a_straddling_instruction() -> None:
+    image = _arm_image(_thumb(0xBF00, 0xBF0C, 0xBF00, 0xF85D, 0xBD10), arch=11)
+    assert (
+        _prove(image, offset=8, read=_Memory({_STACK: _words(0x44, _RETURN)})) is None
+    )
+
+
+def test_it_probe_window_covers_the_fourteen_bytes_before_the_pc() -> None:
+    image = _arm_image(
+        _thumb(0xBF00, 0xBF01, 0xF3AF, 0x8000, 0xF3AF, 0x8000, 0xF3AF, 0x8000, 0xBD10),
+        arch=11,
+    )
+    assert (
+        _prove(image, offset=16, read=_Memory({_STACK: _words(0x44, _RETURN)})) is None
+    )
+
+
+def test_it_probes_only_halfword_aligned_addresses() -> None:
+    image = _arm_image(_thumb(0xBF00, 0xBF00, 0x0400, 0x00BF, 0xBD10), arch=11)
+    assert _prove(
+        image, offset=8, read=_Memory({_STACK: _words(0x44, _RETURN)})
+    ) == _expected_proof("armv6-m", 8, 8, 1, _STACK + 8, {4: 0x44})

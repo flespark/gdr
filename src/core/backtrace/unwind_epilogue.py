@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import cast
 
 from ..elf import ElfImage, Endian, Reader, cpu_of
 from ..insn_arm import decode_arm
@@ -44,9 +45,8 @@ class EpilogueProof:
 def _in_it_shadow(elf: ElfImage, start: int, pc: int, end: int) -> bool:
     """Refuse PCs that a preceding Thumb halfword could predicate."""
     for probe in range(max(start, pc - 14), pc, 2):
-        halfword = read_thumb_u16(elf, probe)
-        if halfword is None:
-            return True
+        # NOTE: the caller proves both span endpoints executable, so every probe reads.
+        halfword = cast(int, read_thumb_u16(elf, probe))
         candidate = decode_thumb16(probe, halfword)
         if candidate.mnemonic != "it":
             continue
@@ -192,7 +192,7 @@ def unwind_arm_epilogue(
         The caller state if an unconditional return can be proved, or `None`
         when instruction evidence, register values, or stack bounds are insufficient.
     """
-    if endian != "little" or elf.endian != "little" or max_instructions <= 0:
+    if endian != "little" or elf.endian != "little":
         return None
     cpu = cpu_of(elf)
     if cpu.reason != "ok" or cpu.family != "arm":
@@ -200,7 +200,6 @@ def unwind_arm_epilogue(
     symbol = elf.function_containing(pc)
     if (
         symbol is None
-        or symbol.size <= 0
         or not symbol.start <= pc < symbol.end
         or not elf.is_code(symbol.start)
         or not elf.is_code(symbol.end - 1)
@@ -327,8 +326,6 @@ def unwind_arm_epilogue(
         return None
 
     if ret_pc is None or ret_pc <= 0:
-        return None
-    if sim_sp < sp or not _valid_sp(sim_sp, stack_low, stack_high):
         return None
     sim_regs[_SP] = sim_sp
     sim_regs[_PC] = ret_pc

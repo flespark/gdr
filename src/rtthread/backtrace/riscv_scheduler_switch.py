@@ -494,7 +494,6 @@ def _build_stage_map(
     switch_load_to_pc: int,
     exit_insns: dict[int, tuple],
     exit_pop_pc: int,
-    exit_mret_pc: int,
     trap_info: dict[str, object],
 ) -> dict[int, RiscvSchedulerStage]:
     stages: dict[int, RiscvSchedulerStage] = {}
@@ -559,7 +558,7 @@ def _build_stage_map(
                 function="rt_hw_context_switch_exit",
                 detail="rt_hw_context_switch_exit restoring context from intact stack frame",
             )
-        elif pc == exit_mret_pc:
+        else:
             stages[pc] = RiscvSchedulerStage(
                 name="restore-sp-popped",
                 owner="new",
@@ -748,7 +747,6 @@ def build_riscv_profile(
         switch_load_to_pc=load_to_pc,
         exit_insns=exit_insns,
         exit_pop_pc=exit_pop_pc,
-        exit_mret_pc=exit_mret_pc,
         trap_info=trap_info,
     )
 

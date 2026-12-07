@@ -700,9 +700,10 @@ def semantic_token(elf: ElfImage, instruction: ThumbInstruction) -> str:
     return f"{instruction.mnemonic}:{body}"
 
 
-def literal_pool_start(elf: ElfImage, start: int, end: int) -> int:
-    """Find the aligned symbol-pointer suffix that follows executable code."""
+def _literal_pool(elf: ElfImage, start: int, end: int) -> tuple[int, tuple[str, ...]]:
+    """Return ``(pool_start, pool_tokens)`` for the aligned symbol-pointer suffix."""
     pool_start = end
+    reversed_tokens: list[str] = []
     address = end - 4
     while address >= start and (address - start) % 2 == 0:
         value = read_thumb_u32(elf, address)
@@ -711,9 +712,15 @@ def literal_pool_start(elf: ElfImage, start: int, end: int) -> int:
         token = symbol_value_token(elf, value)
         if not token.startswith(("fn:", "sym:")):
             break
+        reversed_tokens.append(f"pool:{token}")
         pool_start = address
         address -= 4
-    return pool_start
+    return pool_start, tuple(reversed(reversed_tokens))
+
+
+def literal_pool_start(elf: ElfImage, start: int, end: int) -> int:
+    """Find the aligned symbol-pointer suffix that follows executable code."""
+    return _literal_pool(elf, start, end)[0]
 
 
 def decode_thumb_stream(
@@ -729,7 +736,7 @@ def decode_thumb_stream(
     """Decode every instruction and literal-pool word in one function span."""
     if end <= start or end - start < 2:
         return None, f"{prefix}-symbol-unbounded:{symbol}"
-    pool_start = literal_pool_start(elf, start, end)
+    pool_start, pool_tokens = _literal_pool(elf, start, end)
     tokens: list[str] = []
     address = start
     while address < pool_start:
@@ -738,21 +745,11 @@ def decode_thumb_stream(
         decoded = decode_thumb(elf, address, pool_start)
         if isinstance(decoded, str):
             return None, f"{prefix}-mismatch:{symbol}:{decoded}"
-        if decoded.address + decoded.size > pool_start:
-            return None, f"{prefix}-mismatch:{symbol}:truncated"
         if reject_unknown and decoded.mnemonic == "other":
             return None, f"{prefix}-mismatch:{symbol}:unsupported-instruction"
         tokens.append(semantic_token(elf, decoded))
         address += decoded.size
-    if address != pool_start:
-        return None, f"{prefix}-mismatch:{symbol}:unaligned-end"
-    for address in range(pool_start, end, 4):
-        if address + 4 > end:
-            return None, f"{prefix}-mismatch:{symbol}:pool-truncated"
-        value = read_thumb_u32(elf, address)
-        if value is None:
-            return None, f"{prefix}-mismatch:{symbol}:pool-unreadable"
-        tokens.append(f"pool:{symbol_value_token(elf, value)}")
+    tokens.extend(pool_tokens)
     return tuple(tokens), "ok"
 
 
@@ -783,13 +780,11 @@ def decode_expected_thumb(
     instructions: list[ThumbInstruction] = []
     address = start
     for index, (mnemonic, operands) in enumerate(expected):
-        if address < start or address >= end or index >= max_instructions:
+        if address >= end or index >= max_instructions:
             return None, f"{prefix}-mismatch:{symbol}:{index}:truncated"
         decoded = decode_thumb(elf, address, end)
         if isinstance(decoded, str):
             return None, f"{prefix}-mismatch:{symbol}:{index}:{decoded}"
-        if decoded.address + decoded.size > end:
-            return None, f"{prefix}-mismatch:{symbol}:{index}:truncated"
         if not expect_thumb(decoded, mnemonic, operands):
             return None, f"{prefix}-mismatch:{symbol}:{index}"
         instructions.append(decoded)

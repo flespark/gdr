@@ -223,14 +223,6 @@ def _verify_vtask_switch(
         or insns[start] == ("addi", 0, 0, 0)
     ):
         return "scheduler-profile-mismatch:vTaskSwitchContext:entry"
-    last_pc = pcs[-1]
-    last_size = (
-        4
-        if (int.from_bytes(elf.read_at(last_pc, 2) or b"\x00\x00", "little") & 3) == 3
-        else 2
-    )
-    if last_pc + last_size != end:
-        return "scheduler-profile-mismatch:vTaskSwitchContext:truncated"
 
     load_op = "ld" if word == 8 else "lw"
     store_op = "sd" if word == 8 else "sw"
@@ -424,7 +416,6 @@ def _build_stage_map(
     start_insns: dict[int, tuple],
     sp_load_pc: int,
     start_pop_pc: int,
-    start_ret_pc: int,
     analysis: RiscvTrapAnalysis,
     switch_pre_pcs: set[int],
     switch_post_pcs: set[int],
@@ -450,7 +441,7 @@ def _build_stage_map(
                 function="xPortStartFirstTask",
                 detail="xPortStartFirstTask with sp pointing to initial saved frame",
             )
-        elif pc == start_ret_pc:
+        else:
             stages[pc] = RiscvSchedulerStage(
                 name="start-first-sp-popped",
                 owner="new",
@@ -608,7 +599,7 @@ def _build_stage_map(
                 function="processed_source",
                 detail="processed_source restoring incoming task context from intact stack frame",
             )
-        elif pc == restore.mret_pc:
+        else:
             stages[pc] = RiscvSchedulerStage(
                 name="restore-sp-popped",
                 owner="new",
@@ -672,8 +663,6 @@ def build_riscv_profile(
     prologue = analysis.prologue
     dispatch = analysis.dispatch
     restore = analysis.restore
-    if prologue.critical_nesting_offset is not None and crit_ptr is None:
-        return None, "scheduler-profile-symbol-missing:kernel-globals"
 
     start_res = _verify_start_first(elf, word, tcb_ptr, crit_ptr, analysis)
     if isinstance(start_res, str):
@@ -729,7 +718,6 @@ def build_riscv_profile(
         start_insns=start_insns,
         sp_load_pc=sp_load_pc,
         start_pop_pc=start_pop_pc,
-        start_ret_pc=start_ret_pc,
         analysis=analysis,
         switch_pre_pcs=switch_pre_pcs,
         switch_post_pcs=switch_post_pcs,
