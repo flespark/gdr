@@ -262,15 +262,22 @@ def test_runtime_dependencies_stay_empty():
     dev = project["dependency-groups"]["dev"]
     assert any(item.startswith("pyelftools") for item in dev)
     assert any(item.startswith("capstone") for item in dev)
-    forbidden_dev = {"angr", "unicorn", "unicornafl", "claripy"}
+    forbidden_dev = {"angr", "unicorn", "unicornafl", "claripy", "mutmut"}
     for entry in dev:
         pkg = re.split(r"[<>=!~;\[\s]", entry, maxsplit=1)[0].lower()
-        assert pkg not in forbidden_dev, f"fuzzing package leaked into dev: {entry}"
+        assert pkg not in forbidden_dev, (
+            f"fuzzing/mutation package leaked into dev: {entry}"
+        )
     fuzz_smoke = project["dependency-groups"].get("fuzz-smoke", [])
     fuzz_pkgs = {
         re.split(r"[<>=!~;\[\s]", entry, maxsplit=1)[0].lower() for entry in fuzz_smoke
     }
     assert fuzz_pkgs == {"unicorn"}
+    mutation = project["dependency-groups"].get("mutation", [])
+    mutation_pkgs = {
+        re.split(r"[<>=!~;\[\s]", entry, maxsplit=1)[0].lower() for entry in mutation
+    }
+    assert mutation_pkgs == {"mutmut"}
 
 
 def test_production_never_hardcodes_compiled_stream_fingerprints():
@@ -317,8 +324,9 @@ def test_production_never_imports_oracle_packages():
                     "unicorn",
                     "unicornafl",
                     "claripy",
+                    "mutmut",
                 }
             )
-    assert not violations, "oracle package imported by production: " + ", ".join(
-        violations
+    assert not violations, (
+        "oracle/mutation package imported by production: " + ", ".join(violations)
     )

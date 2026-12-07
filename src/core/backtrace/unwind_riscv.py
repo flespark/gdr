@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 try:
     import gdb  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - exercised under unit mocks
+except ImportError:  # pragma: no cover -- exercised under unit mocks
     gdb = None
 
 MSTATUS_MIE = 1 << 3

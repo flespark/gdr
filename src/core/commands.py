@@ -893,7 +893,7 @@ def render_watches() -> None:
             # unreadable entry cannot silence the rest; the entry stays
             # watched and retries on the next stop.
             _render_one(adapter, entry)
-    except Exception:  # pragma: no cover - defensive event-loop guard
+    except Exception:  # pragma: no cover -- defensive event-loop guard
         return
 
 
@@ -905,7 +905,7 @@ def _render_one(adapter, entry: Watch) -> None:
     """
     try:
         _render_entry(adapter, entry)
-    except Exception:  # pragma: no cover - defensive event-loop guard
+    except Exception:  # pragma: no cover -- defensive event-loop guard
         return
 
 
@@ -970,7 +970,7 @@ def _render_entry(adapter, entry: Watch) -> None:
 _registered_functions: set[str] = set()
 
 
-if gdb is not None:  # pragma: no cover - gdb.Function exists only in GDB
+if gdb is not None:  # pragma: no cover -- gdb.Function exists only in GDB
 
     class GdrTaskFunction(gdb.Function):
         """Return a target-native task value by name, address or symbol.

@@ -488,7 +488,7 @@ def _register_session_events() -> None:
             # connection cannot interleave handlers; render_watches never
             # raises itself, and this guard covers the import boundary too.
             render_watches()
-        except Exception:  # pragma: no cover - defensive event-loop guard
+        except Exception:  # pragma: no cover -- defensive event-loop guard
             # NOTE: an event hook that raises aborts GDB's event dispatch
             # and prints a raw traceback into the prompt; generation is a
             # cache hint, so losing one bump is preferable to that.
@@ -506,7 +506,7 @@ def _register_session_events() -> None:
             reset_adapter = getattr(adapter, "reset", None)
             if reset_adapter is not None:
                 reset_adapter()
-        except Exception:  # pragma: no cover - defensive event-loop guard
+        except Exception:  # pragma: no cover -- defensive event-loop guard
             # NOTE: same as on_stop; a reflash must not crash the session
             # if one cache clear fails.
             return
@@ -514,7 +514,7 @@ def _register_session_events() -> None:
     try:
         gdb.events.stop.connect(on_stop)
         gdb.events.new_objfile.connect(on_new_objfile)
-    except Exception:  # pragma: no cover - older GDB event API
+    except Exception:  # pragma: no cover -- older GDB event API
         # NOTE: gdb.events exists from GDB 7.9; a build without it still
         # serves every command, it just cannot auto-invalidate caches.
         return
