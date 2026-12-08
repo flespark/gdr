@@ -10,3 +10,6 @@ branch:
             type: input
             required: true
             default: "300"
+      - name: Mutation Tier 1
+        description: Run full Tier 1 mutmut mutation gate across all pure logic modules
+        event: web_trigger_mutation_tier1

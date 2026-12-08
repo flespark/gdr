@@ -54,7 +54,9 @@ All commands run via `uv run` (auto-activates the `.venv`):
 | `uv run ruff format .` | Format (black-compatible) |
 | `uv run ruff format --check .` | Verify formatting without writing |
 | `uv run pyright` | Type check |
-| `uv run pytest tests/unit --cov` | Run unit tests and enforce core coverage |
+| `uv run pytest tests/unit --cov` | Run unit tests and measure `src/` branch coverage |
+| `uv run python3 ci/checks/coverage_gate.py --coverage-json <path>` | Enforce per-module Tier 1 (100%/100%) and Tier 2 (>=95%/95%) coverage, manifest completeness, and `# pragma: no cover` ceilings |
+| `uv run --group mutation python3 ci/checks/mutation_gate.py --module <path>` | Run isolated Tier 1 `mutmut` gate (>=95% kill rate; also supports `--changed` and `--all`) |
 | `uv run vale <files>` | Run Vale prose/comment rules on Markdown, C/TypeScript comments, and Python comments/docstrings after `uv run vale sync` (`uv run pre-commit run vale --all-files` for repo-wide check) |
 | `python3 ci/checks/docs_gate.py` | Run doc budgets, Markdown link/anchor, HEAD path, CHANGELOG, generated-doc, and adapter checks |
 | `python3 ci/scripts/gen_docs.py` | Render `docs/user/{en,zh}/reference/generated/*.md` from `HelpTree` definitions (`--check` verifies freshness) |
@@ -92,7 +94,8 @@ BSP/toolchain before sharing a patch.
 
 | Verification axis | CNB pipeline | CLI matrix / command |
 | --- | --- | --- |
-| Python lint, pyright, hooks, unit coverage (3.14 & 3.10) | `validate` | `uv run pytest tests/unit --cov` |
+| Python lint, pyright, hooks, two-tier unit coverage (3.14 & 3.10) | `validate` | `uv run pytest tests/unit --cov`, `ci/checks/coverage_gate.py` |
+| Tier 1 pure-logic mutation gate (PR incremental / weekly full sweep) | `mutation-pr`, `mutation-tier1` | `uv run --group mutation python3 ci/checks/mutation_gate.py` |
 | VS Code build, schema check, tests, VSIX | `extension` | See `vscode/README.md`. |
 | GDB version scope Python API + GDB 12 baseline | `compat-gdb` | `ci/checks/gdb_api.py`, `matrix gdb12` |
 | Latest stable upstream GNU GDB upper-bound closed-loop | `compat-gdb-latest` | `ci/scripts/build_latest_gdb.py`, `matrix gdb-latest` |

@@ -1,19 +1,21 @@
 # CNB pipeline for GDR.
 #
 # Pipelines:
-#  1. validate — ruff, pyright, docs gate, Vale, pre-commit hooks, and unit coverage on Python 3.14 & 3.10
-#  2. extension — VSCode client vendor/schema check, type-check, tests, VSIX packaging (+ commit attachment on push)
-#  3. publish-qemu-matrix-image — re-tag cached QEMU matrix image under timestamped & latest tags (push only)
-#  4. publish-gdb12-compat-image — re-tag cached GDB 12 image under timestamped & latest tags (push only)
-#  5. publish-gdb-latest-compat-image — re-tag cached latest-GDB image under timestamped & latest tags (push only)
-#  6. publish-fuzz-image — re-tag cached fuzz image under timestamped & latest tags (push only)
-#  7. compat-gdb — GDB 12/13/15/16/latest API surface + GDB 12 / Python 3.10 Cortex-A9 closed-loop (push, or PR touching runtime/gdb_api/Dockerfile.gdb12)
-#  8. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API surface + Cortex-A9 closed-loop (monthly cron, 1st 03:00 Asia/Shanghai)
-#  9. bare-eh-frame — RTOS-independent RISC-V .eh_frame/.eh_frame_hdr CFI decoder suite
-# 10. rtthread — RT-Thread closed-loop suite (ARM Cortex-M ports -> ARM Cortex-A9 -> RISC-V RV32/RV64)
-# 11. freertos — FreeRTOS closed-loop suite (static snapshot -> ARM M3/M0/M4/M33/SMP+MPU -> RISC-V RV32/RV64)
-# 12. fuzz-unwind — differential angr + AFL++ unicornafl unwind fuzzing (auto-scaled parallel workers on push/PR and manual web_trigger with configurable FUZZ_DURATION)
-# 13. release — source archives, release VSIX, and CNB Release on every pushed tag
+#  1. validate — ruff, pyright, docs gate, Vale, pre-commit hooks, and two-tier unit coverage on Python 3.14 & 3.10
+#  2. mutation-pr — incremental Tier 1 mutmut gate (>=95% per modified module) on pull requests
+#  3. mutation-tier1 — full Tier 1 mutmut sweep across all pure logic modules (weekly cron + manual trigger)
+#  4. extension — VSCode client vendor/schema check, type-check, tests, VSIX packaging (+ commit attachment on push)
+#  5. publish-qemu-matrix-image — re-tag cached QEMU matrix image under timestamped & latest tags (push only)
+#  6. publish-gdb12-compat-image — re-tag cached GDB 12 image under timestamped & latest tags (push only)
+#  7. publish-gdb-latest-compat-image — re-tag cached latest-GDB image under timestamped & latest tags (push only)
+#  8. publish-fuzz-image — re-tag cached fuzz image under timestamped & latest tags (push only)
+#  9. compat-gdb — GDB 12/13/15/16/latest API surface + GDB 12 / Python 3.10 Cortex-A9 closed-loop (push, or PR touching runtime/gdb_api/Dockerfile.gdb12)
+# 10. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API surface + Cortex-A9 closed-loop (monthly cron, 1st 03:00 Asia/Shanghai)
+# 11. bare-eh-frame — RTOS-independent RISC-V .eh_frame/.eh_frame_hdr CFI decoder suite
+# 12. rtthread — RT-Thread closed-loop suite (ARM Cortex-M ports -> ARM Cortex-A9 -> RISC-V RV32/RV64)
+# 13. freertos — FreeRTOS closed-loop suite (static snapshot -> ARM M3/M0/M4/M33/SMP+MPU -> RISC-V RV32/RV64)
+# 14. fuzz-unwind — differential angr + AFL++ unicornafl unwind fuzzing (auto-scaled parallel workers on push/PR and manual web_trigger with configurable FUZZ_DURATION)
+# 15. release — source archives, release VSIX, and CNB Release on every pushed tag
 #
 # Closed-loop pipelines build their environments with `docker.build` keyed by
 # Dockerfile hash (`by` / `versionBy`), so unchanged Dockerfiles reuse the
@@ -60,7 +62,10 @@
     - name: repository hooks
       script: SKIP=ruff,ruff-format,pyright,vale,docs-gate uv run pre-commit run --all-files
     - name: unit test coverage (Python 3.14)
-      script: uv run pytest tests/unit -v --cov
+      script: |
+        set -eu
+        uv run pytest tests/unit -v --cov --cov-report=term-missing --cov-report=json:/tmp/coverage-py314.json
+        uv run python3 ci/checks/coverage_gate.py --coverage-json /tmp/coverage-py314.json
     - name: docs build
       env:
         UV_PROJECT_ENVIRONMENT: /tmp/venv-docs
@@ -78,7 +83,52 @@
         set -eu
         pip install --quiet uv
         uv sync --locked --group dev
-        uv run pytest tests/unit -v --cov
+        uv run pytest tests/unit -v --cov --cov-report=term-missing --cov-report=json:/tmp/coverage-py310.json
+        uv run python3 ci/checks/coverage_gate.py --coverage-json /tmp/coverage-py310.json
+
+# ---------------------------------------------------------------------------
+# Isolated mutmut mutation testing for Tier 1 pure logic modules.
+# ---------------------------------------------------------------------------
+.mutation-pr: &mutation-pr
+  name: mutation-pr
+  docker:
+    image: python:3.14
+  env:
+    UV_PROJECT_ENVIRONMENT: /tmp/venv-mutation
+  stages:
+    - name: install (Python 3.14 + mutation)
+      script: |
+        set -eu
+        pip install --quiet uv
+        uv sync --locked --group dev --group mutation
+    - name: incremental Tier 1 mutation gate
+      script: |
+        set -eu
+        BASE_REF="${CNB_PULL_REQUEST_TARGET_SHA:-}"
+        if [ -z "$BASE_REF" ]; then
+          TARGET_BRANCH="${CNB_BRANCH:-main}"
+          git fetch --no-tags --depth=1 origin "$TARGET_BRANCH"
+          BASE_REF="FETCH_HEAD"
+        elif ! git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          BASE_REF="FETCH_HEAD"
+        fi
+        uv run --group mutation python3 ci/checks/mutation_gate.py --changed --base "$BASE_REF"
+
+.mutation-tier1: &mutation-tier1
+  name: mutation-tier1
+  docker:
+    image: python:3.14
+  env:
+    UV_PROJECT_ENVIRONMENT: /tmp/venv-mutation
+  stages:
+    - name: install (Python 3.14 + mutation)
+      script: |
+        set -eu
+        pip install --quiet uv
+        uv sync --locked --group dev --group mutation
+    - name: full Tier 1 mutation gate
+      script: uv run --group mutation python3 ci/checks/mutation_gate.py --all
 
 # ---------------------------------------------------------------------------
 # Extension lane: the VSCode client under vscode/. Node 24 is required for
@@ -453,8 +503,18 @@ main: # branch: main
   "crontab: 0 3 1 * *":
     - <<: *compat-gdb-latest
 
+  # Weekly full Tier 1 mutation sweep (Sunday 04:00 Asia/Shanghai) catches
+  # cross-module regressions when shared helpers or tests change.
+  "crontab: 0 4 * * 0":
+    - <<: *mutation-tier1
+
   pull_request:
     - <<: *validate
+    - <<: *mutation-pr
+      ifModify:
+        - "src/**"
+        - "ci/checks/mutation_gate.py"
+        - "ci/checks/coverage_mutation_tiers.json"
     - <<: *extension
     - <<: *compat-gdb
       ifModify:
@@ -471,6 +531,8 @@ main: # branch: main
     - <<: *fuzz-unwind
   web_trigger_fuzz_unwind:
     - <<: *fuzz-unwind
+  web_trigger_mutation_tier1:
+    - <<: *mutation-tier1
   api_trigger:
     - <<: *validate
     - <<: *extension
@@ -481,6 +543,8 @@ main: # branch: main
     - <<: *fuzz-unwind
   api_trigger_fuzz_unwind:
     - <<: *fuzz-unwind
+  api_trigger_mutation_tier1:
+    - <<: *mutation-tier1
 
 # `$` applies to every reference. CNB sets CNB_BRANCH to the pushed tag when
 # `tag_push` fires. The imported Secret repository file provides

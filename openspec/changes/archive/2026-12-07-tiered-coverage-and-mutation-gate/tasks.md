@@ -23,9 +23,9 @@
 
 ## 4. Full Gate Lock-In, CI Pipelines & Documentation
 
-- [ ] 4.1 Remove any temporary ratchet entries from `ci/checks/coverage_mutation_tiers.json`, wire `ci/checks/coverage_gate.py` into CNB `validate` (Python 3.14 and Python 3.10), add PR incremental `mutation_gate.py --changed` and scheduled/manual full Tier 1 `mutation_gate.py --all` stages to `.cnb.yml`; verify YAML validity and local execution of `coverage_gate.py` and `mutation_gate.py --all`.
-- [ ] 4.2 Update `docs/dev/testing.md`, `ci/README.md`, and `AGENTS.md` to document the two-tier coverage contract, `mutmut` command workflow, and `# pragma: no cover` policy; verify `python3 ci/checks/docs_gate.py`, `uv run vale <changed-files>`, and `uv run pre-commit run markdownlint --files <changed-md-files>` pass.
-- [ ] 4.3 Run full repository verification (`uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run pytest tests/unit --cov` + `coverage_gate.py` without cached fixtures, `mutation_gate.py --all`, `python3 ci/checks/docs_gate.py`, `gdr-arch-audit`, and `gdr-prose-audit`) and confirm zero regressions.
+- [x] 4.1 Remove any temporary ratchet entries from `ci/checks/coverage_mutation_tiers.json`, wire `ci/checks/coverage_gate.py` into CNB `validate` (Python 3.14 and Python 3.10), add PR incremental `mutation_gate.py --changed` and scheduled/manual full Tier 1 `mutation_gate.py --all` stages to `.cnb.yml`; verify YAML validity and local execution of `coverage_gate.py` and `mutation_gate.py --all`.
+- [x] 4.2 Update `docs/dev/testing.md`, `ci/README.md`, and `AGENTS.md` to document the two-tier coverage contract, `mutmut` command workflow, and `# pragma: no cover` policy; verify `python3 ci/checks/docs_gate.py`, `uv run vale <changed-files>`, and `uv run pre-commit run markdownlint --files <changed-md-files>` pass.
+- [x] 4.3 Run full repository verification (`uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run pytest tests/unit --cov` + `coverage_gate.py` without cached fixtures, `mutation_gate.py --all`, `python3 ci/checks/docs_gate.py`, `gdr-arch-audit`, and `gdr-prose-audit`) and confirm zero regressions.
 
 ## Workflow follow-up
 

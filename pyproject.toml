@@ -169,9 +169,8 @@ testpaths = ["tests"]
 addopts = "-ra"
 
 # ---------------------------------------------------------------------------
-# NOTE: Layout and navigation depend on target types and memory. The QEMU
-# integration suite verifies live traversal in core.layout, rtthread.navigation,
-# and freertos.navigation.
+# Coverage: per-module Tier 1 (100% stmt / 100% branch) and Tier 2 (>=95%
+# stmt / >=95% branch) gates are enforced by ci/checks/coverage_gate.py.
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 branch = true
@@ -179,8 +178,7 @@ source = ["src"]
 omit = ["src/**/__init__.py"]
 
 [tool.coverage.report]
-# TODO: raise fail_under once Stage 2/3 modules satisfy the two-tier gates.
-fail_under = 84
+fail_under = 95
 show_missing = true
 exclude_also = [
     "if TYPE_CHECKING:",

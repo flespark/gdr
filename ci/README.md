@@ -165,6 +165,9 @@ and stay separate from `ci/testing/`:
 
 | Path | Role and usage |
 | --- | --- |
+| `ci/checks/coverage_mutation_tiers.json` | Authoritative tier manifest classifying every non-`__init__.py` production module under `src/` into Tier 1 (with per-module functional test mappings) or Tier 2 (with per-file `# pragma: no cover` ceilings). |
+| `ci/checks/coverage_gate.py` | Enforces manifest completeness against `src/`, independent per-module statement and pure-branch floors (`100%`/`100%` Tier 1, `>= 95%`/`>= 95%` Tier 2) from `coverage json`, and `# pragma: no cover -- <reason>` format and ceilings. |
+| `ci/checks/mutation_gate.py` | Runs `mutmut` inside a temporary scratch copy of `src/`, `tests/`, and `ci/` using each Tier 1 module's mapped functional unit tests (`--module`, `--changed --base`, `--all`, `--show-survivors`) and enforces a `>= 95.0%` kill rate. |
 | `ci/checks/gdb_api.py` | Parses unguarded `gdb.*` attribute chains and imports from runtime packages via `ast`, pairs them with essential GDB built-in class member probes (`gdb.Value`, `gdb.Type`, `gdb.Frame`, etc.), resolves every attribute inside the target GDB's embedded Python interpreter, and verifies `source src/gdr.py` plus importing every runtime module. Accepts `--gdb`, `--expected-major`, and `--min-major`. |
 | `ci/checks/gdb-python.sh` | Preflight invoked by `doctor`: verifies embedded Python (`>= 3.10`), optional `--major` / `--python` pins, and optional `--architecture` support (e.g. `riscv:rv64`). |
 | `ci/scripts/gdb-api-apt.sh` | Container helper for minimal Debian/Ubuntu images: installs distro `gdb-multiarch` and `python3` (handling CNB's `/etc/localtime` bind-mount `tzdata.postinst` `EBUSY` on Ubuntu 24.04) and executes `ci/checks/gdb_api.py`. |
@@ -174,6 +177,8 @@ and stay separate from `ci/testing/`:
 | `ci/release/publish-cnb.sh` | Publishes source archives and the versioned VSIX built by `vscode/scripts/build-vsix.sh` as a CNB Release using `CNB_TOKEN`. |
 
 ```bash
+python3 ci/checks/coverage_gate.py --coverage-json /tmp/coverage.json
+uv run --group mutation python3 ci/checks/mutation_gate.py --changed --base origin/main
 python3 ci/checks/gdb_api.py --gdb gdb-multiarch
 python3 ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest
 ```
@@ -186,7 +191,8 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
   `.github/dependabot.yml`):
   - `ci.yml` runs host-side validation on `main` push and PRs: `validate`
     (Python 3.10 & 3.14: `ruff check`, `ruff format --check`, `pyright`,
-    remaining `pre-commit` hooks, `pytest tests/unit --cov`) and `extension`
+    remaining `pre-commit` hooks, `pytest tests/unit --cov` with
+    `ci/checks/coverage_gate.py`) and `extension`
     (Node 24: `npm ci`, `npm run vendor`, `check-vendored-schema.py`,
     `check-types`, `npm test`, VSIX packaging and build-artifact upload). All
     workflow actions are pinned to commit SHAs and tracked by Dependabot.
@@ -202,7 +208,9 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 
 | Pipeline | Trigger | What it runs |
 | --- | --- | --- |
-| `validate` | `main` push, PR | `ruff`, `pyright`, `pre-commit` hooks, and unit branch coverage on Python 3.14 and 3.10 in isolated virtual environments. |
+| `validate` | `main` push, PR | `ruff`, `pyright`, `pre-commit` hooks, and two-tier unit coverage plus pragma audit (`ci/checks/coverage_gate.py`) on Python 3.14 and 3.10 in isolated virtual environments. |
+| `mutation-pr` | PR with `ifModify` (`src/**`, `ci/checks/mutation_gate.py`, `ci/checks/coverage_mutation_tiers.json`) | Installs `--group dev --group mutation` and runs `ci/checks/mutation_gate.py --changed` against `CNB_PULL_REQUEST_TARGET_SHA` (fallback `origin/${CNB_BRANCH:-main}`). |
+| `mutation-tier1` | Weekly cron (`0 4 * * 0`, Sunday 04:00 Asia/Shanghai), `web_trigger_mutation_tier1`, `api_trigger_mutation_tier1` | Runs `ci/checks/mutation_gate.py --all` across all Tier 1 pure logic modules. |
 | `extension` | `main` push, PR | Node 24 vendor/schema check, `check-types`, `npm test`, and VSIX packaging; attaches `vscode/gdb-rtos-views.vsix` via `cnbcool/attachments` on `main` push. |
 | `compat-gdb` | `main` push; PR with `ifModify` (`src/**`, `ci/checks/gdb_api.py`, `ci/containers/Dockerfile.gdb12`) | GDB Python API compatibility checks across GDB 12 (Ubuntu 22.04 / Py 3.10), 13 (Debian bookworm / Py 3.11), 15 (Ubuntu 24.04 / Py 3.12), 16 (Debian trixie / Py 3.13), and latest (Debian sid) via `ci/scripts/gdb-api-apt.sh`, plus `matrix gdb12` Cortex-A9 closed-loop. |
 | `compat-gdb-latest` | Monthly cron (`0 3 1 * *`, 1st 03:00 Asia/Shanghai) | Builds latest stable upstream GNU GDB via `ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest`, checks `gdb_api.py --min-major 16`, and runs `matrix gdb-latest --gdb /opt/gdb-latest/bin/gdb-multiarch`. |
@@ -227,7 +235,7 @@ the cached registry image directly without rebuilding.
 | `testing/matrix.py` | Explicit lane coordinates, artifact lists, and architecture-partitioned matrix groups. |
 | `testing/runner.py` | Tool registration, locks, source fetch retries, manifest fingerprints, builds, and pytest transport. |
 | `testing/containers.py` | Podman configuration, profile/platform image builds, macOS VM lifecycle, and mounts. |
-| `checks/` | GDB Python API compatibility check (`gdb_api.py`) and embedded-Python/ISA preflight (`gdb-python.sh`). |
+| `checks/` | Two-tier coverage and pragma gate (`coverage_gate.py`, `coverage_mutation_tiers.json`), isolated Tier 1 mutation gate (`mutation_gate.py`), docs gate (`docs_gate.py`), GDB Python API compatibility check (`gdb_api.py`), and embedded-Python/ISA preflight (`gdb-python.sh`). |
 | `scripts/` | Container helper scripts (`gdb-api-apt.sh`, `build_latest_gdb.py`). |
 | `containers/` | Image definitions (`Dockerfile`, `Dockerfile.gdb12`, `Dockerfile.gdb-latest`, `Dockerfile.fuzz`). |
 | `fuzz/` | Differential unwind fuzzing corpus, `angr` seed synthesis, `unicornafl` harness, oracle, and triage ([fuzz README](fuzz/README.md)). |

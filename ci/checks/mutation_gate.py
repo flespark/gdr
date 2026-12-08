@@ -17,7 +17,8 @@ from pathlib import Path
 
 try:
     from ci.checks import coverage_gate
-except ImportError:  # Direct script invocation without repo root on sys.path.
+except ImportError:
+    # NOTE: Direct script invocation does not place the repository root on sys.path.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from ci.checks import coverage_gate
 
