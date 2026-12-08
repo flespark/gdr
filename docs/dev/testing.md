@@ -34,11 +34,11 @@ in [`architecture.md`](architecture.md), [`backtrace.md`](backtrace.md), and
 
 ```text
 tests/
-  unit/                host-only (no QEMU, no live GDB; pytest + branch coverage >= 85%)
+  unit/                host-only (no QEMU, no live GDB; two-tier branch coverage & Tier 1 mutation gate)
     core/              core modules, decoders/unwinder, static invariants, differential oracles
     rtthread/          RT-Thread adapter, layouts, diagnostics, backtrace/scheduler profiles
     freertos/          FreeRTOS adapter, layouts, objects, heap, backtrace/scheduler profiles
-    ci/                shared integration runner framework (ci/testing/) and host ci/fuzz/ tests
+    ci/                shared integration runner (ci/testing/), coverage/mutation gates, and host ci/fuzz/ tests
   support/             RTOS-neutral harnesses, session transport, independent profiles/oracles
   integration/         closed-loop suites against real firmware (driven via ci/test.py)
     conftest.py        session-scoped QEMU/GDB fixtures and lane collection filter
@@ -48,15 +48,44 @@ tests/
     bare/              RTOS-independent RV64 .eh_frame / .eh_frame_hdr CFI suite
 ```
 
-### `tests/unit/` — Host-side coverage, invariants, and oracles
+### `tests/unit/` — Host-side coverage, mutation, invariants, and oracles
 
-`uv run pytest tests/unit --cov` enforces branch coverage
-across the runtime modules listed in `[tool.coverage.run]` of `pyproject.toml`
-(hardware-independent `src/core/`, `src/rtthread/`, and `src/freertos/` modules, ELF and
-instruction decoders, stack parsers, and `backtrace/` subpackages). Focused
-unit tests and closed-loop QEMU suites verify layout and navigation modules
-where correctness depends on live target types and memory. Host coverage includes the GDB bridge and macro queries, source path
-resolution, terminal output, argument parsing and completion, and printer registration.
+`uv run pytest tests/unit --cov --cov-report=term-missing --cov-report=json:/tmp/coverage.json`
+measures statement and branch coverage across all non-`__init__.py` production
+modules under `src/`, and `ci/checks/coverage_gate.py` enforces two per-module
+tiers declared in `ci/checks/coverage_mutation_tiers.json` with zero cached
+fixtures:
+
+- **Tier 1 (pure logic)**: `100%` statement and `100%` pure-branch coverage,
+  zero `# pragma: no cover` markers, and `>= 95%` `mutmut` mutation kill rate
+  verified via `uv run --group mutation python3 ci/checks/mutation_gate.py`
+  (`--module <path>`, `--changed --base <ref>`, or `--all`). Mutation runs
+  execute in an isolated temporary directory against each module's mapped
+  functional unit tests so `mutants/` artifacts never enter the repository tree
+  and static AST/hygiene suites never run against mutated copies.
+- **Tier 2 (GDB glue, commands, navigation, and presentation)**: `>= 95%`
+  statement and `>= 95%` pure-branch coverage; every `# pragma: no cover` line
+  must carry a `-- <reason>` suffix and stay within the manifest's per-file
+  ceiling. Focused unit tests and closed-loop QEMU suites verify live target
+  traversal where correctness depends on target DWARF types and memory.
+
+`ci/checks/coverage_gate.py` rejects any unclassified production module under
+`src/` or stale manifest entry so new runtime modules cannot bypass coverage
+accounting. This design enforces independent per-module statement and
+pure-branch floors rather than a single aggregate `fail_under` percentage,
+preventing high-coverage files from masking missed branches in parsers or
+unwinders. Using an explicit manifest instead of AST `import gdb`
+auto-classification prevents silent tier drift during refactors and keeps
+help-prose and command-wiring modules out of mutation testing. Auditing
+reason-annotated `# pragma: no cover` markers against per-file ceilings
+prevents suppressing hard-to-reach branches instead of adding behavioral tests
+or removing dead code. Isolating `mutmut` inside `[dependency-groups].mutation`
+and a temporary scratch workspace keeps runtime and default dev dependencies
+free of mutation tooling, avoids `mutants/` collisions with static hygiene
+checks, counts timeouts and suspicious outcomes as non-killed, and reserves a
+bounded 5% margin for mathematically equivalent mutants. See
+[`architecture.md`](architecture.md) for per-module runtime responsibilities
+and [`ci/README.md`](../../ci/README.md) for hosted CI wiring.
 
 Locate existing unit tests and place new cases by following four conventions:
 
@@ -75,7 +104,8 @@ Locate existing unit tests and place new cases by following four conventions:
     their owning adapter domain modules; requires adapters to use core bridge
     primitives rather than inline `read_path`, raw `gdb.lookup_type`, or raw
     DWARF `.sizeof` / `.fields()` access; and blocks third-party runtime
-    dependencies or production imports of dev-only `pyelftools` / `capstone`.
+    dependencies or production imports of dev-only `pyelftools`, `capstone`, or
+    `mutmut`.
   - `tests/unit/core/test_code_hygiene.py` enforces the file line ceiling on
     production modules, `N/A` cell sentinels (reserving `"unavailable: <reason>"`
     for verdicts), shared `TARGET_ACCESS_ERRORS` handling without bare
@@ -89,11 +119,13 @@ Locate existing unit tests and place new cases by following four conventions:
   under `ci/.cache/fixtures` when the cache exists. Add encoding or decoder
   parity regressions here whenever extending binary parsers.
 - **Keep CI unit scope narrow**: `tests/unit/ci/test_ci_testing.py` tests
-  the shared integration framework (`ci/testing/`), and
-  `tests/unit/ci/test_fuzz_*.py` exercises host `ci/fuzz/` logic in the default
-  dev environment. Tests that execute an initializer or switch in Unicorn
-  use the optional `fuzz-smoke` group. Keep standalone scripts under
-  `ci/checks/`, `ci/scripts/`, and `ci/release/` outside these suites.
+  the shared integration framework (`ci/testing/`),
+  `tests/unit/ci/test_coverage_mutation_gates.py` tests
+  `ci/checks/coverage_gate.py` and `ci/checks/mutation_gate.py`, and `tests/unit/ci/test_fuzz_*.py` exercises
+  host `ci/fuzz/` logic in the default dev environment. Tests that execute an
+  initializer or switch in Unicorn use the optional `fuzz-smoke` group. Keep
+  other standalone scripts under `ci/checks/`, `ci/scripts/`, and `ci/release/`
+  outside these suites.
 
 ### `tests/support/` — Harnesses and independent test oracles
 
@@ -138,13 +170,24 @@ session-scoped `qemu` / `gdb` fixtures and per-test `gdb_session`, and isolates
 
 ### `ci/fuzz/` — Unwind fuzzing and fixture verification
 
-The runner checks the pure unwinder in `--mode smoke` and `--mode campaign`,
-compiled task initializers in `--mode init-slice`, and scheduler transitions
-in `--mode switch-step`. These checks complement live QEMU/GDB acceptance in
-`tests/integration/`, which gates RTOS kernel layouts, saved-context profiles,
-IRQ and fault transitions, and scheduler stops. See
-[`ci/fuzz/README.md`](../../ci/fuzz/README.md) for commands, fixture inputs,
-and regression promotion.
+Host-side Unicorn harnesses under `ci/fuzz/` exercise GDR's GDB-independent
+unwinding, profile-selection, and scheduler-classification layers directly:
+differential unwinder fuzzing with offline concolic seed synthesis in
+`--mode smoke` and `--mode campaign`, multi-optimization initial-stack parity
+in `--mode init-slice`, and per-PC scheduler-switch invariants in
+`--mode switch-step`. Running these sweeps against compiled firmware fixtures
+in Unicorn executes deterministically in seconds without the GDB single-step
+overhead or asynchronous timer preemption jitter of live QEMU/GDB sessions,
+while catching real compiler-optimization and ABI interactions that synthetic
+byte blobs or mocked scheduler routines miss. Heavy fuzzing tools stay isolated
+inside the dedicated fuzz container image and Unicorn stays confined to
+`[dependency-groups].fuzz-smoke` so runtime dependencies remain empty and
+default developer installs stay lightweight. Confirmed defects promote into
+standalone deterministic unit regressions under `tests/unit/`, while live
+QEMU/GDB suites in `tests/integration/` remain the sole gate for
+`ValidationLevel = "live"` port support, kernel layouts, hardware faults, and
+GDB wire behavior. See [`ci/fuzz/README.md`](../../ci/fuzz/README.md) for
+commands, fixture inputs, and regression promotion.
 
 ## Closed-loop verification flow
 

@@ -12,8 +12,8 @@ else:
 | Tier | Audience | Owns |
 | --- | --- | --- |
 | `README*.md`, `docs/user/{en,zh}/`, `zensical*.toml` | Users | Landing summary, bilingual guides, support matrix, generated CLI references |
-| `docs/dev/` (`architecture`, `backtrace`, `boundary`, `boundaries/<rtos>`, `testing`, `terminology`) | Design readers, contributors | Architecture and sole per-file inventory (`architecture.md`), RTOS-agnostic backtrace/limits, per-RTOS boundaries, test tiers, canonical terms |
-| `docs/dev/decisions.md` | Design readers | Durable RTOS-agnostic shipped architecture decisions |
+| `docs/dev/` (`architecture`, `backtrace`, `boundary`, `boundaries/<rtos>`, `testing`, `terminology`) | Design readers, contributors | Architecture and sole per-file inventory (`architecture.md`), RTOS-agnostic backtrace design/limits (`backtrace.md`), per-RTOS boundaries, test/verification design (`testing.md`), canonical terms |
+| `docs/dev/decisions.md` | Design readers | Cross-cutting RTOS-agnostic key design points (one paragraph, `<= 50` words per entry) |
 | `openspec/changes/` | Contributors, agents | Proposals, trade-offs, experiment logs, rejected alternatives (spillway) |
 | `ci/README.md`, `ci/<tier>/README.md`, `ci/fixture/*/README.md`, `vscode/README.md` | Maintainers, users | CI pipelines, fixture/tier operational docs, extension usage |
 | `CHANGELOG.md` | Users | User-visible behavior changes (`<=3` lines per bullet) |
@@ -22,6 +22,12 @@ else:
 
 1. **Placement and mode separation**: Keep one home per fact and never mix
    goal-oriented tutorials with lookup reference tables inside one section.
+   Place domain-specific design rationale as design explanations in its owning
+   topic document (`docs/dev/testing.md` for testing and verification design;
+   `docs/dev/backtrace.md` for backtrace design). Keep `docs/dev/decisions.md`
+   strictly to cross-cutting, RTOS-agnostic key design points that fit in one
+   paragraph (`<= 50` words per entry), linking to the owning topic document for
+   deeper design details.
 2. **Granularity and isolation**:
    - Keep per-file module ownership exclusively in `docs/dev/architecture.md`.
    - Omit instruction sequences, raw opcodes, register-bit arithmetic, and

@@ -23,18 +23,29 @@ task and validates its initial seed:
    `gdr init <rtos> <version>` against ELF symbols and `-g3` DWARF macros;
    kernel feature toggles and task-struct layouts derive from ELF DWARF.
 2. **ISA / ABI, saved-context, and scheduler verification**:
-   - **Saved-context profile selection**: Adapters select saved-context layouts
-     from ELF CPU/ABI attributes, kernel configuration macros, and compiled
-     port switch/trap evidence (supporting non-adjacent sized function spans
-     and linker relaxation), without relying on rigid instruction templates for
-     inlinable C helpers. Saved contexts decode only verified layouts.
+   - **Saved-context profile selection**: Optimizing compilers (`-O0` through
+     `-Ofast`, `-ffunction-sections`, `-Wl,--gc-sections`, shrink-wrapping, and
+     save/restore outlining) reshape compiled C prologues, epilogues, and
+     scheduler helpers and can reorder sections between port routines. Adapters
+     therefore select saved-context layouts from ELF CPU/ABI attributes, kernel
+     configuration macros, and pure-assembly or naked port switch/trap evidence
+     — bounding compiled port routines by each symbol's unique non-zero ELF
+     function size first (falling back to adjacent assembly labels only when
+     symbol size is zero) so section reordering never decodes intervening
+     functions — rather than matching brittle instruction templates against
+     inlinable C helpers. Saved contexts decode only verified layouts. When a
+     kernel TCB omits a live program counter, GDR reads a task's last PC from
+     its saved switch frame only when port evidence proves the frame layout and
+     the decoded address resolves to valid executable code or a proven entry
+     site; unproven PCs render `N/A`.
    - **Scheduler-transition verification**: Pure-assembly and naked switch/trap
      handlers are verified independently of compiled-C task-selection routines.
-     Optional static store-offset partitioning distinguishes pre-update and
-     post-update PCs when provable; when static offsets are unavailable or a
-     reachable PC is shared by both control-flow paths, runtime classification
-     determines task ownership from verified handler state and fails closed on
-     ambiguity.
+     When static store-offset analysis proves a unique task-pointer store with
+     shared return epilogues, three-way scheduler partitioning keeps exclusive
+     pre-update and post-update PCs on static stages and delegates only shared
+     PCs (or unpartitioned compiled-C paths) to runtime classification from
+     verified live handler state — avoiding both wholesale loss of static stages
+     and ambiguous ownership guesses, and failing closed on ambiguity.
 3. **Seed and segment bounds**:
    - Enforces kernel-recorded downward-growing task stack bounds via typed stack
      segments (`stack-bounds-unavailable` when absent).
@@ -67,14 +78,17 @@ below:
    - Handles integer and architectural VFP stack pops with register-range and
      stack-bounds validation, failing closed on unsupported or truncated
      programs.
-   - Because EHABI encodes one post-prologue program per function, an
-     unexecuted prologue at function entry — or at an exact stop PC inside a
-     bounded straight-line, stack-neutral prefix before the prologue — defers
-     to per-PC DWARF CFI or leaf proof (stopping with
-     `ehabi-prologue-unexecuted` when neither recovers a caller), and a
-     successful per-PC CFI step takes precedence over a conflicting EHABI
-     result. Explicit fatal `ehabi-*` stop reasons survive when CFI reports no
-     covering FDE.
+   - Because `.ARM.exidx` encodes one post-prologue program per function and
+     optimizing compilers can schedule stack-neutral instructions ahead of a
+     prologue, an unexecuted prologue at function entry — or at an exact stop PC
+     inside a bounded straight-line, stack-neutral prefix before the prologue —
+     defers to per-PC DWARF CFI or leaf proof (stopping with
+     `ehabi-prologue-unexecuted` when neither recovers a caller) instead of
+     applying post-prologue EHABI to an unpushed stack or stepping directly
+     without proof (which risks fabricating caller frames if execution jumped
+     into the prefix mid-block). A successful per-PC CFI step takes precedence
+     over a conflicting EHABI result, while explicit fatal `ehabi-*` stop
+     reasons survive when CFI reports no covering FDE.
 2. **DWARF CFI second**:
    - Evaluates `.debug_frame`/`.eh_frame` (CIE versions `1`, `3`, and `4`) with
      on-demand binary search of `.eh_frame_hdr` (`PT_GNU_EH_FRAME`) and linear
@@ -94,15 +108,24 @@ below:
      function and clears clobbered registers so stale values are not reused by
      callers.
 4. **Arm epilogue proof fourth** *(Arm ELFs only)*:
-   - Runs strictly on exact halted Arm instruction PCs inside `.ARM.exidx`-
-     covered sized functions, simulating the remaining straight-line epilogue
-     over bounds-checked stack reads up to the bounded lookahead ceiling.
+   - Because `.ARM.exidx` carries a single post-prologue unwind program and
+     default Arm builds without `-fasynchronous-unwind-tables` keep body CFA
+     rules constant across epilogue teardown in `.debug_frame`, halting
+     mid-epilogue causes post-prologue metadata to overshoot the caller frame.
+     On exact halted Arm instruction PCs inside `.ARM.exidx`-covered sized
+     functions, GDR therefore runs a bounded forward proof over its built-in,
+     zero-dependency instruction decoders and bounds-checked stack reads up to
+     the lookahead ceiling — recovering callers without an external
+     disassembler, asynchronous unwind tables, or raw stack scanning.
    - Fails closed on predicated execution blocks, conditional instructions,
-     branches, calls, unpopped indirect returns, and unknown code.
+     branches, calls, unpopped indirect returns, out-of-bounds reads, and
+     unknown code so false-predicated early returns never fabricate callers.
    - Supersedes stale post-prologue EHABI or constant-CFA non-async
      `.debug_frame` rows and records `method == "epilogue"`, while leaving
      per-PC asynchronous DWARF CFI authoritative. RISC-V never invokes Arm
-     epilogue proofs.
+     epilogue proofs because RISC-V uses per-PC DWARF CFI rather than
+     `.ARM.exidx`. Any newly admitted Arm epilogue encoding stays localized to
+     the built-in decoders with differential decoder parity tests.
 5. **Frame-pointer (`FP`) fallback last — strictly gap-only**:
    - Runs **only** when no earlier mechanism succeeded, frame-pointer fallback
      is enabled (disabled unconditionally on Armv7-A), and neither EHABI nor
