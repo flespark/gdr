@@ -475,7 +475,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else manifest.thresholds["tier1_mutation"]
     )
     results: list[ModuleMutationResult] = []
-    for mod in targets:
+    total_targets = len(targets)
+    for idx, mod in enumerate(targets, start=1):
+        if total_targets > 1:
+            print(f"[{idx}/{total_targets}] mutating {mod} ...", flush=True)
         result = run_module_mutation(
             root,
             mod,
@@ -487,22 +490,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         results.append(result)
         stream = sys.stdout if result.passed else sys.stderr
-        print(_format_result(result), file=stream)
+        print(_format_result(result), file=stream, flush=True)
         if not result.passed and result.survived_keys:
             print(
                 "  survivors: " + ", ".join(result.survived_keys),
                 file=sys.stderr,
+                flush=True,
             )
         if result.survivor_diffs:
             for key, diff in result.survivor_diffs:
-                print(f"--- survivor diff: {key} ---")
-                print(diff)
+                print(f"--- survivor diff: {key} ---", flush=True)
+                print(diff, flush=True)
 
     passed_count = sum(1 for r in results if r.passed)
     if len(results) > 1:
         print(
             f"mutation_gate: {passed_count}/{len(results)} Tier 1 modules passed "
-            f"(threshold >= {threshold:.2f}%)"
+            f"(threshold >= {threshold:.2f}%)",
+            flush=True,
         )
     return 0 if passed_count == len(results) else 1
 

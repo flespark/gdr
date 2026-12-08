@@ -95,6 +95,7 @@
     image: python:3.14
   env:
     UV_PROJECT_ENVIRONMENT: /tmp/venv-mutation
+    PYTHONUNBUFFERED: "1"
   stages:
     - name: install (Python 3.14 + mutation)
       script: |
@@ -121,6 +122,7 @@
     image: python:3.14
   env:
     UV_PROJECT_ENVIRONMENT: /tmp/venv-mutation
+    PYTHONUNBUFFERED: "1"
   stages:
     - name: install (Python 3.14 + mutation)
       script: |
