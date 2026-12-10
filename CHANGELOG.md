@@ -10,6 +10,7 @@ All notable changes to GDR are documented in this file.
 
 - `-h` and `--help` open structured help at GDR command roots and subcommands.
 - GCC `-Os`, `-O2`, and `-O3` firmware builds (with `-fno-lto -g3 -gdwarf-4 -funwind-tables`) are supported for RTOS inspection, diagnostics, saved task `PC`, and backtraces.
+- FreeRTOS `frt check` adds the `streambuffer` (`sb`) scope, reporting `BoundsCheck` for stream, message, and batching buffers.
 
 ### Changed
 
@@ -19,6 +20,8 @@ All notable changes to GDR are documented in this file.
 - GDR commands require double quotes around object names containing spaces.
   RTOS backtrace and watch accept `--max-depth` before or after the target.
 - `gdr api` diagnostics name missing subcommands and unknown operations.
+- Bare `rtt check` / `frt check` (alias `frt checks`) and explicit `check all` run full-path checks across all enabled scopes, with delayed `gdb.STDERR` progress after `0.5s` on slow connections.
+  `gdr api check [scope [target]]` accepts an optional scope and object target while keeping the `{findings, counts}` JSON schema and no-arg system-level behavior.
 
 ### Fixed
 
@@ -29,6 +32,7 @@ All notable changes to GDR are documented in this file.
   and missing `gdr api --out` paths are rejected before inspection or export.
 - `gdr init` rejects unknown options and `gdr reset` rejects surplus arguments
   before either command changes the active session.
+- RT-Thread `rtt check messagequeue` resolves the `msgqueue` alias cleanly, classifies `Consistency` and healthy `mempool` `FreeCountCheck` accurately, and skips unnecessary mailbox slot and message-queue payload reads during checks.
 
 ## [2026.05] - 2026-11-26
 

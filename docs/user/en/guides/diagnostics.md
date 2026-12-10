@@ -4,27 +4,36 @@ GDR validates kernel object invariants, inspects allocator counters and block ch
 
 ## Running Consistency Checks
 
-Regular list and summary commands (`system`, `tasks`, `heap`, object tables) display only failing or incomplete checks so healthy output stays compact. Use `check` to print every pass, failure, and skip along with the object address and observed field evidence:
+Regular list and summary commands (`system`, `tasks`, `heap`, object tables) display only failing or incomplete checks so healthy output stays compact. Use `check` to print every pass, failure, and skip along with the object address and observed field evidence. Bare `rtt check` and bare `frt check` (alias `frt checks`) run the full-path `all` sweep across system, heap, tasks or threads, timers, and enabled IPC or buffer scopes in one table. Explicit `rtt check all` and `frt check all` run the same sweep; `rtt check system` and `frt check system` restrict output to system-level checks.
 
 - **RT-Thread**:
 
   ```gdb
   (gdb) rtt check
+  (gdb) rtt check all
+  (gdb) rtt check system
   (gdb) rtt check heap
   (gdb) rtt check mutex mu0
   ```
 
-  Supported scopes: `system`, `heap`, `thread`, `semaphore`, `mutex`, `event`, `mailbox`, `messagequeue`, `mempool`, `timer` (plus an optional target name, symbol, or address).
+  Supported scopes: `all`, `system`, `heap`, `thread`, `semaphore`, `mutex`, `event`, `mailbox`, `messagequeue` (alias `msgqueue`), `mempool`, `timer`. Object scopes also accept an optional target name, symbol, or address.
 
 - **FreeRTOS** (`frt check` or alias `frt checks`):
 
   ```gdb
   (gdb) frt check
+  (gdb) frt check all
+  (gdb) frt check system
   (gdb) frt check heap
   (gdb) frt check queue cmd_q
+  (gdb) frt check streambuffer sb0
   ```
 
-  Supported scopes: `system`, `heap`, `task`, `queue`, `semaphore`, `mutex`, `timer`, `eventgroup` (plus an optional target name, symbol, or address).
+  Supported scopes: `all`, `system`, `heap`, `task`, `queue`, `semaphore`, `mutex`, `timer`, `eventgroup`, `streambuffer` (alias `sb`). Object scopes also accept an optional target name, symbol, or address. The `streambuffer` scope reports `BoundsCheck` for discovered stream, message, and batching buffers.
+
+During slow full-path `all` checks, once elapsed time reaches `0.5s`, the CLI reports delayed per-scope progress to `gdb.STDERR` and flushes each update. The final table remains on standard output, and JSON API responses stay free of progress text.
+
+For machine-readable checks, `gdr api check [scope [target]]` accepts the same scopes and optional object target, including `gdr api check all`. With no arguments, it reports system-level checks. The JSON response uses the `{findings, counts}` schema.
 
 ### Interpreting Verdicts
 
@@ -104,4 +113,5 @@ Use `<rtos> heap dump` to render a heap occupancy map as a colour-coded block bi
 ## Related Documentation
 
 - See exact `check` and `heap` fields in [RT-Thread Command Reference](../reference/generated/rtthread.md) and [FreeRTOS Command Reference](../reference/generated/freertos.md).
+- See command-tree and JSON API usage in [Debugging Workflow](workflow.md).
 - Review allocator and diagnostic boundaries in [Full Boundaries & Limits (`docs/dev/boundary.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md).

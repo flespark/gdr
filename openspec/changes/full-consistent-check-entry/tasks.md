@@ -19,7 +19,7 @@
 
 ## 4. Documentation Synchronization
 
-- [ ] 4.1 Regenerate `docs/user/{en,zh}/reference/generated/{rtthread,freertos}.md` via `python3 ci/scripts/gen_docs.py` and update `docs/user/{en,zh}/guides/diagnostics.md` (and `docs/dev/architecture.md` if adapter capability summary changes) to document bare `check` / `check all`, `frt check streambuffer`, and `gdr api check [scope [target]]`; verify with `python3 ci/scripts/gen_docs.py --check`, `python3 ci/checks/docs_gate.py`, `uv run vale`, and `uv run pre-commit run markdownlint --files <changed-md-files>`.
+- [x] 4.1 Regenerate `docs/user/{en,zh}/reference/generated/{rtthread,freertos}.md` via `python3 ci/scripts/gen_docs.py` and update `docs/user/{en,zh}/guides/diagnostics.md` (and `docs/dev/architecture.md` if adapter capability summary changes) to document bare `check` / `check all`, `frt check streambuffer`, and `gdr api check [scope [target]]`; verify with `python3 ci/scripts/gen_docs.py --check`, `python3 ci/checks/docs_gate.py`, `uv run vale`, and `uv run pre-commit run markdownlint --files <changed-md-files>`.
 
 ## 5. End-to-End Verification and Quality Gates
 

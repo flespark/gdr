@@ -4,24 +4,32 @@
 
 ## 一致性检查（`check`）
 
-日常命令（如 `system`、`heap` 与对象详情）只在高亮异常时输出 `fail` 或 `skipped` 项。需要核查所有校验规则（包括已通过项与因缺少符号而跳过的项）时，显式运行 `check` 命令：
+日常命令（如 `system`、`heap` 与对象详情）只在高亮异常时输出 `fail` 或 `skipped` 项。需要核查所有校验规则（包括已通过项与因缺少符号而跳过的项）时，运行 `check` 命令。不带范围的 `rtt check` 与 `frt check`（支持别名 `frt checks`）执行全路径 `all` 检查，在同一张表中覆盖系统、堆、任务或线程、定时器以及已启用的 IPC 或缓冲对象范围。显式执行 `rtt check all` 与 `frt check all` 运行相同的检查；`rtt check system` 与 `frt check system` 仅输出系统级检查结果。
 
 ```gdb
 # RT-Thread
 (gdb) rtt check
+(gdb) rtt check all
+(gdb) rtt check system
 (gdb) rtt check heap
 (gdb) rtt check mutex spi1_mtx
 
 # FreeRTOS（支持别名 frt checks）
 (gdb) frt check
+(gdb) frt check all
 (gdb) frt check system
 (gdb) frt check task worker1
+(gdb) frt check streambuffer sb0
 ```
 
 支持的检查范围：
 
-- **RT-Thread**：`rtt check [system|heap|thread|semaphore|mutex|event|mailbox|messagequeue|mempool|timer] [target]`
-- **FreeRTOS**：`frt check [system|heap|task|queue|semaphore|mutex|timer|eventgroup] [name]`
+- **RT-Thread**：`all`、`system`、`heap`、`thread`、`semaphore`、`mutex`、`event`、`mailbox`、`messagequeue`（别名 `msgqueue`）、`mempool`、`timer`。对象范围还支持可选的目标名称、符号或地址。
+- **FreeRTOS**：`all`、`system`、`heap`、`task`、`queue`、`semaphore`、`mutex`、`timer`、`eventgroup`、`streambuffer`（别名 `sb`）。对象范围还支持可选的目标名称、符号或地址。`streambuffer` 范围对发现的流缓冲区、消息缓冲区与批处理缓冲区报告 `BoundsCheck`。
+
+全路径 `all` 检查较慢时，一旦耗时达到 `0.5s`，CLI 会向 `gdb.STDERR` 输出延迟的分范围进度并立即刷新。最终表格仍写入标准输出，JSON API 响应不包含进度文本。
+
+机器可读检查使用 `gdr api check [scope [target]]`，支持与 CLI 相同的范围及可选对象目标，包括 `gdr api check all`。不带参数时仅报告系统级检查，JSON 响应采用 `{findings, counts}` schema。
 
 输出逐条给出对象名称与地址、检查项名称、结论（`ok`、`fail`、`skipped`）以及观测到的内存字段或地址证据：
 
@@ -97,3 +105,8 @@ frt heap dump [path] [--cell-pixel N] [--width W] [--row-bytes N]
 - **自动输出模式**：检测到 iTerm2（`TERM_PROGRAM=iTerm.app`）或 Kitty（`KITTY_WINDOW_ID`）且未显式传入 `path` 时，直接在终端内联显示位图；其他终端或 VS Code 调试控制台自动保存为 PNG 文件。
 - **强制指定模式**：可通过环境变量 `GDR_HEAP_IMAGE=iterm|kitty|file` 覆盖自动终端检测。
 - FreeRTOS 下仅线性块遍历支持绘制位图（`heap_3` 或仅含空闲链表的场景无已分配块可绘制）。VS Code 扩展中的堆卡片共用同一套网格与配色，并支持悬停查看块地址、大小与属主，详见 [VS Code 扩展指南](vscode.md)。
+
+## 相关文档
+
+- RT-Thread 与 FreeRTOS 的 `check` 和 `heap` 字段详见 [RT-Thread 命令参考](../reference/generated/rtthread.md)与 [FreeRTOS 命令参考](../reference/generated/freertos.md)。
+- 命令树与 JSON API 用法详见[日常调试工作流](workflow.md)。
