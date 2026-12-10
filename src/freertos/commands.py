@@ -163,6 +163,7 @@ def _task_detail_help() -> CommandHelp:
             "BlockedOn is N/A when no discovery channel can identify the wait host.",
             _CHECK_LIMIT,
         ),
+        aliases=("thread",),
         action="detail",
         kind="task",
     )
@@ -382,12 +383,12 @@ _CHECK_SCOPES = (
     CheckScope("all"),
     CheckScope("system"),
     CheckScope("heap"),
-    CheckScope("task", "task"),
-    CheckScope("queue", "queue"),
-    CheckScope("semaphore", "semaphore"),
-    CheckScope("mutex", "mutex"),
+    CheckScope("task", "task", ("thread",)),
+    CheckScope("queue", "queue", ("q",)),
+    CheckScope("semaphore", "semaphore", ("sem",)),
+    CheckScope("mutex", "mutex", ("mtx",)),
     CheckScope("timer", "timer"),
-    CheckScope("eventgroup", "eventgroup"),
+    CheckScope("eventgroup", "eventgroup", ("eg",)),
     CheckScope("streambuffer", "streambuffer", ("sb",)),
 )
 

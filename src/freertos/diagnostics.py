@@ -975,7 +975,14 @@ def timer_checks(
 # ---------------------------------------------------------------------------
 # On-demand exhaustive checks.
 # ---------------------------------------------------------------------------
-_SCOPE_ALIASES = {"sb": "streambuffer"}
+_SCOPE_ALIASES = {
+    "thread": "task",
+    "q": "queue",
+    "sem": "semaphore",
+    "mtx": "mutex",
+    "eg": "eventgroup",
+    "sb": "streambuffer",
+}
 _QUEUE_CHECK_SCOPES = ("queue", "semaphore", "mutex")
 _OBJECT_CHECK_SCOPES = (
     *_QUEUE_CHECK_SCOPES,

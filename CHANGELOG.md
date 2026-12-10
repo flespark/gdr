@@ -11,6 +11,7 @@ All notable changes to GDR are documented in this file.
 - `-h` and `--help` open structured help at GDR command roots and subcommands.
 - GCC `-Os`, `-O2`, and `-O3` firmware builds (with `-fno-lto -g3 -gdwarf-4 -funwind-tables`) are supported for RTOS inspection, diagnostics, saved task `PC`, and backtraces.
 - FreeRTOS `frt check` adds the `streambuffer` (`sb`) scope, reporting `BoundsCheck` for stream, message, and batching buffers.
+- CLI detail, list, and `check` subcommands add symmetric aliases across RT-Thread (`task`, `sem`, `mtx`, `mbox`, `msgqueue`/`mq`/`msg`, `mqs`/`msgqueues`, `mp`/`mps`, `checks`) and FreeRTOS (`thread`, plus `check` aliases `thread`/`q`/`sem`/`mtx`/`eg`).
 
 ### Changed
 

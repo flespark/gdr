@@ -315,6 +315,46 @@ def test_command_entry_guard_contains_unexpected_renderer_errors(monkeypatch):
     assert errors == ["invoke: ValueError: corrupt task list"]
 
 
+def test_thread_detail_and_short_check_scope_aliases_route_symmetrically(monkeypatch):
+    """``frt thread`` and short ``frt check`` aliases match their canonical forms."""
+    detail_calls: list[tuple[str, str]] = []
+    check_calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        core_commands,
+        "render_object_detail",
+        lambda kind, target: detail_calls.append((kind, target)),
+    )
+    monkeypatch.setattr(
+        commands._RUNTIME, "render_check", lambda *args: check_calls.append(args)
+    )
+
+    commands._RUNTIME.invoke("thread idle")
+    for alias, target in (
+        ("thread", "idle"),
+        ("q", "cmd_q"),
+        ("sem", "s0"),
+        ("mtx", "m0"),
+        ("eg", "e0"),
+        ("sb", "sb0"),
+    ):
+        commands._RUNTIME.invoke(f"check {alias} {target}")
+
+    assert detail_calls == [("task", "idle")]
+    assert check_calls == [
+        ("task", "idle"),
+        ("queue", "cmd_q"),
+        ("semaphore", "s0"),
+        ("mutex", "m0"),
+        ("eventgroup", "e0"),
+        ("streambuffer", "sb0"),
+    ]
+    assert {"task", "thread", "timer"} <= set(
+        commands._RUNTIME.complete("check t", "t")
+    )
+    assert {"queue", "q"} <= set(commands._RUNTIME.complete("check q", "q"))
+    assert {"eventgroup", "eg"} <= set(commands._RUNTIME.complete("check e", "e"))
+
+
 def test_singular_command_accepts_a_name_containing_spaces(monkeypatch):
     """The timer daemon remains reachable by its double-quoted name."""
     calls: list[tuple[str, str]] = []

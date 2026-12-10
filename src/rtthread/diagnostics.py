@@ -777,7 +777,16 @@ _IPC_STRUCTS = {
     "msgqueue": "struct rt_messagequeue",
     "mempool": "struct rt_mempool",
 }
-_SCOPE_ALIASES = {"task": "thread", "messagequeue": "msgqueue"}
+_SCOPE_ALIASES = {
+    "task": "thread",
+    "sem": "semaphore",
+    "mtx": "mutex",
+    "mbox": "mailbox",
+    "messagequeue": "msgqueue",
+    "mq": "msgqueue",
+    "msg": "msgqueue",
+    "mp": "mempool",
+}
 _CHECK_SCOPES = (
     "semaphore",
     "mutex",

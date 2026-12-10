@@ -2511,3 +2511,19 @@ def test_render_check_empty_and_warning_reports_do_not_print_tables(monkeypatch)
     diagnostics.render_checks("system", None)
     assert infos == ["nothing matched"]
     assert warnings == ["unavailable", "unavailable"]
+
+
+@pytest.mark.parametrize(
+    ("alias", "expected"),
+    (
+        ("thread", "task"),
+        ("q", "queue"),
+        ("sem", "semaphore"),
+        ("mtx", "mutex"),
+        ("eg", "eventgroup"),
+        ("sb", "streambuffer"),
+    ),
+)
+def test_normalize_check_scope_maps_short_aliases(alias, expected):
+    """Short CLI and API scope aliases normalize to canonical FreeRTOS scopes."""
+    assert diagnostics._normalize_check_scope(f" {alias.upper()} ") == expected

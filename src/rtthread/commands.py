@@ -140,6 +140,7 @@ def _thread_detail() -> CommandHelp:
             "SMP rows require RT_USING_SMP; watermark quality depends on stack fill bytes.",
         ),
         limitations=(_SNAPSHOT_LIMIT,),
+        aliases=("task",),
         action="detail",
         kind="task",
     )
@@ -190,6 +191,7 @@ def _check_command() -> CommandHelp:
             "Unavailable fields report skipped with the missing symbol, field or config macro.",
         ),
         limitations=(_SNAPSHOT_LIMIT,),
+        aliases=("checks",),
         action="check",
     )
 
@@ -339,12 +341,12 @@ _CHECK_SCOPES = (
     CheckScope("system"),
     CheckScope("heap"),
     CheckScope("thread", "task", ("task",)),
-    CheckScope("semaphore", "semaphore"),
-    CheckScope("mutex", "mutex"),
+    CheckScope("semaphore", "semaphore", ("sem",)),
+    CheckScope("mutex", "mutex", ("mtx",)),
     CheckScope("event", "event"),
-    CheckScope("mailbox", "mailbox"),
-    CheckScope("messagequeue", "msgqueue", ("msgqueue",)),
-    CheckScope("mempool", "mempool"),
+    CheckScope("mailbox", "mailbox", ("mbox",)),
+    CheckScope("messagequeue", "msgqueue", ("msgqueue", "mq", "msg")),
+    CheckScope("mempool", "mempool", ("mp",)),
     CheckScope("timer", "timer"),
 )
 
@@ -426,6 +428,7 @@ def _semaphore_detail() -> CommandHelp:
         tips=("Continue with `rtt thread <waiter>` to inspect a blocked task.",),
         configuration=_ipc_configuration("SEMAPHORE"),
         limitations=(_SNAPSHOT_LIMIT,),
+        aliases=("sem",),
         action="detail",
         kind="semaphore",
     )
@@ -470,6 +473,7 @@ def _mutex_detail() -> CommandHelp:
         tips=("Use `rtt thread <owner>` to compare current and base priority.",),
         configuration=_ipc_configuration("MUTEX"),
         limitations=(_SNAPSHOT_LIMIT,),
+        aliases=("mtx",),
         action="detail",
         kind="mutex",
     )
@@ -556,6 +560,7 @@ def _mailbox_detail() -> CommandHelp:
             "Slots are rendered as pointer-sized raw values, not application message types.",
             _SNAPSHOT_LIMIT,
         ),
+        aliases=("mbox",),
         action="detail",
         kind="mailbox",
     )
@@ -582,7 +587,7 @@ def _messagequeue_list() -> CommandHelp:
             "Older layouts have no sender wait list; SendWait is N/A, not zero.",
             _SNAPSHOT_LIMIT,
         ),
-        aliases=("msgs",),
+        aliases=("msgs", "mqs", "msgqueues"),
         action="objects",
         kind="msgqueue",
     )
@@ -606,6 +611,7 @@ def _messagequeue_detail() -> CommandHelp:
             "Payloads are bounded hexadecimal prefixes without application type decoding.",
             _SNAPSHOT_LIMIT,
         ),
+        aliases=("msgqueue", "mq", "msg"),
         action="detail",
         kind="msgqueue",
     )
@@ -626,6 +632,7 @@ def _mempool_list() -> CommandHelp:
         tips=("Use detail output to validate free-list count and alignment.",),
         configuration=_ipc_configuration("MEMPOOL"),
         limitations=(_SNAPSHOT_LIMIT,),
+        aliases=("mps",),
         action="objects",
         kind="mempool",
     )
@@ -649,6 +656,7 @@ def _mempool_detail() -> CommandHelp:
         tips=("A FreeCountCheck mismatch is direct free-list corruption evidence.",),
         configuration=_ipc_configuration("MEMPOOL"),
         limitations=(_SNAPSHOT_LIMIT,),
+        aliases=("mp",),
         action="detail",
         kind="mempool",
     )

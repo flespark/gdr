@@ -2246,3 +2246,21 @@ def test_render_check_empty_and_warning_reports_do_not_print_tables(monkeypatch)
     )
     detail.render_check("system", None)
     assert captured == [] and infos == ["nothing matched"]
+
+
+@pytest.mark.parametrize(
+    ("alias", "expected"),
+    (
+        ("task", "thread"),
+        ("sem", "semaphore"),
+        ("mtx", "mutex"),
+        ("mbox", "mailbox"),
+        ("messagequeue", "msgqueue"),
+        ("mq", "msgqueue"),
+        ("msg", "msgqueue"),
+        ("mp", "mempool"),
+    ),
+)
+def test_normalize_check_scope_maps_short_aliases(alias, expected):
+    """Short CLI and API scope aliases normalize to canonical RT-Thread scopes."""
+    assert detail._normalize_check_scope(f" {alias.upper()} ") == expected

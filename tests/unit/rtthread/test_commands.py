@@ -80,8 +80,11 @@ def test_public_commands_reach_their_semantic_renderer(command, expected, monkey
         ("sems", "semaphores"),
         ("mtxs", "mutexes"),
         ("msgs", "messagequeues"),
+        ("mqs", "messagequeues"),
+        ("msgqueues", "messagequeues"),
         ("mboxs", "mailboxs"),
         ("mailboxes", "mailboxs"),
+        ("mps", "mempools"),
     ),
 )
 def test_command_aliases_share_the_public_route(alias, public_command, monkeypatch):
@@ -259,8 +262,20 @@ def test_check_completion_and_validation_use_adapter_scopes(monkeypatch):
     )
     assert commands._RUNTIME.complete("check t", "t") == ["thread", "task", "timer"]
     assert commands._RUNTIME.complete("check a", "a") == ["all"]
-    assert {"messagequeue", "msgqueue", "mempool"} <= set(
-        commands._RUNTIME.complete("check m", "m")
+    assert {
+        "messagequeue",
+        "msgqueue",
+        "mq",
+        "msg",
+        "mempool",
+        "mp",
+        "mutex",
+        "mtx",
+        "mailbox",
+        "mbox",
+    } <= set(commands._RUNTIME.complete("check m", "m"))
+    assert {"semaphore", "sem", "system"} <= set(
+        commands._RUNTIME.complete("check s", "s")
     )
     assert commands._RUNTIME.complete("check msgqueue m", "m") == []
     assert commands._RUNTIME.complete("check task work", "work") == ["worker1"]
@@ -272,11 +287,58 @@ def test_check_completion_and_validation_use_adapter_scopes(monkeypatch):
     commands._RUNTIME.invoke("check system worker1")
     commands._RUNTIME.invoke("check task worker1")
     commands._RUNTIME.invoke("check")
+    commands._RUNTIME.invoke("checks")
     commands._RUNTIME.invoke("check all")
+    commands._RUNTIME.invoke("check sem s0")
+    commands._RUNTIME.invoke("check mtx m0")
+    commands._RUNTIME.invoke("check mbox mb0")
+    commands._RUNTIME.invoke("check mq q0")
+    commands._RUNTIME.invoke("check msg q1")
+    commands._RUNTIME.invoke("check mp p0")
     commands._RUNTIME.invoke("check all worker1")
-    assert calls == [("thread", "worker1"), ("all", None), ("all", None)]
+    assert calls == [
+        ("thread", "worker1"),
+        ("all", None),
+        ("all", None),
+        ("all", None),
+        ("semaphore", "s0"),
+        ("mutex", "m0"),
+        ("mailbox", "mb0"),
+        ("messagequeue", "q0"),
+        ("messagequeue", "q1"),
+        ("mempool", "p0"),
+    ]
     assert "usage: rtt check system" in warnings[0]
     assert "usage: rtt check all" in warnings[1]
+
+
+@pytest.mark.parametrize(
+    ("alias", "expected_kind"),
+    (
+        ("task", "task"),
+        ("sem", "semaphore"),
+        ("mtx", "mutex"),
+        ("mbox", "mailbox"),
+        ("msgqueue", "msgqueue"),
+        ("mq", "msgqueue"),
+        ("msg", "msgqueue"),
+        ("mp", "mempool"),
+    ),
+)
+def test_singular_detail_aliases_route_to_object_detail(
+    alias, expected_kind, monkeypatch
+):
+    """Short singular aliases dispatch through the detail renderer."""
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        core_commands,
+        "render_object_detail",
+        lambda kind, target: calls.append((kind, target)),
+    )
+
+    commands._RUNTIME.invoke(f"{alias} obj0")
+
+    assert calls == [(expected_kind, "obj0")]
 
 
 def test_watch_backtrace_routes_add_drop_and_reject(monkeypatch):
