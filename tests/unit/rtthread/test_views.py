@@ -959,3 +959,70 @@ def test_heap_detail_from_walk_summarises_the_block_count(overrides, suffix):
 def test_heap_detail_from_walk_is_none_without_a_walk():
     """No walk means no Blocks line rather than a zeroed one."""
     assert detail.heap_detail_from_walk(None) is None
+
+
+def test_mailbox_check_only_skips_slot_reads_and_keeps_offsets(monkeypatch):
+    """Check-only mailbox detail reads no slots while retaining OffsetCheck."""
+    mailbox = Mailbox(name="input", entry=2, size=8, address=0x1000)
+    layout = KernelLayout(
+        structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
+    )
+    monkeypatch.setattr(detail, "read_field", lambda *_a: 0x8000)
+    monkeypatch.setattr(detail, "read_int", lambda field: field)
+    monkeypatch.setattr(
+        detail,
+        "_read_slot",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("slot read")),
+    )
+    pairs = detail.mailbox_detail(mailbox, object(), layout, read_payloads=False)
+    assert dict(pairs)["OffsetCheck"] == "ok"
+    assert not any(key.startswith("Slot[") for key, _value in pairs)
+
+
+def test_mailbox_check_only_without_pool_marks_slot_check_na(monkeypatch):
+    """An unavailable message pool skips SlotCheck without a payload read."""
+    mailbox = Mailbox(name="input", entry=2, size=8, address=0x1000)
+    layout = KernelLayout(
+        structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
+    )
+    monkeypatch.setattr(detail, "read_field", lambda *_a: None)
+    monkeypatch.setattr(detail, "read_int", lambda field: field)
+    pairs = detail.mailbox_detail(mailbox, object(), layout, read_payloads=False)
+    assert dict(pairs)["SlotCheck"] == "N/A"
+
+
+def test_messagequeue_check_only_skips_payload_reads(monkeypatch):
+    """Check-only queue detail walks both chains but reads no payload bytes."""
+    msgqueue = MessageQueue(name="work", entry=1, msg_size=16, max_msgs=2)
+    layout = KernelLayout(
+        structs={"struct rt_messagequeue": StructLayout("struct rt_messagequeue")}
+    )
+    monkeypatch.setattr(detail, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(
+        detail,
+        "read_field",
+        lambda *_a: {
+            "msg_queue_head": 0x9000,
+            "msg_queue_free": 0x9100,
+            "msg_pool": 0x8000,
+        }[_a[-1]],
+    )
+    monkeypatch.setattr(detail, "read_int", lambda field: field)
+    visited = []
+
+    def walk(head, _ptrsize, _endian, _limit):
+        visited.append(head)
+        return [head]
+
+    monkeypatch.setattr(detail.diagnostics, "walk_linked_addresses", walk)
+    monkeypatch.setattr(
+        detail,
+        "read_bytes",
+        lambda *_a: (_ for _ in ()).throw(AssertionError("payload read")),
+    )
+    pairs = dict(
+        detail.messagequeue_detail(msgqueue, object(), layout, read_payloads=False)
+    )
+    assert visited == [0x9000, 0x9100]
+    assert pairs["Consistency"] == "ok (entry=1, free=1, max=2)"
+    assert "Msg[0]" not in pairs

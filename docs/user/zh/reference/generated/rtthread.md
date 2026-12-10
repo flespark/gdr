@@ -514,7 +514,7 @@ Counts enabled object kinds by traversing RT-Thread's object registry.
 
 ## `check`
 
-Reports each pass, failure and skip with the object address and concrete evidence. Normal views show only problems.
+Reports each pass, failure and skip with the object address and concrete evidence. Omitting the scope runs the full all sweep.
 
 ### Fields
 
@@ -525,7 +525,7 @@ Reports each pass, failure and skip with the object address and concrete evidenc
 
 ### Usage
 
-- `rtt check [system|heap|thread|semaphore|mutex|event|mailbox|messagequeue|mempool|timer] [target]`
+- `rtt check [all|system|heap|thread|semaphore|mutex|event|mailbox|messagequeue|mempool|timer] [target]`
 
 ### Tips
 
@@ -538,6 +538,14 @@ Reports each pass, failure and skip with the object address and concrete evidenc
 ### Limitations
 
 - The target stays halted and GDR never calls inferior code; values are one bounded snapshot and may capture an in-progress kernel transition.
+
+### `all`
+
+Report consistency checks for the all scope.
+
+#### Usage
+
+- `rtt check all`
 
 ### `system`
 

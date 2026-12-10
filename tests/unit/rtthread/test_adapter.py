@@ -400,7 +400,7 @@ def test_object_detail_ipc_kinds_use_their_converter_and_builder(
         {
             kind: (
                 lambda _value, _layout: converted,
-                lambda _converted, *_raw: expected_pairs,
+                lambda _converted, *_raw, **_kw: expected_pairs,
             )
         },
     )
@@ -2351,3 +2351,80 @@ def test_heap_report_marks_blocks_unavailable_without_a_walk(monkeypatch):
     assert dict(report.pairs)["Blocks"] == "N/A"
     assert dict(report.pairs)["UsedSize"] == "16 B"
     assert report.table is None
+
+
+def test_check_report_and_scoped_api_entries(monkeypatch):
+    """The adapter delegates silently and the API accepts scoped requests."""
+    from core import api
+    from core.adapter import CheckFinding, CheckReport
+
+    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="none")
+    calls = []
+
+    def collect(selected, scope, target, *, on_progress=None):
+        calls.append((selected, scope, target, on_progress))
+        return CheckReport([CheckFinding("Tick", "ok", scope="system")])
+
+    real_collect = adapter_module.diagnostics.collect_check_report
+    monkeypatch.setattr(adapter_module.diagnostics, "collect_check_report", collect)
+    monkeypatch.setattr(api, "active", lambda: adapter)
+    response = api.api_call("check", "all")
+    assert response["ok"] is True
+    assert calls == [(adapter, "all", None, None)]
+    response = api.api_call("check", "messagequeue")
+    assert response["ok"] is True
+    assert calls[-1] == (adapter, "messagequeue", None, None)
+    monkeypatch.setattr(
+        adapter_module.diagnostics, "collect_check_report", real_collect
+    )
+    for args in (("unknown",), ("all", "extra"), ("all", "extra", "third")):
+        response = api.api_call("check", *args)
+        assert response["ok"] is False
+        error = response["error"]
+        assert isinstance(error, dict) and error["code"] == "bad_args"
+
+
+def test_check_mempool_healthy_free_count_is_ok(monkeypatch):
+    """Explicit and full-path checks never fail a healthy mempool count."""
+    from rtthread import diagnostics, views
+    from tests.unit.rtthread.test_diagnostics import _check_layout
+
+    adapter = adapter_module.RtThreadAdapter(_check_layout("mempool"), heap_type="none")
+    value = object()
+    pool = MemoryPool(
+        name="pool", block_size=16, block_total_count=2, block_free_count=2
+    )
+    monkeypatch.setattr(diagnostics, "iter_objects", lambda *_a: [value])
+    monkeypatch.setattr(diagnostics, "value_address", lambda _v: 0x1000)
+    monkeypatch.setattr(diagnostics, "read_cstring", lambda _v: "pool")
+    monkeypatch.setattr(diagnostics, "system_checks", lambda _l: [("Tick", "ok")])
+    monkeypatch.setattr(diagnostics, "_thread_findings", lambda *_a: ([], []))
+    monkeypatch.setattr(diagnostics, "_timer_findings", lambda *_a: ([], []))
+    monkeypatch.setattr(
+        diagnostics, "object_identity_checks", lambda *_a: [("ObjectType", "ok")]
+    )
+    monkeypatch.setattr(views, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(views, "read_int", lambda raw: raw)
+    monkeypatch.setattr(
+        views,
+        "read_field",
+        lambda _v, _sl, field: {
+            "start_address": 0x8000,
+            "size": 32,
+            "block_list": 0x9000,
+            "name": "pool",
+        }.get(field),
+    )
+    monkeypatch.setattr(
+        diagnostics, "walk_linked_addresses", lambda *_a: [0x9000, 0x9010]
+    )
+    monkeypatch.setattr(
+        adapter_module,
+        "_DETAIL_BUILDERS",
+        {"mempool": (lambda *_a: pool, views.memorypool_detail)},
+    )
+    monkeypatch.setattr(adapter_module, "_waiter_detail_pairs", lambda *_a: [])
+    for scope in ("mempool", "all"):
+        report = adapter.check_report(scope)
+        free = [f for f in report.findings if f.name == "FreeCountCheck"]
+        assert len(free) == 1 and free[0].verdict == "ok"

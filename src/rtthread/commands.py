@@ -172,9 +172,9 @@ def _check_command() -> CommandHelp:
     return CommandHelp(
         "check",
         "Run explicit consistency checks",
-        "Reports each pass, failure and skip with the object address and concrete evidence. Normal views show only problems.",
+        "Reports each pass, failure and skip with the object address and concrete evidence. Omitting the scope runs the full all sweep.",
         usage=(
-            "rtt check [system|heap|thread|semaphore|mutex|event|mailbox|messagequeue|mempool|timer] [target]",
+            "rtt check [all|system|heap|thread|semaphore|mutex|event|mailbox|messagequeue|mempool|timer] [target]",
         ),
         fields=_fields(
             ("Object", "Object name and address or system/heap scope."),
@@ -335,6 +335,7 @@ def _backtrace_help() -> CommandHelp:
 
 
 _CHECK_SCOPES = (
+    CheckScope("all"),
     CheckScope("system"),
     CheckScope("heap"),
     CheckScope("thread", "task", ("task",)),
@@ -342,7 +343,7 @@ _CHECK_SCOPES = (
     CheckScope("mutex", "mutex"),
     CheckScope("event", "event"),
     CheckScope("mailbox", "mailbox"),
-    CheckScope("messagequeue", "msgqueue"),
+    CheckScope("messagequeue", "msgqueue", ("msgqueue",)),
     CheckScope("mempool", "mempool"),
     CheckScope("timer", "timer"),
 )

@@ -393,9 +393,13 @@ def event_detail(event: Event) -> list[tuple[str, str]]:
 
 
 def mailbox_detail(
-    mailbox: Mailbox, value=None, layout: KernelLayout | None = None
+    mailbox: Mailbox,
+    value=None,
+    layout: KernelLayout | None = None,
+    *,
+    read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
-    """Detail pairs for a mailbox: ring position plus FIFO message slots."""
+    """Mailbox detail pairs, optionally omitting per-slot payload reads."""
     pairs = _common_pairs(mailbox) + [
         ("Entry", str(mailbox.entry)),
         ("Size", str(mailbox.size)),
@@ -403,14 +407,20 @@ def mailbox_detail(
         ("OutOffset", str(mailbox.out_offset)),
     ]
     if value is not None and layout is not None:
-        pairs += _mailbox_slot_pairs(mailbox, value, layout)
+        pairs += _mailbox_slot_pairs(
+            mailbox, value, layout, read_payloads=read_payloads
+        )
     return pairs
 
 
 def _mailbox_slot_pairs(
-    mailbox: Mailbox, value, layout: KernelLayout
+    mailbox: Mailbox,
+    value,
+    layout: KernelLayout,
+    *,
+    read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
-    """Walk mailbox slots in FIFO order and validate the ring offsets."""
+    """Validate ring offsets and optionally read mailbox slots in FIFO order."""
     msg_pool = _read_ptr(value, layout, "struct rt_mailbox", "msg_pool")
     checks: list[str] = []
     if mailbox.size <= 0:
@@ -428,6 +438,8 @@ def _mailbox_slot_pairs(
     if msg_pool is None:
         pairs.append(("SlotCheck", "N/A"))
         return pairs
+    if not read_payloads:
+        return pairs
     ptrsize, endian = arch_or_default()
     for i in range(mailbox.entry if mailbox.size > 0 else 0):
         slot = (mailbox.out_offset + i) % mailbox.size
@@ -438,23 +450,33 @@ def _mailbox_slot_pairs(
 
 
 def messagequeue_detail(
-    msgqueue: MessageQueue, value=None, layout: KernelLayout | None = None
+    msgqueue: MessageQueue,
+    value=None,
+    layout: KernelLayout | None = None,
+    *,
+    read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
-    """Detail pairs for a message queue, including a node-consistency check."""
+    """Message queue detail pairs, optionally omitting payload reads."""
     pairs = _common_pairs(msgqueue) + [
         ("Entry", str(msgqueue.entry)),
         ("MsgSize", str(msgqueue.msg_size)),
         ("MaxMsgs", str(msgqueue.max_msgs)),
     ]
     if value is not None and layout is not None:
-        pairs += _messagequeue_node_pairs(msgqueue, value, layout)
+        pairs += _messagequeue_node_pairs(
+            msgqueue, value, layout, read_payloads=read_payloads
+        )
     return pairs
 
 
 def _messagequeue_node_pairs(
-    msgqueue: MessageQueue, value, layout: KernelLayout
+    msgqueue: MessageQueue,
+    value,
+    layout: KernelLayout,
+    *,
+    read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
-    """Walk the active and free message nodes and validate their counts.
+    """Validate active/free node counts, optionally reading payload prefixes.
 
     Nodes are ``struct rt_mq_message`` whose ``parent.next`` (the first
     pointer) links to the next node; the payload follows the one-pointer
@@ -472,10 +494,11 @@ def _messagequeue_node_pairs(
         )
         header_bytes = ptrsize * _MQ_HEADER_POINTERS
         payload_size = min(msgqueue.msg_size, 64)
-        for index, node in enumerate(active[: max(msgqueue.max_msgs, 1)]):
-            raw = read_bytes(node + header_bytes, payload_size)
-            payload = raw.hex() if raw is not None else "<invalid>"
-            pairs.append((f"Msg[{index}]", f"@{hex(node)} payload={payload}"))
+        if read_payloads:
+            for index, node in enumerate(active[: max(msgqueue.max_msgs, 1)]):
+                raw = read_bytes(node + header_bytes, payload_size)
+                payload = raw.hex() if raw is not None else "<invalid>"
+                pairs.append((f"Msg[{index}]", f"@{hex(node)} payload={payload}"))
     else:
         active = []
     pairs.append(("ActiveNodes", str(len(active)) if head is not None else "N/A"))

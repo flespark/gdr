@@ -258,6 +258,11 @@ def test_check_completion_and_validation_use_adapter_scopes(monkeypatch):
         lambda kind: ["worker1"] if kind == "task" else [],
     )
     assert commands._RUNTIME.complete("check t", "t") == ["thread", "task", "timer"]
+    assert commands._RUNTIME.complete("check a", "a") == ["all"]
+    assert {"messagequeue", "msgqueue", "mempool"} <= set(
+        commands._RUNTIME.complete("check m", "m")
+    )
+    assert commands._RUNTIME.complete("check msgqueue m", "m") == []
     assert commands._RUNTIME.complete("check task work", "work") == ["worker1"]
     calls, warnings = [], []
     monkeypatch.setattr(
@@ -266,8 +271,12 @@ def test_check_completion_and_validation_use_adapter_scopes(monkeypatch):
     monkeypatch.setattr(core_commands, "warn", warnings.append)
     commands._RUNTIME.invoke("check system worker1")
     commands._RUNTIME.invoke("check task worker1")
-    assert calls == [("thread", "worker1")]
+    commands._RUNTIME.invoke("check")
+    commands._RUNTIME.invoke("check all")
+    commands._RUNTIME.invoke("check all worker1")
+    assert calls == [("thread", "worker1"), ("all", None), ("all", None)]
     assert "usage: rtt check system" in warnings[0]
+    assert "usage: rtt check all" in warnings[1]
 
 
 def test_watch_backtrace_routes_add_drop_and_reject(monkeypatch):

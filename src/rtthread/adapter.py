@@ -36,6 +36,7 @@ from core.adapter import (
     Capabilities,
     Cell,
     CheckFinding,
+    CheckReport,
     ColumnSpec,
     DetailRow,
     DetailSection,
@@ -976,13 +977,14 @@ class RtThreadAdapter(RtosAdapter):
         return ObjectDetail.from_pairs(pairs) if pairs is not None else None
 
     def _detail_pairs_for(
-        self, kind: str, value: gdb.Value
+        self, kind: str, value: gdb.Value, *, read_payloads: bool = True
     ) -> list[tuple[str, str]] | None:
         """Flat detail pairs of one raw object, or ``None`` with no builder.
 
-        The single source for ``object_detail`` (one named object) and
-        ``detail_table`` (every object of a kind), so both render identical
-        properties.
+        ``read_payloads=False`` retains mailbox/message-queue checks without
+        reading message contents. The single source for ``object_detail``
+        (one named object) and ``detail_table`` (every object of a kind), so
+        both render identical properties.
         """
         if kind == "task":
             return views.thread_detail(value_to_thread(value, self.layout))
@@ -1005,9 +1007,9 @@ class RtThreadAdapter(RtosAdapter):
             return None
         converter, builder = entry
         converted = converter(value, self.layout)
-        if kind in ("mailbox", "msgqueue", "mempool"):
-            # Advanced detail walks kernel memory for slots/nodes/free-list
-            # validation, so it needs the raw value plus the active layout.
+        if kind in ("mailbox", "msgqueue"):
+            pairs = builder(converted, value, self.layout, read_payloads=read_payloads)
+        elif kind == "mempool":
             pairs = builder(converted, value, self.layout)
         else:
             pairs = builder(converted)
@@ -1386,6 +1388,10 @@ class RtThreadAdapter(RtosAdapter):
         return findings + self._heap_findings(
             self.heap_info() if self.heap_type != "none" else None
         )
+
+    def check_report(self, scope: str, target: str | None = None) -> CheckReport:
+        """Collect scoped consistency findings without CLI progress output."""
+        return diagnostics.collect_check_report(self, scope, target, on_progress=None)
 
     def _heap_findings(self, info: HeapInfo | None) -> list[CheckFinding]:
         """The heap verdicts, shared by ``checks`` and the heap section."""

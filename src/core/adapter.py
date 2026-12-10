@@ -521,7 +521,7 @@ def check_findings(
             CheckFinding(
                 name=name,
                 verdict=severity,
-                detail=rest.strip() if severity != "ok" else "",
+                detail=rest.strip(),
                 scope=scope,
             )
         )

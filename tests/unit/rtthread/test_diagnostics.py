@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
+
 import rtthread.commands as commands
 import rtthread.diagnostics as checks_module
 import rtthread.diagnostics as detail
 import rtthread.layout as layout_module
 from core import gdb_bridge
-from core.adapter import CheckFinding
+from core.adapter import CheckFinding, CheckReport
 from core.layout import (
     KernelLayout,
     StructField,
@@ -1142,7 +1144,7 @@ def test_check_command_reaches_the_renderer(monkeypatch):
 def test_check_help_topic_documents_usage(capsys):
     commands._RUNTIME.invoke("help check")
     output = capsys.readouterr().out
-    assert "rtt check [system|heap|thread|" in output
+    assert "rtt check [all|system|heap|thread|" in output
 
 
 def test_render_check_thread_accepts_symbol_and_warns_on_duplicate_name(monkeypatch):
@@ -1906,15 +1908,15 @@ def test_render_check_ipc_scope_warns_on_an_ambiguous_target(monkeypatch):
 
 
 def test_render_check_rejects_an_unknown_object_kind(monkeypatch):
-    """An enumerable kind the layout cannot resolve is reported, not guessed."""
+    """A supported IPC kind the layout cannot resolve is reported, not guessed."""
     adapter = RtThreadAdapter(KernelLayout(), heap_type="none")
     warnings: list[str] = []
     _captured, infos = _capture_check(monkeypatch, adapter, warnings=warnings)
     monkeypatch.setattr(layout_module, "resolve_object_type_code", lambda *_a: None)
 
-    checks_module.render_check("device", None)
+    checks_module.render_check("semaphore", None)
 
-    assert warnings == ["object kind 'device' is not reliably enumerable"]
+    assert warnings == ["object kind 'semaphore' is not reliably enumerable"]
     assert infos == []
 
 
@@ -1982,3 +1984,265 @@ def test_heap_accounting_skips_when_snapshot_counters_are_absent():
 
     assert finding.verdict == "skipped"
     assert finding.detail == "snapshot counters unavailable"
+
+
+def test_verdict_statuses_normalizes_consistency_and_free_count():
+    """Named check verdicts retain severity without prose in the Verdict column."""
+    assert detail._verdict_statuses(
+        [
+            ("Consistency", "ok (entry=1)"),
+            ("Consistency", "mismatch: entry 2 != active nodes 1"),
+            ("Consistency", "N/A (list pointers unavailable)"),
+            ("FreeCountCheck", "ok (4)"),
+            ("FreeCountCheck", "listed 3 != cached 4"),
+            ("Entry", "4"),
+        ]
+    ) == [
+        ("Consistency", "ok"),
+        ("Consistency", "fail: mismatch: entry 2 != active nodes 1"),
+        ("Consistency", "skipped: N/A (list pointers unavailable)"),
+        ("FreeCountCheck", "ok"),
+        ("FreeCountCheck", "fail: listed 3 != cached 4"),
+    ]
+
+
+def _check_layout(*enabled: str) -> KernelLayout:
+    object_types = {}
+    object_codes = {}
+    kinds = ("semaphore", "mutex", "event", "mailbox", "msgqueue", "mempool")
+    for code, kind in enumerate(kinds, 1):
+        object_codes[kind] = code
+        object_types[code] = _object_type(code, detail._IPC_STRUCTS[kind], kind)
+        object_types[code].enabled = kind in enabled
+    return KernelLayout(
+        object_codes=object_codes,
+        object_types=object_types,
+        structs={name: StructLayout(name) for name in detail._IPC_STRUCTS.values()},
+    )
+
+
+def test_collect_check_all_orders_enabled_stages_and_reports_progress(monkeypatch):
+    """The full sweep follows scope order and omits disabled or empty IPC."""
+    adapter = RtThreadAdapter(
+        _check_layout("mailbox", "msgqueue", "mempool"), heap_type="none"
+    )
+    visits: list[str] = []
+    progress: list[tuple[int, int, str]] = []
+    monkeypatch.setattr(
+        detail, "system_checks", lambda _l: visits.append("system") or [("Tick", "ok")]
+    )
+    monkeypatch.setattr(adapter, "heap_info", lambda: visits.append("heap"))
+    monkeypatch.setattr(
+        detail, "_thread_findings", lambda *_a: (visits.append("thread") or [], [])
+    )
+    monkeypatch.setattr(
+        detail, "_timer_findings", lambda *_a: (visits.append("timer") or [], [])
+    )
+
+    def ipc(_selected, scope, _target):
+        visits.append(scope)
+        return [], [], True
+
+    monkeypatch.setattr(detail, "_ipc_findings", ipc)
+    report = detail.collect_check_report(
+        adapter,
+        " ALL ",
+        on_progress=lambda *args: progress.append(args),
+    )
+    assert visits == ["system", "thread", "mailbox", "msgqueue", "mempool", "timer"]
+    assert [p[2] for p in progress] == [
+        "system",
+        "heap",
+        "thread",
+        "mailbox",
+        "messagequeue",
+        "mempool",
+        "timer",
+    ]
+    assert all(p[0] == i and p[1] == len(progress) for i, p in enumerate(progress, 1))
+    assert report.warnings == [] and report.empty_message is None
+    assert [(f.name, f.scope) for f in report.findings] == [
+        ("Tick", "system"),
+        ("HeapChain", "heap"),
+    ]
+
+
+def test_collect_check_all_isolates_target_access_errors(monkeypatch):
+    """One unreadable stage becomes skipped and later stages still execute."""
+    adapter = RtThreadAdapter(_check_layout("semaphore"), heap_type="none")
+    visited: list[str] = []
+
+    def broken_system(_layout):
+        raise TypeError("system unreadable")
+
+    monkeypatch.setattr(detail, "system_checks", broken_system)
+    monkeypatch.setattr(adapter, "heap_info", lambda: visited.append("heap"))
+    monkeypatch.setattr(
+        detail, "_thread_findings", lambda *_a: (visited.append("thread") or [], [])
+    )
+    monkeypatch.setattr(
+        detail, "_timer_findings", lambda *_a: (visited.append("timer") or [], [])
+    )
+    monkeypatch.setattr(
+        detail,
+        "_ipc_findings",
+        lambda *_a: (visited.append("semaphore") or [], [], True),
+    )
+    report = detail.collect_check_report(adapter, "all")
+    assert report.findings[0] == CheckFinding(
+        "SystemChecks", "skipped", "system unreadable", "system"
+    )
+    assert visited == ["thread", "semaphore", "timer"]
+
+
+def test_collect_check_rejects_invalid_scopes_and_non_object_targets():
+    """Invalid names and targets on non-object scopes raise CheckScopeError."""
+    from core.adapter import CheckScopeError
+
+    adapter = RtThreadAdapter(KernelLayout(), heap_type="none")
+    for scope, target in (
+        ("unknown", None),
+        ("all", "x"),
+        ("system", "x"),
+        ("heap", "x"),
+    ):
+        with pytest.raises(CheckScopeError):
+            detail.collect_check_report(adapter, scope, target)
+
+
+def test_collect_check_messagequeue_skips_payload_reads(monkeypatch):
+    """Queue aliases resolve msgqueue and preserve all three verdict classes."""
+    adapter = RtThreadAdapter(_check_layout("msgqueue"), heap_type="none")
+    obj = _AddrHandle(0x1000)
+    calls = []
+    monkeypatch.setattr(detail, "iter_objects", lambda *_a: [obj])
+    monkeypatch.setattr(detail, "value_address", lambda value: value._address)
+    monkeypatch.setattr(
+        detail, "resolve_object_ref", lambda *_a, **_kw: ObjectResolution("found", obj)
+    )
+    monkeypatch.setattr(
+        detail, "object_identity_checks", lambda *_a: [("ObjectType", "ok")]
+    )
+    current = [""]
+
+    def pairs(kind, _value, *, read_payloads=True):
+        calls.append((kind, read_payloads))
+        return [("Consistency", current[0])]
+
+    monkeypatch.setattr(adapter, "_detail_pairs_for", pairs)
+    cases = (
+        ("ok (entry=1)", "ok"),
+        ("mismatch: bad", "fail"),
+        ("N/A (absent)", "skipped"),
+    )
+    for text, verdict in cases:
+        current[0] = text
+        report = detail.collect_check_report(adapter, " MsgQueue ", "mq")
+        assert [(f.name, f.verdict) for f in report.findings] == [
+            ("Consistency", verdict),
+            ("ObjectType", "ok"),
+        ]
+    assert calls == [("msgqueue", False)] * 3
+    assert detail.collect_check_report(adapter, "messagequeue").empty_message is None
+
+
+def test_collect_check_mailbox_skips_slot_reads(monkeypatch):
+    """Check-only mailbox detail retains offset and unavailable-slot verdicts."""
+    adapter = RtThreadAdapter(_check_layout("mailbox"), heap_type="none")
+    obj = _AddrHandle(0x1000)
+    monkeypatch.setattr(detail, "iter_objects", lambda *_a: [obj])
+    monkeypatch.setattr(detail, "value_address", lambda value: value._address)
+    monkeypatch.setattr(
+        detail, "object_identity_checks", lambda *_a: [("ObjectType", "ok")]
+    )
+
+    def pairs(kind, _value, *, read_payloads=True):
+        assert kind == "mailbox" and read_payloads is False
+        return [("OffsetCheck", "ok"), ("SlotCheck", "N/A")]
+
+    monkeypatch.setattr(adapter, "_detail_pairs_for", pairs)
+    report = detail.collect_check_report(adapter, "mailbox")
+    assert [(f.name, f.verdict) for f in report.findings] == [
+        ("OffsetCheck", "ok"),
+        ("SlotCheck", "skipped"),
+        ("ObjectType", "ok"),
+    ]
+
+
+def test_collect_check_warns_for_unresolved_and_empty_scopes(monkeypatch):
+    """Explicit IPC requests distinguish unavailable kinds from empty results."""
+    adapter = RtThreadAdapter(KernelLayout(), heap_type="none")
+    report = detail.collect_check_report(adapter, "semaphore")
+    assert report.warnings == ["object kind 'semaphore' is not reliably enumerable"]
+    assert report.empty_message is None
+    monkeypatch.setattr(detail, "_ipc_findings", lambda *_a: ([], [], True))
+    report = detail.collect_check_report(adapter, "msgqueue", "missing")
+    assert report.empty_message == "no messagequeue objects matched 'missing'"
+    monkeypatch.setattr(
+        detail,
+        "_ipc_findings",
+        lambda *_a: ([], ["ambiguous msgqueue reference 'x'"], True),
+    )
+    assert detail.collect_check_report(adapter, "msgqueue", "x").empty_message is None
+
+
+def test_render_check_all_uses_progress_only_for_all(monkeypatch):
+    """Only the full sweep constructs a reporter; invalid scopes just warn."""
+    adapter = RtThreadAdapter(KernelLayout(), heap_type="none")
+    captured, _infos = _capture_check(monkeypatch, adapter)
+    callbacks = []
+
+    class Reporter:
+        def __init__(self):
+            callbacks.append("reporter")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def update(self, *_args):
+            callbacks.append("update")
+
+    collect_report = detail.collect_check_report
+    monkeypatch.setattr(detail, "ProgressReporter", Reporter)
+    monkeypatch.setattr(
+        detail,
+        "collect_check_report",
+        lambda *_a, **_kw: CheckReport([CheckFinding("Tick", "ok", scope="system")]),
+    )
+    detail.render_check(" ALL ", None)
+    detail.render_check("system", None)
+    assert callbacks == ["reporter"]
+    assert len(captured) == 2
+    monkeypatch.setattr(
+        detail,
+        "collect_check_report",
+        collect_report,
+    )
+    warnings = []
+    monkeypatch.setattr(detail, "warn", warnings.append)
+    detail.render_check("unknown", None)
+    assert "unknown check scope" in warnings[-1]
+
+
+def test_render_check_empty_and_warning_reports_do_not_print_tables(monkeypatch):
+    """Empty results print info only when no warning explains them."""
+    adapter = RtThreadAdapter(KernelLayout(), heap_type="none")
+    captured, infos = _capture_check(monkeypatch, adapter)
+    monkeypatch.setattr(
+        detail,
+        "collect_check_report",
+        lambda *_a, **_kw: CheckReport(empty_message="nothing matched"),
+    )
+    detail.render_check("system", None)
+    monkeypatch.setattr(
+        detail,
+        "collect_check_report",
+        lambda *_a, **_kw: CheckReport(
+            warnings=["unavailable"], empty_message="hidden"
+        ),
+    )
+    detail.render_check("system", None)
+    assert captured == [] and infos == ["nothing matched"]

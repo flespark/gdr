@@ -13,17 +13,26 @@ consistency checks alongside the readable summary.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 try:
     import gdb
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import CheckFinding, active, verdict_severity
+from core.adapter import (
+    CheckFinding,
+    CheckReport,
+    CheckScopeError,
+    active,
+    check_findings,
+    verdict_severity,
+)
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.gdb_bridge import (
+    TARGET_ACCESS_ERRORS,
     arch_or_default,
     gdb_command_guard,
     lookup_symbol,
@@ -45,6 +54,7 @@ from core.layout import (
 )
 from core.object_ref import ObjectCandidate, resolve_object_ref
 from core.printers import (
+    ProgressReporter,
     info,
     print_table,
     warn,
@@ -61,7 +71,7 @@ from rtthread.navigation import (
 )
 
 if TYPE_CHECKING:
-    pass
+    from rtthread.adapter import RtThreadAdapter
 
 
 def walk_linked_addresses(
@@ -767,6 +777,21 @@ _IPC_STRUCTS = {
     "msgqueue": "struct rt_messagequeue",
     "mempool": "struct rt_mempool",
 }
+_SCOPE_ALIASES = {"task": "thread", "messagequeue": "msgqueue"}
+_CHECK_SCOPES = (
+    "semaphore",
+    "mutex",
+    "event",
+    "mailbox",
+    "messagequeue",
+    "mempool",
+)
+
+
+def _normalize_check_scope(scope: str) -> str:
+    """Return the canonical spelling for a check scope."""
+    normalized = scope.strip().lower()
+    return _SCOPE_ALIASES.get(normalized, normalized)
 
 
 def _verdict_statuses(
@@ -817,162 +842,277 @@ def _name_uniqueness(
     )
 
 
+_T = TypeVar("_T")
+
+
+def _resolve_check_objects(
+    scope: str,
+    target: str | None,
+    objects: list[_T],
+    names: dict[int, str],
+) -> tuple[list[_T], list[str]]:
+    """Apply one object selector, returning objects and an ambiguity warning."""
+    if not target:
+        return objects, []
+    res = resolve_object_ref(
+        scope,
+        target,
+        [
+            ObjectCandidate(
+                value_address(value), value, names.get(value_address(value)) or None
+            )
+            for value in objects
+        ],
+        symbol_addresses=_symbol_object_addresses,
+    )
+    if res.status == "ambiguous":
+        return [], [res.message or f"ambiguous {scope} reference {target!r}"]
+    return ([res.value] if res.status == "found" and res.value is not None else []), []
+
+
+def _thread_findings(
+    selected: RtThreadAdapter, target: str | None
+) -> tuple[list[CheckFinding], list[str]]:
+    """Collect thread stack, identity and name-uniqueness findings."""
+    layout = selected.layout
+    thread_code = layout.object_codes.get("thread")
+    threads = list(iter_threads(layout))
+    names = {value_address(value): name for value, name in _thread_names(layout)}
+    threads, warnings = _resolve_check_objects("thread", target, threads, names)
+    if warnings:
+        return [], warnings
+    findings: list[CheckFinding] = []
+    for value in threads:
+        address = value_address(value)
+        name = names.get(address, "")
+        results = thread_checks(value, layout)
+        results += object_identity_checks(
+            value, layout, "struct rt_thread", thread_code
+        )
+        unique = _name_uniqueness(names, address, name)
+        if unique is not None:
+            results.append(unique)
+        findings += check_findings(results, scope=f"{name or '-'}@{address:#x}")
+    return findings, []
+
+
+def _timer_findings(
+    selected: RtThreadAdapter, target: str | None
+) -> tuple[list[CheckFinding], list[str]]:
+    """Collect timer membership, identity and name-uniqueness findings."""
+    from rtthread.adapter import value_to_timer
+
+    layout = selected.layout
+    active_addrs = active_timer_addresses(layout)
+    timer_code = layout.object_codes.get("timer")
+    registered_addrs = (
+        {value_address(value) for value in iter_objects(timer_code, layout)}
+        if timer_code is not None
+        else set()
+    )
+    timers = list(iter_timers(layout))
+    names = {
+        value_address(value): value_to_timer(value, layout).name for value in timers
+    }
+    timers, warnings = _resolve_check_objects("timer", target, timers, names)
+    if warnings:
+        return [], warnings
+    findings: list[CheckFinding] = []
+    for value in timers:
+        address = value_address(value)
+        name = names.get(address, "")
+        in_active: bool | None = address in active_addrs
+        if address not in active_addrs and address not in registered_addrs:
+            # NOTE: a detach between the two walks is transient, not evidence
+            # that the timer membership is corrupt.
+            in_active = None
+        results = timer_checks(value, layout, in_active)
+        results += object_identity_checks(value, layout, "struct rt_timer", timer_code)
+        unique = _name_uniqueness(names, address, name)
+        if unique is not None:
+            results.append(unique)
+        findings += check_findings(results, scope=f"{name or '-'}@{address:#x}")
+    return findings, []
+
+
+def _ipc_findings(
+    selected: RtThreadAdapter, scope: str, target: str | None
+) -> tuple[list[CheckFinding], list[str], bool]:
+    """Collect IPC findings, returning warnings and whether the kind resolved."""
+    from rtthread.layout import resolve_object_type_code
+
+    layout = selected.layout
+    type_code = resolve_object_type_code(scope, layout)
+    if type_code is None:
+        return [], [f"object kind {scope!r} is not reliably enumerable"], False
+    struct_name = _IPC_STRUCTS[scope]
+    sl = layout.structs.get(struct_name)
+    objects = list(iter_objects(type_code, layout))
+    names: dict[int, str] = {}
+    if sl is not None:
+        for value in objects:
+            names[value_address(value)] = (
+                read_cstring(read_field(value, sl, "name")) or ""
+            )
+    objects, warnings = _resolve_check_objects(scope, target, objects, names)
+    findings: list[CheckFinding] = []
+    for obj in objects:
+        address = value_address(obj)
+        name = names.get(address, "")
+        if scope in ("mailbox", "msgqueue"):
+            pairs = selected._detail_pairs_for(scope, obj, read_payloads=False) or []
+        else:
+            pairs = selected._detail_pairs_for(scope, obj) or []
+        results = _verdict_statuses(pairs)
+        results += object_identity_checks(obj, layout, struct_name, type_code)
+        unique = _name_uniqueness(names, address, name)
+        if unique is not None:
+            results.append(unique)
+        findings += check_findings(results, scope=f"{name or '-'}@{address:#x}")
+    return findings, warnings, True
+
+
+def collect_check_report(
+    selected: RtThreadAdapter,
+    scope: str,
+    target: str | None = None,
+    *,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> CheckReport:
+    """Collect consistency findings for one scope or the ordered full sweep.
+
+    Invalid scopes and targets on non-object scopes raise :class:`CheckScopeError`.
+    Full-sweep target-access failures become skipped findings so later stages
+    still run. ``on_progress`` receives the one-based stage index, total and
+    label immediately before each stage.
+    """
+    scope = _normalize_check_scope(scope)
+    supported = {"all", "system", "heap", "thread", "timer", *_CHECK_SCOPES, "msgqueue"}
+    if scope not in supported:
+        raise CheckScopeError(f"unknown check scope {scope!r}")
+    if target is not None and scope in ("all", "system", "heap"):
+        raise CheckScopeError(f"check scope {scope!r} does not accept a target")
+    if scope != "all":
+        if scope == "system":
+            return CheckReport(
+                check_findings(system_checks(selected.layout), scope="system")
+            )
+        if scope == "heap":
+            info = selected.heap_info() if selected.heap_type != "none" else None
+            return CheckReport(
+                [
+                    CheckFinding(f.name, f.verdict, f.detail, "heap")
+                    for f in selected._heap_findings(info)
+                ]
+            )
+        if scope == "thread":
+            findings, warnings = _thread_findings(selected, target)
+            empty = (
+                f"no thread objects matched {target!r}"
+                if not findings and not warnings
+                else None
+            )
+            return CheckReport(findings, warnings, empty)
+        if scope == "timer":
+            findings, warnings = _timer_findings(selected, target)
+            empty = (
+                f"no timer objects matched {target!r}"
+                if not findings and not warnings
+                else None
+            )
+            return CheckReport(findings, warnings, empty)
+        findings, warnings, resolved = _ipc_findings(selected, scope, target)
+        label = "messagequeue" if scope == "msgqueue" else scope
+        empty = (
+            f"no {label} objects matched {target!r}"
+            if resolved and not findings and not warnings
+            else None
+        )
+        return CheckReport(findings, warnings, empty)
+
+    stages: list[tuple[str, Callable[[], tuple[list[CheckFinding], list[str]]]]] = []
+    stages.append(
+        (
+            "system",
+            lambda: (
+                check_findings(system_checks(selected.layout), scope="system"),
+                [],
+            ),
+        )
+    )
+
+    def heap_stage():
+        info = selected.heap_info() if selected.heap_type != "none" else None
+        return (
+            [
+                CheckFinding(f.name, f.verdict, f.detail, "heap")
+                for f in selected._heap_findings(info)
+            ],
+            [],
+        )
+
+    stages.append(("heap", heap_stage))
+    stages.append(("thread", lambda: _thread_findings(selected, None)))
+    for label in _CHECK_SCOPES:
+        canonical = "msgqueue" if label == "messagequeue" else label
+        code = selected.layout.object_codes.get(canonical)
+        type_info = selected.layout.object_types.get(code) if code is not None else None
+        if type_info is None or not type_info.enabled:
+            continue
+
+        def ipc_stage(kind=canonical):
+            findings, warnings, _resolved = _ipc_findings(selected, kind, None)
+            return findings, warnings
+
+        stages.append((label, ipc_stage))
+    stages.append(("timer", lambda: _timer_findings(selected, None)))
+    findings: list[CheckFinding] = []
+    warnings: list[str] = []
+    for index, (label, run) in enumerate(stages, 1):
+        if on_progress is not None:
+            on_progress(index, len(stages), label)
+        try:
+            stage_findings, stage_warnings = run()
+        except TARGET_ACCESS_ERRORS as exc:
+            findings.append(
+                CheckFinding(f"{label.capitalize()}Checks", "skipped", str(exc), label)
+            )
+            continue
+        findings += stage_findings
+        warnings += stage_warnings
+    return CheckReport(findings, warnings)
+
+
 @gdb_command_guard
 def render_check(scope: str, target: str | None) -> None:
     """Print every result for the requested scope, including skips and passes."""
-    from rtthread.adapter import RtThreadAdapter, value_to_timer
-    from rtthread.layout import resolve_object_type_code
+    from rtthread.adapter import RtThreadAdapter
 
     selected = active()
     if not isinstance(selected, RtThreadAdapter):
         warn("run `gdr init rtthread <version>` first")
         return
-    layout = selected.layout
-    rows: list[list[str]] = []
-
-    def append(scope_label: str, results: list[tuple[str, str]]) -> None:
-        for check, status in results:
-            verdict, _, reason = status.partition(":")
-            rows.append([scope_label, check, verdict, reason.strip() or "-"])
-
-    if scope == "system":
-        append("system", system_checks(layout))
-    elif scope == "heap":
-        for finding in selected._heap_findings(
-            selected.heap_info() if selected.heap_type != "none" else None
-        ):
-            status = (
-                finding.verdict
-                if finding.verdict == "ok" or not finding.detail
-                else f"{finding.verdict}: {finding.detail}"
-            )
-            append("heap", [(finding.name, status)])
-    elif scope == "thread":
-        thread_code = layout.object_codes.get("thread")
-        threads = list(iter_threads(layout))
-        names = {value_address(value): name for value, name in _thread_names(layout)}
-        if target:
-            res = resolve_object_ref(
-                "thread",
-                target,
-                [
-                    ObjectCandidate(
-                        value_address(v), v, names.get(value_address(v)) or None
-                    )
-                    for v in threads
-                ],
-                symbol_addresses=_symbol_object_addresses,
-            )
-            if res.status == "ambiguous":
-                warn(res.message or f"ambiguous thread reference {target!r}")
-                return
-            threads = (
-                [res.value] if res.status == "found" and res.value is not None else []
-            )
-        for value in threads:
-            address = value_address(value)
-            name = names.get(address, "")
-            results = thread_checks(value, layout)
-            results += object_identity_checks(
-                value, layout, "struct rt_thread", thread_code
-            )
-            unique = _name_uniqueness(names, address, name)
-            if unique is not None:
-                results.append(unique)
-            append(f"{name or '-'}@{address:#x}", results)
-    elif scope == "timer":
-        active_addrs = active_timer_addresses(layout)
-        timer_code = layout.object_codes.get("timer")
-        registered_addrs = (
-            {value_address(value) for value in iter_objects(timer_code, layout)}
-            if timer_code is not None
-            else set()
-        )
-        timers = list(iter_timers(layout))
-        names = {value_address(v): value_to_timer(v, layout).name for v in timers}
-        if target:
-            res = resolve_object_ref(
-                "timer",
-                target,
-                [
-                    ObjectCandidate(
-                        value_address(v), v, names.get(value_address(v)) or None
-                    )
-                    for v in timers
-                ],
-                symbol_addresses=_symbol_object_addresses,
-            )
-            if res.status == "ambiguous":
-                warn(res.message or f"ambiguous timer reference {target!r}")
-                return
-            timers = (
-                [res.value] if res.status == "found" and res.value is not None else []
-            )
-        for value in timers:
-            address = value_address(value)
-            name = names.get(address, "")
-            in_active: bool | None = address in active_addrs
-            if address not in active_addrs and address not in registered_addrs:
-                # NOTE: the two walks raced a live update (a detach between
-                # them); failing here would indict a transient, so the
-                # membership verdict is skipped instead of guessed.
-                in_active = None
-            results = timer_checks(value, layout, in_active)
-            results += object_identity_checks(
-                value, layout, "struct rt_timer", timer_code
-            )
-            unique = _name_uniqueness(names, address, name)
-            if unique is not None:
-                results.append(unique)
-            append(f"{name or '-'}@{address:#x}", results)
-    else:
-        type_code = resolve_object_type_code(scope, layout)
-        if type_code is None:
-            warn(f"object kind {scope!r} is not reliably enumerable")
-            return
-        struct_name = _IPC_STRUCTS[scope]
-        sl = layout.structs.get(struct_name)
-        objects = list(iter_objects(type_code, layout))
-        names: dict[int, str] = {}
-        if sl is not None:
-            for value in objects:
-                names[value_address(value)] = (
-                    read_cstring(read_field(value, sl, "name")) or ""
+    try:
+        if _normalize_check_scope(scope) == "all":
+            with ProgressReporter() as progress:
+                report = collect_check_report(
+                    selected, scope, target, on_progress=progress.update
                 )
-        if target:
-            res = resolve_object_ref(
-                scope,
-                target,
-                [
-                    ObjectCandidate(
-                        value_address(v), v, names.get(value_address(v)) or None
-                    )
-                    for v in objects
-                ],
-                symbol_addresses=_symbol_object_addresses,
-            )
-            if res.status == "ambiguous":
-                warn(res.message or f"ambiguous {scope} reference {target!r}")
-                return
-            objects = (
-                [res.value] if res.status == "found" and res.value is not None else []
-            )
-        for obj in objects:
-            address = value_address(obj)
-            name = names.get(address, "")
-            pairs = selected._detail_pairs_for(scope, obj) or []
-            results = _verdict_statuses(pairs)
-            results += object_identity_checks(obj, layout, struct_name, type_code)
-            unique = _name_uniqueness(names, address, name)
-            if unique is not None:
-                results.append(unique)
-            append(f"{name or '-'}@{address:#x}", results)
-    if not rows:
-        info(f"no {scope} objects matched {target!r}")
+        else:
+            report = collect_check_report(selected, scope, target, on_progress=None)
+    except CheckScopeError as exc:
+        warn(str(exc))
+        return
+    for warning in report.warnings:
+        warn(warning)
+    if not report.findings:
+        if not report.warnings and report.empty_message:
+            info(report.empty_message)
         return
     info(
         "check inspects one halted snapshot; an in-progress kernel update can be transient"
     )
+    rows = [[f.scope, f.name, f.verdict, f.detail or "-"] for f in report.findings]
     print_table(rows, ["Object", "Check", "Verdict", "Evidence"])
 
 

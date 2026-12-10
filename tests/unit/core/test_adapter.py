@@ -210,13 +210,19 @@ def test_sections_from_pairs_groups_only_verdict_rows():
 def test_check_findings_parses_verdicts_into_structured_rows():
     """The checks operation payload needs no string splitting on the client."""
     findings = check_findings(
-        [("TaskCount", "ok"), ("Heap", "fail: blocks disagree")], scope="system"
+        [
+            ("TaskCount", "ok"),
+            ("Tick", "ok: 100"),
+            ("Heap", "fail: blocks disagree"),
+        ],
+        scope="system",
     )
 
-    assert [finding.verdict for finding in findings] == ["ok", "fail"]
+    assert [finding.verdict for finding in findings] == ["ok", "ok", "fail"]
     assert findings[0].detail == ""
-    assert findings[1].detail == "blocks disagree"
-    assert findings[1].scope == "system"
+    assert findings[1].detail == "100"
+    assert findings[2].detail == "blocks disagree"
+    assert findings[2].scope == "system"
 
 
 def test_serialized_table_carries_columns_values_kind_and_ids():
