@@ -10,6 +10,133 @@ import core.printers as printers
 from core.layout import KernelLayout, StructLayout
 
 
+class _ProgressGdb:
+    """GDB stand-in recording stderr writes and flushes."""
+
+    STDERR = object()
+
+    def __init__(self):
+        self.writes: list[tuple[str, object]] = []
+        self.flushes: list[object] = []
+
+    def write(self, text: str, stream=None):
+        self.writes.append((text, stream))
+
+    def flush(self, stream):
+        self.flushes.append(stream)
+
+
+class _Clock:
+    def __init__(self):
+        self.value = 0.0
+
+    def __call__(self):
+        return self.value
+
+
+def test_progress_reporter_stays_silent_before_the_delay(monkeypatch):
+    """Fast checks produce no progress and no TTY cleanup."""
+    fake_gdb = _ProgressGdb()
+    clock = _Clock()
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+
+    with printers.ProgressReporter(clock=clock, is_tty=True) as progress:
+        progress.update(1, 4, "system")
+        clock.value = 0.499
+        progress.update(2, 4, "heap")
+
+    assert fake_gdb.writes == [] and fake_gdb.flushes == []
+
+
+def test_progress_reporter_overwrites_and_clears_tty_line(monkeypatch):
+    """TTY updates erase longer previous lines and finish clears the row."""
+    fake_gdb = _ProgressGdb()
+    clock = _Clock()
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+
+    with printers.ProgressReporter(delay_s=0.5, clock=clock, is_tty=True) as progress:
+        clock.value = 0.5
+        progress.update(1, 4, "long-subsystem")
+        clock.value = 0.6
+        progress.update(2, 4, "heap")
+
+    first = "\r[gdr] checking (1/4) long-subsystem..."
+    second = "\r[gdr] checking (2/4) heap..."
+    assert fake_gdb.writes == [
+        (first, fake_gdb.STDERR),
+        (second.ljust(len(first)), fake_gdb.STDERR),
+        ("\r" + " " * (len(first) - 1) + "\r", fake_gdb.STDERR),
+    ]
+    assert fake_gdb.flushes == [fake_gdb.STDERR] * 3
+
+
+def test_progress_reporter_uses_plain_lines_on_non_tty(monkeypatch):
+    """Non-TTY progress is newline-terminated and finish adds no cleanup."""
+    fake_gdb = _ProgressGdb()
+    clock = _Clock()
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+
+    with printers.ProgressReporter(clock=clock, is_tty=False) as progress:
+        clock.value = 1.0
+        progress.update(1, 2, "system")
+        progress.update(2, 2, "heap")
+
+    assert fake_gdb.writes == [
+        ("[gdr] checking (1/2) system...\n", fake_gdb.STDERR),
+        ("[gdr] checking (2/2) heap...\n", fake_gdb.STDERR),
+    ]
+    assert all("\r" not in text for text, _stream in fake_gdb.writes)
+    assert fake_gdb.flushes == [fake_gdb.STDERR] * 2
+
+
+def test_progress_reporter_finishes_after_an_exception(monkeypatch):
+    """Leaving through an exception clears progress without suppressing the failure."""
+    fake_gdb = _ProgressGdb()
+    clock = _Clock()
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+
+    with (
+        pytest.raises(RuntimeError, match="check failed"),
+        printers.ProgressReporter(clock=clock, is_tty=True) as progress,
+    ):
+        clock.value = 1.0
+        progress.update(1, 1, "heap")
+        raise RuntimeError("check failed")
+
+    width = len("[gdr] checking (1/1) heap...")
+    assert fake_gdb.writes[-1] == ("\r" + " " * width + "\r", fake_gdb.STDERR)
+
+
+def test_progress_reporter_defaults_probe_stderr_and_ignore_late_updates(monkeypatch):
+    """Default TTY detection probes stderr and explicit finish is idempotent."""
+    fake_gdb = _ProgressGdb()
+    clock = _Clock()
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(printers.sys.stderr, "isatty", lambda: False)
+
+    progress = printers.ProgressReporter(clock=clock)
+    clock.value = 1.0
+    progress.update(1, 1, "heap")
+    progress.finish()
+    progress.finish()
+    progress.update(2, 2, "timer")
+
+    assert len(fake_gdb.writes) == 1
+
+
+def test_progress_reporter_tolerates_gdb_without_flush(monkeypatch):
+    """Minimal GDB stubs can still receive progress without a flush method."""
+    fake_gdb = _TableGdb()
+    clock = _Clock()
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+
+    with printers.ProgressReporter(clock=clock, is_tty=False) as progress:
+        clock.value = 1.0
+        progress.update(1, 1, "heap")
+
+    assert fake_gdb.writes == ["[gdr] checking (1/1) heap...\n"]
+
+
 class _PrinterGdb:
     """Minimal GDB stand-in with a global printer registry."""
 

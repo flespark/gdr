@@ -8,6 +8,7 @@ column sets are asserted next to their adapters.
 
 from __future__ import annotations
 
+from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 from typing import (
     Any,
@@ -20,6 +21,8 @@ import core.adapter as adapter_api
 from core.adapter import (
     Cell,
     CheckFinding,
+    CheckReport,
+    CheckScopeError,
     ColumnSpec,
     ObjectDetail,
     ObjectTable,
@@ -134,6 +137,29 @@ def test_table_assembly_rejects_drift_between_text_and_values():
         ObjectTable(headers=["Name"], rows=[["w"]], value_rows=[])
 
 
+def test_check_report_defaults_are_independent_and_frozen():
+    """Reports carry empty mutable collections without sharing them between instances."""
+    first = CheckReport()
+    second = CheckReport()
+
+    assert first.findings == [] and first.warnings == []
+    assert first.empty_message is None
+    first.findings.append(CheckFinding("BoundsCheck", "ok"))
+    first.warnings.append("limited")
+    assert second.findings == [] and second.warnings == []
+    assert (
+        CheckReport(empty_message="nothing matched").empty_message == "nothing matched"
+    )
+    with pytest.raises(FrozenInstanceError):
+        first.empty_message = "changed"  # type: ignore[misc]
+
+
+def test_check_scope_error_is_a_value_error():
+    error = CheckScopeError("unknown check scope")
+    assert isinstance(error, ValueError)
+    assert str(error) == "unknown check scope"
+
+
 def test_verdict_severity_classifies_both_documented_conventions():
     """Verdict-prefixed values and named verdicts both classify."""
     assert verdict_severity("TaskCount", "ok") == "ok"
@@ -142,6 +168,15 @@ def test_verdict_severity_classifies_both_documented_conventions():
     assert verdict_severity("OffsetCheck", "ok") == "ok"
     assert verdict_severity("SlotCheck", "N/A") == "skipped"
     assert verdict_severity("AlignmentCheck", "size 0 must be positive") == "fail"
+    assert verdict_severity("Consistency", "ok") == "ok"
+    assert verdict_severity("Consistency", "ok (nodes match)") == "ok"
+    assert verdict_severity("Consistency", "mismatch: 2 != 3") == "fail"
+    assert verdict_severity("Consistency", "N/A (unavailable)") == "skipped"
+    assert verdict_severity("FreeCountCheck", "ok (3)") == "ok"
+    assert verdict_severity("FreeCountCheck", "unavailable: no counter") == "skipped"
+    assert verdict_severity("FreeCountCheck", "invalid count") == "skipped"
+    assert verdict_severity("FreeCountCheck", "<invalid> pointer") == "skipped"
+    assert verdict_severity("Consistency", "invalid") == "skipped"
     assert verdict_severity("Checks", "ok") == "ok"
     assert verdict_severity("Checks", "2 failed, 3 verified") == "fail"
     assert verdict_severity("Name", "worker1") == "info"
@@ -150,14 +185,24 @@ def test_verdict_severity_classifies_both_documented_conventions():
 def test_sections_from_pairs_groups_only_verdict_rows():
     """A detail section highlights the checks, never the plain facts."""
     sections = sections_from_pairs(
-        [("Name", "worker1"), ("OffsetCheck", "ok"), ("SlotCheck", "bad")]
+        [
+            ("Name", "worker1"),
+            ("OffsetCheck", "ok"),
+            ("SlotCheck", "bad"),
+            ("Consistency", "ok (nodes match)"),
+            ("FreeCountCheck", "N/A"),
+            ("Count", "3"),
+        ],
+        title="Diagnostics",
     )
 
     assert len(sections) == 1
-    assert sections[0].title == "Checks"
+    assert sections[0].title == "Diagnostics"
     assert [(row.key, row.severity) for row in sections[0].rows] == [
         ("OffsetCheck", "ok"),
         ("SlotCheck", "fail"),
+        ("Consistency", "ok"),
+        ("FreeCountCheck", "skipped"),
     ]
     assert sections_from_pairs([("Name", "worker1")]) == []
 
@@ -904,5 +949,7 @@ def test_rtos_adapter_protocol_defaults_stay_neutral():
     assert protocol.heap_map(stub) is None
     assert protocol.reset(stub) is None
     assert protocol.diagnostics_report(stub) is None
+    assert protocol.check_report(stub, "all") is None
+    assert protocol.check_report(stub, "thread", "worker") is None
     assert protocol.backtrace(stub, "worker", 8) is None
     assert protocol.backtrace(stub) is None

@@ -1282,7 +1282,7 @@ def test_runtime_dispatches_each_topic_action(monkeypatch):
     assert rendered[1] == ("detail", "semaphore", "work_sem")
     assert rendered[2] == ("backtrace", "worker", 6)
     assert rendered[3] == ("backtrace", None, 32)
-    assert checks == [("system", None), ("thread", "worker")]
+    assert checks == [("all", None), ("thread", "worker")]
     assert [dump[0] for dump in heap_dumps] == [
         ("rtthread", ""),
         ("rtthread", ""),

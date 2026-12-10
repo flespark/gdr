@@ -18,6 +18,8 @@ from core.adapter import (
     BacktraceReport,
     Capabilities,
     CheckFinding,
+    CheckReport,
+    CheckScopeError,
     ColumnSpec,
     HeapMap,
     HeapReport,
@@ -72,6 +74,8 @@ class _ApiAdapter:
     findings: list[CheckFinding] = field(
         default_factory=lambda: [CheckFinding("TaskCount", "ok", scope="system")]
     )
+    check_reports: dict[str, CheckReport] = field(default_factory=dict)
+    check_calls: list[tuple[str, str | None]] = field(default_factory=list)
     backtrace_value: BacktraceReport | None = None
     resets: int = 0
     boom: bool = False
@@ -123,6 +127,10 @@ class _ApiAdapter:
 
     def diagnostics_report(self):
         return self.findings
+
+    def check_report(self, scope, target=None):
+        self.check_calls.append((scope, target))
+        return self.check_reports.get(scope)
 
     def backtrace(self, target, max_depth=32):  # noqa: ARG002
         return self.backtrace_value
@@ -375,6 +383,151 @@ def test_check_operation_reports_findings_and_counts(session):
     data = _data(response)
     assert data["counts"] == {"fail": 1, "ok": 1}
     assert _dict_list(data["findings"])[1]["detail"] == "blocks disagree"
+
+
+def test_check_operation_no_args_uses_only_the_system_report(session):
+    """No-arg calls preserve the system report and never enter scoped collection."""
+    session.findings = [CheckFinding("TaskCount", "ok", scope="system")]
+    session.check_reports["system"] = CheckReport(
+        findings=[CheckFinding("Scoped", "fail", scope="system")]
+    )
+
+    response = api.api_call("check")
+
+    assert response["schema_version"] == GDR_API_SCHEMA_VERSION
+    assert response["ok"] is True
+    assert _data(response) == {
+        "findings": [
+            {"name": "TaskCount", "verdict": "ok", "detail": "", "scope": "system"}
+        ],
+        "counts": {"ok": 1},
+    }
+    assert session.check_calls == []
+
+
+def test_scoped_check_operation_collects_all_and_single_scopes(session):
+    """Explicit scopes share the unchanged finding serialization."""
+    session.check_reports["all"] = CheckReport(
+        findings=[
+            CheckFinding("TaskCount", "ok", scope="system"),
+            CheckFinding("Heap", "fail", "blocks disagree", "heap"),
+        ],
+        warnings=["one scope unreadable"],
+    )
+    session.check_reports["thread"] = CheckReport(
+        findings=[CheckFinding("BoundsCheck", "skipped", "missing stack", "main")]
+    )
+
+    all_response = api.api_call("check", "all")
+    scoped_response = api.api_call("checks", "thread")
+
+    assert all_response["ok"] is True and scoped_response["ok"] is True
+    assert _data(all_response) == {
+        "findings": [
+            {"name": "TaskCount", "verdict": "ok", "detail": "", "scope": "system"},
+            {
+                "name": "Heap",
+                "verdict": "fail",
+                "detail": "blocks disagree",
+                "scope": "heap",
+            },
+        ],
+        "counts": {"fail": 1, "ok": 1},
+    }
+    assert all_response["warnings"] == ["one scope unreadable"]
+    assert _data(scoped_response)["counts"] == {"skipped": 1}
+    assert session.check_calls == [("all", None), ("thread", None)]
+
+
+def test_scoped_check_operation_passes_the_target_and_emits_no_progress(
+    session, monkeypatch, capsys
+):
+    """A targeted API check forwards its selector and stays completely silent."""
+    from types import SimpleNamespace
+
+    from core import printers
+
+    session.check_reports["thread"] = CheckReport(
+        findings=[CheckFinding("PriorityRange", "ok", scope="worker@0x1000")]
+    )
+    writes = []
+    fake_gdb = SimpleNamespace(
+        STDERR=object(), write=lambda *args, **kwargs: writes.append((args, kwargs))
+    )
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+
+    response = api.api_call("check", "thread", "worker")
+
+    assert _data(response)["findings"] == [
+        {
+            "name": "PriorityRange",
+            "verdict": "ok",
+            "detail": "",
+            "scope": "worker@0x1000",
+        }
+    ]
+    assert session.check_calls == [("thread", "worker")]
+    assert writes == []
+    assert capsys.readouterr() == ("", "")
+
+
+def test_scoped_check_falls_back_when_the_adapter_lacks_support(session):
+    """An unsupported scoped collector yields an empty payload and a warning."""
+    response = api.api_call("check", "all")
+
+    assert response["ok"] is True
+    assert _data(response) == {"findings": [], "counts": {}}
+    assert "no scoped checks" in _strings(response["warnings"])[0]
+    assert session.check_calls == [("all", None)]
+
+
+def test_scoped_check_maps_scope_errors_to_bad_args(session):
+    """An adapter's invalid-scope diagnostic remains a coded argument error."""
+
+    def invalid_scope(scope, target=None):  # noqa: ARG001
+        raise CheckScopeError(f"unknown check scope {scope!r}")
+
+    session.check_report = invalid_scope
+
+    response = api.api_call("check", "unknown")
+
+    assert response["ok"] is False
+    assert _error(response) == {
+        "code": "bad_args",
+        "message": "unknown check scope 'unknown'",
+    }
+
+
+def test_scoped_check_uses_empty_message_only_without_other_warnings(session):
+    """An empty result explains itself unless the report already carries warnings."""
+    session.check_reports["thread"] = CheckReport(empty_message="no threads matched")
+    session.check_reports["heap"] = CheckReport(
+        warnings=["heap unavailable"], empty_message="not used"
+    )
+    session.check_reports["timer"] = CheckReport()
+
+    thread = api.api_call("check", "thread")
+    heap = api.api_call("check", "heap")
+    timer = api.api_call("check", "timer")
+
+    assert thread["warnings"] == ["no threads matched"]
+    assert heap["warnings"] == ["heap unavailable"]
+    assert "warnings" not in timer
+
+
+@pytest.mark.parametrize(
+    "scope,target", [("", None), ("   ", None), ("all", ""), ("all", "  ")]
+)
+def test_scoped_check_rejects_empty_scope_or_target(session, scope, target):
+    """Empty selectors are argument errors before the adapter is called."""
+    args = (scope,) if target is None else (scope, target)
+
+    response = api.api_call("check", *args)
+
+    assert response["ok"] is False
+    assert _error(response)["code"] == "bad_args"
+    assert "must not be empty" in str(_error(response)["message"])
+    assert session.check_calls == []
 
 
 def test_legacy_checks_operation_spelling_still_answers(session):
@@ -947,7 +1100,7 @@ def test_operations_reject_surplus_arguments_with_coded_errors(session):  # noqa
         ("system", "x"): "system takes no arguments",
         ("heap", "x"): "heap takes no arguments",
         ("capabilities", "x"): "capabilities takes no arguments",
-        ("check", "x"): "check takes no arguments",
+        ("check", "x", "y", "z"): "check takes at most <scope> [target]",
         ("probe", "x"): "probe takes no arguments",
     }
 

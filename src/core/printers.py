@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-from collections.abc import Mapping, Sequence
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
 from io import StringIO
 
 from .constants import GDR_DEFAULT_TERMINAL_WIDTH
@@ -26,6 +28,60 @@ except ImportError:
 
 
 _PRINTER_MARKER = "_gdr_layout_printer"
+
+
+class ProgressReporter:
+    """Write delayed check progress to GDB stderr until leaving the context.
+
+    ``is_tty`` selects a single overwritten line or newline-terminated lines;
+    ``None`` probes standard error. TTY output is cleared on ``finish`` so the
+    result table starts on a clean line.
+    """
+
+    def __init__(
+        self,
+        delay_s: float = 0.5,
+        clock: Callable[[], float] = time.monotonic,
+        is_tty: bool | None = None,
+    ) -> None:
+        self._delay_s = delay_s
+        self._clock = clock
+        self._is_tty = sys.stderr.isatty() if is_tty is None else is_tty
+        self._started = clock()
+        self._width = 0
+        self._finished = False
+
+    def __enter__(self) -> ProgressReporter:
+        return self
+
+    def __exit__(self, _exc_type, _exc, _traceback) -> None:
+        self.finish()
+
+    def update(self, index: int, total: int, label: str) -> None:
+        """Report one stage once the delay threshold has elapsed."""
+        if self._finished or self._clock() - self._started < self._delay_s:
+            return
+        _ensure_gdb()
+        text = f"[gdr] checking ({index}/{total}) {label}..."
+        self._width = max(self._width, len(text))
+        output = f"\r{text.ljust(self._width)}" if self._is_tty else f"{text}\n"
+        gdb.write(output, stream=gdb.STDERR)
+        flush = getattr(gdb, "flush", None)
+        if flush is not None:
+            flush(gdb.STDERR)
+
+    def finish(self) -> None:
+        """Clear a reported TTY line once; non-TTY output needs no cleanup."""
+        if self._finished:
+            return
+        self._finished = True
+        if not self._is_tty or not self._width:
+            return
+        _ensure_gdb()
+        gdb.write("\r" + " " * self._width + "\r", stream=gdb.STDERR)
+        flush = getattr(gdb, "flush", None)
+        if flush is not None:
+            flush(gdb.STDERR)
 
 
 def _struct_tag(value) -> str | None:

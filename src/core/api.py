@@ -27,6 +27,7 @@ from core.adapter import (
     BacktraceReport,
     Capabilities,
     CheckFinding,
+    CheckScopeError,
     DetailSection,
     HeapMap,
     HeapReport,
@@ -588,16 +589,36 @@ def _capabilities_operation(
 
 
 def _check_operation(adapter: RtosAdapter, args: Sequence[str]) -> _OperationResult:
-    """The adapter's system-wide consistency conclusions, structured."""
-    if args:
-        raise ApiError("bad_args", "check takes no arguments")
-    findings = adapter.diagnostics_report()
-    if findings is None:
+    """System-level or explicitly scoped consistency findings, structured."""
+    if not args:
+        findings = adapter.diagnostics_report()
+        if findings is None:
+            return checks_to_dict([]), [
+                "this adapter reports no system-level checks. "
+                "Use detail reports for per-object verdicts."
+            ]
+        return checks_to_dict(findings), []
+    if len(args) > 2:
+        raise ApiError("bad_args", "check takes at most <scope> [target]")
+    scope = args[0]
+    target = args[1] if len(args) == 2 else None
+    if not scope.strip():
+        raise ApiError("bad_args", "check scope must not be empty")
+    if target is not None and not target.strip():
+        raise ApiError("bad_args", "check target must not be empty")
+    try:
+        report = adapter.check_report(scope, target)
+    except CheckScopeError as exc:
+        raise ApiError("bad_args", str(exc)) from exc
+    if report is None:
         return checks_to_dict([]), [
-            "this adapter reports no system-level checks. "
+            "this adapter reports no scoped checks. "
             "Use detail reports for per-object verdicts."
         ]
-    return checks_to_dict(findings), []
+    warnings = list(report.warnings)
+    if not report.findings and not warnings and report.empty_message is not None:
+        warnings.append(report.empty_message)
+    return checks_to_dict(report.findings), warnings
 
 
 _SNAPSHOT_FLAGS = ("--no-heap", "--no-details")

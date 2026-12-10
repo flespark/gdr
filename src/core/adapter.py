@@ -454,27 +454,34 @@ class CheckFinding:
     scope: str = ""
 
 
+class CheckScopeError(ValueError):
+    """A consistency-check scope or target selector is invalid."""
+
+
+@dataclass(frozen=True)
+class CheckReport:
+    """Structured findings and non-fatal notes for one check scope."""
+
+    findings: list[CheckFinding] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    empty_message: str | None = None
+
+
 def verdict_severity(key: str, value: str) -> DetailSeverity:
     """Classify one detail row as a verdict row or a plain fact.
 
-    Two deliberate conventions exist across the diagnostics modules, and both
-    are matched here:
-
-    * a verdict-prefixed value -- ``ok``, ``fail: reason``,
-      ``skipped: reason`` (the ``*_checks`` helpers' return form);
-    * a named verdict -- a ``*Check`` key whose value is ``ok`` or the failure
-      reason (the inline style), plus an aggregated ``Checks`` row whose value
-      is ``ok`` or an ``N failed`` summary.
-
-    Anything else is a plain fact and stays ``info``.
+    Verdict-prefixed values use ``ok``, ``fail: reason`` or ``skipped: reason``.
+    Named verdict rows use a ``*Check`` or ``Consistency`` key and a bare
+    status or failure reason; an aggregated ``Checks`` row summarizes them.
+    Plain facts stay ``info``.
     """
     word = value.partition(":")[0].strip().lower()
     severity = _VERDICT_WORDS.get(word)
     if severity is not None:
         return severity
-    if key.endswith("Check"):
+    if key.endswith("Check") or key == "Consistency":
         text = value.strip().lower()
-        if text == "ok":
+        if text == "ok" or text.startswith("ok ("):
             return "ok"
         if text.startswith(("n/a", "unavailable", "invalid", "<invalid>")):
             return "skipped"
@@ -887,6 +894,15 @@ class RtosAdapter(Protocol):
         returns the same conclusions its system view renders, structured so a
         plugin can badge them through the JSON API.
         """
+        return None
+
+    def check_report(self, scope: str, target: str | None = None) -> CheckReport | None:
+        """Collect findings for one scope and optional target selector.
+
+        ``None`` means scoped checks are unsupported. Invalid scopes or
+        selectors raise :class:`CheckScopeError`.
+        """
+        del scope, target
         return None
 
     def backtrace(

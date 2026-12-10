@@ -592,7 +592,7 @@ class RtosCommandRuntime:
         elif topic.action == "check":
 
             def check(_args: Namespace) -> None:
-                self.render_check("system", None)
+                self.render_check("all", None)
 
             handler = check
             children = tuple(

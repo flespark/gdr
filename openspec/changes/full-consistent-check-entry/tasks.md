@@ -2,10 +2,10 @@
 
 ## 1. Core Check Contract, Verdict Classification, and API/CLI Routing
 
-- [ ] 1.1 Add `CheckReport`, `CheckScopeError`, and `RtosAdapter.check_report(scope, target)` to `src/core/adapter.py`, and fix `verdict_severity` to recognize `Consistency` (`ok (...)`, `mismatch: ...`, `N/A (...)`) and `FreeCountCheck: ok (N)` accurately; verify with `uv run pytest tests/unit/core/test_adapter.py`.
-- [ ] 1.2 Update `RtosCommandRuntime._command` in `src/core/commands.py` so bare `check` dispatches `"all"` instead of `"system"`, and update `tests/unit/core/test_commands.py`; verify with `uv run pytest tests/unit/core/test_commands.py`.
-- [ ] 1.3 Extend `_check_operation` in `src/core/api.py` to accept optional `[scope [target]]` (preserving `GDR_API_SCHEMA_VERSION`, `checks_to_dict` structure, and no-arg `diagnostics_report()` behavior, while mapping `CheckScopeError` and invalid argument counts to `bad_args` and emitting zero progress text); verify with `uv run pytest tests/unit/core/test_api.py`.
-- [ ] 1.4 Add `ProgressReporter` in `src/core/printers.py` (delayed `0.5s` default threshold, injectable clock/TTY detection, `gdb.STDERR` + `gdb.flush`, TTY `\r` overwrite + clear before table output, non-TTY plain lines) and unit tests covering fast-silent, TTY, and non-TTY paths; verify with `uv run pytest tests/unit/core/test_printers.py`.
+- [x] 1.1 Add `CheckReport`, `CheckScopeError`, and `RtosAdapter.check_report(scope, target)` to `src/core/adapter.py`, and fix `verdict_severity` to recognize `Consistency` (`ok (...)`, `mismatch: ...`, `N/A (...)`) and `FreeCountCheck: ok (N)` accurately; verify with `uv run pytest tests/unit/core/test_adapter.py`.
+- [x] 1.2 Update `RtosCommandRuntime._command` in `src/core/commands.py` so bare `check` dispatches `"all"` instead of `"system"`, and update `tests/unit/core/test_commands.py`; verify with `uv run pytest tests/unit/core/test_commands.py`.
+- [x] 1.3 Extend `_check_operation` in `src/core/api.py` to accept optional `[scope [target]]` (preserving `GDR_API_SCHEMA_VERSION`, `checks_to_dict` structure, and no-arg `diagnostics_report()` behavior, while mapping `CheckScopeError` and invalid argument counts to `bad_args` and emitting zero progress text); verify with `uv run pytest tests/unit/core/test_api.py`.
+- [x] 1.4 Add `ProgressReporter` in `src/core/printers.py` (delayed `0.5s` default threshold, injectable clock/TTY detection, `gdb.STDERR` + `gdb.flush`, TTY `\r` overwrite + clear before table output, non-TTY plain lines) and unit tests covering fast-silent, TTY, and non-TTY paths; verify with `uv run pytest tests/unit/core/test_printers.py`.
 
 ## 2. RT-Thread Full-Path Check, MessageQueue Fix, and Adapter Integration
 
