@@ -809,3 +809,34 @@ def test_rtt_detail_reports_missing_objects(gdb):
     assert "not found or type not enabled" in output, output
     assert "[gdr] error:" not in output, output
     assert "Traceback" not in output, output
+
+
+def test_rtt_check_all_and_ipc_scopes(gdb):
+    """Bare ``rtt check`` sweeps all enabled scopes and fixes mq/mempool verdicts."""
+    all_output = gdb.run("rtt check", timeout=30)
+    _assert_clean_command_output(all_output)
+    for token in (
+        "system",
+        "heap",
+        "CurrentThread",
+        "SpBounds",
+        "ListMembership",
+        "OffsetCheck",
+        "Consistency",
+        "FreeCountCheck",
+        f"{_PROFILE.msgqueue_name}@0x",
+        f"{_PROFILE.mempool_name}@0x",
+    ):
+        assert token in all_output, all_output
+
+    mq_output = gdb.run(f"rtt check messagequeue {_PROFILE.msgqueue_name}", timeout=20)
+    _assert_clean_command_output(mq_output)
+    assert "not reliably enumerable" not in mq_output, mq_output
+    mq_row = next(line for line in mq_output.splitlines() if "Consistency" in line)
+    assert "ok" in mq_row.split(), mq_row
+
+    mp_output = gdb.run(f"rtt check mempool {_PROFILE.mempool_name}", timeout=20)
+    _assert_clean_command_output(mp_output)
+    mp_row = next(line for line in mp_output.splitlines() if "FreeCountCheck" in line)
+    assert "ok" in mp_row.split(), mp_row
+    assert "fail" not in mp_row.split(), mp_row

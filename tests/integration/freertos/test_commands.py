@@ -1184,3 +1184,25 @@ def test_freertos_system_reports_heap_fields(gdb_session):
         assert pairs["Heap allocator"] == "N/A"
     else:
         pytest.skip(f"no heap system expectation for {_PROFILE.variant}")
+
+
+def test_freertos_check_all_and_streambuffer_scope(gdb_session):
+    """Bare ``frt check`` sweeps all enabled scopes and checks stream buffers."""
+    all_output = gdb_session.run("frt check", timeout=30)
+    _assert_clean_command_output(all_output)
+    for token in ("system", "TaskCount", "HeapCrossCheck", "ItemOwner"):
+        assert token in all_output, all_output
+
+    if _PROFILE.variant == "streams":
+        sb_output = gdb_session.run("frt check streambuffer", timeout=20)
+        _assert_clean_command_output(sb_output)
+        live_row = next(
+            line for line in sb_output.splitlines() if "gdr_stream_buffer@0x" in line
+        )
+        assert "BoundsCheck" in live_row and "ok" in live_row.split(), live_row
+        deleted_row = next(
+            line
+            for line in sb_output.splitlines()
+            if "gdr_deleted_stream_buffer@0x" in line
+        )
+        assert "BoundsCheck" in deleted_row and "skipped" in deleted_row, deleted_row

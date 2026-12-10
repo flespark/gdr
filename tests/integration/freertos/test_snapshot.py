@@ -272,3 +272,18 @@ def test_corrupt_list_integrity_magic_is_reported(snapshot_session):
         in detail
     ), detail
     assert "Traceback" not in detail
+
+
+def test_frt_check_all_surfaces_negative_findings_in_one_sweep(snapshot_session):
+    """Bare ``frt check`` reports system, heap, task and timer verdicts together."""
+    output = snapshot_session.run("frt check", timeout=25)
+    for token in (
+        "HeapCrossCheck",
+        "negcycle@0x",
+        "ListIntegrity",
+        "negmagic@0x",
+        "ListIntegrityBytes",
+        "gdr_tmr_ovf@0x",
+    ):
+        assert token in output, output
+    assert "Traceback" not in output, output

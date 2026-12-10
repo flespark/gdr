@@ -23,8 +23,8 @@
 
 ## 5. End-to-End Verification and Quality Gates
 
-- [ ] 5.1 Run full unit suite and coverage gate (`uv run pytest tests/unit --cov` and `uv run python3 ci/checks/coverage_gate.py --coverage-json <path>`) plus `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pyright` to confirm zero regressions and Tier 1/Tier 2 branch coverage compliance.
-- [ ] 5.2 Add or update closed-loop QEMU / snapshot integration tests for `rtt check` (`all`, `messagequeue`, `mempool`), `frt check` (`all`, `streambuffer`), and `gdr api check all` in `tests/integration/rtthread/` and `tests/integration/freertos/`, and verify affected lanes via `python3 ci/test.py` (when local QEMU toolchains/fixtures are available).
+- [x] 5.1 Run full unit suite and coverage gate (`uv run pytest tests/unit --cov` and `uv run python3 ci/checks/coverage_gate.py --coverage-json <path>`) plus `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pyright` to confirm zero regressions and Tier 1/Tier 2 branch coverage compliance.
+- [x] 5.2 Add or update closed-loop QEMU / snapshot integration tests for `rtt check` (`all`, `messagequeue`, `mempool`), `frt check` (`all`, `streambuffer`), and `gdr api check all` in `tests/integration/rtthread/` and `tests/integration/freertos/`, and verify affected lanes via `python3 ci/test.py` (when local QEMU toolchains/fixtures are available).
 
 ## Workflow follow-up
 

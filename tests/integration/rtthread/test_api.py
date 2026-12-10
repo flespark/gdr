@@ -168,6 +168,35 @@ def test_capabilities_and_checks_answer_on_a_live_target(gdb):
     assert checks["data"]["counts"] == expected
 
 
+def test_scoped_check_api_reports_full_path_and_filters_scopes(gdb):
+    """``gdr api check <scope>`` returns structured findings without schema drift."""
+    all_checks = _response_line(gdb.run("gdr api check all --json", timeout=30))
+    assert all_checks["ok"] is True, all_checks
+    assert all_checks["schema_version"] == GDR_API_SCHEMA_VERSION
+    findings = all_checks["data"]["findings"]
+    scopes = {finding["scope"] for finding in findings}
+    assert "system" in scopes and "heap" in scopes, scopes
+    assert any("@0x" in scope for scope in scopes), scopes
+    expected = {
+        verdict: sum(1 for f in findings if f["verdict"] == verdict)
+        for verdict in {f["verdict"] for f in findings}
+    }
+    assert all_checks["data"]["counts"] == expected
+
+    mq_checks = _response_line(gdb.run("gdr api check messagequeue --json", timeout=20))
+    assert mq_checks["ok"] is True, mq_checks
+    assert any(
+        finding["name"] == "Consistency" and finding["verdict"] == "ok"
+        for finding in mq_checks["data"]["findings"]
+    ), mq_checks
+
+    bad_scope = _response_line(
+        gdb.run("gdr api check unknown_scope --json", timeout=20)
+    )
+    assert bad_scope["ok"] is False
+    assert bad_scope["error"]["code"] == "bad_args"
+
+
 def test_gdr_api_detail_reports_the_fixture_thread(gdb):
     """A detail operation answers with the object's vertical pairs.
 
