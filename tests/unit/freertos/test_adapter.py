@@ -13,6 +13,7 @@ from freertos.layout import (
     FreeRtosLayout,
     build_layout,
 )
+from freertos.navigation import DiscoveredObject
 
 
 def test_value_to_task_preserves_the_complete_intermediate_model(monkeypatch):
@@ -1876,3 +1877,73 @@ def test_capability_notes_without_gaps():
     assert note is not None
     assert "HighWater" in note
     assert adapter._queue_note() is None
+
+
+def test_check_report_and_scoped_api_entries(monkeypatch):
+    """The adapter delegates silently and the API accepts scoped requests."""
+    from core import api
+    from core.adapter import CheckFinding, CheckReport
+
+    selected = adapter_module.FreeRtosAdapter(build_layout(FreeRtosConfig()))
+    calls = []
+
+    def collect(adapter, scope, target, *, on_progress=None):
+        calls.append((adapter, scope, target, on_progress))
+        return CheckReport([CheckFinding("TaskCount", "ok", scope="system")])
+
+    real_collect = adapter_module.diagnostics.collect_check_report
+    monkeypatch.setattr(adapter_module.diagnostics, "collect_check_report", collect)
+    monkeypatch.setattr(api, "active", lambda: selected)
+    response = api.api_call("check", "all")
+    assert response["ok"] is True
+    assert calls == [(selected, "all", None, None)]
+    response = api.api_call("check", "streambuffer", "sb0")
+    assert response["ok"] is True
+    assert calls[-1] == (selected, "streambuffer", "sb0", None)
+    monkeypatch.setattr(
+        adapter_module.diagnostics, "collect_check_report", real_collect
+    )
+    for args in (("unknown",), ("all", "extra"), ("all", "extra", "third")):
+        response = api.api_call("check", *args)
+        assert response["ok"] is False
+        error = response["error"]
+        assert isinstance(error, dict) and error["code"] == "bad_args"
+
+
+def test_api_check_all_returns_full_sweep_without_progress(monkeypatch, capsys):
+    """Scoped API all returns object findings and emits no CLI output."""
+    from core import api
+
+    selected = adapter_module.FreeRtosAdapter(
+        build_layout(FreeRtosConfig(stream_buffers=True))
+    )
+    diagnostics = adapter_module.diagnostics
+    monkeypatch.setattr(
+        diagnostics, "system_checks", lambda _layout: [("HeapCrossCheck", "ok")]
+    )
+    monkeypatch.setattr(diagnostics, "iter_tasks", lambda _layout: [])
+    obj = DiscoveredObject("streambuffer", 0x2000, "sb0", "symbol")
+    monkeypatch.setattr(
+        diagnostics, "discover_all", lambda _layout: {"streambuffer": [obj]}
+    )
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(
+        diagnostics, "streambuffer_checks", lambda *_args: [("BoundsCheck", "ok")]
+    )
+    monkeypatch.setattr(
+        diagnostics, "ProgressReporter", lambda: pytest.fail("API progress")
+    )
+    monkeypatch.setattr(api, "active", lambda: selected)
+
+    response = api.api_call("check", "all")
+
+    assert response["ok"] is True
+    data = response["data"]
+    assert isinstance(data, dict)
+    assert data["counts"] == {"ok": 2}
+    assert [finding["scope"] for finding in data["findings"]] == [
+        "system",
+        "sb0@0x2000",
+    ]
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""

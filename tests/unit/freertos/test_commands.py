@@ -837,3 +837,41 @@ def test_backtrace_carries_quoted_target_and_depth(monkeypatch):
     ]
     assert len(warnings) == 6
     assert sum("--max-depth must be between 1 and 64" in note for note in warnings) == 2
+
+
+def test_check_completion_and_validation_use_all_and_streambuffer(monkeypatch):
+    """Check completion offers both scopes and aliases; bare check runs all."""
+    monkeypatch.setattr(commands._RUNTIME, "_object_names", lambda _kind: [])
+    assert commands._RUNTIME.complete("check a", "a") == ["all"]
+    assert {"system", "semaphore", "streambuffer", "sb"} <= set(
+        commands._RUNTIME.complete("check s", "s")
+    )
+    calls = []
+    warnings = []
+    monkeypatch.setattr(
+        commands._RUNTIME, "render_check", lambda *args: calls.append(args)
+    )
+    monkeypatch.setattr(core_commands, "warn", warnings.append)
+    commands._RUNTIME.invoke("check")
+    commands._RUNTIME.invoke("checks")
+    commands._RUNTIME.invoke("check all")
+    commands._RUNTIME.invoke("check all idle")
+    commands._RUNTIME.invoke("check sb sb0")
+    assert calls == [
+        ("all", None),
+        ("all", None),
+        ("all", None),
+        ("streambuffer", "sb0"),
+    ]
+    assert len(warnings) == 1 and "usage: frt check all" in warnings[0]
+
+
+def test_check_help_lists_all_and_streambuffer(capsys):
+    """Help documents the full default and both stream-buffer spellings."""
+    commands._RUNTIME.invoke("help check")
+    output = capsys.readouterr().out
+    assert (
+        "all|system|heap|task|queue|semaphore|mutex|timer|eventgroup|streambuffer"
+        in output
+    )
+    assert "Omitting the scope runs the full all sweep" in output

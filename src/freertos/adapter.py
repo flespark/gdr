@@ -14,6 +14,7 @@ from core.adapter import (
     Capabilities,
     Cell,
     CheckFinding,
+    CheckReport,
     HeapMap,
     HeapMapBlock,
     HeapReport,
@@ -55,6 +56,7 @@ from core.object_ref import (
     resolve_or_legacy,
 )
 from core.stack_frame_parser import StackContextSelection
+from freertos import diagnostics
 from freertos import heap as heap_module
 from freertos.backtrace.unwind import decode_saved_context
 from freertos.diagnostics import system_checks
@@ -1299,6 +1301,10 @@ class FreeRtosAdapter(RtosAdapter):
         if not config.queue_registry:
             notes.append("the queue registry is disabled (configQUEUE_REGISTRY_SIZE=0)")
         return "; ".join(notes) if notes else None
+
+    def check_report(self, scope: str, target: str | None = None) -> CheckReport:
+        """Collect scoped consistency findings without CLI progress output."""
+        return diagnostics.collect_check_report(self, scope, target, on_progress=None)
 
     def diagnostics_report(self) -> list[CheckFinding]:
         """The system checks ``frt system`` renders, structured for a client."""

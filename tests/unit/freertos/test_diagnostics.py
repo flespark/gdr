@@ -11,17 +11,21 @@ from __future__ import annotations
 import struct
 import types
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import Mock
+
+import pytest
 
 import freertos.diagnostics as diagnostics
 from core import gdb_bridge
-from core.adapter import merged_detail_table
+from core.adapter import CheckReport, merged_detail_table
 from core.gdb_bridge import TARGET_ACCESS_ERRORS
 from freertos import adapter, commands, heap
 from freertos.layout import (
     FreeRtosConfig,
     build_layout,
 )
+from freertos.navigation import DiscoveredObject
 
 # 32-bit little-endian standard layout (mini list items, no integrity bytes):
 #   List_t:        uxNumberOfItems@0, pxIndex@4, xListEnd@8
@@ -1999,3 +2003,511 @@ def test_checks_refuse_to_run_before_init(monkeypatch):
     diagnostics.render_checks("system", None)
 
     assert warnings == ["run `gdr init freertos <version>` first"]
+
+
+def _found(kind: str, address: int, name: str) -> DiscoveredObject:
+    return DiscoveredObject(kind=kind, address=address, name=name, source="symbol")
+
+
+def test_streambuffer_checks_delegate_to_bounds_check(monkeypatch):
+    """The native value and discovered identity reach the shared bounds check."""
+    layout = _layout(monkeypatch)
+    obj = _found("streambuffer", 0x2000, "sb0")
+    value = object()
+    converted = object()
+    calls = []
+    monkeypatch.setattr(
+        diagnostics,
+        "value_to_stream_buffer_object",
+        lambda raw, found, active_layout: (
+            calls.append((raw, found, active_layout)) or converted
+        ),
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "bounds_check",
+        lambda model, raw, active_layout: (
+            calls.append((model, raw, active_layout)) or "ok"
+        ),
+    )
+
+    assert diagnostics.streambuffer_checks(obj, value, layout) == [
+        ("BoundsCheck", "ok")
+    ]
+    assert calls == [(value, obj, layout), (converted, value, layout)]
+    assert diagnostics.streambuffer_checks(obj, None, layout) == [
+        ("BoundsCheck", "skipped: unreadable")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"size": 16, "buffer": 0x3000, "head": 2, "tail": 8}, "ok"),
+        (
+            {"size": 16, "buffer": 0x3000, "head": 16, "tail": 8},
+            "fail: xHead/xTail outside [0, xLength)",
+        ),
+        (
+            {"size": 16, "buffer": 0, "head": 2, "tail": 8},
+            "fail: pucBuffer is NULL on a live buffer",
+        ),
+        ({"size": 0, "buffer": 0}, "skipped: deleted buffer"),
+        (
+            {"size": None, "buffer": None, "head": None, "tail": None},
+            "skipped: unreadable",
+        ),
+    ],
+)
+def test_streambuffer_scope_reports_native_verdicts(monkeypatch, fields, expected):
+    """Healthy, corrupt, deleted and unreadable buffers use native BoundsCheck."""
+    from freertos import objects
+
+    selected = adapter.FreeRtosAdapter(
+        build_layout(FreeRtosConfig(stream_buffers=True))
+    )
+    monkeypatch.setattr(diagnostics, "active", lambda: selected)
+    obj = _found("streambuffer", 0x2000, "sb0")
+    monkeypatch.setattr(diagnostics, "discover", lambda *_args: [obj])
+    monkeypatch.setattr(adapter, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(objects, "read_int", lambda raw: raw)
+    monkeypatch.setattr(objects, "message_length_size", lambda: (4, True))
+    monkeypatch.setattr(
+        objects, "read_field", lambda _value, _layout, field: fields.get(field)
+    )
+    monkeypatch.setattr(
+        diagnostics, "warn", lambda _message: pytest.fail("unexpected warning")
+    )
+    monkeypatch.setattr(diagnostics, "info", lambda _message: None)
+    rows = []
+    monkeypatch.setattr(
+        diagnostics, "print_table", lambda value, _headers: rows.extend(value)
+    )
+
+    diagnostics.render_checks(" SB ", "sb0")
+
+    assert len(rows) == 1
+    assert rows[0][:3] == ["sb0@0x2000", "BoundsCheck", expected.partition(":")[0]]
+    assert rows[0][3] == (expected.partition(":")[2].strip() or "-")
+
+
+def test_collect_check_rejects_unknown_scopes_and_non_object_targets():
+    """Scope spelling is stripped and case-folded; non-object targets are illegal."""
+    from core.adapter import CheckScopeError
+
+    selected = adapter.FreeRtosAdapter(build_layout(FreeRtosConfig()))
+    for scope, target in (
+        ("unknown", None),
+        ("all", "x"),
+        ("system", "x"),
+        ("heap", "x"),
+    ):
+        with pytest.raises(CheckScopeError):
+            diagnostics.collect_check_report(selected, scope, target)
+
+
+def test_collect_check_heap_preserves_verdict_classes(monkeypatch):
+    """Explicit heap keeps its dedicated CrossCheck under the heap scope."""
+    selected = adapter.FreeRtosAdapter(build_layout(FreeRtosConfig()))
+    cases: list[tuple[str, Literal["ok", "fail", "skipped"], str]] = [
+        ("ok", "ok", ""),
+        ("mismatch: free-list differs", "fail", "mismatch: free-list differs"),
+        ("unavailable: heap_3 wraps libc", "skipped", "unavailable: heap_3 wraps libc"),
+        ("corrupt", "fail", "corrupt"),
+    ]
+    for verdict, expected, detail in cases:
+        monkeypatch.setattr(
+            diagnostics,
+            "heap_snapshot",
+            lambda _layout, value=verdict: SimpleNamespace(cross_check=value),
+        )
+        report = diagnostics.collect_check_report(selected, "heap")
+        assert report.findings == [
+            diagnostics.CheckFinding("CrossCheck", expected, detail, "heap")
+        ]
+
+
+def test_collect_check_empty_and_warning_reports(monkeypatch):
+    """Explicit empty scopes explain the selector; warnings suppress empty output."""
+    selected = adapter.FreeRtosAdapter(build_layout(FreeRtosConfig()))
+    monkeypatch.setattr(diagnostics, "discover", lambda *_args: [])
+    monkeypatch.setattr(diagnostics, "symbol_object_addresses", lambda *_args: [])
+    report = diagnostics.collect_check_report(selected, "streambuffer", "missing")
+    assert isinstance(report, CheckReport)
+    assert report.empty_message == "no streambuffer objects matched 'missing'"
+    assert not report.findings and not report.warnings
+    monkeypatch.setattr(diagnostics, "iter_tasks", lambda _layout: [])
+    assert diagnostics.collect_check_report(selected, "task").empty_message == (
+        "no task objects matched None"
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "resolve_object_ref",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            status="ambiguous", message="two sb0", value=None
+        ),
+    )
+    report = diagnostics.collect_check_report(selected, "sb", "sb0")
+    assert report.warnings == ["two sb0"] and report.empty_message is None
+
+
+def test_collect_check_all_orders_stages_and_uses_one_discovery(monkeypatch):
+    """The full sweep runs system once, tasks once and each enabled object stage."""
+    selected = adapter.FreeRtosAdapter(
+        build_layout(
+            FreeRtosConfig(
+                queue_support=True,
+                timers=True,
+                event_groups=True,
+                stream_buffers=True,
+            )
+        )
+    )
+    calls = []
+    progress = []
+    heap_calls = []
+    monkeypatch.setattr(
+        diagnostics,
+        "system_checks",
+        lambda _layout: calls.append("system") or [("HeapCrossCheck", "ok")],
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "heap_snapshot",
+        lambda _layout: heap_calls.append(1) or SimpleNamespace(cross_check="ok"),
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "iter_tasks",
+        lambda _layout: calls.append("task") or [(object(), "Ready", None)],
+    )
+    monkeypatch.setattr(diagnostics, "value_address", lambda _value: 0x1000)
+    monkeypatch.setattr(diagnostics, "task_name_at", lambda *_args: "worker")
+    monkeypatch.setattr(
+        diagnostics, "task_checks", lambda *_args: [("ItemOwner", "ok")]
+    )
+    buckets = {
+        kind: [_found(kind, 0x2000 + index * 0x100, kind)]
+        for index, kind in enumerate(diagnostics._OBJECT_CHECK_SCOPES)
+    }
+
+    def discover(_layout):
+        pytest.fail("all must not call per-kind discover")
+
+    def discover_all(_layout):
+        calls.append("discover")
+        return buckets
+
+    monkeypatch.setattr(diagnostics, "discover", discover)
+    monkeypatch.setattr(diagnostics, "discover_all", discover_all)
+    monkeypatch.setattr(diagnostics, "_refine_queue_object", lambda obj, _layout: obj)
+    monkeypatch.setattr(
+        adapter, "_cast_object", lambda address, kind, _layout: (address, kind)
+    )
+    checkers = {
+        "queue": ("queue_checks", "Count"),
+        "semaphore": ("queue_checks", "Count"),
+        "mutex": ("queue_checks", "Count"),
+        "timer": ("timer_checks", "Period"),
+        "eventgroup": ("event_checks", "EventWaiterSatisfied"),
+        "streambuffer": ("streambuffer_checks", "BoundsCheck"),
+    }
+    for checker, name in checkers.values():
+        monkeypatch.setattr(
+            diagnostics,
+            checker,
+            lambda *_args, name=name: [(name, "ok")],
+        )
+
+    report = diagnostics.collect_check_report(
+        selected,
+        " ALL ",
+        on_progress=lambda *args: progress.append(args),
+    )
+
+    assert calls == ["system", "task", "discover"]
+    assert heap_calls == []
+    assert progress == [
+        (index, 8, label)
+        for index, label in enumerate(
+            ("system", "task", *diagnostics._OBJECT_CHECK_SCOPES), 1
+        )
+    ]
+    assert [finding.scope for finding in report.findings] == [
+        "system",
+        "worker@0x1000",
+        *(
+            f"{kind}@{0x2000 + index * 0x100:#x}"
+            for index, kind in enumerate(diagnostics._OBJECT_CHECK_SCOPES)
+        ),
+    ]
+    assert not report.warnings and report.empty_message is None
+
+
+def test_collect_check_all_omits_disabled_and_empty_subsystems(monkeypatch):
+    """Disabled buckets stay omitted; enabled empty buckets add no rows or notes."""
+    selected = adapter.FreeRtosAdapter(
+        build_layout(FreeRtosConfig(queue_support=True, timers=True))
+    )
+    monkeypatch.setattr(
+        diagnostics, "system_checks", lambda _layout: [("TaskCount", "ok")]
+    )
+    monkeypatch.setattr(diagnostics, "iter_tasks", lambda _layout: [])
+    discovery_calls = []
+    monkeypatch.setattr(
+        diagnostics,
+        "discover_all",
+        lambda _layout: discovery_calls.append(1) or {},
+    )
+    monkeypatch.setattr(diagnostics, "_object_findings", lambda *_args: ([], []))
+    progress = []
+
+    report = diagnostics.collect_check_report(
+        selected, "all", on_progress=lambda *args: progress.append(args)
+    )
+
+    assert [stage[2] for stage in progress] == [
+        "system",
+        "task",
+        "queue",
+        "semaphore",
+        "mutex",
+        "timer",
+    ]
+    assert len(report.findings) == 1 and not report.warnings
+    assert report.empty_message is None and discovery_calls == [1]
+
+
+def test_collect_check_all_includes_nonempty_disabled_bucket(monkeypatch):
+    """Discovery evidence wins over a stale disabled config probe."""
+    selected = adapter.FreeRtosAdapter(build_layout(FreeRtosConfig()))
+    monkeypatch.setattr(diagnostics, "system_checks", lambda _layout: [])
+    monkeypatch.setattr(diagnostics, "iter_tasks", lambda _layout: [])
+    monkeypatch.setattr(
+        diagnostics,
+        "discover_all",
+        lambda _layout: {"streambuffer": [_found("streambuffer", 0x2000, "sb0")]},
+    )
+    monkeypatch.setattr(
+        diagnostics,
+        "_object_findings",
+        lambda *_args: (
+            [diagnostics.CheckFinding("BoundsCheck", "ok", scope="sb0@0x2000")],
+            [],
+        ),
+    )
+
+    report = diagnostics.collect_check_report(selected, "all")
+
+    assert [finding.name for finding in report.findings] == ["BoundsCheck"]
+
+
+@pytest.mark.parametrize(
+    "broken", ["system", "task", *diagnostics._OBJECT_CHECK_SCOPES]
+)
+def test_collect_check_all_isolates_each_stage(monkeypatch, broken):
+    """An unreadable subsystem becomes skipped without aborting later stages."""
+    selected = adapter.FreeRtosAdapter(
+        build_layout(
+            FreeRtosConfig(
+                queue_support=True,
+                timers=True,
+                event_groups=True,
+                stream_buffers=True,
+            )
+        )
+    )
+    visited = []
+
+    def system(_layout):
+        visited.append("system")
+        if broken == "system":
+            raise TypeError("system unreadable")
+        return [("TaskCount", "ok")]
+
+    def tasks(_layout):
+        visited.append("task")
+        if broken == "task":
+            raise TypeError("task unreadable")
+        return []
+
+    def object_findings(kind, *_args):
+        visited.append(kind)
+        if kind == broken:
+            raise TypeError(f"{kind} unreadable")
+        return [], []
+
+    monkeypatch.setattr(diagnostics, "system_checks", system)
+    monkeypatch.setattr(diagnostics, "iter_tasks", tasks)
+    monkeypatch.setattr(diagnostics, "discover_all", lambda _layout: {})
+    monkeypatch.setattr(diagnostics, "_object_findings", object_findings)
+
+    report = diagnostics.collect_check_report(selected, "all")
+
+    skipped = [finding for finding in report.findings if finding.verdict == "skipped"]
+    assert skipped == [
+        diagnostics.CheckFinding(
+            f"{broken.capitalize()}Checks", "skipped", f"{broken} unreadable", broken
+        )
+    ]
+    assert visited[-1] == "streambuffer"
+
+
+def test_collect_check_all_isolates_discovery_failure(monkeypatch):
+    """Discovery failure is reported separately and object stages are omitted."""
+    selected = adapter.FreeRtosAdapter(build_layout(FreeRtosConfig(queue_support=True)))
+    visited = []
+    monkeypatch.setattr(
+        diagnostics, "system_checks", lambda _layout: visited.append("system") or []
+    )
+    monkeypatch.setattr(
+        diagnostics, "iter_tasks", lambda _layout: visited.append("task") or []
+    )
+
+    def broken(_layout):
+        raise TypeError("discovery unreadable")
+
+    monkeypatch.setattr(diagnostics, "discover_all", broken)
+    progress = []
+
+    report = diagnostics.collect_check_report(
+        selected, "all", on_progress=lambda *args: progress.append(args)
+    )
+
+    assert visited == ["system", "task"]
+    assert [stage[2] for stage in progress] == [
+        "system",
+        "task",
+        "queue",
+        "semaphore",
+        "mutex",
+    ]
+    assert report.findings == [
+        diagnostics.CheckFinding(
+            "DiscoveryChecks", "skipped", "discovery unreadable", "objects"
+        )
+    ]
+
+
+@pytest.mark.parametrize("running,suspended", [(0, 0), (1, 3)])
+def test_collect_check_all_pre_scheduler_and_suspend_are_skips(
+    monkeypatch, running, suspended
+):
+    """Startup and vTaskSuspendAll halts do not fail or abort the full sweep."""
+    selected = adapter.FreeRtosAdapter(build_layout(FreeRtosConfig()))
+    monkeypatch.setattr(diagnostics, "active", lambda: selected)
+    layout = _patch_system(
+        monkeypatch,
+        symbols={"uxSchedulerSuspended": suspended, "xNextTaskUnblockTime": 0},
+        task_count=0,
+        mem={},
+        delayed_head=None,
+    )
+    selected.layout = layout
+    if running == 0:
+        symbols = {
+            "xSchedulerRunning": 0,
+            "uxSchedulerSuspended": suspended,
+            "xNextTaskUnblockTime": 0,
+        }
+        monkeypatch.setattr(
+            diagnostics, "lookup_symbol", lambda name: symbols.get(name)
+        )
+    heap_calls = []
+    monkeypatch.setattr(
+        diagnostics,
+        "heap_snapshot",
+        lambda _layout: heap_calls.append(1) or SimpleNamespace(cross_check="ok"),
+    )
+    monkeypatch.setattr(diagnostics, "discover_all", lambda _layout: {})
+    monkeypatch.setattr(diagnostics, "info", lambda _message: None)
+    monkeypatch.setattr(diagnostics, "print_table", lambda *_args: None)
+    monkeypatch.setattr(
+        diagnostics,
+        "ProgressReporter",
+        lambda: type(
+            "Reporter",
+            (),
+            {
+                "__enter__": lambda self: self,
+                "__exit__": lambda *_: None,
+                "update": lambda *_: None,
+            },
+        )(),
+    )
+
+    diagnostics.render_checks("all", None)
+
+    report = diagnostics.collect_check_report(selected, "all")
+    statuses = {finding.name: finding for finding in report.findings}
+    assert statuses["HeapCrossCheck"].verdict == "ok"
+    if running == 0:
+        assert statuses["NextUnblockTime"].verdict == "skipped"
+        assert statuses["NextUnblockTime"].detail == "scheduler not started"
+    else:
+        assert statuses["SchedulerSuspended"].verdict == "skipped"
+        assert statuses["NextUnblockTime"].verdict == "skipped"
+    assert len(heap_calls) == 2
+
+
+def test_render_check_all_uses_progress_only_for_all(monkeypatch):
+    """Only CLI all constructs a reporter; invalid scopes warn without a table."""
+    captured = _selected(monkeypatch)
+    callbacks = []
+    real_collect = diagnostics.collect_check_report
+
+    class Reporter:
+        def __init__(self):
+            callbacks.append("reporter")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def update(self, *_args):
+            callbacks.append("update")
+
+    monkeypatch.setattr(diagnostics, "ProgressReporter", Reporter)
+    monkeypatch.setattr(
+        diagnostics,
+        "collect_check_report",
+        lambda *_args, **_kwargs: CheckReport(
+            [diagnostics.CheckFinding("TaskCount", "ok", scope="system")]
+        ),
+    )
+    diagnostics.render_checks(" ALL ", None)
+    diagnostics.render_checks("system", None)
+    assert callbacks == ["reporter"] and len(captured) == 2
+    warnings = []
+    monkeypatch.setattr(diagnostics, "warn", warnings.append)
+    monkeypatch.setattr(diagnostics, "collect_check_report", real_collect)
+    diagnostics.render_checks("unknown", None)
+    assert warnings == ["unknown check scope 'unknown'"]
+
+
+def test_render_check_empty_and_warning_reports_do_not_print_tables(monkeypatch):
+    """Empty results print info only when no warning explains them."""
+    _selected(monkeypatch)
+    infos = []
+    warnings = []
+    monkeypatch.setattr(diagnostics, "info", infos.append)
+    monkeypatch.setattr(diagnostics, "warn", warnings.append)
+    monkeypatch.setattr(
+        diagnostics,
+        "collect_check_report",
+        lambda *_args, **_kwargs: CheckReport(empty_message="nothing matched"),
+    )
+    diagnostics.render_checks("system", None)
+    monkeypatch.setattr(
+        diagnostics,
+        "collect_check_report",
+        lambda *_args, **_kwargs: CheckReport(
+            warnings=["unavailable"], empty_message="hidden"
+        ),
+    )
+    diagnostics.render_checks("system", None)
+    diagnostics.render_checks("system", None)
+    assert infos == ["nothing matched"]
+    assert warnings == ["unavailable", "unavailable"]

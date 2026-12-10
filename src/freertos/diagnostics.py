@@ -34,10 +34,17 @@ fabricated comparison number is ever derived from a partial walk.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from core.adapter import active
+from core.adapter import (
+    CheckFinding,
+    CheckReport,
+    CheckScopeError,
+    active,
+    check_findings,
+)
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
@@ -54,6 +61,7 @@ from core.gdb_bridge import (
 from core.layout import member_offset, read_field
 from core.object_ref import ObjectCandidate, resolve_object_ref
 from core.printers import (
+    ProgressReporter,
     info,
     print_table,
     warn,
@@ -63,6 +71,7 @@ from freertos.navigation import (
     DiscoveredObject,
     _refine_queue_object,
     discover,
+    discover_all,
     iter_tasks,
     mapped_ranges,
     resolve_object,
@@ -72,9 +81,10 @@ from freertos.navigation import (
 from freertos.navigation import (
     resolve_object as _nav_resolve_object,
 )
-from freertos.objects import iter_waiters
+from freertos.objects import bounds_check, iter_waiters, value_to_stream_buffer_object
 
 if TYPE_CHECKING:
+    from freertos.adapter import FreeRtosAdapter
     from freertos.layout import FreeRtosLayout
 
 
@@ -965,124 +975,274 @@ def timer_checks(
 # ---------------------------------------------------------------------------
 # On-demand exhaustive checks.
 # ---------------------------------------------------------------------------
+_SCOPE_ALIASES = {"sb": "streambuffer"}
+_QUEUE_CHECK_SCOPES = ("queue", "semaphore", "mutex")
+_OBJECT_CHECK_SCOPES = (
+    *_QUEUE_CHECK_SCOPES,
+    "timer",
+    "eventgroup",
+    "streambuffer",
+)
+
+
+def _normalize_check_scope(scope: str) -> str:
+    """Return the canonical spelling for a check scope."""
+    normalized = scope.strip().lower()
+    return _SCOPE_ALIASES.get(normalized, normalized)
+
+
+def streambuffer_checks(
+    obj: DiscoveredObject, value, layout: FreeRtosLayout
+) -> list[tuple[str, str]]:
+    """Check one stream buffer's storage and ring offsets."""
+    if value is None:
+        return [("BoundsCheck", "skipped: unreadable")]
+    sb_obj = value_to_stream_buffer_object(value, obj, layout)
+    return [("BoundsCheck", bounds_check(sb_obj, value, layout))]
+
+
+def _task_findings(
+    layout: FreeRtosLayout, target: str | None
+) -> tuple[list[CheckFinding], list[str]]:
+    """Collect task findings, preserving name, symbol and ambiguity handling."""
+    tasks = [
+        (value, value_address(value), task_name_at(value_address(value), layout))
+        for value, _state, _core in iter_tasks(layout)
+    ]
+    warnings: list[str] = []
+    if target:
+        res = resolve_object_ref(
+            "task",
+            target,
+            [
+                ObjectCandidate(addr, (val, addr, tname), tname)
+                for val, addr, tname in tasks
+            ],
+            symbol_addresses=lambda sym: symbol_object_addresses("task", sym, layout),
+        )
+        if res.status == "ambiguous":
+            return [], [res.message or f"ambiguous task reference {target!r}"]
+        tasks = [res.value] if res.status == "found" and res.value is not None else []
+    findings: list[CheckFinding] = []
+    for value, address, task_name in tasks:
+        findings += check_findings(
+            task_checks(value, address, layout),
+            scope=f"{task_name or '-'}@{address:#x}",
+        )
+    return findings, warnings
+
+
+def _object_findings(
+    scope: str,
+    target: str | None,
+    objects: list[DiscoveredObject],
+    layout: FreeRtosLayout,
+) -> tuple[list[CheckFinding], list[str]]:
+    """Resolve and check discovered objects of one kind."""
+    from freertos.adapter import _cast_object
+
+    warnings: list[str] = []
+    if target:
+        candidates = [ObjectCandidate(obj.address, obj, obj.name) for obj in objects]
+        if resolve_object is not _nav_resolve_object:
+            res = resolve_object_ref(scope, target, candidates)
+            if res.status == "ambiguous":
+                return [], [res.message or f"ambiguous {scope} reference {target!r}"]
+            if res.status == "found" and res.value is not None:
+                objects = [res.value]
+            else:
+                obj = resolve_object(scope, target, layout)
+                objects = [obj] if obj is not None else []
+        else:
+            res = resolve_object_ref(
+                scope,
+                target,
+                candidates,
+                symbol_addresses=lambda sym: symbol_object_addresses(
+                    scope, sym, layout
+                ),
+                synthesize_address=lambda addr, sym: DiscoveredObject(
+                    kind=scope, address=addr, name=sym, source="user"
+                ),
+                allow_numeric_symbol=True,
+            )
+            if res.status == "ambiguous":
+                return [], [res.message or f"ambiguous {scope} reference {target!r}"]
+            objects = (
+                [res.value] if res.status == "found" and res.value is not None else []
+            )
+    findings: list[CheckFinding] = []
+    for obj in objects:
+        item = obj
+        if scope in _QUEUE_CHECK_SCOPES:
+            item = _refine_queue_object(item, layout)
+            if item.kind != scope and not item.inferred_kind:
+                warnings.append(f"{target!r} is a {item.kind}, not a {scope}")
+                continue
+        value = _cast_object(item.address, scope, layout)
+        if scope in _QUEUE_CHECK_SCOPES:
+            results = queue_checks(value, item.kind, layout)
+        elif scope == "timer":
+            results = timer_checks(value, layout)
+        elif scope == "eventgroup":
+            results = event_checks(value, layout)
+        else:
+            results = streambuffer_checks(item, value, layout)
+        findings += check_findings(
+            results, scope=f"{item.name or '-'}@{item.address:#x}"
+        )
+    return findings, warnings
+
+
+def collect_check_report(
+    selected: FreeRtosAdapter,
+    scope: str,
+    target: str | None = None,
+    *,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> CheckReport:
+    """Collect one check scope or the ordered full sweep.
+
+    Invalid scopes and targets on non-object scopes raise :class:`CheckScopeError`.
+    Full-sweep target-access failures become skipped findings so later stages
+    still run. ``on_progress`` receives the one-based stage index, total and
+    label immediately before each stage.
+    """
+    scope = _normalize_check_scope(scope)
+    supported = {"all", "system", "heap", "task", *_OBJECT_CHECK_SCOPES}
+    if scope not in supported:
+        raise CheckScopeError(f"unknown check scope {scope!r}")
+    if target is not None and scope in ("all", "system", "heap"):
+        raise CheckScopeError(f"check scope {scope!r} does not accept a target")
+    layout = selected.layout
+    if scope != "all":
+        if scope == "system":
+            return CheckReport(check_findings(system_checks(layout), scope="system"))
+        if scope == "heap":
+            verdict = heap_snapshot(layout).cross_check
+            status = (
+                "ok"
+                if verdict == "ok"
+                else ("skipped: " if verdict.startswith("unavailable") else "fail: ")
+                + verdict
+            )
+            return CheckReport(check_findings([("CrossCheck", status)], scope="heap"))
+        if scope == "task":
+            findings, warnings = _task_findings(layout, target)
+        else:
+            findings, warnings = _object_findings(
+                scope, target, discover(scope, layout), layout
+            )
+        empty = (
+            f"no {scope} objects matched {target!r}"
+            if not findings and not warnings
+            else None
+        )
+        return CheckReport(findings, warnings, empty)
+
+    findings: list[CheckFinding] = []
+    warnings: list[str] = []
+    enabled = {
+        "queue": layout.config.queue_support,
+        "semaphore": layout.config.queue_support,
+        "mutex": layout.config.queue_support,
+        "timer": layout.config.timers,
+        "eventgroup": layout.config.event_groups,
+        "streambuffer": layout.config.stream_buffers,
+    }
+    initial_stages: list[
+        tuple[str, Callable[[], tuple[list[CheckFinding], list[str]]]]
+    ] = [
+        (
+            "system",
+            lambda: (
+                check_findings(system_checks(layout), scope="system"),
+                [],
+            ),
+        ),
+        ("task", lambda: _task_findings(layout, None)),
+    ]
+    estimated_total = len(initial_stages) + sum(
+        1 for label in _OBJECT_CHECK_SCOPES if enabled[label]
+    )
+
+    def run_stage(
+        index: int,
+        total: int,
+        label: str,
+        run: Callable[[], tuple[list[CheckFinding], list[str]]],
+    ) -> None:
+        if on_progress is not None:
+            on_progress(index, total, label)
+        try:
+            stage_findings, stage_warnings = run()
+        except TARGET_ACCESS_ERRORS as exc:
+            findings.append(
+                CheckFinding(f"{label.capitalize()}Checks", "skipped", str(exc), label)
+            )
+            return
+        findings.extend(stage_findings)
+        warnings.extend(stage_warnings)
+
+    for index, (label, run) in enumerate(initial_stages, 1):
+        run_stage(index, estimated_total, label, run)
+
+    discovered: dict[str, list[DiscoveredObject]] = {}
+    discovery_finding: CheckFinding | None = None
+    try:
+        discovered = discover_all(layout)
+    except TARGET_ACCESS_ERRORS as exc:
+        discovery_finding = CheckFinding(
+            "DiscoveryChecks", "skipped", str(exc), "objects"
+        )
+
+    object_labels = [
+        label
+        for label in _OBJECT_CHECK_SCOPES
+        if enabled[label] or discovered.get(label)
+    ]
+    total = len(initial_stages) + len(object_labels)
+    for offset, label in enumerate(object_labels, len(initial_stages) + 1):
+        run_stage(
+            offset,
+            total,
+            label,
+            lambda kind=label: _object_findings(
+                kind, None, discovered.get(kind, []), layout
+            ),
+        )
+    if discovery_finding is not None:
+        findings.append(discovery_finding)
+    return CheckReport(findings, warnings)
+
+
 def render_checks(kind: str, name: str | None) -> None:
     """Print every result for the requested scope, including skips and passes."""
-    from freertos.adapter import FreeRtosAdapter, _cast_object
+    from freertos.adapter import FreeRtosAdapter
 
     selected = active()
     if not isinstance(selected, FreeRtosAdapter):
         warn("run `gdr init freertos <version>` first")
         return
-    layout = selected.layout
-    rows: list[list[str]] = []
-
-    def append(scope: str, results: list[tuple[str, str]]) -> None:
-        for check, status in results:
-            verdict, _, reason = status.partition(":")
-            rows.append([scope, check, verdict, reason.strip() or "-"])
-
-    if kind == "system":
-        append("system", system_checks(layout))
-    elif kind == "heap":
-        verdict = heap_snapshot(layout).cross_check
-        append(
-            "heap",
-            [
-                (
-                    "CrossCheck",
-                    "ok"
-                    if verdict == "ok"
-                    else (
-                        "skipped: " if verdict.startswith("unavailable") else "fail: "
-                    )
-                    + verdict,
+    try:
+        if _normalize_check_scope(kind) == "all":
+            with ProgressReporter() as progress:
+                report = collect_check_report(
+                    selected, kind, name, on_progress=progress.update
                 )
-            ],
-        )
-    elif kind == "task":
-        tasks = [
-            (value, value_address(value), task_name_at(value_address(value), layout))
-            for value, _state, _core in iter_tasks(layout)
-        ]
-        if name:
-            res = resolve_object_ref(
-                "task",
-                name,
-                [
-                    ObjectCandidate(addr, (val, addr, tname), tname)
-                    for val, addr, tname in tasks
-                ],
-                symbol_addresses=lambda sym: symbol_object_addresses(
-                    "task", sym, layout
-                ),
-            )
-            if res.status == "ambiguous":
-                warn(res.message or f"ambiguous task reference {name!r}")
-                return
-            tasks = (
-                [res.value] if res.status == "found" and res.value is not None else []
-            )
-        for value, address, task_name in tasks:
-            append(
-                f"{task_name or '-'}@{address:#x}", task_checks(value, address, layout)
-            )
-    else:
-        objects = discover(kind, layout)
-        if name:
-            candidates = [
-                ObjectCandidate(obj.address, obj, obj.name) for obj in objects
-            ]
-            if resolve_object is not _nav_resolve_object:
-                res = resolve_object_ref(kind, name, candidates)
-                if res.status == "ambiguous":
-                    warn(res.message or f"ambiguous {kind} reference {name!r}")
-                    return
-                if res.status == "found" and res.value is not None:
-                    objects = [res.value]
-                else:
-                    obj = resolve_object(kind, name, layout)
-                    objects = [obj] if obj is not None else []
-            else:
-                res = resolve_object_ref(
-                    kind,
-                    name,
-                    candidates,
-                    symbol_addresses=lambda sym: symbol_object_addresses(
-                        kind, sym, layout
-                    ),
-                    synthesize_address=lambda addr, sym: DiscoveredObject(
-                        kind=kind, address=addr, name=sym, source="user"
-                    ),
-                    allow_numeric_symbol=True,
-                )
-                if res.status == "ambiguous":
-                    warn(res.message or f"ambiguous {kind} reference {name!r}")
-                    return
-                objects = (
-                    [res.value]
-                    if res.status == "found" and res.value is not None
-                    else []
-                )
-        for obj in objects:
-            item = obj
-            if kind in ("queue", "semaphore", "mutex"):
-                item = _refine_queue_object(item, layout)
-                if item.kind != kind and not item.inferred_kind:
-                    warn(f"{name!r} is a {item.kind}, not a {kind}")
-                    continue
-            value = _cast_object(item.address, kind, layout)
-            results = (
-                queue_checks(value, item.kind, layout)
-                if kind in ("queue", "semaphore", "mutex")
-                else timer_checks(value, layout)
-                if kind == "timer"
-                else event_checks(value, layout)
-            )
-            append(f"{item.name or '-'}@{item.address:#x}", results)
-    if not rows:
-        info(f"no {kind} objects matched {name!r}")
+        else:
+            report = collect_check_report(selected, kind, name, on_progress=None)
+    except CheckScopeError as exc:
+        warn(str(exc))
+        return
+    for warning in report.warnings:
+        warn(warning)
+    if not report.findings:
+        if not report.warnings and report.empty_message:
+            info(report.empty_message)
         return
     info(
         "checks inspect one halted snapshot; an in-progress kernel update can be transient"
     )
+    rows = [[f.scope, f.name, f.verdict, f.detail or "-"] for f in report.findings]
     print_table(rows, ["Object", "Check", "Verdict", "Evidence"])

@@ -14,8 +14,8 @@
 
 ## 3. FreeRTOS Full-Path Check, StreamBuffer Scope, and Adapter Integration
 
-- [ ] 3.1 Implement `streambuffer_checks` (calling `freertos.objects.bounds_check`) and `collect_check_report(selected, scope, target, *, on_progress=None)` in `src/freertos/diagnostics.py` supporting `"all"` (ordered `system` with single `heap_snapshot`, `task`, and single-pass `discover_all` across enabled `queue`, `semaphore`, `mutex`, `timer`, `eventgroup`, `streambuffer` with per-scope `TARGET_ACCESS_ERRORS` isolation and progress callbacks); route `render_checks` (with `ProgressReporter` for `"all"`) and `FreeRtosAdapter.check_report` (silent) through it, and verify with `uv run pytest tests/unit/freertos/test_diagnostics.py tests/unit/freertos/test_adapter.py tests/unit/freertos/test_views.py`.
-- [ ] 3.2 Add `CheckScope("all")` and `CheckScope("streambuffer", "streambuffer", ("sb",))` to `_CHECK_SCOPES` and update `_check_command_help` usage/help in `src/freertos/commands.py`; update `tests/unit/freertos/test_commands.py` and verify with `uv run pytest tests/unit/freertos/test_commands.py`.
+- [x] 3.1 Implement `streambuffer_checks` (calling `freertos.objects.bounds_check`) and `collect_check_report(selected, scope, target, *, on_progress=None)` in `src/freertos/diagnostics.py` supporting `"all"` (ordered `system` with single `heap_snapshot`, `task`, and single-pass `discover_all` across enabled `queue`, `semaphore`, `mutex`, `timer`, `eventgroup`, `streambuffer` with per-scope `TARGET_ACCESS_ERRORS` isolation and progress callbacks); route `render_checks` (with `ProgressReporter` for `"all"`) and `FreeRtosAdapter.check_report` (silent) through it, and verify with `uv run pytest tests/unit/freertos/test_diagnostics.py tests/unit/freertos/test_adapter.py tests/unit/freertos/test_views.py`.
+- [x] 3.2 Add `CheckScope("all")` and `CheckScope("streambuffer", "streambuffer", ("sb",))` to `_CHECK_SCOPES` and update `_check_command_help` usage/help in `src/freertos/commands.py`; update `tests/unit/freertos/test_commands.py` and verify with `uv run pytest tests/unit/freertos/test_commands.py`.
 
 ## 4. Documentation Synchronization
 

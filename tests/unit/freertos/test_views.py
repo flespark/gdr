@@ -888,6 +888,29 @@ def test_object_detail_routes_queue_family_kinds(monkeypatch):
     assert adapter.object_detail("bogus", "x") is None
 
 
+def test_check_streambuffer_command_routes_alias_to_native_verdict(monkeypatch):
+    """The command route and diagnostics collector share the stream-buffer scope."""
+    from freertos import commands
+
+    selected = FreeRtosAdapter(build_layout(FreeRtosConfig(stream_buffers=True)))
+    found = navigation.DiscoveredObject("streambuffer", 0x2000, "sb0", "symbol")
+    monkeypatch.setattr(diagnostics, "active", lambda: selected)
+    monkeypatch.setattr(diagnostics, "discover", lambda *_args: [found])
+    monkeypatch.setattr(adapter_module, "_cast_object", lambda *_args: object())
+    monkeypatch.setattr(
+        diagnostics, "streambuffer_checks", lambda *_args: [("BoundsCheck", "ok")]
+    )
+    monkeypatch.setattr(diagnostics, "info", lambda _message: None)
+    rows = []
+    monkeypatch.setattr(
+        diagnostics, "print_table", lambda value, _headers: rows.extend(value)
+    )
+
+    commands._RUNTIME.invoke("check sb sb0")
+
+    assert rows == [["sb0@0x2000", "BoundsCheck", "ok", "-"]]
+
+
 def test_find_named_object_falls_back_to_resolve_object(monkeypatch):
     """Name match first, then the explicit resolve fallback; neither -> None."""
     layout = build_layout(FreeRtosConfig(), (10, 3, 1))

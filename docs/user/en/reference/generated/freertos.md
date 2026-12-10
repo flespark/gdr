@@ -487,7 +487,7 @@ Counts each discovered object once under its source of record and shows source-c
 
 ## `check`
 
-Reports each pass, failure and skip with the object address and concrete evidence. Normal views show only problems.
+Reports each pass, failure and skip with the object address and concrete evidence. Omitting the scope runs the full all sweep.
 
 ### Fields
 
@@ -498,7 +498,7 @@ Reports each pass, failure and skip with the object address and concrete evidenc
 
 ### Usage
 
-- `frt check [system|heap|task|queue|semaphore|mutex|timer|eventgroup] [name]`
+- `frt check [all|system|heap|task|queue|semaphore|mutex|timer|eventgroup|streambuffer] [name]`
 
 ### Tips
 
@@ -507,6 +507,14 @@ Reports each pass, failure and skip with the object address and concrete evidenc
 ### Limitations
 
 - Checks inspect one halted snapshot. A task currently modifying the object can produce a transient result; no inferior function is called to stabilise it.
+
+### `all`
+
+Report consistency checks for the all scope.
+
+#### Usage
+
+- `frt check all`
 
 ### `system`
 
@@ -571,6 +579,14 @@ Report consistency checks for the eventgroup scope.
 #### Usage
 
 - `frt check eventgroup [target]`
+
+### `streambuffer`
+
+Report consistency checks for the streambuffer scope.
+
+#### Usage
+
+- `frt check streambuffer [target]`
 
 ## `watch`
 

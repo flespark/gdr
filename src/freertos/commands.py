@@ -194,9 +194,9 @@ def _check_command_help() -> CommandHelp:
     return CommandHelp(
         "check",
         "Run explicit consistency checks",
-        "Reports each pass, failure and skip with the object address and concrete evidence. Normal views show only problems.",
+        "Reports each pass, failure and skip with the object address and concrete evidence. Omitting the scope runs the full all sweep.",
         usage=(
-            "frt check [system|heap|task|queue|semaphore|mutex|timer|eventgroup] [name]",
+            "frt check [all|system|heap|task|queue|semaphore|mutex|timer|eventgroup|streambuffer] [name]",
         ),
         fields=_fields(
             ("Object", "Object name and address or system/heap scope."),
@@ -379,6 +379,7 @@ def _backtrace_help() -> CommandHelp:
 
 
 _CHECK_SCOPES = (
+    CheckScope("all"),
     CheckScope("system"),
     CheckScope("heap"),
     CheckScope("task", "task"),
@@ -387,6 +388,7 @@ _CHECK_SCOPES = (
     CheckScope("mutex", "mutex"),
     CheckScope("timer", "timer"),
     CheckScope("eventgroup", "eventgroup"),
+    CheckScope("streambuffer", "streambuffer", ("sb",)),
 )
 
 
