@@ -1,10 +1,11 @@
 """Source path resolution for GDB's loaded ELF and working directory.
 
-ELF symbols and DWARF debugging information identify prefix-mapped builds. For other builds,
+DWARF compile-unit paths identify prefix-mapped builds. For other builds,
 matching local source paths under the GDB process working directories can
-identify an SDK root from the debug paths. Bounded local searches expand
-parent traversal. Unresolved traversal displays the tail after the last
-parent segment with a `+` prefix.
+identify an SDK root from the debug paths, and unresolved absolute paths fall
+back to the ELF's common compile-unit root and directory. Bounded local
+searches expand parent traversal. Unresolved traversal displays the tail after
+the last parent segment with a `+` prefix.
 """
 
 from __future__ import annotations
@@ -631,6 +632,25 @@ def infer_elf_source_roots(
     return tuple(roots)
 
 
+def _shared_tail(left: str, right: str) -> tuple[str, ...]:
+    """The trailing path segments *left* and *right* share below their roots.
+
+    Empty when either path is relative, when the two are the same path, or
+    when only one of them keeps the whole shared tail.
+    """
+    if not is_abs_path(left) or not is_abs_path(right):
+        return ()
+    _left_anchor, left_segs = split_segments(normalize_path(left))
+    _right_anchor, right_segs = split_segments(normalize_path(right))
+    count = 0
+    limit = min(len(left_segs), len(right_segs))
+    while count < limit and left_segs[-1 - count] == right_segs[-1 - count]:
+        count += 1
+    if count == 0 or count == len(left_segs) or count == len(right_segs):
+        return ()
+    return left_segs[len(left_segs) - count :]
+
+
 def _strip_prefix_map_seam(path: str) -> str:
     """Unwrap ``<comp_dir>/./<subpath>`` emitted by GDB with ``-ffile-prefix-map``."""
     unified = path.replace("\\", "/")
@@ -839,7 +859,21 @@ class SourcePathResolver:
                 alt = self.resolve_path(name)
                 if not is_abs_path(alt) or self.exists_fn(alt):
                     display = alt
+            display = self._shorten_to_shared_tail(display, name, fullname)
         return f"{display}:{source.line}" if display else str(source.line)
+
+    def _shorten_to_shared_tail(self, display: str, name: str, fullname: str) -> str:
+        """Drop a machine-specific root when GDB resolved the file under another one.
+
+        ``fullname`` is where GDB found the file, which can sit under a
+        different root than the DWARF-recorded ``name`` when a build tree
+        moved; the segments both agree on are the file's path below those
+        roots.
+        """
+        if not (is_abs_path(display) and name and fullname and name != fullname):
+            return display
+        tail = _shared_tail(name, fullname)
+        return "/".join(tail) if tail else display
 
 
 def relative_path(path: str, roots: Sequence[str] = ()) -> str:

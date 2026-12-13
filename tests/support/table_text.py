@@ -84,12 +84,18 @@ def assert_address_column(output: str, header: str) -> list[str]:
 
 
 def assert_source_column(
-    output: str, *, header: str = "Source", forbidden: Sequence[str] = ()
+    output: str,
+    *,
+    header: str = "Source",
+    forbidden: Sequence[str] = (),
+    allow_truncation: bool = False,
 ) -> list[str]:
-    """Assert every source cell is a ``path:line`` without truncation.
+    """Assert every source cell is a shortened ``path:line`` value.
 
     ``forbidden`` names path fragments (an ELF build directory, say) that must
     not appear: a resolved source path is shortened, never printed verbatim.
+    ``allow_truncation`` accepts the elastic column's own left truncation
+    (``..tail``), which a narrow width may still force on a shortened path.
     Returns the cells.
     """
     cells = []
@@ -98,9 +104,13 @@ def assert_source_column(
         path, _, line = text.rpartition(":")
         if not line.isdigit() or not path:
             continue
-        assert not path.startswith(("..", "/", "\\")) and not _DRIVE_RE.match(path), (
-            f"{header} path {path!r} is absolute or left-truncated"
+        assert not path.startswith(("/", "\\")) and not _DRIVE_RE.match(path), (
+            f"{header} path {path!r} is absolute"
         )
+        if not allow_truncation:
+            assert not path.startswith(".."), (
+                f"{header} path {path!r} is left-truncated"
+            )
         for fragment in forbidden:
             assert fragment not in path, f"{header} path {path!r} keeps {fragment!r}"
         cells.append(text)

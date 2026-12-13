@@ -2036,23 +2036,30 @@ def test_cli_backtrace_zero_pads_pc_and_normalizes_source(gdb_session):
 
 
 def test_backtrace_written_to_a_file_keeps_normalized_source(gdb_session, tmp_path):
-    """A redirected, narrow-width capture keeps the same padded PC and short paths."""
+    """A redirected capture keeps the padded PC and shortened source paths."""
     if not _backtrace(gdb_session)["frames"]:
         pytest.skip("this lane unwinds no frames for the halted PC")
 
+    elf_dir = _elf_dir(gdb_session)
     target = tmp_path / "rtt-bt.txt"
     gdb_session.run(f"set logging file {target}")
     gdb_session.run("set logging redirect on")
     gdb_session.run("set logging enabled on")
-    gdb_session.run("set width 80")
     try:
         gdb_session.run("rtt bt", timeout=30)
+        wide = target.read_text(encoding="utf-8")
+        gdb_session.run("set width 80")
+        gdb_session.run("rtt bt", timeout=30)
+        narrow = target.read_text(encoding="utf-8")
     finally:
         gdb_session.run("set logging enabled off")
         gdb_session.run("set logging redirect off")
         gdb_session.run("set width 160")
 
-    written = target.read_text(encoding="utf-8")
+    assert_address_column(wide, "PC")
+    assert_source_column(wide, forbidden=(elf_dir,))
 
-    assert_address_column(written, "PC")
-    assert_source_column(written, forbidden=(_elf_dir(gdb_session),))
+    # NOTE: A narrow width may still left-truncate the elastic Source column;
+    # the shortened path must not fall back to the build directory.
+    assert_address_column(narrow, "PC")
+    assert_source_column(narrow, forbidden=(elf_dir,), allow_truncation=True)

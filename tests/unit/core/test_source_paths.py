@@ -957,7 +957,6 @@ def test_infer_elf_source_roots_prefers_elf_tree_and_dominant_cluster(tmp_path):
         normalize_path(str(elf_dir)),
     )
 
-    # Out-of-tree ELF: dominant cluster strips project root without stripping minority toolchain
     out_of_tree = sources.infer_elf_source_roots(
         [
             "/Users/dev/project/ci/freertos/main.c",
@@ -972,7 +971,6 @@ def test_infer_elf_source_roots_prefers_elf_tree_and_dominant_cluster(tmp_path):
         normalize_path(str(elf_dir)),
     )
 
-    # Windows drive paths fold case in common-prefix computation
     win_roots = sources.infer_elf_source_roots(
         [
             r"D:\Work\SDK\src\main.c",
@@ -982,7 +980,6 @@ def test_infer_elf_source_roots_prefers_elf_tree_and_dominant_cluster(tmp_path):
     )
     assert win_roots == ("D:/Work/SDK",)
 
-    # Root-only ELF path and shallow / tied clusters produce no bogus root
     assert sources.infer_elf_source_roots(["/a.c", "/b.c"], "/app.elf") == ()
     assert sources.infer_elf_source_roots(["/one/a/x.c", "/two/b/y.c"], None) == ()
     assert sources.infer_elf_source_roots(["/one/x.c", "/one/y.c"], None) == ()
@@ -1043,8 +1040,46 @@ def test_source_path_resolver_shortens_under_fallback_roots_from_unrelated_cwd(
             sources.format_source_loc(SourceLoc(str(main_c), 102, "main.c"))
             == "bsp/gdr-mps2-an385/main.c:102"
         )
-        # Path with ../ that expands locally still shortens under fallback_roots
         raw_parent = f"{src_dir}/bsp/gdr-mps2-an385/../../src/scheduler.c"
         assert sources.display_path(raw_parent) == "src/scheduler.c"
     finally:
         sources.reset_source_caches()
+
+
+def test_source_location_shortens_when_gdb_resolves_under_another_root():
+    """A moved build tree keeps the shared tail instead of its machine root."""
+    resolver = SourcePathResolver(
+        fallback_roots=("/Users/simon/Project/gdr/ci",),
+        exists_fn=lambda _path: True,
+    )
+    source = SourceLoc(
+        "/Volumes/cache/sources/freertos/V11.1.0/queue.c",
+        42,
+        "/Users/simon/Project/gdr/ci/.cache/sources/freertos/V11.1.0/queue.c",
+    )
+
+    assert resolver.resolve_source_location(source) == (
+        "sources/freertos/V11.1.0/queue.c:42"
+    )
+
+
+def test_source_location_keeps_an_absolute_path_without_a_shared_tail():
+    """One path, or two paths that agree on no segment below their roots, stay as resolved."""
+    resolver = SourcePathResolver(exists_fn=lambda _path: True)
+
+    assert (
+        resolver.resolve_source_location(
+            SourceLoc("/opt/sdk/libc.c", 42, "/opt/sdk/libc.c")
+        )
+        == "/opt/sdk/libc.c:42"
+    )
+    assert (
+        resolver.resolve_source_location(
+            SourceLoc("/opt/sdk/libc.c", 42, "/other/tree/queue.c")
+        )
+        == "/opt/sdk/libc.c:42"
+    )
+    assert (
+        resolver.resolve_source_location(SourceLoc("/opt/sdk/libc.c", 42, "./src/x.c"))
+        == "/opt/sdk/libc.c:42"
+    )
