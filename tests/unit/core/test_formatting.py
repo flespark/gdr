@@ -6,6 +6,8 @@ from core.constants import GDR_DEFAULT_TERMINAL_WIDTH as DEFAULT_WIDTH
 from core.formatting import (
     _resolve_elastic,
     _truncate_cell,
+    align_detail_addresses,
+    align_hex_addresses,
     fill_watermark,
     format_address,
     format_optional_bytes,
@@ -223,16 +225,110 @@ def test_scalar_value_and_address_formatters():
     assert format_address(None) == "N/A"
     assert format_address(None, show_zero=True) == "N/A"
     assert format_address(0) == "N/A"
-    assert format_address(0, show_zero=True) == "0x0"
-    assert format_address(1) == "0x1"
-    assert format_address(0x1234) == "0x1234"
+    assert format_address(0, show_zero=True) == "0x00000000"
+    assert format_address(1) == "0x00000001"
+    assert format_address(0x1234) == "0x00001234"
+    assert format_address(0x1000005A6C) == "0x1000005a6c"
+    assert format_address(-1) == "-0x1"
 
     assert format_symbol_or_address(None) == "N/A"
     assert format_symbol_or_address(0) == "N/A"
-    assert format_symbol_or_address(0, show_zero=True) == "0x0"
-    assert format_symbol_or_address(0x1000) == "0x1000"
+    assert format_symbol_or_address(0, show_zero=True) == "0x00000000"
+    assert format_symbol_or_address(0x1000) == "0x00001000"
     assert format_symbol_or_address(0x1000, "main") == "<main>"
     assert format_symbol_or_address(None, "main") == "<main>"
+
+
+def test_address_alignment_helpers_share_one_width_per_call():
+    assert align_hex_addresses(["0x5a6c", "0x136", "N/A", "-"]) == [
+        "0x00005a6c",
+        "0x00000136",
+        "N/A",
+        "-",
+    ]
+    assert align_hex_addresses(["0x0000000080201000", "0x136"]) == [
+        "0x80201000",
+        "0x00000136",
+    ]
+    assert align_hex_addresses(["0x1000005A6C", "0x80201000", "0x136", "<main>"]) == [
+        "0x1000005a6c",
+        "0x0080201000",
+        "0x0000000136",
+        "<main>",
+    ]
+    assert align_hex_addresses(["0x12", "0x1234"], min_digits=4) == [
+        "0x0012",
+        "0x1234",
+    ]
+
+    pairs = [
+        ("Name", "q"),
+        ("Address", "0x2000"),
+        ("Set", "0x3"),
+        ("MsgPool", "0x1000008000"),
+        ("Slot[0]", "0x1"),
+        ("Slot[1]", "<invalid>"),
+    ]
+    assert align_detail_addresses(
+        pairs, {"Address", "MsgPool"}, addr_prefixes=("Slot[",)
+    ) == [
+        ("Name", "q"),
+        ("Address", "0x0000002000"),
+        ("Set", "0x3"),
+        ("MsgPool", "0x1000008000"),
+        ("Slot[0]", "0x0000000001"),
+        ("Slot[1]", "<invalid>"),
+    ]
+    assert align_detail_addresses([("Name", "q")], {"Address"}) == [("Name", "q")]
+    assert align_detail_addresses([("Address", "0x12")], {"Address"}, min_digits=4) == [
+        ("Address", "0x0012")
+    ]
+
+
+def test_detail_alignment_widens_an_embedded_address_next_to_its_payload():
+    """A composite value shares the block width and keeps symbolized offsets."""
+    pairs = [
+        ("Address", "0x1000008000"),
+        ("MsgPool", "0x8000"),
+        ("Msg[0]", "@0x9000 payload=00ff"),
+        ("Msg[1]", "@0x1 payload=<invalid>"),
+        ("Callback", "<fn+0x10>"),
+    ]
+    assert align_detail_addresses(
+        pairs, {"Address", "MsgPool", "Callback"}, embedded_prefixes=("Msg[",)
+    ) == [
+        ("Address", "0x1000008000"),
+        ("MsgPool", "0x0000008000"),
+        ("Msg[0]", "@0x0000009000 payload=00ff"),
+        ("Msg[1]", "@0x0000000001 payload=<invalid>"),
+        ("Callback", "<fn+0x10>"),
+    ]
+    assert align_detail_addresses(
+        [("Msg[0]", "@0x9000 payload=00ff")],
+        set(),
+        embedded_prefixes=("Msg[",),
+    ) == [("Msg[0]", "@0x00009000 payload=00ff")]
+
+
+def test_format_table_right_aligns_selected_data_columns():
+    rows = [
+        ["0", "0x00005a6c", "worker"],
+        ["1", "N/A", "idle"],
+        ["2", "-", "timer"],
+    ]
+    out = format_table(
+        rows,
+        ["#", "PC", "Name"],
+        right_align=("PC", "Missing"),
+        width=80,
+    )
+    assert out == (
+        "#  PC          Name  \n"
+        "-  ----------  ------\n"
+        "0  0x00005a6c  worker\n"
+        "1         N/A  idle  \n"
+        "2           -  timer \n"
+    )
 
 
 def test_rows_shorter_or_longer_than_headers_pad_and_ignore_extra_cells():

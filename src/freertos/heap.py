@@ -26,7 +26,7 @@ except ImportError:
 
 from core.adapter import ObjectTable, address_cell, number_cell, raw_cell
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
-from core.formatting import format_optional_bytes
+from core.formatting import format_address, format_optional_bytes
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     get_arch_info,
@@ -914,7 +914,7 @@ def heap_block_table(snap: HeapSnapshot) -> ObjectTable | None:
                 address_cell(block.address),
                 number_cell(block.size),
                 raw_cell(
-                    hex(block.next_free) if block.next_free else "-",
+                    format_address(block.next_free) if block.next_free else "-",
                     block.next_free,
                 ),
             ]

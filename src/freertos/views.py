@@ -14,8 +14,15 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import Cell, ColumnSpec, merged_detail_table, symbol_cell
+from core.adapter import (
+    Cell,
+    ColumnSpec,
+    ObjectDetail,
+    merged_detail_table,
+    symbol_cell,
+)
 from core.formatting import (
+    align_detail_addresses,
     format_address,
     format_optional_bytes,
     format_optional_int,
@@ -43,6 +50,38 @@ if TYPE_CHECKING:
         FreeRtosEventGroupObject,
         FreeRtosStreamBufferObject,
     )
+
+
+# Detail keys whose value is one target address. Every builder below returns
+# raw values; :func:`aligned_detail` widens one whole block at the single
+# funnel the CLI detail and the merged detail table share.
+DETAIL_ADDR_KEYS = frozenset(
+    {
+        "Address",
+        "SP",
+        "Stack",
+        "Head",
+        "Tail",
+        "WriteTo",
+        "ReadFrom",
+        "Set",
+        "Callback",
+        "ID",
+    }
+)
+DETAIL_ADDR_PREFIXES = ("Item[",)
+
+
+def aligned_detail(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Apply the adapter's one address-width contract to a whole detail block."""
+    return align_detail_addresses(
+        pairs, DETAIL_ADDR_KEYS, addr_prefixes=DETAIL_ADDR_PREFIXES
+    )
+
+
+def detail_object(pairs: list[tuple[str, str]]) -> ObjectDetail:
+    """One builder's pairs as an aligned :class:`ObjectDetail` block."""
+    return ObjectDetail.from_pairs(aligned_detail(pairs))
 
 
 def task_column_flags(layout: FreeRtosLayout) -> dict[str, bool]:
@@ -196,7 +235,12 @@ HEAP_LINEAR_SPECS = (
 HEAP_FREE_LIST_SPECS = (
     ColumnSpec("Address", kind="addr"),
     ColumnSpec("Size", kind="int", align="right", doc="block size in bytes"),
-    ColumnSpec("Next", kind="addr", elastic="left", doc="next free block, '-' at end"),
+    ColumnSpec(
+        "Next",
+        kind="addr",
+        elastic="left",
+        doc="next free block, '-' at end",
+    ),
 )
 
 
@@ -782,7 +826,7 @@ def detail_table(adapter, kind: str):
     for found in discover(kind, adapter.layout):
         value = _cast_object(found.address, kind, adapter.layout)
         obj = converter(value, found, adapter.layout)
-        pairs = builder(obj, value, adapter.layout)
+        pairs = aligned_detail(builder(obj, value, adapter.layout))
         cells: dict[str, Cell] = {}
         if kind == "queue":
             ql = adapter.layout.structs["struct QueueDefinition"]

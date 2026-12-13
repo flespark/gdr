@@ -31,7 +31,7 @@ _PARENT_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 _PREFIX_MAP_FLAG_RE = re.compile(
     r"(?:^|\s)-f(?:file|debug|macro)-prefix-map=[^\s=]+=\./?(?=\s|$)"
 )
-_SOURCE_EXTS = frozenset(
+_COMPILE_UNIT_EXTS = frozenset(
     {
         ".c",
         ".cc",
@@ -41,6 +41,10 @@ _SOURCE_EXTS = frozenset(
         ".s",
         ".S",
         ".asm",
+    }
+)
+_SOURCE_EXTS = _COMPILE_UNIT_EXTS | frozenset(
+    {
         ".h",
         ".hh",
         ".hpp",
@@ -163,14 +167,18 @@ def relative_under_root(path: str, root: str) -> str | None:
     return None
 
 
+def _seg_equal(left: str, right: str, *, case_fold: bool) -> bool:
+    return left.lower() == right.lower() if case_fold else left == right
+
+
 def _segs_equal(
     left: Sequence[str], right: Sequence[str], *, case_fold: bool = False
 ) -> bool:
     if len(left) != len(right):
         return False
-    if case_fold:
-        return all(a.lower() == b.lower() for a, b in zip(left, right, strict=True))
-    return tuple(left) == tuple(right)
+    return all(
+        _seg_equal(a, b, case_fold=case_fold) for a, b in zip(left, right, strict=True)
+    )
 
 
 def _is_prefix_mapped_rel(text: str) -> bool:
@@ -195,11 +203,10 @@ def _looks_like_source_path(text: str) -> bool:
     )
 
 
-def _scan_debug_line_v2_v4(blob: bytes, endian: str) -> tuple[list[str], bool]:
+def _scan_debug_line_v2_v4(blob: bytes, endian: str) -> list[str]:
     """Extract directory/file combinations from DWARF v2-v4 ``.debug_line`` units."""
     endian_ch = "<" if endian == "little" else ">"
     paths: list[str] = []
-    has_dot_dir = False
     offset = 0
     units = 0
     while offset + 10 <= len(blob) and units < _MAX_LINE_UNITS:
@@ -238,8 +245,6 @@ def _scan_debug_line_v2_v4(blob: bytes, endian: str) -> tuple[list[str], bool]:
             if entry is None:
                 break
             include_dirs.append(entry)
-            if entry == "." or _is_prefix_mapped_rel(entry):
-                has_dot_dir = True
         while cursor < unit_end:
             if blob[cursor] == 0:
                 break
@@ -260,12 +265,25 @@ def _scan_debug_line_v2_v4(blob: bytes, endian: str) -> tuple[list[str], bool]:
                 full = fname
             if full:
                 paths.append(full)
-                if _is_prefix_mapped_rel(full) or "/./" in full.replace("\\", "/"):
-                    has_dot_dir = True
             if len(paths) >= _MAX_ELF_PATHS:
-                return paths, has_dot_dir
+                return paths
         offset = unit_end
-    return paths, has_dot_dir
+    return paths
+
+
+def _has_structural_prefix_map(paths: Sequence[str]) -> bool:
+    """Return whether compiled source paths show ``-ffile-prefix-map=.`` layout."""
+    rel_cu = 0
+    abs_cu = 0
+    for path in paths:
+        unified = path.replace("\\", "/")
+        if Path(unified).suffix not in _COMPILE_UNIT_EXTS:
+            continue
+        if _is_prefix_mapped_rel(path) or "/./" in unified:
+            rel_cu += 1
+        elif is_abs_path(path):
+            abs_cu += 1
+    return rel_cu > 0 and rel_cu >= abs_cu
 
 
 def scan_elf_source_info(data: bytes) -> ElfSourceInfo:
@@ -287,7 +305,7 @@ def scan_elf_source_info(data: bytes) -> ElfSourceInfo:
 
     found_paths: list[str] = []
     seen_paths: set[str] = set()
-    file_prefix_map = False
+    explicit_flag = False
 
     def _add(path: str) -> None:
         if len(found_paths) >= _MAX_ELF_PATHS or path in seen_paths:
@@ -304,20 +322,16 @@ def scan_elf_source_info(data: bytes) -> ElfSourceInfo:
                 continue
             text = chunk.decode("utf-8", errors="replace")
             if _PREFIX_MAP_FLAG_RE.search(text):
-                file_prefix_map = True
+                explicit_flag = True
             if _looks_like_source_path(text):
                 _add(text)
-                if _is_prefix_mapped_rel(text) or "/./" in text.replace("\\", "/"):
-                    file_prefix_map = True
 
     line_blob = payloads.get(".debug_line")
     if line_blob:
-        line_paths, has_dot_dir = _scan_debug_line_v2_v4(line_blob, endian)
-        if has_dot_dir:
-            file_prefix_map = True
-        for lp in line_paths:
+        for lp in _scan_debug_line_v2_v4(line_blob, endian):
             _add(lp)
 
+    file_prefix_map = explicit_flag or _has_structural_prefix_map(found_paths)
     return ElfSourceInfo(paths=tuple(found_paths), file_prefix_map=file_prefix_map)
 
 
@@ -535,6 +549,81 @@ def infer_elf_prefix_mappings(
     return tuple(result)
 
 
+def _common_dir_prefix(
+    entries: Sequence[tuple[str, tuple[str, ...]]],
+) -> tuple[str, tuple[str, ...]]:
+    anchor, first = entries[0]
+    case_fold = anchor.endswith(":/")
+    prefix = list(first)
+    for _other_anchor, segs in entries[1:]:
+        limit = min(len(prefix), len(segs))
+        idx = 0
+        while idx < limit and _seg_equal(prefix[idx], segs[idx], case_fold=case_fold):
+            idx += 1
+        prefix = prefix[:idx]
+    return anchor, tuple(prefix)
+
+
+def _absolute_elf_paths(elf_paths: Sequence[str]) -> list[str]:
+    """Normalized, de-duplicated absolute paths among *elf_paths*, in first-seen order."""
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in elf_paths:
+        norm = normalize_path(raw)
+        if not is_abs_path(norm) or norm in seen:
+            continue
+        seen.add(norm)
+        result.append(norm)
+    return result
+
+
+def infer_elf_source_roots(
+    elf_paths: Sequence[str],
+    elf_path: str | None = None,
+) -> tuple[str, ...]:
+    """Infer fallback shortening roots from compiled ELF source paths and ELF dir."""
+    elf_dir: str | None = None
+    if elf_path:
+        cand_dir = normalize_path(str(Path(os.path.abspath(elf_path)).parent))
+        if split_segments(cand_dir)[1]:
+            elf_dir = cand_dir
+
+    abs_cus = [
+        path
+        for path in _absolute_elf_paths(elf_paths)
+        if Path(path).suffix in _COMPILE_UNIT_EXTS
+    ]
+
+    common_root: str | None = None
+    under_elf = (
+        [p for p in abs_cus if relative_under_root(p, elf_dir) is not None]
+        if elf_dir is not None
+        else []
+    )
+    candidates = under_elf if len(under_elf) >= 2 else abs_cus
+    if len(candidates) >= 2:
+        clusters: dict[tuple[str, str], list[tuple[str, tuple[str, ...]]]] = {}
+        for path in candidates:
+            anchor, segs = split_segments(path)
+            if len(segs) < 2:
+                continue
+            key_seg = segs[0].lower() if anchor.endswith(":/") else segs[0]
+            clusters.setdefault((anchor, key_seg), []).append((anchor, segs[:-1]))
+        if clusters:
+            best_cluster = max(clusters.values(), key=len)
+            if len(best_cluster) >= 2 and len(best_cluster) * 2 > len(candidates):
+                anchor, prefix = _common_dir_prefix(best_cluster)
+                min_depth = 1 if len(under_elf) >= 2 else 2
+                if len(prefix) >= min_depth:
+                    common_root = _join_anchor_segments(anchor, prefix)
+
+    roots: list[str] = []
+    for root in (common_root, elf_dir):
+        if root and root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
 def _strip_prefix_map_seam(path: str) -> str:
     """Unwrap ``<comp_dir>/./<subpath>`` emitted by GDB with ``-ffile-prefix-map``."""
     unified = path.replace("\\", "/")
@@ -557,11 +646,13 @@ class SourcePathResolver:
         local_roots: Sequence[str] = (),
         prefix_mappings: Sequence[tuple[str, str]] = (),
         *,
+        fallback_roots: Sequence[str] = (),
         search_dirs: Sequence[str] = (),
         file_prefix_map: bool = False,
         exists_fn: Callable[[str], bool] = os.path.exists,
     ) -> None:
         self.local_roots = tuple(root for root in local_roots if root)
+        self.fallback_roots = tuple(root for root in fallback_roots if root)
         # Longest elf_prefix first for accurate matching if submodules overlap.
         self.prefix_mappings = (
             ()
@@ -591,8 +682,9 @@ class SourcePathResolver:
         self.file_prefix_map = file_prefix_map
         self.exists_fn = exists_fn
 
-    def _shorten_under_local_roots(self, path: str) -> str | None:
-        for root in self.local_roots:
+    def _shorten_under(self, path: str, roots: Sequence[str]) -> str | None:
+        """Return *path* relative to the first containing root, or ``None``."""
+        for root in roots:
             rel = relative_under_root(path, root)
             if rel is not None:
                 return rel
@@ -675,11 +767,13 @@ class SourcePathResolver:
         sdk_rel: str | None = None
         mapped_local_root: str | None = None
         if is_abs_path(norm):
-            sdk_rel = self._shorten_under_local_roots(norm)
+            sdk_rel = self._shorten_under(norm, self.local_roots)
             if sdk_rel is None and not self.file_prefix_map:
                 matched = self._match_prefix_mapping(norm)
                 if matched is not None:
                     sdk_rel, mapped_local_root = matched
+            if sdk_rel is None:
+                sdk_rel = self._shorten_under(norm, self.fallback_roots)
         else:
             norm = norm.removeprefix("./")
             if not norm.startswith(".."):
@@ -699,7 +793,9 @@ class SourcePathResolver:
                 mapped_rel=sdk_rel,
             )
             if expanded is not None:
-                rel = self._shorten_under_local_roots(expanded)
+                rel = self._shorten_under(expanded, self.local_roots)
+                if rel is None:
+                    rel = self._shorten_under(expanded, self.fallback_roots)
                 return rel if rel is not None else expanded
             if had_parent:
                 plus_tail = strip_after_last_parent(raw_path)
@@ -836,9 +932,8 @@ def source_path_resolver() -> SourcePathResolver:
     if not elf_info.file_prefix_map and elf_info.paths:
         unmatched = [
             path
-            for path in elf_info.paths
-            if is_abs_path(normalize_path(path))
-            and not any(relative_under_root(path, root) is not None for root in roots)
+            for path in _absolute_elf_paths(elf_info.paths)
+            if not any(relative_under_root(path, root) is not None for root in roots)
         ]
         if unmatched:
             basenames = frozenset(
@@ -846,9 +941,15 @@ def source_path_resolver() -> SourcePathResolver:
             )
             local_files = collect_local_source_files(roots, target_basenames=basenames)
             mappings = infer_elf_prefix_mappings(unmatched, local_files, roots)
+    fallback_roots = (
+        ()
+        if elf_info.file_prefix_map
+        else infer_elf_source_roots(elf_info.paths, elf_path)
+    )
     resolver = SourcePathResolver(
         roots,
         mappings,
+        fallback_roots=fallback_roots,
         search_dirs=_build_search_dirs(roots, elf_path),
         file_prefix_map=elf_info.file_prefix_map,
     )

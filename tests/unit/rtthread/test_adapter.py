@@ -184,8 +184,8 @@ def test_timer_table_symbolizes_and_falls_back_to_addresses(monkeypatch):
     callback_idx = table.headers.index("Callback")
     assert [row[callback_idx] for row in table.rows] == [
         "<test_timer_timeout+0>",
-        "0x2000",
-        "0x0",
+        "0x00002000",
+        "0x00000000",
     ]
     assert table.messages == ["Kernel tick: 123"]
     assert looked_up == [0x1000, 0x2000]
@@ -199,7 +199,7 @@ def test_timer_table_symbolizes_and_falls_back_to_addresses(monkeypatch):
             "struct rt_semaphore",
             Semaphore(name="lock", value=2, address=0x5000),
             ["Name", "Value", "Policy", "Waiters", "Addr"],
-            ["lock", "2", "N/A", "0", "0x5000"],
+            ["lock", "2", "N/A", "0", "0x00005000"],
         ),
         (
             "mutex",
@@ -222,14 +222,14 @@ def test_timer_table_symbolizes_and_falls_back_to_addresses(monkeypatch):
                 "Waiters",
                 "Addr",
             ],
-            ["guard", "0", "1", "12", "worker", "N/A", "0", "0x6000"],
+            ["guard", "0", "1", "12", "worker", "N/A", "0", "0x00006000"],
         ),
         (
             "event",
             "struct rt_event",
             Event(name="ready", set=0x3, address=0x1000),
             ["Name", "Set", "Policy", "Waiters", "Addr"],
-            ["ready", "0x3", "N/A", "0", "0x1000"],
+            ["ready", "0x3", "N/A", "0", "0x00001000"],
         ),
         (
             "mailbox",
@@ -254,7 +254,7 @@ def test_timer_table_symbolizes_and_falls_back_to_addresses(monkeypatch):
                 "SendWait",
                 "Addr",
             ],
-            ["input", "2", "8", "6", "3", "1", "N/A", "0", "0", "0x2000"],
+            ["input", "2", "8", "6", "3", "1", "N/A", "0", "0", "0x00002000"],
         ),
         (
             "msgqueue",
@@ -271,7 +271,7 @@ def test_timer_table_symbolizes_and_falls_back_to_addresses(monkeypatch):
                 "SendWait",
                 "Addr",
             ],
-            ["work", "3", "16", "8", "5", "N/A", "0", "N/A", "0x3000"],
+            ["work", "3", "16", "8", "5", "N/A", "0", "N/A", "0x00003000"],
         ),
         (
             "mempool",
@@ -284,7 +284,7 @@ def test_timer_table_symbolizes_and_falls_back_to_addresses(monkeypatch):
                 address=0x4000,
             ),
             ["Name", "BlockSize", "Total", "Free", "Used", "Waiters", "Addr"],
-            ["blocks", "32", "10", "4", "6", "0", "0x4000"],
+            ["blocks", "32", "10", "4", "6", "0", "0x00004000"],
         ),
     ),
 )
@@ -346,7 +346,7 @@ def test_object_detail_reports_not_found(monkeypatch):
 
 
 def test_object_detail_task_uses_thread_builder(monkeypatch):
-    """Thread detail includes the public thread fields."""
+    """Thread detail includes the public thread fields at one shared address width."""
     thread = object()
     detail_pairs = [("Name", "worker1"), ("Address", "0x1000")]
     adapter = adapter_module.RtThreadAdapter(KernelLayout())
@@ -362,7 +362,7 @@ def test_object_detail_task_uses_thread_builder(monkeypatch):
 
     assert detail is not None
     assert detail.found is True
-    assert detail.pairs == detail_pairs
+    assert detail.pairs == [("Name", "worker1"), ("Address", "0x00001000")]
 
 
 @pytest.mark.parametrize(
@@ -610,7 +610,18 @@ def test_mailbox_table_splits_receiver_and_sender_waiters(monkeypatch):
         "Addr",
     ]
     assert table.rows == [
-        ["input", "0", "0", "0", "0", "0", "N/A", "1@recv1", "2@send1,send2", "0x2000"]
+        [
+            "input",
+            "0",
+            "0",
+            "0",
+            "0",
+            "0",
+            "N/A",
+            "1@recv1",
+            "2@send1,send2",
+            "0x00002000",
+        ]
     ]
 
 
@@ -642,7 +653,7 @@ def test_messagequeue_table_honors_sender_list_availability(monkeypatch):
 
     assert table is not None
     assert table.rows == [
-        ["work", "0", "0", "0", "0", "N/A", "1@recv1", "N/A", "0x3000"]
+        ["work", "0", "0", "0", "0", "N/A", "1@recv1", "N/A", "0x00003000"]
     ]
 
 
@@ -2265,7 +2276,7 @@ def test_smp_task_table_adds_the_cpu_affinity_columns(monkeypatch):
     table = adapter.task_table()
 
     assert table.headers[-3:] == ["CPU", "Bind", "Addr"]
-    assert table.rows[0][-3:] == ["1", "0", "0x1000"]
+    assert table.rows[0][-3:] == ["1", "0", "0x00001000"]
     assert table.rows[0][0] == "worker *"
 
 

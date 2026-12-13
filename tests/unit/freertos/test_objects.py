@@ -106,7 +106,7 @@ def test_owner_check_three_states():
     assert timers.owner_check(None, 0xDEADBEEF, 0x2000) == "uninitialised"
     assert timers.owner_check(0, 0xDEADBEEF, 0x2000) == "uninitialised"
     assert timers.owner_check(0x3000, 0x2000, 0x2000) == "ok"
-    assert timers.owner_check(0x3000, 0x4000, 0x2000) == "mismatch (pvOwner=0x4000)"
+    assert timers.owner_check(0x3000, 0x4000, 0x2000) == "mismatch (pvOwner=0x00004000)"
     assert timers.owner_check(0x3000, None, 0x2000) == "unreadable"
 
 
@@ -154,7 +154,7 @@ def test_id_and_callback_cells(monkeypatch):
     monkeypatch.setattr(timers, "lookup_symbol_at", lambda _addr: "gdr_timer_callback")
     assert timers.id_cell(None) == "-"
     assert timers.id_cell(0) == "-"
-    assert timers.id_cell(7) == "0x7"
+    assert timers.id_cell(7) == "0x00000007"
     assert timers.callback_cell(None) == "-"
     assert timers.callback_cell(0x80001000) == "<gdr_timer_callback>"
 
@@ -1095,7 +1095,7 @@ def test_event_group_table_contract():
     )
     table = events.event_group_table([obj], build_layout(FreeRtosConfig(), (10, 3, 1)))
     assert table.headers == ["Name", "Bits", "Waiters", "Src", "Addr"]
-    assert table.rows == [["gdr_evg", "0x3", "0", "symbol", "0x2000"]]
+    assert table.rows == [["gdr_evg", "0x3", "0", "symbol", "0x00002000"]]
 
 
 def test_event_group_table_absence_is_a_note_not_empty_row(monkeypatch):

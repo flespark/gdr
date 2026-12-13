@@ -447,8 +447,8 @@ def test_timer_detail_shows_parameter(monkeypatch):
 
     pairs = dict(detail.timer_detail(timer))
 
-    assert pairs["Parameter"] == "0x3000"
-    assert pairs["Callback"] == "0x2000"
+    assert pairs["Parameter"] == "0x00003000"
+    assert pairs["Callback"] == "0x00002000"
     assert pairs["TimerType"] == "hard"
 
 
@@ -493,9 +493,9 @@ def test_mailbox_detail_validates_offsets_and_walks_slots(monkeypatch):
 
     pairs = dict(detail.mailbox_detail(mailbox, value, layout))
 
-    assert pairs["MsgPool"] == "0x8000"
-    assert pairs["Slot[1]"] == "0x1"
-    assert pairs["Slot[2]"] == "0x1"
+    assert pairs["MsgPool"] == "0x00008000"
+    assert pairs["Slot[1]"] == "0x00000001"
+    assert pairs["Slot[2]"] == "0x00000001"
     assert pairs["OffsetCheck"] == "ok"
     assert read_calls == [(0x8000 + 1 * 4, 4), (0x8000 + 2 * 4, 4)]
 
@@ -592,7 +592,7 @@ def test_messagequeue_detail_validates_node_counts(monkeypatch):
     assert pairs["FreeNodes"] == "6"
     assert "Msg[0]" in pairs
     assert "Msg[1]" in pairs
-    assert pairs["Msg[0]"].startswith("@0x9000 payload=")
+    assert pairs["Msg[0]"].startswith("@0x00009000 payload=")
 
 
 def test_messagequeue_detail_flags_entry_mismatch(monkeypatch):
@@ -684,9 +684,9 @@ def test_memorypool_detail_validates_alignment_and_free_count(monkeypatch):
 
     pairs = dict(detail.memorypool_detail(pool, object(), layout))
 
-    assert pairs["StartAddress"] == "0x9f00"
+    assert pairs["StartAddress"] == "0x00009f00"
     assert pairs["PoolSize"] == "256"
-    assert pairs["BlockList"] == "0xa000"
+    assert pairs["BlockList"] == "0x0000a000"
     assert pairs["AlignmentCheck"] == "ok"
     assert pairs["FreeCountCheck"] == "ok (3)"
 
@@ -1026,3 +1026,42 @@ def test_messagequeue_check_only_skips_payload_reads(monkeypatch):
     assert visited == [0x9000, 0x9100]
     assert pairs["Consistency"] == "ok (entry=1, free=1, max=2)"
     assert "Msg[0]" not in pairs
+
+
+def test_aligned_detail_widens_one_whole_thread_block(monkeypatch):
+    """The one funnel widens a whole block, including keys a builder added later."""
+    monkeypatch.setattr(detail, "lookup_symbol_at", lambda _address: None)
+    thread = Thread(
+        name="rv64",
+        address=0x1000008000,
+        sp=0x80201400,
+        stack_addr=0x1D98,
+        entry=0x5A6C,
+    )
+    pairs = dict(detail.aligned_detail(detail.thread_detail(thread)))
+    assert pairs["Address"] == "0x1000008000"
+    assert pairs["SP"] == "0x0080201400"
+    assert pairs["Stack"] == "0x0000001d98"
+    assert pairs["Entry"] == "0x0000005a6c"
+    assert pairs["Name"] == "rv64"
+
+
+def test_aligned_detail_widens_embedded_message_queue_nodes():
+    """A node address inside its payload line shares the block width; masks do not."""
+    pairs = dict(
+        detail.aligned_detail(
+            [
+                ("Address", "0x1000008000"),
+                ("MsgPool", "0x8000"),
+                ("Msg[0]", "@0x9000 payload=00ff"),
+                ("Set", "0x3"),
+            ]
+        )
+    )
+
+    assert pairs == {
+        "Address": "0x1000008000",
+        "MsgPool": "0x0000008000",
+        "Msg[0]": "@0x0000009000 payload=00ff",
+        "Set": "0x3",
+    }

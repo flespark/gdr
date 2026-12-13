@@ -56,6 +56,7 @@ def test_tasks_response_names_the_session_and_carries_the_contract(gdb):
     columns = {column["key"]: column for column in data["columns"]}
     assert list(columns) == data["headers"]
     assert columns["Addr"]["kind"] == "addr"
+    assert columns["Addr"]["align"] == "right"
     assert columns["Prio"]["kind"] == "int"
 
     value_rows = data["value_rows"]
@@ -68,7 +69,9 @@ def test_tasks_response_names_the_session_and_carries_the_contract(gdb):
         data["rows"], value_rows, data["ids"], strict=True
     ):
         assert row_id == value_row[address_index]
-        assert text_row[address_index] == hex(row_id)
+        assert text_row[address_index].startswith("0x")
+        assert len(text_row[address_index]) >= 10
+        assert int(text_row[address_index], 16) == row_id
         # The typed value is the number the text renders, not a re-parse of it.
         assert str(value_row[priority_index]) == text_row[priority_index]
 

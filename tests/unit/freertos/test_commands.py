@@ -505,8 +505,8 @@ def test_objects_summary_headers_and_sources(monkeypatch):
     monkeypatch.setattr(
         gdr_commands,
         "print_table",
-        lambda rows, headers, elastic=(): captured.update(
-            rows=rows, headers=headers, elastic=elastic
+        lambda rows, headers, **kwargs: captured.update(
+            rows=rows, headers=headers, elastic=kwargs.get("elastic", ())
         ),
     )
 
@@ -633,7 +633,7 @@ def test_queues_table_headers_and_locks_column(monkeypatch):
     assert rows["gdr_queue"][8] == "-"
     assert rows["gdr_locked"][8] == "rx=2 tx=5"
     assert rows["gdr_queue"][9] == "-"  # not a set member
-    assert rows["gdr_locked"][9] == "0x4000"
+    assert rows["gdr_locked"][9] == "0x00004000"
     assert rows["gdr_queue"][6] == "0"
     assert rows["gdr_queue"][7] == "1@gdr_qrecv"
 
@@ -696,7 +696,7 @@ def test_semaphores_and_mutexes_table_headers(monkeypatch):
         "3",
         "1@gdr_semw",
         "registry",
-        "0x5000",
+        "0x00005000",
     ]
 
     mtx_found = [
@@ -737,7 +737,7 @@ def test_semaphores_and_mutexes_table_headers(monkeypatch):
         "0",
         "1@gdr_mtxw",
         "registry",
-        "0x6000",
+        "0x00006000",
     ]
 
     # A build without software timers still answers the command with an

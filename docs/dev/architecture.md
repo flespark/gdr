@@ -192,6 +192,15 @@ clients keep selection state across refreshes. Detail blocks keep `pairs` as
 the complete flat view and add `sections` with per-row `ok`/`fail`/`skipped`
 severity, so grouping adds severity without replacing terminal output.
 
+Building a table zero-pads every `addr`/`pc`/`symbol` column to one shared
+width and right-aligns the data cells of every column a spec declares `right`
+(an `addr` column without declaring it), so the text table and the JSON rows
+carry the same aligned addresses. Each adapter funnels every detail block
+through one width alignment (`aligned_detail`), so a key a builder adds later
+cannot drift out of its block. Values that are not addresses (bit masks,
+message-length prefixes, heap occupancy map legend labels) keep their own
+compact width.
+
 ### Extra derived data for debugging
 
 List and detail output add derived state computed from the target's own

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from io import StringIO
 from typing import Literal, NamedTuple
 
@@ -14,6 +16,11 @@ from .constants import (
 )
 
 ElasticMode = Literal["full", "left", "right"]
+_MIN_ADDRESS_HEX_DIGITS = 8
+_PLAIN_ADDRESS_RE = re.compile(r"^0x([0-9a-fA-F]+)$")
+# NOTE: a leading ``+`` or word character marks a symbol offset (``<fn+0x10>``),
+# which is not an address and must keep its own width.
+_EMBEDDED_ADDRESS_RE = re.compile(r"(?<![\w+])0x([0-9a-fA-F]+)\b")
 
 
 class SourceLoc(NamedTuple):
@@ -50,10 +57,101 @@ def format_optional_bytes(value: int | None) -> str:
 
 
 def format_address(address: int | None, *, show_zero: bool = False) -> str:
-    """Render an address in hexadecimal. Zero is unavailable unless requested."""
-    return (
-        hex(address) if address is not None and (address != 0 or show_zero) else "N/A"
+    """Render an address in zero-padded hexadecimal. Zero is unavailable unless requested.
+
+    Every address-typed cell and detail value goes through this, so a value is
+    never shorter than eight hex digits; :func:`align_hex_addresses` widens a
+    whole column or block to one shared width on top of that floor.
+    """
+    if address is None or (address == 0 and not show_zero):
+        return "N/A"
+    if address < 0:
+        return hex(address)
+    return f"0x{address:0{_MIN_ADDRESS_HEX_DIGITS}x}"
+
+
+def _address_digits(
+    values: Sequence[str], pattern: re.Pattern[str], min_digits: int
+) -> int:
+    """The shared hex-digit width of every *pattern* match in *values*."""
+    digits = min_digits
+    for text in values:
+        for match in pattern.finditer(text):
+            digits = max(digits, len(f"{int(match.group(1), 16):x}"))
+    return digits
+
+
+def _pad_addresses(
+    values: Sequence[str], pattern: re.Pattern[str], digits: int
+) -> list[str]:
+    return [
+        pattern.sub(lambda match: f"0x{int(match.group(1), 16):0{digits}x}", text)
+        for text in values
+    ]
+
+
+def align_hex_addresses(
+    values: Sequence[str],
+    *,
+    min_digits: int = _MIN_ADDRESS_HEX_DIGITS,
+) -> list[str]:
+    """Zero-pad plain ``0x...`` address strings in *values* to one shared width.
+
+    Values that are not one bare address (such as ``N/A``, ``-``, or a
+    symbolized name) stay unchanged.
+    """
+    return _pad_addresses(
+        values,
+        _PLAIN_ADDRESS_RE,
+        _address_digits(values, _PLAIN_ADDRESS_RE, min_digits),
     )
+
+
+def align_detail_addresses(
+    pairs: Sequence[tuple[str, str]],
+    addr_keys: AbstractSet[str],
+    *,
+    addr_prefixes: tuple[str, ...] = (),
+    embedded_prefixes: tuple[str, ...] = (),
+    min_digits: int = _MIN_ADDRESS_HEX_DIGITS,
+) -> list[tuple[str, str]]:
+    """Zero-pad the address values of one key-value block to one shared width.
+
+    ``addr_keys`` and ``addr_prefixes`` select values that are one bare
+    address; ``embedded_prefixes`` selects values that carry an address inside
+    a longer string. Every selected value shares one width, so digits line up
+    down the block. Unselected values and non-address text stay unchanged.
+    """
+    plain = [
+        index
+        for index, (key, _value) in enumerate(pairs)
+        if key in addr_keys or (addr_prefixes and key.startswith(addr_prefixes))
+    ]
+    embedded = [
+        index
+        for index, (key, _value) in enumerate(pairs)
+        if embedded_prefixes and key.startswith(embedded_prefixes)
+    ]
+    if not plain and not embedded:
+        return list(pairs)
+    plain_values = [pairs[index][1] for index in plain]
+    embedded_values = [pairs[index][1] for index in embedded]
+    digits = max(
+        _address_digits(plain_values, _PLAIN_ADDRESS_RE, min_digits),
+        _address_digits(embedded_values, _EMBEDDED_ADDRESS_RE, min_digits),
+    )
+    result = list(pairs)
+    for index, text in zip(
+        plain, _pad_addresses(plain_values, _PLAIN_ADDRESS_RE, digits), strict=True
+    ):
+        result[index] = (result[index][0], text)
+    for index, text in zip(
+        embedded,
+        _pad_addresses(embedded_values, _EMBEDDED_ADDRESS_RE, digits),
+        strict=True,
+    ):
+        result[index] = (result[index][0], text)
+    return result
 
 
 def format_symbol_or_address(
@@ -137,10 +235,15 @@ def _render_table(
     headers: Sequence[str],
     widths: Sequence[int],
     elastic_modes: Mapping[int, ElasticMode],
+    right_indexes: AbstractSet[int] = frozenset(),
 ) -> str:
     output = StringIO()
-    row_format = "  ".join(f"{{:<{width}}}" for width in widths)
-    output.write(f"{row_format.format(*headers)}\n")
+    header_format = "  ".join(f"{{:<{width}}}" for width in widths)
+    row_format = "  ".join(
+        f"{{:>{width}}}" if index in right_indexes else f"{{:<{width}}}"
+        for index, width in enumerate(widths)
+    )
+    output.write(f"{header_format.format(*headers)}\n")
     output.write(f"{'  '.join('-' * width for width in widths)}\n")
     for row in rows:
         cells = [str(cell) for cell in row]
@@ -187,6 +290,7 @@ def format_table(
     *,
     elastic: Sequence[str] | Mapping[str, ElasticMode] = (),
     elastic_modes: Mapping[str, ElasticMode] | None = None,
+    right_align: Sequence[str] = (),
     width: int = GDR_DEFAULT_TERMINAL_WIDTH,
 ) -> str:
     """Format rows as a fixed-column ASCII table within a target width."""
@@ -198,7 +302,14 @@ def format_table(
         fitted = _shrink_to_fit(widths, headers, order, width)
         if fitted is not None:
             widths = fitted
-    return _render_table(rows, headers, widths, index_modes)
+    right_indexes = (
+        frozenset(
+            index for index, header in enumerate(headers) if header in right_align
+        )
+        if right_align
+        else frozenset()
+    )
+    return _render_table(rows, headers, widths, index_modes, right_indexes)
 
 
 # ---------------------------------------------------------------------------

@@ -121,6 +121,7 @@ from freertos.views import (
     SUMMARY_SPECS,
     TIMER_SPECS,
     checks_pairs,
+    detail_object,
     event_group_detail,
     held_cell,
     locks_cell,
@@ -1042,9 +1043,7 @@ class FreeRtosAdapter(RtosAdapter):
             if value is None:
                 return ObjectDetail(found=False)
             task = value_to_task(value, *task_state(value, self.layout), self.layout)
-            return ObjectDetail.from_pairs(
-                task_detail(task, self.layout, tcb_value=value)
-            )
+            return detail_object(task_detail(task, self.layout, tcb_value=value))
         if kind not in ("timer", "eventgroup", "streambuffer", *_QUEUE_FAMILY_KINDS):
             return None
         if (
@@ -1063,13 +1062,13 @@ class FreeRtosAdapter(RtosAdapter):
             found = res.value
             value = _cast_object(found.address, found.kind, self.layout)
         if kind == "timer":
-            return ObjectDetail.from_pairs(
+            return detail_object(
                 timer_detail(
                     value_to_timer_object(value, found, self.layout), value, self.layout
                 )
             )
         if kind == "eventgroup":
-            return ObjectDetail.from_pairs(
+            return detail_object(
                 event_group_detail(
                     value_to_event_group_object(value, found, self.layout),
                     value,
@@ -1077,7 +1076,7 @@ class FreeRtosAdapter(RtosAdapter):
                 )
             )
         if kind == "streambuffer":
-            return ObjectDetail.from_pairs(
+            return detail_object(
                 stream_buffer_detail(
                     value_to_stream_buffer_object(value, found, self.layout),
                     value,
@@ -1098,7 +1097,7 @@ class FreeRtosAdapter(RtosAdapter):
             if kind == "semaphore"
             else mutex_detail(obj, value, self.layout)
         )
-        return ObjectDetail.from_pairs(pairs)
+        return detail_object(pairs)
 
     def detail_table(self, kind: str) -> ObjectTable | None:
         """Every discovered object with typed detail cells and diagnostics."""

@@ -136,7 +136,10 @@ for i in range(2):
     addr_index = header.index("Addr")
     for core, (name, address) in current.items():
         row = _row(lines, name)
-        assert row[addr_index] == hex(int(address, 16)), (
+        assert row[addr_index].startswith("0x") and len(row[addr_index]) >= 10, (
+            f"row {name!r} addr {row[addr_index]} is not zero-padded"
+        )
+        assert int(row[addr_index], 16) == int(address, 16), (
             f"row {name!r} addr {row[addr_index]} != pxCurrentTCBs[{core}] {address}"
         )
         assert row[cpu_index] == str(core), (

@@ -979,13 +979,20 @@ class RtThreadAdapter(RtosAdapter):
     def _detail_pairs_for(
         self, kind: str, value: gdb.Value, *, read_payloads: bool = True
     ) -> list[tuple[str, str]] | None:
-        """Flat detail pairs of one raw object, or ``None`` with no builder.
+        """Flat detail pairs of one raw object at one shared address width.
 
         ``read_payloads=False`` retains mailbox/message-queue checks without
         reading message contents. The single source for ``object_detail``
-        (one named object) and ``detail_table`` (every object of a kind), so
-        both render identical properties.
+        (one named object), ``detail_table`` (every object of a kind) and the
+        consistency checks, so all three render identical properties.
         """
+        pairs = self._raw_detail_pairs_for(kind, value, read_payloads=read_payloads)
+        return None if pairs is None else views.aligned_detail(pairs)
+
+    def _raw_detail_pairs_for(
+        self, kind: str, value: gdb.Value, *, read_payloads: bool = True
+    ) -> list[tuple[str, str]] | None:
+        """Unaligned detail pairs of one raw object, or ``None`` with no builder."""
         if kind == "task":
             return views.thread_detail(value_to_thread(value, self.layout))
         if kind == "timer":

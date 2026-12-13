@@ -429,7 +429,9 @@ def format_code_address(
 
     lookup = lookup_symbol_at if symbol_lookup is None else symbol_lookup
     return format_symbol_or_address(
-        address, lookup(address) if address else None, show_zero=show_zero
+        address,
+        lookup(address) if address else None,
+        show_zero=show_zero,
     )
 
 

@@ -77,7 +77,9 @@ def test_snapshot_tables_preserve_navigation_contract(gdb):
         for row in queue["value_rows"]:
             for item in row[index] if isinstance(row[index], list) else []:
                 assert isinstance(item["address"], int)
-                assert item["text"].endswith(hex(item["address"]))
+                addr_text = item["text"].rsplit(": ", 1)[-1]
+                assert addr_text.startswith("0x") and len(addr_text) >= 10
+                assert int(addr_text, 16) == item["address"]
         assert "Checks" not in [
             key for key, _value in response["data"]["system"]["pairs"]
         ]

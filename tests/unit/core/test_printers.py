@@ -374,6 +374,22 @@ def test_print_table_honors_explicit_width_with_elastic_columns(monkeypatch):
     assert fake_gdb.writes == ["Waiters  Value\n-------  -----\n2@wor..  3    \n"]
 
 
+def test_print_table_forwards_right_align(monkeypatch):
+    fake_gdb = _TableGdb()
+    monkeypatch.setattr(printers, "gdb", fake_gdb)
+
+    printers.print_table(
+        [["0", "0x00005a6c"], ["1", "N/A"]],
+        ["#", "PC"],
+        right_align=("PC",),
+        width=80,
+    )
+
+    assert fake_gdb.writes == [
+        "#  PC        \n-  ----------\n0  0x00005a6c\n1         N/A\n"
+    ]
+
+
 def test_print_detail_writes_key_value_pairs_once(monkeypatch):
     """Detail output is one write with a colon-aligned ``Key: Value`` layout."""
     fake_gdb = _TableGdb()

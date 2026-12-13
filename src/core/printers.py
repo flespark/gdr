@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from io import StringIO
 
 from .constants import GDR_DEFAULT_TERMINAL_WIDTH
-from .formatting import ElasticMode, format_table
+from .formatting import ElasticMode, format_address, format_table
 from .gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     _gdb_execute,
@@ -140,7 +140,7 @@ def _format_field(value, field: StructField) -> str:
         symbol = lookup_symbol_at(addr)
         if symbol is not None:
             return f"<{symbol}>"
-        return hex(addr)
+        return format_address(addr)
 
     if kind == "enum":
         val = read_int(value)
@@ -348,6 +348,7 @@ def print_table(
     *,
     elastic: Sequence[str] | Mapping[str, ElasticMode] = (),
     elastic_modes: Mapping[str, ElasticMode] | None = None,
+    right_align: Sequence[str] = (),
     width: int | None = None,
 ) -> None:
     """Print a formatted ASCII table to GDB stdout in one write.
@@ -359,6 +360,7 @@ def print_table(
             (``full`` / ``left`` / ``right``).
         elastic_modes: Optional per-header modes overriding ``elastic``'s
             default ``left`` mode when ``elastic`` is a sequence.
+        right_align: Headers whose data cells render right-aligned.
         width: Explicit terminal width; ``None`` probes the active width.
     """
     _ensure_gdb()
@@ -371,6 +373,7 @@ def print_table(
             headers,
             elastic=elastic,
             elastic_modes=elastic_modes,
+            right_align=right_align,
             width=width,
         )
     )

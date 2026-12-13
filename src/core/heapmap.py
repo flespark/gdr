@@ -9,6 +9,10 @@ without owner names (no MEMTRACE) takes one neutral colour.
 The PNG is encoded here with ``zlib`` because GDR has no external runtime
 dependency. The same colours go into the heap occupancy map response so the panel draws the
 identical picture and can name the owner under the pointer.
+
+Legend and endpoint labels keep compact ``hex()`` addresses: their character
+count sizes the bitmap and wraps legend rows, so they stay outside the
+zero-padded address contract of tables and detail blocks.
 """
 
 from __future__ import annotations

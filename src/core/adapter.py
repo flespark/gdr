@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol
 
 from .backtrace.unwind_segments import SegmentTransition, StackSegment
 from .formatting import (
     ElasticMode,
     SourceLoc,
+    align_hex_addresses,
     format_address,
     format_optional_bytes,
     format_optional_int,
@@ -169,10 +170,10 @@ def build_backtrace_report(
 class ColumnSpec:
     """Plugin-facing metadata for one list column.
 
-    The text renderer ignores this metadata (table geometry drives its
-    alignment); the JSON serializer emits it so a plugin can right-align
+    The JSON serializer emits this metadata so a plugin can right-align
     numeric columns, render percentage bars and offer address navigation
-    without re-parsing display strings.  Empty ``column_specs`` on a table
+    without re-parsing display strings; the text renderer honors ``align``
+    for data cells (headers stay left). Empty ``column_specs`` on a table
     means "derive from text" -- adapters fill real specs incrementally.
 
     Attributes:
@@ -180,7 +181,8 @@ class ColumnSpec:
         kind: Value semantics: ``text``/``int``/``hex``/``addr``/
             ``percent``/``waiters``/``symbol``/``pc``/``enum``/``addresses``/
             ``file``.
-        align: ``left`` or ``right`` for the plugin grid.
+        align: ``left`` or ``right`` for both the plugin grid and the text
+            table. An ``addr`` column is right-aligned without declaring it.
         elastic: Compression mode on narrow terminals: ``full`` keeps full
             length, ``left`` truncates on the right, ``right`` truncates on
             the left (recommended for file paths).
@@ -195,6 +197,20 @@ class ColumnSpec:
     elastic: ElasticMode = "full"
     doc: str = ""
     group: str = "basic"
+
+
+# Kinds whose rendered value is one address, so their digits line up on the
+# right without every adapter restating it.
+_RIGHT_ALIGNED_KINDS = frozenset({"addr"})
+
+
+def _is_right_aligned(spec: ColumnSpec) -> bool:
+    return spec.align == "right" or spec.kind in _RIGHT_ALIGNED_KINDS
+
+
+def right_aligned_keys(specs: Sequence[ColumnSpec]) -> tuple[str, ...]:
+    """Headers whose data cells render right-aligned, in column order."""
+    return tuple(spec.key for spec in specs if _is_right_aligned(spec))
 
 
 @dataclass(frozen=True)
@@ -299,6 +315,12 @@ class ObjectTable:
     build_hints: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        # A kind-derived right alignment is stored as declared, so the plugin
+        # contract and the text renderer read one value.
+        self.column_specs = tuple(
+            replace(spec, align="right") if _is_right_aligned(spec) else spec
+            for spec in self.column_specs
+        )
         # NOTE: rows and value_rows are two views of one row set, so a
         # width mismatch means a cell was appended to only one of them -- the
         # exact failure that would silently shift every typed column after it.
@@ -350,6 +372,10 @@ class ObjectTable:
             if spec.elastic != "full"
         }
 
+    def right_align_keys(self) -> tuple[str, ...]:
+        """Return the headers whose data cells render right-aligned."""
+        return right_aligned_keys(self.column_specs)
+
     @classmethod
     def from_cells(
         cls,
@@ -366,7 +392,10 @@ class ObjectTable:
         Text and machine value come from one construction path, so a column
         cannot be typed into the wrong position.  ``value_rows`` stays empty
         when every cell is text-only, so a text-only table serializes exactly
-        as it did before typing was introduced.
+        as it did before typing was introduced.  Address-typed columns
+        (``addr``/``pc``/``symbol``) are zero-padded to one shared width per
+        column here, so the text table and the JSON rows carry the same
+        aligned addresses.
         """
         if column_specs and len(column_specs) != len(headers):
             raise RuntimeError(
@@ -395,6 +424,12 @@ class ObjectTable:
             sources.append([cell.source for cell in cell_row])
             typed = typed or any(cell.value is not None for cell in cell_row)
             located = located or any(cell.source is not None for cell in cell_row)
+        if column_specs and rows:
+            for col_index, spec in enumerate(column_specs):
+                if spec.kind in ("addr", "pc", "symbol"):
+                    aligned = align_hex_addresses([row[col_index] for row in rows])
+                    for row, text in zip(rows, aligned, strict=True):
+                        row[col_index] = text
         return cls(
             headers=list(headers),
             rows=rows,

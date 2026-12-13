@@ -673,31 +673,37 @@ def _line_unit_material(version: int, tail: bytes, *, opcode_base: int = 13) -> 
 
 
 def test_debug_line_parser_rejects_truncated_and_unknown_units():
-    assert sources._scan_debug_line_v2_v4(
-        struct.pack("<I", 0) + b"\x00" * 10, "little"
-    ) == (
-        [],
-        False,
+    assert (
+        sources._scan_debug_line_v2_v4(struct.pack("<I", 0) + b"\x00" * 10, "little")
+        == []
     )
-    assert sources._scan_debug_line_v2_v4(
-        struct.pack("<I", 0xFFFFFFFF) + b"\x00" * 10, "little"
-    ) == ([], False)
-    assert sources._scan_debug_line_v2_v4(
-        struct.pack("<I", 1000) + b"\x00" * 8, "little"
-    ) == ([], False)
-    assert sources._scan_debug_line_v2_v4(
-        struct.pack("<I", 20) + struct.pack("<H", 5) + b"\x00" * 18, "little"
-    ) == ([], False)
-    assert sources._scan_debug_line_v2_v4(
-        struct.pack("<I", 8) + struct.pack("<H", 4) + b"\x00" * 6, "little"
-    ) == ([], False)
-    assert sources._scan_debug_line_v2_v4(
-        _line_unit_material(4, bytes(12)), "little"
-    ) == ([], False)
-    assert sources._scan_debug_line_v2_v4(_line_unit_material(3, bytes(8)), "big") == (
-        [],
-        False,
+    assert (
+        sources._scan_debug_line_v2_v4(
+            struct.pack("<I", 0xFFFFFFFF) + b"\x00" * 10, "little"
+        )
+        == []
     )
+    assert (
+        sources._scan_debug_line_v2_v4(struct.pack("<I", 1000) + b"\x00" * 8, "little")
+        == []
+    )
+    assert (
+        sources._scan_debug_line_v2_v4(
+            struct.pack("<I", 20) + struct.pack("<H", 5) + b"\x00" * 18, "little"
+        )
+        == []
+    )
+    assert (
+        sources._scan_debug_line_v2_v4(
+            struct.pack("<I", 8) + struct.pack("<H", 4) + b"\x00" * 6, "little"
+        )
+        == []
+    )
+    assert (
+        sources._scan_debug_line_v2_v4(_line_unit_material(4, bytes(12)), "little")
+        == []
+    )
+    assert sources._scan_debug_line_v2_v4(_line_unit_material(3, bytes(8)), "big") == []
 
 
 def test_debug_line_parser_handles_empty_include_dirs_and_all_dir_indexes():
@@ -720,18 +726,18 @@ def test_debug_line_parser_handles_empty_include_dirs_and_all_dir_indexes():
         _line_unit_material(4, b"a\x00"), "little"
     )
 
-    assert no_terminator == ([], False)
-    assert unterminated_dir == ([], False)
-    assert cut_dir_index == ([], False)
-    assert zero_index == (["main.c"], False)
-    assert missing_dir == (["main.c"], False)
-    assert dir_ends_the_unit == ([], False)
+    assert no_terminator == []
+    assert unterminated_dir == []
+    assert cut_dir_index == []
+    assert zero_index == ["main.c"]
+    assert missing_dir == ["main.c"]
+    assert dir_ends_the_unit == []
 
 
 def test_debug_line_parser_stops_at_the_path_cap():
     entries = b"".join(b"main.c\x00\x00\x00\x00" for _ in range(8192))
 
-    paths, _has_dot_dir = sources._scan_debug_line_v2_v4(
+    paths = sources._scan_debug_line_v2_v4(
         _line_unit_material(4, b"\x00" + entries), "little"
     )
 
@@ -827,10 +833,7 @@ def test_module_import_survives_a_missing_working_directory(monkeypatch):
 
 def test_debug_line_parser_skips_a_unit_whose_prologue_overruns():
     """An opcode_base that eats the unit body is skipped, not parsed."""
-    assert sources._scan_debug_line_v2_v4(_line_unit_material(4, b""), "little") == (
-        [],
-        False,
-    )
+    assert sources._scan_debug_line_v2_v4(_line_unit_material(4, b""), "little") == []
 
 
 def test_prefix_mapping_inference_folds_case_for_a_mismatched_basename(tmp_path):
@@ -870,3 +873,146 @@ def test_loaded_elf_with_only_local_paths_needs_no_prefix_inference(
 
     assert resolver.prefix_mappings == ()
     assert resolver.resolve_path(f"{source}/main.c") == "src/main.c"
+
+
+def test_single_dot_relative_header_does_not_flag_file_prefix_map():
+    """An ``-I.`` header such as ``./rtconfig.h`` does not mark an absolute ELF prefix-mapped."""
+    elf = _build_synthetic_elf(
+        {
+            ".debug_str": (
+                b"GNU C11 -g\x00"
+                b"/build/out/source/src/clock.c\x00"
+                b"/build/out/source/libcpu/context_gcc.S\x00"
+            ),
+            ".debug_line": _build_debug_line_v4(
+                [".", "/build/out/source/src", "/build/out/source/include"],
+                [("rtconfig.h", 1), ("clock.c", 2), ("rtthread.h", 3)],
+            ),
+        }
+    )
+    info = scan_elf_source_info(elf)
+    assert info.file_prefix_map is False
+    assert "./rtconfig.h" in info.paths
+
+    mixed_prefix_mapped = _build_synthetic_elf(
+        {
+            ".debug_str": (
+                b"GNU C11 -g\x00"
+                b"./src/main.c\x00"
+                b"./src/ipc.c\x00"
+                b"/opt/gcc/lib/memcpy.S\x00"
+            ),
+        }
+    )
+    assert scan_elf_source_info(mixed_prefix_mapped).file_prefix_map is True
+
+
+def test_infer_elf_source_roots_prefers_elf_tree_and_dominant_cluster(tmp_path):
+    elf_dir = tmp_path / "build-abc"
+    elf = elf_dir / "rtthread.elf"
+    paths = [
+        f"{elf_dir}/source/src/scheduler.c",
+        f"{elf_dir}/source/src/ipc.c",
+        f"{elf_dir}/source/libcpu/arm/cortex-m3/context_gcc.S",
+        f"{elf_dir}/source/bsp/gdr-mps2-an385/main.c",
+        "/opt/toolchain/arm-none-eabi/include/stdarg.h",
+        "main.c",
+        f"{elf_dir}/source/src/ipc.c",
+    ]
+    roots = sources.infer_elf_source_roots(paths, str(elf))
+    assert roots == (
+        normalize_path(str(elf_dir / "source")),
+        normalize_path(str(elf_dir)),
+    )
+
+    # Out-of-tree ELF: dominant cluster strips project root without stripping minority toolchain
+    out_of_tree = sources.infer_elf_source_roots(
+        [
+            "/Users/dev/project/ci/freertos/main.c",
+            "/Users/dev/project/ci/freertos/tasks.c",
+            "/Users/dev/project/ci/common/syscalls.c",
+            "/opt/arm-gcc/lib/memcpy.S",
+        ],
+        str(elf),
+    )
+    assert out_of_tree == (
+        "/Users/dev/project/ci",
+        normalize_path(str(elf_dir)),
+    )
+
+    # Windows drive paths fold case in common-prefix computation
+    win_roots = sources.infer_elf_source_roots(
+        [
+            r"D:\Work\SDK\src\main.c",
+            r"d:\work\sdk\lib\util.c",
+        ],
+        None,
+    )
+    assert win_roots == ("D:/Work/SDK",)
+
+    # Root-only ELF path and shallow / tied clusters produce no bogus root
+    assert sources.infer_elf_source_roots(["/a.c", "/b.c"], "/app.elf") == ()
+    assert sources.infer_elf_source_roots(["/one/a/x.c", "/two/b/y.c"], None) == ()
+    assert sources.infer_elf_source_roots(["/one/x.c", "/one/y.c"], None) == ()
+
+
+def test_source_path_resolver_shortens_under_fallback_roots_from_unrelated_cwd(
+    monkeypatch, tmp_path
+):
+    unrelated_cwd = tmp_path / "gdr-repo"
+    unrelated_cwd.mkdir()
+    build_dir = tmp_path / "ci-cache" / "build-xyz"
+    src_dir = build_dir / "source"
+    (src_dir / "src").mkdir(parents=True)
+    (src_dir / "libcpu" / "arm" / "cortex-m3").mkdir(parents=True)
+    (src_dir / "bsp" / "gdr-mps2-an385").mkdir(parents=True)
+    sched = src_dir / "src" / "scheduler.c"
+    ctx = src_dir / "libcpu" / "arm" / "cortex-m3" / "context_gcc.S"
+    main_c = src_dir / "bsp" / "gdr-mps2-an385" / "main.c"
+    for f in (sched, ctx, main_c):
+        f.write_text("", encoding="utf-8")
+
+    elf = build_dir / "rtthread.elf"
+    elf.write_bytes(
+        _build_synthetic_elf(
+            {
+                ".debug_str": b"GNU C11 -g\x00",
+                ".debug_line": _build_debug_line_v4(
+                    [
+                        ".",
+                        str(src_dir / "src"),
+                        str(src_dir / "libcpu" / "arm" / "cortex-m3"),
+                        str(src_dir / "bsp" / "gdr-mps2-an385"),
+                    ],
+                    [
+                        ("rtconfig.h", 1),
+                        ("scheduler.c", 2),
+                        ("context_gcc.S", 3),
+                        ("main.c", 4),
+                    ],
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr(sources, "loaded_object_path", lambda: str(elf))
+    monkeypatch.setattr(sources, "_current_cwd", lambda: str(unrelated_cwd))
+    monkeypatch.setattr(sources, "_STARTUP_CWD", str(unrelated_cwd))
+    sources.reset_source_caches()
+    try:
+        assert (
+            sources.format_source_loc(SourceLoc(str(ctx), 46, str(ctx)))
+            == "libcpu/arm/cortex-m3/context_gcc.S:46"
+        )
+        assert (
+            sources.format_source_loc(SourceLoc(str(sched), 494, str(sched)))
+            == "src/scheduler.c:494"
+        )
+        assert (
+            sources.format_source_loc(SourceLoc(str(main_c), 102, "main.c"))
+            == "bsp/gdr-mps2-an385/main.c:102"
+        )
+        # Path with ../ that expands locally still shortens under fallback_roots
+        raw_parent = f"{src_dir}/bsp/gdr-mps2-an385/../../src/scheduler.c"
+        assert sources.display_path(raw_parent) == "src/scheduler.c"
+    finally:
+        sources.reset_source_caches()

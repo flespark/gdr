@@ -77,7 +77,11 @@ def test_tasks_renders_adapter_owned_table(monkeypatch):
 
     assert messages == ["snapshot complete"]
     assert tables == [
-        ([["worker *", "0"]], ["Task", "Runtime"], {"elastic": ("Task",)})
+        (
+            [["worker *", "0"]],
+            ["Task", "Runtime"],
+            {"elastic": ("Task",), "elastic_modes": {}, "right_align": ()},
+        )
     ]
 
 
@@ -849,7 +853,7 @@ def test_render_backtrace_report_gates_logs_on_debug(monkeypatch, capsys):
             ]
         ],
         ["#", "PC", "Function", "Source", "Method"],
-        {"elastic": {"Source": "right"}},
+        {"elastic": {"Source": "right"}, "right_align": ("#", "PC")},
     )
     assert "gdr_spin: armv8-m.mainline, current, exception, complete (task-exit)" in (
         capsys.readouterr().out
@@ -878,19 +882,85 @@ def test_render_object_table_shortens_file_columns_and_passes_modes(monkeypatch)
         (
             ColumnSpec("Name", elastic="left"),
             ColumnSpec("File", kind="file", elastic="right"),
+            ColumnSpec("Addr", kind="addr"),
         ),
-        [[text_cell("worker"), text_cell("/abs/ws/src/main.c")]],
+        [
+            [
+                text_cell("worker"),
+                text_cell("/abs/ws/src/main.c"),
+                text_cell("0x136"),
+            ]
+        ],
     )
     commands._render_object_table(table)
     assert tables == [
         (
-            [["worker", "src/main.c"]],
-            ["Name", "File"],
+            [["worker", "src/main.c", "0x00000136"]],
+            ["Name", "File", "Addr"],
             {
                 "elastic": ("Name", "File"),
                 "elastic_modes": {"Name": "left", "File": "right"},
+                "right_align": ("Addr",),
             },
         )
+    ]
+
+
+def test_render_backtrace_report_zero_pads_and_aligns_32bit_and_64bit_pcs(monkeypatch):
+    from core.adapter import BacktraceFrame, BacktraceReport
+
+    tables: list[tuple[list[list[str]], list[str], dict[str, object]]] = []
+    monkeypatch.setattr(commands, "is_debug", lambda: False)
+    monkeypatch.setattr(commands, "format_source_loc", lambda _src: "")
+    monkeypatch.setattr(
+        commands,
+        "print_table",
+        lambda rows, headers, **kwargs: tables.append((rows, headers, kwargs)),
+    )
+
+    report32 = BacktraceReport(
+        task="worker4",
+        address=0x20001D00,
+        architecture="armv7-m",
+        method="ehabi",
+        source="saved",
+        complete=True,
+        stop_reason="task-exit",
+        truncated=False,
+        max_depth=32,
+        bounds="",
+        frames=[
+            BacktraceFrame(index=0, pc=0x5A6C, method="seed", symbol="fn0"),
+            BacktraceFrame(index=1, pc=0x136, method="ehabi", symbol=None),
+        ],
+    )
+    commands.render_backtrace_report(report32)
+    assert tables[-1][0] == [
+        ["0", "0x00005a6c", "fn0", "", "seed"],
+        ["1", "0x00000136", "0x00000136", "", "ehabi"],
+    ]
+    assert tables[-1][2]["right_align"] == ("#", "PC")
+
+    report64 = BacktraceReport(
+        task="worker64",
+        address=0x80201000,
+        architecture="rv64",
+        method="cfi",
+        source="saved",
+        complete=True,
+        stop_reason="task-exit",
+        truncated=False,
+        max_depth=32,
+        bounds="",
+        frames=[
+            BacktraceFrame(index=0, pc=0x1000005A6C, method="seed", symbol="hi"),
+            BacktraceFrame(index=1, pc=0x136, method="cfi", symbol=None),
+        ],
+    )
+    commands.render_backtrace_report(report64)
+    assert tables[-1][0] == [
+        ["0", "0x1000005a6c", "hi", "", "seed"],
+        ["1", "0x0000000136", "0x0000000136", "", "cfi"],
     ]
 
 

@@ -16,7 +16,11 @@ from core.adapter import (
     symbol_cell,
 )
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
-from core.formatting import format_address, format_optional_bytes
+from core.formatting import (
+    align_detail_addresses,
+    format_address,
+    format_optional_bytes,
+)
 from core.gdb_bridge import (
     arch_or_default,
     format_code_address,
@@ -46,6 +50,26 @@ if TYPE_CHECKING:
 
 # NOTE: The payload starts after the message queue node's next pointer.
 _MQ_HEADER_POINTERS = 1
+
+# Detail keys whose value is one target address, or carries one inside a longer
+# string (``Msg[i]`` names its node address next to the payload prefix). Every
+# builder below returns raw values; the adapter aligns one whole block through
+# :func:`aligned_detail`, so no builder can leave a key unaligned.
+DETAIL_ADDR_KEYS = frozenset(
+    {
+        "Address",
+        "SP",
+        "Stack",
+        "Entry",
+        "Callback",
+        "Parameter",
+        "MsgPool",
+        "StartAddress",
+        "BlockList",
+    }
+)
+DETAIL_ADDR_PREFIXES = ("Slot[",)
+DETAIL_EMBEDDED_PREFIXES = ("Msg[",)
 
 # ---------------------------------------------------------------------------
 # Column contracts. Each table's headers, spec metadata and machine values come
@@ -325,6 +349,16 @@ def _read_slot(addr: int, ptrsize: int, endian: Literal["little", "big"]) -> str
     return format_address(value, show_zero=True) if value is not None else "<invalid>"
 
 
+def aligned_detail(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Apply the adapter's one address-width contract to a whole detail block."""
+    return align_detail_addresses(
+        pairs,
+        DETAIL_ADDR_KEYS,
+        addr_prefixes=DETAIL_ADDR_PREFIXES,
+        embedded_prefixes=DETAIL_EMBEDDED_PREFIXES,
+    )
+
+
 def thread_detail(thread: Thread) -> list[tuple[str, str]]:
     """Detail pairs for a thread, including SMP CPU placement when known."""
     try:
@@ -486,21 +520,27 @@ def _messagequeue_node_pairs(
     head = _read_ptr(value, layout, "struct rt_messagequeue", "msg_queue_head")
     free = _read_ptr(value, layout, "struct rt_messagequeue", "msg_queue_free")
     pool = _read_ptr(value, layout, "struct rt_messagequeue", "msg_pool")
-    pairs: list[tuple[str, str]] = [("MsgPool", format_address(pool, show_zero=True))]
 
     if head is not None:
         active = diagnostics.walk_linked_addresses(
             head, ptrsize, endian, GDR_MAX_TRAVERSAL_COUNT
         )
-        header_bytes = ptrsize * _MQ_HEADER_POINTERS
-        payload_size = min(msgqueue.msg_size, 64)
-        if read_payloads:
-            for index, node in enumerate(active[: max(msgqueue.max_msgs, 1)]):
-                raw = read_bytes(node + header_bytes, payload_size)
-                payload = raw.hex() if raw is not None else "<invalid>"
-                pairs.append((f"Msg[{index}]", f"@{hex(node)} payload={payload}"))
     else:
         active = []
+    pairs: list[tuple[str, str]] = [("MsgPool", format_address(pool, show_zero=True))]
+
+    if read_payloads and active:
+        header_bytes = ptrsize * _MQ_HEADER_POINTERS
+        payload_size = min(msgqueue.msg_size, 64)
+        for index, node in enumerate(active[: max(msgqueue.max_msgs, 1)]):
+            raw = read_bytes(node + header_bytes, payload_size)
+            payload = raw.hex() if raw is not None else "<invalid>"
+            pairs.append(
+                (
+                    f"Msg[{index}]",
+                    f"@{format_address(node, show_zero=True)} payload={payload}",
+                )
+            )
     pairs.append(("ActiveNodes", str(len(active)) if head is not None else "N/A"))
 
     if free is not None:

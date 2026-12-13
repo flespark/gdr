@@ -461,7 +461,7 @@ def test_queue_item_only_reports_address_without_reading_payload(monkeypatch):
     pairs = details_module.queue_detail(obj, object(), layout)
     item = next((value for key, value in pairs if key.startswith("Item[")), None)
 
-    assert item == "0x2000"
+    assert item == "0x00002000"
 
 
 # ---------------------------------------------------------------------------
@@ -1624,7 +1624,7 @@ def test_queue_detail_shows_the_queue_set_container_when_gated(monkeypatch):
         details_module.queue_detail(_queue_object(set_container=None), object(), layout)
     )
 
-    assert attached["Set"] == "0x4000"
+    assert attached["Set"] == "0x00004000"
     assert detached["Set"] == "-"
     assert "Set" not in dict(
         details_module.queue_detail(
@@ -2138,7 +2138,7 @@ def test_detail_table_turns_queue_pairs_into_typed_cells(monkeypatch):
     assert text["Set"] == "placeholder"
     assert values["Set"] == "placeholder"
     assert values["Item"] == [
-        {"text": "Item[0]: 0x2030", "address": 0x2030},
+        {"text": "Item[0]: 0x00002030", "address": 0x2030},
         {"text": "Item[1]: unreadable", "address": None},
     ]
     assert text["Subtype"] == "queue"
@@ -2240,7 +2240,7 @@ def test_detail_table_resolves_timer_callback_and_id_symbols(monkeypatch):
     assert table is not None
     assert dict(zip(table.headers, table.value_rows[0], strict=True)) == {
         "Name": "gdr_timer",
-        "Address": "0x2000",
+        "Address": "0x00002000",
         "Callback": 0x2010,
         "ID": 0x2020,
     }
@@ -2458,3 +2458,39 @@ def test_detail_table_summarises_queue_waiter_channels(monkeypatch):
     assert text["Subtype"] == "counting-sem"
     assert text["Waiters"] == "2@gdr_b,gdr_c"
     assert "SendWait" not in text
+
+
+def test_detail_object_aligns_64bit_addresses_to_highest_significant_digit():
+    """The one funnel widens a whole block, including keys a builder added later."""
+    layout = build_layout(FreeRtosConfig(), (11, 1, 0))
+    task = adapter_module.FreeRtosTask(
+        name="rv64",
+        address=0x1000008000,
+        state="Ready",
+        current_priority=2,
+        top_of_stack=0x80201400,
+        stack_base=0x1D98,
+    )
+    detail_block = details_module.detail_object(
+        details_module.task_detail(task, layout)
+    )
+    pairs = dict(detail_block.pairs)
+    assert pairs["Address"] == "0x1000008000"
+    assert pairs["SP"] == "0x0080201400"
+    assert pairs["Stack"] == "0x0000001d98"
+    assert pairs["Name"] == "rv64"
+
+
+def test_aligned_detail_leaves_non_address_keys_untouched():
+    """Event bits are a mask, not an address, so they keep their own width."""
+    pairs = dict(
+        details_module.aligned_detail(
+            [
+                ("Name", "gdr_evg"),
+                ("Address", "0x2000"),
+                ("Bits", "0x3"),
+            ]
+        )
+    )
+
+    assert pairs == {"Name": "gdr_evg", "Address": "0x00002000", "Bits": "0x3"}

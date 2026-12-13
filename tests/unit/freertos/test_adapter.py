@@ -371,13 +371,13 @@ def test_task_table_uses_freertos_capability_columns(monkeypatch):
             "4",
             "3",
             "N/A",
-            "0x3000",
+            "0x00003000",
             "512",
             "64",
             "0",
             "0",
             "3",
-            "0x2000",
+            "0x00002000",
         ]
     ]
     assert "Entry" not in table.headers
@@ -525,7 +525,7 @@ def test_task_table_reports_unavailable_high_water_cell(monkeypatch):
         "256",
         "32",
         "N/A",
-        "0x10",
+        "0x00000010",
     ]
     assert table.rows[1][7] == "8"
 
@@ -625,10 +625,10 @@ def test_task_table_high_water_header_matches_the_cell_position(monkeypatch):
         "State": "Ready",
         "Prio": "1",
         "PC": "N/A",
-        "SP": "0x1180",
+        "SP": "0x00001180",
         "HighWater": "105",
         "Runtime": "42",
-        "Addr": "0x10",
+        "Addr": "0x00000010",
     }
 
 
@@ -1462,7 +1462,7 @@ def test_queue_object_reads_the_set_container_and_optional_type(monkeypatch):
     assert obj.set_container == 0x4000
     table = adapter_module.FreeRtosAdapter(with_sets)._queue_table([obj])
     assert "Set" in table.headers
-    assert table.rows[0][table.headers.index("Set")] == "0x4000"
+    assert table.rows[0][table.headers.index("Set")] == "0x00004000"
 
     plain = build_layout(FreeRtosConfig(queue_support=True), (11, 1, 0))
     obj = adapter_module.value_to_queue_object(object(), found, plain)

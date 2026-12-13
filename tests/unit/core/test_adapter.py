@@ -33,6 +33,7 @@ from core.adapter import (
     merged_detail_table,
     number_cell,
     raw_cell,
+    right_aligned_keys,
     sections_from_pairs,
     symbol_cell,
     text_cell,
@@ -63,7 +64,7 @@ def test_cell_helpers_pair_text_with_their_machine_value():
     assert text_cell("worker").value is None
     assert number_cell(7).value == 7
     assert number_cell(None).text == "N/A"
-    assert address_cell(0x2000).text == "0x2000"
+    assert address_cell(0x2000).text == "0x00002000"
     assert symbol_cell(0x1000, "worker_entry").text == "<worker_entry>"
     assert symbol_cell(0x1000, "worker_entry").value == 0x1000
     assert waiters_cell("2@a,b", ["a", "b"]).value == ["a", "b"]
@@ -336,9 +337,52 @@ def test_rows_are_objects_and_columns_the_union_of_their_properties():
 
     assert table.headers == ["Name", "Address", "Value", "Policy"]
     assert table.rows == [
-        ["sem_a", "0x2000", "1", "N/A"],
-        ["sem_b", "0x2010", "0", "PRIO"],
+        ["sem_a", "0x00002000", "1", "N/A"],
+        ["sem_b", "0x00002010", "0", "PRIO"],
     ]
+
+
+def test_from_specs_aligns_wide_64bit_addresses_to_highest_significant_digit():
+    specs = (
+        ColumnSpec("Name"),
+        ColumnSpec("PC", kind="pc"),
+        ColumnSpec("Addr", kind="addr", align="right"),
+    )
+    table = ObjectTable.from_specs(
+        specs,
+        [
+            [text_cell("hi"), symbol_cell(0x1000005A6C), address_cell(0x4000002000)],
+            [text_cell("lo"), symbol_cell(0x136), address_cell(0x1000)],
+        ],
+    )
+    assert table.rows == [
+        ["hi", "0x1000005a6c", "0x4000002000"],
+        ["lo", "0x0000000136", "0x0000001000"],
+    ]
+
+
+def test_addr_kind_right_aligns_without_an_explicit_declaration():
+    """One rule drives the plugin contract and the text renderer."""
+    specs = (
+        ColumnSpec("Name"),
+        ColumnSpec("Prio", kind="int", align="right"),
+        ColumnSpec("Addr", kind="addr"),
+    )
+    assert right_aligned_keys(specs) == ("Prio", "Addr")
+
+    table = ObjectTable.from_specs(
+        specs, [[text_cell("worker"), number_cell(1), address_cell(0x10)]]
+    )
+    assert [spec.align for spec in table.column_specs] == ["left", "right", "right"]
+    assert table.right_align_keys() == ("Prio", "Addr")
+
+    direct = ObjectTable(
+        headers=["Addr"],
+        rows=[["0x10"]],
+        column_specs=(ColumnSpec("Addr", kind="addr"),),
+    )
+    assert direct.column_specs[0].align == "right"
+    assert direct.right_align_keys() == ("Addr",)
 
 
 def test_address_is_the_row_identity_and_addr_kind():
@@ -347,6 +391,7 @@ def test_address_is_the_row_identity_and_addr_kind():
 
     assert table.id_key == "Address"
     assert _specs(table)["Address"].kind == "addr"
+    assert _specs(table)["Address"].align == "right"
     rendered = object_table_to_dict(table, kind="mutex")
     assert rendered["ids"] == ["0x3000"]
 

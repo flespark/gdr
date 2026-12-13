@@ -1233,6 +1233,7 @@ def test_heap_block_table_shapes():
     )
     table = heap.heap_block_table(snap)
     assert table.headers == ["Address", "Size", "Next"]
+    assert table.rows == [["0x00001000", "8", "0x00001020"]]
     assert "largest 8" in table.messages[0]
 
     snap = HeapSnapshot(geometry=_heap4_geom())

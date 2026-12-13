@@ -247,7 +247,7 @@ def owner_check(container: int | None, owner: int | None, obj_address: int) -> s
         return "unreadable"
     if owner == obj_address:
         return "ok"
-    return f"mismatch (pvOwner={hex(owner)})"
+    return f"mismatch (pvOwner={format_address(owner)})"
 
 
 def timer_is_on_lists(source: str, extra_sources: tuple[str, ...] = ()) -> bool:

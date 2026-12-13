@@ -792,7 +792,7 @@ def test_rtt_timer_detail_shows_fixture_timer(gdb):
     assert row["Mode"] == "periodic", row
     assert row["TimerType"] == "soft", row
     assert row["Callback"].startswith("<test_timer_timeout"), row
-    assert row["Parameter"] in {"N/A", "0x0"}, row
+    assert row["Parameter"] in {"N/A", "0x00000000"}, row
     assert "KernelTick" in row and "Type" in row, row
     # QEMU keeps advancing between commands. Assert the dynamic contract, not
     # a particular tick snapshot; an inactive timer legitimately reports N/A.

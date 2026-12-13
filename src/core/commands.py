@@ -24,6 +24,7 @@ from core.adapter import (
     RtosAdapter,
     active,
     current_generation,
+    right_aligned_keys,
     system_summary_pairs,
 )
 from core.cli import (
@@ -37,6 +38,7 @@ from core.cli import (
     register_gdb_command,
     validate_backtrace_depth,
 )
+from core.formatting import align_hex_addresses
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     gdb_command_guard,
@@ -84,11 +86,13 @@ def _render_object_table(table: ObjectTable) -> None:
             ]
             for row in rows
         ]
-    modes = table.elastic_modes()
-    if any(mode != "left" for mode in modes.values()):
-        print_table(rows, table.headers, elastic=table.elastic, elastic_modes=modes)
-    else:
-        print_table(rows, table.headers, elastic=table.elastic)
+    print_table(
+        rows,
+        table.headers,
+        elastic=table.elastic,
+        elastic_modes=table.elastic_modes(),
+        right_align=table.right_align_keys(),
+    )
 
 
 @gdb_command_guard
@@ -110,17 +114,23 @@ def render_backtrace_report(report: BacktraceReport) -> None:
         for message in report.messages:
             info(message)
     headers = [spec.key for spec in BACKTRACE_COLUMN_SPECS]
+    pcs = align_hex_addresses([hex(frame.pc) for frame in report.frames])
     rows = [
         [
             str(frame.index),
-            hex(frame.pc),
-            frame.symbol or hex(frame.pc),
+            pc_text,
+            frame.symbol or pc_text,
             format_source_loc(frame.source),
             frame.method,
         ]
-        for frame in report.frames
+        for frame, pc_text in zip(report.frames, pcs, strict=True)
     ]
-    print_table(rows, headers, elastic={"Source": "right"})
+    print_table(
+        rows,
+        headers,
+        elastic={"Source": "right"},
+        right_align=right_aligned_keys(BACKTRACE_COLUMN_SPECS),
+    )
     state = "complete" if report.complete else "partial"
     print(
         f"{report.task}: {report.architecture}, "
