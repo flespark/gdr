@@ -15,6 +15,9 @@ All notable changes to GDR are documented in this file.
 
 ### Changed
 
+- Address presentation follows one rule per renderer: every `addr`/`pc`/`symbol` table column and every detail block is zero-padded to one shared width (at least eight hex digits), and the data cells of every column a spec declares `right` — an `addr` column without declaring it — are right-aligned in the terminal as in the panel.
+- Backtrace and detail `Source` paths shorten under the ELF's own compile-unit root and directory when neither the GDB working directory nor an inferred SDK root covers them, so a redirected `gdb -ex ... > file` capture no longer prints machine-specific build paths or left-truncated `..` tails.
+- `-ffile-prefix-map` detection counts compile units only: an `-I.` header or a `.` include directory no longer marks a build as prefix mapped, and a mapped project that links absolute-path toolchain units still does.
 - Kernel subsystem and static-allocation probing stays accurate under `-Wl,--gc-sections` when uncalled init functions are stripped from dynamic-only or static-only firmware.
 - FreeRTOS symbol discovery iterates declared static-object and handle arrays per element instead of interpreting an array's own address as a handle.
 - Source location lookups normalize GCC clone and local-static suffixes (`.constprop.*`, `.isra.*`, `.part.*`, `.cold`, `.lto_priv.*`, `.N`).
@@ -34,6 +37,8 @@ All notable changes to GDR are documented in this file.
 - `gdr init` rejects unknown options and `gdr reset` rejects surplus arguments
   before either command changes the active session.
 - RT-Thread `rtt check messagequeue` resolves the `msgqueue` alias cleanly, classifies `Consistency` and healthy `mempool` `FreeCountCheck` accurately, and skips unnecessary mailbox slot and message-queue payload reads during checks.
+- `rtt bt` and `frt bt` frame tables right-align zero-padded `PC` values instead of printing bare hex, and a 64-bit lane no longer mixes 8-digit and 10-digit addresses inside one column or detail block.
+- An address printed next to other text (a message-queue node with its payload prefix) shares its block's width instead of staying at the bare-hex width.
 
 ## [2026.05] - 2026-11-26
 
