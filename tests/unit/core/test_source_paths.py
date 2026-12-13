@@ -907,6 +907,38 @@ def test_single_dot_relative_header_does_not_flag_file_prefix_map():
     assert scan_elf_source_info(mixed_prefix_mapped).file_prefix_map is True
 
 
+def test_prefix_mapped_project_with_absolute_toolchain_units_still_flags():
+    """One mapped compile unit flags the build even when toolchain units dominate.
+
+    A prefix-mapped project links libgcc and newlib objects whose DWARF keeps
+    its own absolute build paths, so a majority vote over compile units would
+    misread the build as unmapped and re-enable remote-root inference.
+    """
+    elf = _build_synthetic_elf(
+        {
+            ".debug_str": (
+                b"GNU C11 15.2.1 -g\x00"
+                b"./src/main.c\x00"
+                b"/opt/gcc/lib/gcc/arm-none-eabi/15.2.1/libgcc.a/addsubsf3.c\x00"
+                b"/opt/gcc/lib/gcc/arm-none-eabi/15.2.1/libgcc.a/aeabi_fadd.c\x00"
+                b"/opt/gcc/lib/gcc/arm-none-eabi/15.2.1/libgcc.a/dvmd_tls.c\x00"
+            ),
+        }
+    )
+
+    info = scan_elf_source_info(elf)
+
+    assert info.file_prefix_map is True
+
+
+def test_infer_elf_source_roots_falls_back_to_the_elf_directory_without_paths():
+    """An ELF with unreadable source paths still yields its own directory."""
+    assert sources.infer_elf_source_roots([], "/build/out/rtthread.elf") == (
+        "/build/out",
+    )
+    assert sources.infer_elf_source_roots([], None) == ()
+
+
 def test_infer_elf_source_roots_prefers_elf_tree_and_dominant_cluster(tmp_path):
     elf_dir = tmp_path / "build-abc"
     elf = elf_dir / "rtthread.elf"

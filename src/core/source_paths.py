@@ -272,18 +272,19 @@ def _scan_debug_line_v2_v4(blob: bytes, endian: str) -> list[str]:
 
 
 def _has_structural_prefix_map(paths: Sequence[str]) -> bool:
-    """Return whether compiled source paths show ``-ffile-prefix-map=.`` layout."""
-    rel_cu = 0
-    abs_cu = 0
-    for path in paths:
-        unified = path.replace("\\", "/")
-        if Path(unified).suffix not in _COMPILE_UNIT_EXTS:
-            continue
-        if _is_prefix_mapped_rel(path) or "/./" in unified:
-            rel_cu += 1
-        elif is_abs_path(path):
-            abs_cu += 1
-    return rel_cu > 0 and rel_cu >= abs_cu
+    """Return whether any compiled source path shows ``-ffile-prefix-map=.`` layout.
+
+    Only compile units count: an ``-I.`` build records headers such as
+    ``./rtconfig.h`` and a ``.`` include directory without being prefix
+    mapped. One mapped compile unit is enough, because a prefix-mapped
+    project links absolute-path toolchain units (libgcc, newlib) whose
+    DWARF keeps its own build paths.
+    """
+    return any(
+        Path(path.replace("\\", "/")).suffix in _COMPILE_UNIT_EXTS
+        and (_is_prefix_mapped_rel(path) or "/./" in path.replace("\\", "/"))
+        for path in paths
+    )
 
 
 def scan_elf_source_info(data: bytes) -> ElfSourceInfo:
@@ -581,7 +582,13 @@ def infer_elf_source_roots(
     elf_paths: Sequence[str],
     elf_path: str | None = None,
 ) -> tuple[str, ...]:
-    """Infer fallback shortening roots from compiled ELF source paths and ELF dir."""
+    """Infer fallback shortening roots from compiled ELF source paths and ELF dir.
+
+    Returns the common directory of the ELF's own compile units first, then
+    the ELF's directory. An ELF whose source paths are unreadable still
+    yields its directory, so a path under the build tree shortens without
+    DWARF evidence; an ELF with neither paths nor a location yields nothing.
+    """
     elf_dir: str | None = None
     if elf_path:
         cand_dir = normalize_path(str(Path(os.path.abspath(elf_path)).parent))
