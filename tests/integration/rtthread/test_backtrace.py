@@ -24,6 +24,7 @@ from tests.support.gdb_process import has_embedded_python
 from tests.support.loader import load_integration_spec
 from tests.support.qemu_harness import GdbSession, QemuSession, check_tools
 from tests.support.rtthread_qemu_profiles import get_rtthread_qemu_profile
+from tests.support.table_text import assert_address_column, assert_source_column
 
 SPEC = load_integration_spec()
 GDR_ROOT = Path(__file__).resolve().parents[3] / "src"
@@ -2012,3 +2013,46 @@ print(json.dumps({
             "rt_schedule_remove_thread" in (f["symbol"] or "")
             for f in to_saved["frames"]
         ), to_saved
+
+
+def _elf_dir(session) -> str:
+    """The directory of the loaded ELF, which no rendered source path may keep."""
+    path = session.run_python(
+        "from core.gdb_bridge import loaded_object_path\nprint(loaded_object_path())"
+    ).strip()
+    return str(Path(path).parent)
+
+
+def test_cli_backtrace_zero_pads_pc_and_normalizes_source(gdb_session):
+    """The CLI frame table pads PC, right-aligns it, and shortens every source path."""
+    frames = _backtrace(gdb_session)["frames"]
+    if not frames:
+        pytest.skip("this lane unwinds no frames for the halted PC")
+
+    output = gdb_session.run("rtt bt", timeout=30)
+
+    assert_address_column(output, "PC")
+    assert_source_column(output, forbidden=(_elf_dir(gdb_session),))
+
+
+def test_backtrace_written_to_a_file_keeps_normalized_source(gdb_session, tmp_path):
+    """A redirected, narrow-width capture keeps the same padded PC and short paths."""
+    if not _backtrace(gdb_session)["frames"]:
+        pytest.skip("this lane unwinds no frames for the halted PC")
+
+    target = tmp_path / "rtt-bt.txt"
+    gdb_session.run(f"set logging file {target}")
+    gdb_session.run("set logging redirect on")
+    gdb_session.run("set logging enabled on")
+    gdb_session.run("set width 80")
+    try:
+        gdb_session.run("rtt bt", timeout=30)
+    finally:
+        gdb_session.run("set logging enabled off")
+        gdb_session.run("set logging redirect off")
+        gdb_session.run("set width 160")
+
+    written = target.read_text(encoding="utf-8")
+
+    assert_address_column(written, "PC")
+    assert_source_column(written, forbidden=(_elf_dir(gdb_session),))

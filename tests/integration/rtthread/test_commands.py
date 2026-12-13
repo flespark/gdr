@@ -18,6 +18,7 @@ import pytest
 from tests.support.detail_text import assert_detail_matches, parse_detail
 from tests.support.loader import load_integration_spec
 from tests.support.rtthread_fixture_profiles import get_rtthread_test_profile
+from tests.support.table_text import assert_address_column
 
 SPEC = load_integration_spec()
 _PROFILE = get_rtthread_test_profile(SPEC.version, SPEC.target)
@@ -840,3 +841,16 @@ def test_rtt_check_all_and_ipc_scopes(gdb):
     mp_row = next(line for line in mp_output.splitlines() if "FreeCountCheck" in line)
     assert "ok" in mp_row.split(), mp_row
     assert "fail" not in mp_row.split(), mp_row
+
+
+def test_rtt_tables_zero_pad_and_right_align_address_columns(rtt_outputs):
+    """Every address column of the public tables is zero-padded and right-aligned."""
+    for command, headers in (
+        ("threads", ("SP", "Addr")),
+        ("semaphores", ("Addr",)),
+        ("mutexes", ("Addr",)),
+        ("timers", ("Addr",)),
+    ):
+        for header in headers:
+            addresses = assert_address_column(rtt_outputs[command], header)
+            assert all(int(text, 16) > 0 for text in addresses), addresses

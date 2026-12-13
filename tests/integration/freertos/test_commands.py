@@ -15,6 +15,7 @@ import pytest
 from tests.support.detail_text import assert_detail_matches
 from tests.support.freertos_fixture_profiles import get_freertos_test_profile
 from tests.support.loader import load_integration_spec
+from tests.support.table_text import assert_address_column
 
 SPEC = load_integration_spec()
 _PROFILE = (
@@ -1206,3 +1207,16 @@ def test_freertos_check_all_and_streambuffer_scope(gdb_session):
             if "gdr_deleted_stream_buffer@0x" in line
         )
         assert "BoundsCheck" in deleted_row and "skipped" in deleted_row, deleted_row
+
+
+def test_freertos_tables_zero_pad_and_right_align_address_columns(gdb_session):
+    """Every address column of the public tables is zero-padded and right-aligned."""
+    for command, headers in (
+        ("freertos tasks", ("SP", "Addr")),
+        ("freertos queues", ("Addr",)),
+        ("freertos sems", ("Addr",)),
+    ):
+        output = gdb_session.run(command, timeout=20)
+        for header in headers:
+            addresses = assert_address_column(output, header)
+            assert all(int(text, 16) > 0 for text in addresses), addresses

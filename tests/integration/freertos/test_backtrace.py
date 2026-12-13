@@ -42,6 +42,7 @@ from tests.support.freertos_qemu_profiles import get_freertos_qemu_profile
 from tests.support.gdb_process import has_embedded_python
 from tests.support.loader import load_integration_spec
 from tests.support.qemu_harness import GdbSession, QemuSession, check_tools
+from tests.support.table_text import assert_address_column, assert_source_column
 
 SPEC = load_integration_spec()
 PROFILE = (
@@ -2315,3 +2316,23 @@ print(json.dumps({{
     finally:
         _clear_breakpoints(gdb_session)
         gdb_session.run("set var gdr_irq_hold = 0")
+
+
+def _elf_dir(session) -> str:
+    """The directory of the loaded ELF, which no rendered source path may keep."""
+    path = session.run_python(
+        "from core.gdb_bridge import loaded_object_path\nprint(loaded_object_path())"
+    ).strip()
+    return str(Path(path).parent)
+
+
+def test_cli_backtrace_zero_pads_pc_and_normalizes_source(gdb_session):
+    """The CLI frame table pads PC, right-aligns it, and shortens every source path."""
+    data = _backtrace(gdb_session, "gdr_spin")
+    if not data["frames"]:
+        pytest.skip("this lane unwinds no frames for the fixture task")
+
+    output = gdb_session.run("frt bt gdr_spin", timeout=30)
+
+    assert_address_column(output, "PC")
+    assert_source_column(output, forbidden=(_elf_dir(gdb_session),))
