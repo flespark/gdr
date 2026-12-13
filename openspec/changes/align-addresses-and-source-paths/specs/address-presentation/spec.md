@@ -81,6 +81,11 @@ paths are unreadable MUST still yield its own directory.
 - **WHEN** a backtrace frame resolves to an absolute source path under the ELF's build tree and the GDB working directory does not contain it
 - **THEN** GDR renders the path relative to the ELF-derived root, without the build directory and without left truncation
 
+#### Scenario: A deeply nested build tree under the working directory shortens
+
+- **WHEN** GDB runs in an ancestor directory at least two directory levels above the ELF-derived source root (such as a repository root containing a fixture build directory)
+- **THEN** GDR renders the path relative to the deeper ELF-derived root instead of keeping the nested build prefix, while keeping a one-level project subdirectory relative to the working directory
+
 #### Scenario: A redirected capture keeps the shortened path
 
 - **WHEN** GDB writes a backtrace table into a file

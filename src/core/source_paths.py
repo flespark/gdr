@@ -717,6 +717,22 @@ class SourcePathResolver:
                 return rel
         return None
 
+    def _prefer_deeper_fallback(self, path: str, local_rel: str) -> str:
+        """Prefer a fallback root at least two directory levels below a local root.
+
+        When GDB runs in an ancestor directory (such as a repo root or home
+        directory) containing a nested build tree, shortening only against
+        ``local_roots`` keeps the nested build prefix. A single-level
+        subdirectory (such as ``src/``) stays relative to ``local_roots``.
+        """
+        fallback_rel = self._shorten_under(path, self.fallback_roots)
+        if (
+            fallback_rel is not None
+            and local_rel.count("/") - fallback_rel.count("/") >= 2
+        ):
+            return fallback_rel
+        return local_rel
+
     def _match_prefix_mapping(self, norm: str) -> tuple[str, str] | None:
         """Return ``(relative_tail, mapped_local_root)`` if *norm* falls under an ELF root."""
         for elf_root, local_root in self.prefix_mappings:
@@ -795,7 +811,9 @@ class SourcePathResolver:
         mapped_local_root: str | None = None
         if is_abs_path(norm):
             sdk_rel = self._shorten_under(norm, self.local_roots)
-            if sdk_rel is None and not self.file_prefix_map:
+            if sdk_rel is not None:
+                sdk_rel = self._prefer_deeper_fallback(norm, sdk_rel)
+            elif not self.file_prefix_map:
                 matched = self._match_prefix_mapping(norm)
                 if matched is not None:
                     sdk_rel, mapped_local_root = matched
@@ -821,8 +839,9 @@ class SourcePathResolver:
             )
             if expanded is not None:
                 rel = self._shorten_under(expanded, self.local_roots)
-                if rel is None:
-                    rel = self._shorten_under(expanded, self.fallback_roots)
+                if rel is not None:
+                    return self._prefer_deeper_fallback(expanded, rel)
+                rel = self._shorten_under(expanded, self.fallback_roots)
                 return rel if rel is not None else expanded
             if had_parent:
                 plus_tail = strip_after_last_parent(raw_path)

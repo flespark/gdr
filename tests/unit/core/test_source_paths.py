@@ -1083,3 +1083,77 @@ def test_source_location_keeps_an_absolute_path_without_a_shared_tail():
         resolver.resolve_source_location(SourceLoc("/opt/sdk/libc.c", 42, "./src/x.c"))
         == "/opt/sdk/libc.c:42"
     )
+
+
+def test_source_path_resolver_prefers_nested_elf_root_under_ancestor_cwd(
+    monkeypatch, tmp_path
+):
+    """A build tree nested two or more levels under cwd drops the nested prefix."""
+    repo_root = tmp_path / "workspace"
+    build_src = (
+        repo_root
+        / "ci"
+        / ".cache"
+        / "build"
+        / "rtthread"
+        / "mps2-an385"
+        / "build-xyz"
+        / "source"
+    )
+    (build_src / "src").mkdir(parents=True)
+    (build_src / "libcpu" / "arm" / "cortex-m3").mkdir(parents=True)
+    (build_src / "bsp" / "gdr-mps2-an385").mkdir(parents=True)
+    cpuport = build_src / "libcpu" / "arm" / "cortex-m3" / "cpuport.c"
+    sched = build_src / "src" / "scheduler.c"
+    main_c = build_src / "bsp" / "gdr-mps2-an385" / "main.c"
+    for f in (cpuport, sched, main_c):
+        f.write_text("", encoding="utf-8")
+
+    elf_dir = repo_root / "ci" / ".cache" / "fixtures" / "rtthread" / "mps2-an385"
+    elf_dir.mkdir(parents=True)
+    elf = elf_dir / "rtthread.elf"
+    elf.write_bytes(
+        _build_synthetic_elf(
+            {
+                ".debug_str": b"GNU C11 -g\x00",
+                ".debug_line": _build_debug_line_v4(
+                    [
+                        ".",
+                        str(build_src / "libcpu" / "arm" / "cortex-m3"),
+                        str(build_src / "src"),
+                        str(build_src / "bsp" / "gdr-mps2-an385"),
+                    ],
+                    [
+                        ("rtconfig.h", 1),
+                        ("cpuport.c", 2),
+                        ("scheduler.c", 3),
+                        ("main.c", 4),
+                    ],
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr(sources, "loaded_object_path", lambda: str(elf))
+    monkeypatch.setattr(sources, "_current_cwd", lambda: str(repo_root))
+    monkeypatch.setattr(sources, "_STARTUP_CWD", str(repo_root))
+    sources.reset_source_caches()
+    try:
+        assert (
+            sources.format_source_loc(SourceLoc(str(cpuport), 46, str(cpuport)))
+            == "libcpu/arm/cortex-m3/cpuport.c:46"
+        )
+        raw_parent = f"{build_src}/bsp/gdr-mps2-an385/../../src/scheduler.c"
+        assert sources.display_path(raw_parent) == "src/scheduler.c"
+    finally:
+        sources.reset_source_caches()
+
+
+def test_source_path_resolver_keeps_one_level_subdir_under_local_root():
+    """A fallback root only one level below a local root stays relative to cwd."""
+    resolver = SourcePathResolver(
+        local_roots=("/workspace",),
+        fallback_roots=("/workspace/src",),
+    )
+
+    assert resolver.resolve_path("/workspace/src/main.c") == "src/main.c"
+    assert resolver.resolve_path("/workspace/src/core/sched.c") == "src/core/sched.c"

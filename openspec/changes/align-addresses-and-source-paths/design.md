@@ -86,7 +86,10 @@ through a returned width and left the rule in two places.
 `infer_elf_source_roots` returns the common directory of the ELF's own
 absolute compile units (dominant first-segment cluster) and then the ELF's
 directory. `SourcePathResolver` shortens under them after local roots and
-inferred prefix mappings fail, and `source_path_resolver` skips them for a
+inferred prefix mappings fail, and also prefers an ELF fallback root when it
+sits at least two directory levels below a matching local root (dropping nested
+repo/cache build prefixes while keeping single-level directories such as `src/`
+relative to `cwd`). `source_path_resolver` skips fallback roots for a
 prefix-mapped build, whose paths are already relative. When an absolute path
 still remains because GDB resolved `fullname` under a relocated root that
 differs from the absolute DWARF `name`, `SourcePathResolver` keeps the trailing
