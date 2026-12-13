@@ -102,11 +102,11 @@ List every task with priority, stack usage, watermark, and saved `PC`:
 
 ```gdb
 (gdb) rtt tasks
-Name          State    Prio  BasePrio  PC                      SP          Stack  Used  HighWater  Entry                      CPU  Bind  Addr
-------------  -------  ----  --------  ----------------------  ----------  -----  ----  ---------  -------------------------  ---  ----  ----------
-locker        Ready    20    20        <locker_entry>          0x600a1498  1024   76    76         <locker_entry>             N/A  N/A   0x600a40e4
-tshell        Ready    20    20        <finsh_thread_entry>    0x600bcbe8  4096   76    76         <finsh_thread_entry>       N/A  N/A   0x600bbb78
-main *        Running  10    10        <main+2556>             0x600b9b80  2048   212   752        <main_thread_entry>        0    N/A   0x600b9398
+Name    State    Prio  BasePrio  PC                    SP          Stack  Used  HighWater  Entry                 CPU  Bind  Addr
+------  -------  ----  --------  --------------------  ----------  -----  ----  ---------  --------------------  ---  ----  ----------
+locker  Ready      20        20  <locker_entry>        0x600a1498   1024    76         76  <locker_entry>        N/A   N/A  0x600a40e4
+tshell  Ready      20        20  <finsh_thread_entry>  0x600bcbe8   4096    76         76  <finsh_thread_entry>  N/A   N/A  0x600bbb78
+main *  Running    10        10  <main+2556>           0x600b9b80   2048   212        752  <main_thread_entry>     0   N/A  0x600b9398
 ```
 
 Run `rtt help` or `frt help` at any time to browse available commands, fields, configuration prerequisites, and limitations inside GDB.

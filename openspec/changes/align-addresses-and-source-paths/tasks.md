@@ -22,7 +22,7 @@
 
 ## 5. Documentation
 
-- [x] 5.1 Record the presentation contract in `docs/dev/architecture.md`, the decision in `docs/dev/decisions.md`, and the user-visible change in `CHANGELOG.md`.
+- [x] 5.1 Record the presentation contract in `docs/dev/architecture.md`, the test-support helper in `docs/dev/testing.md`, mirrored user-doc updates in `docs/user/{en,zh}/`, and the user-visible change in `CHANGELOG.md`.
 
 ## Workflow follow-up
 

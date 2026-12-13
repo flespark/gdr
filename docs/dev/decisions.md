@@ -65,10 +65,3 @@ API endpoints route to the same collectors as text commands so both outputs
 always agree. `$gdr_json_chunk` slices one serialized response to prevent mixed
 snapshots, and `GDR_API_SCHEMA_VERSION` increments only on breaking contract
 changes, independently of GDR's release version.
-
-## Address presentation has one rule per renderer
-
-Table columns and detail blocks pad every address to one shared width, and one
-alignment drives both the terminal and the plugin grid. Each adapter aligns a
-block at one funnel. Unresolved source paths shorten under the ELF's
-compile-unit root and directory, so a redirected capture prints no build path.

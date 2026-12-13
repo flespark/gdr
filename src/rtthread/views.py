@@ -51,10 +51,9 @@ if TYPE_CHECKING:
 # NOTE: The payload starts after the message queue node's next pointer.
 _MQ_HEADER_POINTERS = 1
 
-# Detail keys whose value is one target address, or carries one inside a longer
-# string (``Msg[i]`` names its node address next to the payload prefix). Every
-# builder below returns raw values; the adapter aligns one whole block through
-# :func:`aligned_detail`, so no builder can leave a key unaligned.
+# NOTE: Detail keys carrying one target address or an embedded address
+# (``Msg[i]``). Every builder returns raw values and the adapter aligns each
+# complete block once through :func:`aligned_detail`.
 DETAIL_ADDR_KEYS = frozenset(
     {
         "Address",

@@ -50,9 +50,9 @@ worker1: armv7-m, saved, ehabi+cfi, complete (task-exit)
 | Column | Meaning |
 | --- | --- |
 | `#` | Frame index starting at `0` for the current or saved seed PC. |
-| `PC` | Instruction address of the frame. |
-| `Function` | Resolved symbol and offset, or raw hexadecimal address when unnamed. |
-| `Source` | Source file and line number when DWARF line info covers the PC. |
+| `PC` | Instruction address of the frame, zero-padded to a shared width (at least eight hex digits) and right-aligned. |
+| `Function` | Resolved symbol and offset, or zero-padded hexadecimal address when unnamed. |
+| `Source` | Source file and line number when DWARF line info covers the PC, shortened relative to the GDB working directory, inferred SDK root, or ELF build root. |
 | `Method` | Unwind evidence that produced this frame (`seed`, `ehabi`, `cfi`, `leaf`, `epilogue`, `frame-pointer`, or `exception`). |
 
 ### Unwind Methods (`Method`) and Fallback Order

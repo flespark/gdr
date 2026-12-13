@@ -52,9 +52,9 @@ if TYPE_CHECKING:
     )
 
 
-# Detail keys whose value is one target address. Every builder below returns
-# raw values; :func:`aligned_detail` widens one whole block at the single
-# funnel the CLI detail and the merged detail table share.
+# NOTE: Detail keys carrying one target address. Every builder returns raw
+# values and :func:`aligned_detail` widens each complete block once across the
+# CLI detail view and merged detail tables.
 DETAIL_ADDR_KEYS = frozenset(
     {
         "Address",

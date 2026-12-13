@@ -81,11 +81,11 @@ Scheduler state: Unlocked
      Heap total: 7630516 B
     Heap status: good
 (gdb) rtt tasks
-Name          State    Prio  BasePrio  PC                      SP          Stack  Used  HighWater  Entry                      CPU  Bind  Addr
-------------  -------  ----  --------  ----------------------  ----------  -----  ----  ---------  -------------------------  ---  ----  ----------
-locker        Ready    20    20        <locker_entry>          0x600a1498  1024   76    76         <locker_entry>             N/A  N/A   0x600a40e4
-tcpip         Suspend  10    10        <rt_schedule+584>       0x600b9f40  1024   660   716        <tcpip_thread>             N/A  N/A   0x600b9d18
-main *        Running  10    10        <main+2556>             0x600b9b80  2048   212   752        <main_thread_entry>        0    N/A   0x600b9398
+Name    State    Prio  BasePrio  PC                 SP          Stack  Used  HighWater  Entry                CPU  Bind  Addr
+------  -------  ----  --------  -----------------  ----------  -----  ----  ---------  -------------------  ---  ----  ----------
+locker  Ready      20        20  <locker_entry>     0x600a1498   1024    76         76  <locker_entry>       N/A   N/A  0x600a40e4
+tcpip   Suspend    10        10  <rt_schedule+584>  0x600b9f40   1024   660        716  <tcpip_thread>       N/A   N/A  0x600b9d18
+main *  Running    10        10  <main+2556>        0x600b9b80   2048   212        752  <main_thread_entry>    0   N/A  0x600b9398
 ```
 
 FreeRTOS 会话的初始化与查看方式对称：

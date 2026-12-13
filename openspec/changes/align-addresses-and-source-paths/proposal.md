@@ -59,9 +59,9 @@ own.
 
 - **Core**: `src/core/formatting.py` (`format_address`, `align_hex_addresses`, `align_detail_addresses`), `src/core/adapter.py` (`ColumnSpec` alignment derivation, `ObjectTable.right_align_keys`), `src/core/commands.py` (shared table and backtrace rendering), `src/core/source_paths.py` (`infer_elf_source_roots`, fallback roots, `-ffile-prefix-map` detection), `src/core/printers.py` (pointer fields), `src/core/gdb_bridge.py`.
 - **RT-Thread**: `src/rtthread/views.py` (detail address keys, raw builders), `src/rtthread/adapter.py` (single alignment funnel).
-- **FreeRTOS**: `src/freertos/views.py` (detail address keys, `aligned_detail`, `detail_object`), `src/freertos/adapter.py`, `src/freertos/objects.py`.
-- **Tests**: unit suites for core formatting, adapter, commands, source paths, printers, and both adapter view packages; closed-loop QEMU assertions for table address columns and backtrace `PC`/`Source`, including a redirected capture.
-- **Docs**: `docs/dev/architecture.md` (presentation contract), `docs/dev/decisions.md`, `CHANGELOG.md`.
+- **FreeRTOS**: `src/freertos/views.py` (detail address keys, `aligned_detail`, `detail_object`), `src/freertos/adapter.py`, `src/freertos/heap.py`, `src/freertos/objects.py`.
+- **Tests**: unit suites for core formatting, adapter, commands, source paths, printers, and both adapter view packages; shared table-geometry helper (`tests/support/table_text.py`) and closed-loop QEMU assertions for table address columns and backtrace `PC`/`Source`, including a redirected capture.
+- **Docs**: `docs/dev/architecture.md` (presentation contract), `docs/dev/testing.md`, `docs/user/{en,zh}/` (`getting-started.md`, `guides/backtrace.md`), `CHANGELOG.md`.
 - **Non-Goals**:
   - Changing the JSON schema version or the typed `value_rows`/`ids` payload.
   - Renormalizing `SourceLoc` in JSON responses; the extension resolves `file`/`name` itself.

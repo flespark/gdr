@@ -41,7 +41,7 @@ known limits in [`boundary.md`](boundary.md).
 | -------- | --------------- |
 | `gdb_bridge.py` | Identifier-only symbol lookup, target memory and type access, image metadata, and GDB command/function exception guards. |
 | `gdb_macros.py` | GDB and ELF macro lookup and compilation-unit selection with GDB source-context restoration. |
-| `source_paths.py` | ELF/DWARF prefix-map detection, source lookup from the GDB process working directory and loaded image, and session caching. |
+| `source_paths.py` | ELF/DWARF prefix-map detection, source shortening from the GDB process working directory, inferred SDK roots, and ELF compile-unit/directory fallback roots, plus session caching. |
 | `constants.py` | Shared traversal limits, string/table defaults, and the JSON schema version. |
 | `formatting.py` | Pure optional/address/symbol/table formatting plus RTOS-neutral derived values (wrap-safe timer expiry, fill-byte watermark, waiter cells). No GDB dependency. |
 | `layout.py` | Generic `StructLayout` / `StructField` / `ListHook` dataclasses, field access, and list traversal. |
@@ -193,12 +193,12 @@ the complete flat view and add `sections` with per-row `ok`/`fail`/`skipped`
 severity, so grouping adds severity without replacing terminal output.
 
 Building a table zero-pads every `addr`/`pc`/`symbol` column to one shared
-width and right-aligns the data cells of every column a spec declares `right`
-(an `addr` column without declaring it), so the text table and the JSON rows
-carry the same aligned addresses. Each adapter funnels every detail block
-through one width alignment (`aligned_detail`), so a key a builder adds later
-cannot drift out of its block. Values that are not addresses (bit masks,
-message-length prefixes, heap occupancy map legend labels) keep their own
+width (at least eight hex digits) and right-aligns data cells for every column
+with `align="right"` (`addr` columns derive `right` automatically), so the
+text table and JSON rows carry the same aligned values. Each adapter aligns
+every complete detail block through one `aligned_detail` funnel so pairs
+appended after a builder returns share the same width. Non-address values (bit
+masks, message-length prefixes, heap occupancy map legend labels) keep their
 compact width.
 
 ### Extra derived data for debugging

@@ -83,8 +83,26 @@ paths are unreadable MUST still yield its own directory.
 
 #### Scenario: A redirected capture keeps the shortened path
 
-- **WHEN** GDB writes a backtrace table into a file at a narrow width
-- **THEN** every `Source` cell stays a shortened `path:line` value
+- **WHEN** GDB writes a backtrace table into a file
+- **THEN** every `Source` cell stays a shortened `path:line` value without the ELF build directory; at narrow widths where the elastic `Source` column still shrinks, only the shortened path is left-truncated (`..tail`)
+
+### Requirement: Relocated source paths shorten to their shared tail
+
+When a resolved source path remains absolute because GDB located `fullname`
+under a different root than the absolute DWARF `name`, GDR MUST shorten it to
+the trailing path segments shared below both roots. When either path is
+relative or they share no proper trailing suffix below distinct roots, GDR MUST
+keep the resolved path unchanged.
+
+#### Scenario: A moved build tree keeps its shared path tail
+
+- **WHEN** GDB resolves a frame's `fullname` under a relocated root that differs from the absolute DWARF `name` and neither matches a known root
+- **THEN** GDR renders the trailing path segments shared below both roots without either machine-specific prefix
+
+#### Scenario: Identical or disjoint absolute paths stay unchanged
+
+- **WHEN** `fullname` and `name` are identical, share no trailing segment, or one is relative while `fullname` exists
+- **THEN** GDR keeps the resolved path without stripping a prefix
 
 ### Requirement: Prefix-map detection counts compile units only
 

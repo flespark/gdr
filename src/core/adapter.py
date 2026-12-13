@@ -199,8 +199,8 @@ class ColumnSpec:
     group: str = "basic"
 
 
-# Kinds whose rendered value is one address, so their digits line up on the
-# right without every adapter restating it.
+# NOTE: addr columns right-align automatically without repeating align="right"
+# on every adapter ColumnSpec.
 _RIGHT_ALIGNED_KINDS = frozenset({"addr"})
 
 
@@ -315,8 +315,8 @@ class ObjectTable:
     build_hints: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        # A kind-derived right alignment is stored as declared, so the plugin
-        # contract and the text renderer read one value.
+        # NOTE: kind-derived right alignment is materialized on column_specs so
+        # the JSON columns contract and the text renderer read one value.
         self.column_specs = tuple(
             replace(spec, align="right") if _is_right_aligned(spec) else spec
             for spec in self.column_specs

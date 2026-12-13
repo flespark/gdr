@@ -16,7 +16,7 @@ the same rows and pairs the CLI prints.
 - One address width per table column and per detail block, in both the CLI
   text and the JSON rows.
 - One right-alignment rule shared by the text renderer and the plugin contract.
-- Shortened `Source` paths that survive a redirected, narrow-width capture.
+- Shortened `Source` paths that drop machine-specific build directories, including in redirected captures (while allowing the elastic column to left-truncate shortened tails at narrow terminal widths).
 - No adapter-local formatting of an address outside the shared helpers.
 
 **Non-Goals:**
@@ -87,7 +87,10 @@ through a returned width and left the rule in two places.
 absolute compile units (dominant first-segment cluster) and then the ELF's
 directory. `SourcePathResolver` shortens under them after local roots and
 inferred prefix mappings fail, and `source_path_resolver` skips them for a
-prefix-mapped build, whose paths are already relative.
+prefix-mapped build, whose paths are already relative. When an absolute path
+still remains because GDB resolved `fullname` under a relocated root that
+differs from the absolute DWARF `name`, `SourcePathResolver` keeps the trailing
+path segments shared below both roots.
 
 Rejected: printing the path relative to the GDB working directory only. An
 out-of-tree CI build directory then keeps machine-specific absolute paths,

@@ -147,8 +147,8 @@ assertions:
   capabilities, object names, and layouts. Fixture profiles **never** import
   production `layout.py` so a layout regression cannot silently update expected
   answers. Shared CLI/backtrace oracle helpers (`detail_text.py`,
-  `freertos_backtrace_oracles.py`) live here when reused across integration
-  suites.
+  `table_text.py`, `freertos_backtrace_oracles.py`) live here when reused across
+  integration suites.
 
 ### `tests/integration/` — Closed-loop suite placement
 

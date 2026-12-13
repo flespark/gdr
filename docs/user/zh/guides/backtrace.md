@@ -50,9 +50,9 @@ worker1: armv7-m, saved, ehabi+cfi, complete (task-exit)
 | 列 | 含义 |
 | --- | --- |
 | `#` | 帧序号，`0` 为任务当前或已保存的初始 PC |
-| `PC` | 该帧的指令地址 |
-| `Function` | 解析出的函数符号及偏移，无符号时显示十六进制地址 |
-| `Source` | DWARF 行号覆盖该 PC 时对应的源码文件与行号 |
+| `PC` | 该帧的指令地址，按列内统一宽度（至少 8 位十六进制）补零并右对齐 |
+| `Function` | 解析出的函数符号及偏移，无符号时显示补零后的十六进制地址 |
+| `Source` | DWARF 行号覆盖该 PC 时对应的源码文件与行号，按 GDB 工作目录、推断出的 SDK 根目录或 ELF 构建根目录缩短为相对路径 |
 | `Method` | 恢复该帧所依据的证据来源（`seed`、`ehabi`、`cfi`、`leaf`、`epilogue`、`frame-pointer` 或 `exception`） |
 
 ### 栈回溯方法（`Method`）与回退顺序
