@@ -12,7 +12,7 @@ import pytest
 import core.commands as commands
 import core.gdb_bridge as bridge
 from core import commands as watch_module
-from core.adapter import (
+from core.presentation import (
     ObjectDetail,
     ObjectTable,
     SystemSummary,
@@ -705,7 +705,7 @@ def test_add_backtrace_watch_validates_support_depth_and_target(adapter, monkeyp
 def test_render_backtrace_watches_covers_normal_gone_ambiguous_and_skipped(
     adapter, monkeypatch
 ):
-    from core.adapter import BacktraceFrame, BacktraceReport
+    from core.presentation import BacktraceFrame, BacktraceReport
 
     _plain, _printed, messages = adapter
     bt_adapter = _BacktraceWatchAdapter()
@@ -791,8 +791,8 @@ def test_render_backtrace_watches_covers_normal_gone_ambiguous_and_skipped(
 
 
 def test_render_backtrace_report_gates_logs_on_debug(monkeypatch, capsys):
-    from core.adapter import BacktraceFrame, BacktraceReport
     from core.formatting import SourceLoc
+    from core.presentation import BacktraceFrame, BacktraceReport
 
     report = BacktraceReport(
         task="gdr_spin",
@@ -866,7 +866,7 @@ def test_render_backtrace_report_gates_logs_on_debug(monkeypatch, capsys):
 
 
 def test_render_object_table_shortens_file_columns_and_passes_modes(monkeypatch):
-    from core.adapter import ColumnSpec, ObjectTable, text_cell
+    from core.presentation import ColumnSpec, ObjectTable, text_cell
 
     tables: list[tuple[list[list[str]], list[str], dict[str, object]]] = []
     monkeypatch.setattr(
@@ -906,7 +906,7 @@ def test_render_object_table_shortens_file_columns_and_passes_modes(monkeypatch)
 
 
 def test_render_backtrace_report_zero_pads_and_aligns_32bit_and_64bit_pcs(monkeypatch):
-    from core.adapter import BacktraceFrame, BacktraceReport
+    from core.presentation import BacktraceFrame, BacktraceReport
 
     tables: list[tuple[list[list[str]], list[str], dict[str, object]]] = []
     monkeypatch.setattr(commands, "is_debug", lambda: False)
@@ -1034,7 +1034,7 @@ def test_render_backtrace_warns_for_an_empty_target_and_missing_report(monkeypat
     """Unwind requests fail closed with an actionable line, never a traceback."""
     from types import SimpleNamespace
 
-    from core.adapter import BacktraceReport
+    from core.presentation import BacktraceReport
 
     warnings: list[str] = []
     reports: list[BacktraceReport] = []
@@ -1080,7 +1080,7 @@ def test_render_backtrace_warns_for_an_empty_target_and_missing_report(monkeypat
 
 def test_render_backtrace_report_prints_only_an_ambiguous_target_reason(monkeypatch):
     """An ambiguous target has no frames to table, so its reason is the output."""
-    from core.adapter import BacktraceReport
+    from core.presentation import BacktraceReport
 
     report = BacktraceReport(
         task="worker",
@@ -1114,7 +1114,7 @@ def test_render_backtrace_report_prints_only_an_ambiguous_target_reason(monkeypa
 
 def test_render_heap_prints_pairs_messages_and_the_block_table(monkeypatch):
     """The neutral heap renderer owns the detail/messages/table order."""
-    from core.adapter import HeapReport
+    from core.presentation import HeapReport
 
     report = HeapReport(
         pairs=[("Algorithm", "small_mem")],
@@ -1157,7 +1157,7 @@ def test_heap_dump_reports_a_missing_chain_and_a_render_failure(monkeypatch):
     """A heap the adapter cannot walk, or a bitmap it cannot draw, ends in a warning."""
     from types import SimpleNamespace
 
-    from core.adapter import HeapMap
+    from core.presentation import HeapMap
 
     warnings: list[str] = []
     infos: list[str] = []
@@ -1245,12 +1245,12 @@ class _RuntimeAdapter:
         return ObjectDetail(pairs=[("Name", target)])
 
     def system_summary(self):
-        from core.adapter import SystemSummary
+        from core.presentation import SystemSummary
 
         return SystemSummary(current_task="worker")
 
     def heap_report(self):
-        from core.adapter import HeapReport
+        from core.presentation import HeapReport
 
         return HeapReport(pairs=[("Algorithm", "small_mem")])
 

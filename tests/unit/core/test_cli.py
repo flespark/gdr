@@ -304,37 +304,6 @@ def test_backtrace_depth_converter_rejects_non_integers_and_out_of_range():
         cli._backtrace_depth("65")
 
 
-def test_api_command_reports_missing_subcommands_and_write_failures(
-    monkeypatch, tmp_path, capsys
-):
-    """``gdr api`` never raises at the prompt: it warns and prints one document."""
-    from argparse import Namespace
-
-    import core.cli as cli
-
-    warnings: list[str] = []
-
-    with pytest.raises(CommandError, match="an API subcommand is required"):
-        cli._api_command(Namespace(argv=[], json=False, out=None), warnings.append)
-
-    target = tmp_path / "missing" / "out.json"
-    monkeypatch.setattr("core.api.response_json", lambda *_args: '{"ok":true}')
-    cli._api_command(
-        Namespace(argv=["tasks"], json=False, out=str(target)),
-        warnings.append,
-    )
-
-    assert len(warnings) == 1
-    assert warnings[0].startswith(f"gdr api --out {target}: ")
-    assert capsys.readouterr().out == ""
-
-    monkeypatch.setattr("core.api.response_json", lambda *_args: "not json")
-    cli._api_command(Namespace(argv=["tasks"], json=False, out=None), warnings.append)
-
-    assert capsys.readouterr().out == "not json\n"
-    assert len(warnings) == 1
-
-
 def test_command_names_fold_case_only_where_the_declaration_allows(parser):
     """Interactive trees accept any case; fixed keyword trees stay exact."""
     runtime, calls = parser

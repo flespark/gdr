@@ -2367,7 +2367,7 @@ def test_heap_report_marks_blocks_unavailable_without_a_walk(monkeypatch):
 def test_check_report_and_scoped_api_entries(monkeypatch):
     """The adapter delegates silently and the API accepts scoped requests."""
     from core import api
-    from core.adapter import CheckFinding, CheckReport
+    from core.presentation import CheckFinding, CheckReport
 
     adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="none")
     calls = []

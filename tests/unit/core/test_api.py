@@ -13,25 +13,7 @@ import pytest
 
 import core.adapter as adapter_api
 import core.api as api
-from core.adapter import (
-    BacktraceFrame,
-    BacktraceReport,
-    Capabilities,
-    CheckFinding,
-    CheckReport,
-    CheckScopeError,
-    ColumnSpec,
-    HeapMap,
-    HeapReport,
-    KindCapability,
-    ObjectDetail,
-    ObjectTable,
-    SystemSummary,
-    next_generation,
-    sections_from_pairs,
-    system_summary_pairs,
-    text_cell,
-)
+from core.adapter import next_generation
 from core.api import (
     backtrace_to_dict,
     build_response,
@@ -48,6 +30,24 @@ from core.constants import (
     GDR_API_CHUNK_SIZE,
     GDR_API_INLINE_LIMIT,
     GDR_API_SCHEMA_VERSION,
+)
+from core.presentation import (
+    BacktraceFrame,
+    BacktraceReport,
+    Capabilities,
+    CheckFinding,
+    CheckReport,
+    CheckScopeError,
+    ColumnSpec,
+    HeapMap,
+    HeapReport,
+    KindCapability,
+    ObjectDetail,
+    ObjectTable,
+    SystemSummary,
+    sections_from_pairs,
+    system_summary_pairs,
+    text_cell,
 )
 from core.version import ProbeCandidate
 
@@ -261,7 +261,7 @@ def test_system_heap_capabilities_and_snapshot_compose(session):
 
 
 def test_snapshot_separates_build_advice_from_general_messages(session):
-    from core.adapter import Capabilities
+    from core.presentation import Capabilities
 
     session.table.build_hints = ["fill stacks", "keep debug symbols"]
     session.capabilities = lambda: Capabilities(
@@ -320,7 +320,7 @@ def test_heap_dump_operation_reports_no_heap_or_the_layout(session):
     """``heap-dump`` is coded when there is nothing to draw, else the block layout."""
     assert _error(api.api_call("heap-dump"))["code"] == "no_heap"
 
-    from core.adapter import HeapMap, HeapMapBlock
+    from core.presentation import HeapMap, HeapMapBlock
 
     session.heap_map_value = HeapMap(
         algorithm="small_mem",
@@ -1331,3 +1331,36 @@ def test_probe_with_a_symbol_file_omits_the_file_hint(monkeypatch):
     assert _strings(response["warnings"]) == [
         "no supported RTOS was detected on this target"
     ]
+
+
+def test_run_api_command_reports_missing_subcommands_and_write_failures(
+    monkeypatch, tmp_path, capsys
+):
+    """``gdr api`` never raises at the prompt: it warns and prints one document."""
+    from argparse import Namespace
+
+    from core.cli import CommandError
+
+    warnings: list[str] = []
+
+    with pytest.raises(CommandError, match="an API subcommand is required"):
+        api.run_api_command(Namespace(argv=[], json=False, out=None), warnings.append)
+
+    target = tmp_path / "missing" / "out.json"
+    monkeypatch.setattr("core.api.response_json", lambda *_args: '{"ok":true}')
+    api.run_api_command(
+        Namespace(argv=["tasks"], json=False, out=str(target)),
+        warnings.append,
+    )
+
+    assert len(warnings) == 1
+    assert warnings[0].startswith(f"gdr api --out {target}: ")
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.setattr("core.api.response_json", lambda *_args: "not json")
+    api.run_api_command(
+        Namespace(argv=["tasks"], json=False, out=None), warnings.append
+    )
+
+    assert capsys.readouterr().out == "not json\n"
+    assert len(warnings) == 1

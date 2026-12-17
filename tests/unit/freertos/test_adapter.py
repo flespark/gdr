@@ -1882,7 +1882,7 @@ def test_capability_notes_without_gaps():
 def test_check_report_and_scoped_api_entries(monkeypatch):
     """The adapter delegates silently and the API accepts scoped requests."""
     from core import api
-    from core.adapter import CheckFinding, CheckReport
+    from core.presentation import CheckFinding, CheckReport
 
     selected = adapter_module.FreeRtosAdapter(build_layout(FreeRtosConfig()))
     calls = []

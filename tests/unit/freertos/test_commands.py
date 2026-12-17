@@ -479,7 +479,7 @@ def test_objects_summary_headers_and_sources(monkeypatch):
     provenance model, so the table must carry the per-channel source counts.
     """
     from core import commands as gdr_commands
-    from core.adapter import ObjectTable
+    from core.presentation import ObjectTable
 
     class _SummaryAdapter:
         def object_summary_table(self) -> ObjectTable:

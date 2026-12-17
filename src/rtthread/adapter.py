@@ -31,33 +31,7 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import (
-    BacktraceReport,
-    Capabilities,
-    Cell,
-    CheckFinding,
-    CheckReport,
-    ColumnSpec,
-    DetailRow,
-    DetailSection,
-    HeapMap,
-    HeapMapBlock,
-    HeapReport,
-    KindCapability,
-    ObjectDetail,
-    ObjectTable,
-    RtosAdapter,
-    SystemSummary,
-    address_cell,
-    check_findings,
-    count_cell,
-    merged_detail_table,
-    number_cell,
-    raw_cell,
-    symbol_cell,
-    text_cell,
-    waiters_cell,
-)
+from core.adapter import RtosAdapter
 from core.backtrace.unwind import UnwindMetadata
 from core.formatting import timer_expires_in as derive_timer_expires_in
 from core.gdb_bridge import (
@@ -74,6 +48,32 @@ from core.gdb_bridge import (
 from core.gdb_layout import read_field
 from core.layout import KernelLayout
 from core.object_ref import ObjectResolution
+from core.presentation import (
+    BacktraceReport,
+    Capabilities,
+    Cell,
+    CheckFinding,
+    CheckReport,
+    ColumnSpec,
+    DetailRow,
+    DetailSection,
+    HeapMap,
+    HeapMapBlock,
+    HeapReport,
+    KindCapability,
+    ObjectDetail,
+    ObjectTable,
+    SystemSummary,
+    address_cell,
+    check_findings,
+    count_cell,
+    merged_detail_table,
+    number_cell,
+    raw_cell,
+    symbol_cell,
+    text_cell,
+    waiters_cell,
+)
 from rtthread import diagnostics, views
 from rtthread.diagnostics import HeapInfo
 from rtthread.layout import (

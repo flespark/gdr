@@ -6,10 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from core.adapter import (
-    BacktraceReport,
-    active,
-)
+from core.adapter import active
 from core.backtrace.unwind import (
     ElfImage,
     SeedFrame,
@@ -85,6 +82,7 @@ from core.gdb_bridge import (
     type_size,
     value_address,
 )
+from core.presentation import BacktraceReport
 from freertos.adapter import FreeRtosTask
 from freertos.backtrace.arm_scheduler_switch import (
     ARM_SCHEDULER_SYMBOLS,

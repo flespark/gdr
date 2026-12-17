@@ -22,14 +22,7 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import (
-    CheckFinding,
-    CheckReport,
-    CheckScopeError,
-    active,
-    check_findings,
-    verdict_severity,
-)
+from core.adapter import active
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
@@ -50,6 +43,13 @@ from core.gdb_layout import member_offset, read_field, read_field_at
 from core.gdb_macros import read_macro_int
 from core.layout import KernelLayout, StructLayout
 from core.object_ref import ObjectCandidate, resolve_object_ref
+from core.presentation import (
+    CheckFinding,
+    CheckReport,
+    CheckScopeError,
+    check_findings,
+    verdict_severity,
+)
 from core.printers import ProgressReporter, print_table
 from rtthread.layout import RT_TIMER_FLAG_ACTIVATED
 from rtthread.navigation import (

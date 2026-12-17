@@ -115,6 +115,505 @@ def test_core_never_imports_an_rtos_adapter_package():
 
 
 # ---------------------------------------------------------------------------
+# File-level core layering: acyclic import graph and pure-module isolation
+# ---------------------------------------------------------------------------
+
+_CORE_MODULE_OWNERS = {
+    "constants.py": "config-and-debug",
+    "elf.py": "elf-parser",
+    "adapter.py": "rtos-adapter",
+    "layout.py": "rtos-adapter",
+    "version.py": "rtos-adapter",
+    "object_ref.py": "rtos-adapter",
+    "api.py": "runtime-output",
+    "cli.py": "runtime-output",
+    "commands.py": "runtime-output",
+    "formatting.py": "runtime-output",
+    "heapmap.py": "runtime-output",
+    "help.py": "runtime-output",
+    "presentation.py": "runtime-output",
+    "printers.py": "runtime-output",
+    "source_paths.py": "runtime-output",
+    "gdb_bridge.py": "gdb-bridge",
+    "gdb_macros.py": "gdb-bridge",
+    "gdb_layout.py": "gdb-bridge",
+    "insn_arm.py": "instruction-decoders",
+    "insn_thumb.py": "instruction-decoders",
+    "insn_riscv.py": "instruction-decoders",
+    "stack_frame_parser.py": "stack-backtrace",
+    "backtrace/scheduler_seed.py": "stack-backtrace",
+    "backtrace/unwind.py": "stack-backtrace",
+    "backtrace/unwind_arm.py": "stack-backtrace",
+    "backtrace/unwind_cfi.py": "stack-backtrace",
+    "backtrace/unwind_ehabi.py": "stack-backtrace",
+    "backtrace/unwind_epilogue.py": "stack-backtrace",
+    "backtrace/unwind_expr.py": "stack-backtrace",
+    "backtrace/unwind_gdb.py": "stack-backtrace",
+    "backtrace/unwind_leaf.py": "stack-backtrace",
+    "backtrace/unwind_riscv.py": "stack-backtrace",
+    "backtrace/unwind_segments.py": "stack-backtrace",
+    "backtrace/unwind_types.py": "stack-backtrace",
+}
+
+_ALLOWED_CORE_IMPORTS = {
+    "core.constants": frozenset(),
+    "core.elf": frozenset(),
+    "core.layout": frozenset(),
+    "core.version": frozenset(),
+    "core.help": frozenset(),
+    "core.backtrace.unwind_types": frozenset(),
+    "core.formatting": frozenset({"core.constants"}),
+    "core.insn_arm": frozenset({"core.elf"}),
+    "core.insn_thumb": frozenset({"core.elf"}),
+    "core.insn_riscv": frozenset({"core.elf"}),
+    "core.backtrace.unwind_segments": frozenset(
+        {"core.elf", "core.backtrace.unwind_types"}
+    ),
+    "core.stack_frame_parser": frozenset({"core.elf", "core.backtrace.unwind_types"}),
+    "core.backtrace.unwind_expr": frozenset(
+        {"core.elf", "core.backtrace.unwind_types"}
+    ),
+    "core.backtrace.unwind_cfi": frozenset({"core.elf", "core.backtrace.unwind_types"}),
+    "core.backtrace.unwind_ehabi": frozenset(
+        {"core.elf", "core.backtrace.unwind_types"}
+    ),
+    "core.backtrace.unwind_leaf": frozenset(
+        {"core.elf", "core.insn_arm", "core.insn_thumb", "core.insn_riscv"}
+    ),
+    "core.backtrace.unwind_epilogue": frozenset(
+        {"core.elf", "core.insn_arm", "core.insn_thumb", "core.stack_frame_parser"}
+    ),
+    "core.backtrace.unwind": frozenset(
+        {
+            "core.elf",
+            "core.backtrace.unwind_types",
+            "core.insn_arm",
+            "core.insn_thumb",
+            "core.stack_frame_parser",
+            "core.backtrace.unwind_cfi",
+            "core.backtrace.unwind_ehabi",
+            "core.backtrace.unwind_epilogue",
+            "core.backtrace.unwind_expr",
+            "core.backtrace.unwind_leaf",
+            "core.backtrace.unwind_segments",
+        }
+    ),
+    "core.presentation": frozenset(
+        {"core.formatting", "core.backtrace.unwind_segments"}
+    ),
+    "core.heapmap": frozenset({"core.constants", "core.presentation"}),
+    "core.gdb_bridge": frozenset({"core.constants", "core.formatting"}),
+    "core.gdb_macros": frozenset({"core.elf", "core.gdb_bridge"}),
+    "core.gdb_layout": frozenset({"core.constants", "core.layout", "core.gdb_bridge"}),
+    "core.object_ref": frozenset({"core.gdb_bridge"}),
+    "core.adapter": frozenset({"core.presentation"}),
+    "core.backtrace.unwind_arm": frozenset(
+        {
+            "core.elf",
+            "core.backtrace.unwind_types",
+            "core.gdb_bridge",
+            "core.backtrace.unwind",
+            "core.backtrace.unwind_segments",
+        }
+    ),
+    "core.backtrace.unwind_riscv": frozenset(
+        {
+            "core.elf",
+            "core.backtrace.unwind_types",
+            "core.insn_riscv",
+            "core.gdb_bridge",
+            "core.backtrace.unwind",
+            "core.backtrace.unwind_arm",
+            "core.backtrace.unwind_segments",
+        }
+    ),
+    "core.backtrace.scheduler_seed": frozenset(
+        {
+            "core.elf",
+            "core.stack_frame_parser",
+            "core.backtrace.unwind",
+            "core.backtrace.unwind_arm",
+        }
+    ),
+    "core.backtrace.unwind_gdb": frozenset(
+        {
+            "core.presentation",
+            "core.elf",
+            "core.formatting",
+            "core.gdb_bridge",
+            "core.stack_frame_parser",
+            "core.backtrace.unwind",
+            "core.backtrace.unwind_arm",
+            "core.backtrace.unwind_riscv",
+            "core.backtrace.unwind_segments",
+        }
+    ),
+    "core.printers": frozenset(
+        {
+            "core.constants",
+            "core.formatting",
+            "core.gdb_bridge",
+            "core.gdb_layout",
+            "core.layout",
+        }
+    ),
+    "core.source_paths": frozenset({"core.elf", "core.formatting", "core.gdb_bridge"}),
+    "core.cli": frozenset({"core.gdb_bridge", "core.help"}),
+    "core.commands": frozenset(
+        {
+            "core.adapter",
+            "core.presentation",
+            "core.cli",
+            "core.formatting",
+            "core.gdb_bridge",
+            "core.heapmap",
+            "core.help",
+            "core.object_ref",
+            "core.printers",
+            "core.source_paths",
+        }
+    ),
+    "core.api": frozenset(
+        {
+            "core.adapter",
+            "core.presentation",
+            "core.cli",
+            "core.commands",
+            "core.constants",
+            "core.formatting",
+            "core.gdb_bridge",
+            "core.heapmap",
+            "core.version",
+            "core.backtrace.unwind_gdb",
+        }
+    ),
+}
+
+_PURE_CORE_FILES = (
+    "constants.py",
+    "elf.py",
+    "insn_arm.py",
+    "insn_thumb.py",
+    "insn_riscv.py",
+    "layout.py",
+    "version.py",
+    "object_ref.py",
+    "formatting.py",
+    "help.py",
+    "heapmap.py",
+    "presentation.py",
+    "stack_frame_parser.py",
+    "backtrace/unwind_types.py",
+    "backtrace/unwind_segments.py",
+    "backtrace/unwind_expr.py",
+    "backtrace/unwind_cfi.py",
+    "backtrace/unwind_ehabi.py",
+    "backtrace/unwind_leaf.py",
+    "backtrace/unwind_epilogue.py",
+    "backtrace/unwind.py",
+    "backtrace/scheduler_seed.py",
+)
+
+
+def _core_module_name(path: Path) -> str:
+    rel = path.relative_to(_CORE_DIR).with_suffix("")
+    return "core." + ".".join(rel.parts)
+
+
+def _resolve_core_import(
+    source: Path, node: ast.Import | ast.ImportFrom, discovered: set[str]
+) -> set[str]:
+    if isinstance(node, ast.Import):
+        targets = set()
+        for alias in node.names:
+            if alias.name in discovered:
+                targets.add(alias.name)
+            elif alias.name == "core":
+                continue
+            elif alias.name.startswith("core."):
+                targets.add(alias.name)
+        return targets
+    package = _core_module_name(source).split(".")[:-1]
+    if node.level:
+        keep = len(package) - (node.level - 1)
+        base = ".".join(package[:keep])
+        if node.module:
+            target = f"{base}.{node.module}" if base else node.module
+            return {target} if target.startswith("core") else set()
+        targets = set()
+        for alias in node.names:
+            target = f"{base}.{alias.name}" if base else alias.name
+            if target in discovered or target.startswith("core."):
+                targets.add(target)
+        return targets
+    if not node.module or not node.module.startswith("core"):
+        return set()
+    if node.module == "core":
+        targets = set()
+        for alias in node.names:
+            target = f"core.{alias.name}"
+            if alias.name == "__version__":
+                continue
+            if target in discovered:
+                targets.add(target)
+        return targets
+    return {node.module}
+
+
+def _scan_core_imports() -> dict[str, set[str]]:
+    discovered = {
+        _core_module_name(path)
+        for path in _CORE_DIR.rglob("*.py")
+        if path.name != "__init__.py"
+    }
+    edges: dict[str, set[str]] = {module: set() for module in discovered}
+    for path in sorted(_CORE_DIR.rglob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        source = _core_module_name(path)
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                edges[source].update(
+                    target
+                    for target in _resolve_core_import(path, node, discovered)
+                    if target != source
+                )
+    return edges
+
+
+def _raw_import_roots() -> dict[str, set[str]]:
+    roots: dict[str, set[str]] = {}
+    for path in sorted(_CORE_DIR.rglob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        source = _core_module_name(path)
+        tree = ast.parse(path.read_text(), filename=str(path))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.add(node.module.split(".", 1)[0])
+        roots[source] = imported
+    return roots
+
+
+def _find_import_cycle(graph: dict[str, set[str]]) -> list[str] | None:
+    state: dict[str, int] = {}
+    stack: list[str] = []
+
+    def visit(node: str) -> list[str] | None:
+        state[node] = 1
+        stack.append(node)
+        for nxt in sorted(graph.get(node, ())):
+            if state.get(nxt) == 1:
+                return [*stack[stack.index(nxt) :], nxt]
+            if state.get(nxt, 0) == 0:
+                cycle = visit(nxt)
+                if cycle is not None:
+                    return cycle
+        stack.pop()
+        state[node] = 2
+        return None
+
+    for node in sorted(graph):
+        if state.get(node, 0) == 0:
+            cycle = visit(node)
+            if cycle is not None:
+                return cycle
+    return None
+
+
+def test_core_import_graph_is_acyclic_and_mapped():
+    """Every core file maps to one of seven modules and follows the D1 DAG."""
+    discovered = {
+        path.relative_to(_CORE_DIR).with_suffix(".py").as_posix()
+        for path in _CORE_DIR.rglob("*.py")
+        if path.name != "__init__.py"
+    }
+    mapped = set(_CORE_MODULE_OWNERS)
+    missing = sorted(discovered - mapped)
+    stale = sorted(mapped - discovered)
+    assert not missing, "unmapped core files: " + ", ".join(missing)
+    assert not stale, "stale core module map entries: " + ", ".join(stale)
+    unknown_owners = sorted(
+        set(_CORE_MODULE_OWNERS.values())
+        - {
+            "rtos-adapter",
+            "runtime-output",
+            "gdb-bridge",
+            "elf-parser",
+            "instruction-decoders",
+            "stack-backtrace",
+            "config-and-debug",
+        }
+    )
+    assert not unknown_owners, f"unknown core module owner(s): {unknown_owners}"
+
+    edges = _scan_core_imports()
+    assert set(edges) == set(_ALLOWED_CORE_IMPORTS), (
+        "allowed-edge map does not cover every core file: "
+        f"{sorted(set(edges) ^ set(_ALLOWED_CORE_IMPORTS))}"
+    )
+    cycle = _find_import_cycle(edges)
+    assert cycle is None, "core import cycle: " + " -> ".join(cycle or ())
+
+    disallowed = [
+        f"{source} -> {target}"
+        for source, targets in sorted(edges.items())
+        for target in sorted(targets)
+        if target not in _ALLOWED_CORE_IMPORTS.get(source, frozenset())
+    ]
+    assert not disallowed, "disallowed core import edge(s): " + ", ".join(disallowed)
+
+    imported_roots = _raw_import_roots()
+    for source in ("core.elf", "core.layout", "core.version"):
+        assert "gdb" not in imported_roots[source], f"{source} must not import gdb"
+
+    # Concrete D1 layering constraints (also implied by the allowed-edge map).
+    assert edges["core.constants"] == set()
+    for source, forbidden in (
+        (
+            "core.elf",
+            {
+                "core.gdb_bridge",
+                "core.gdb_macros",
+                "core.gdb_layout",
+                "core.insn_arm",
+                "core.insn_thumb",
+                "core.insn_riscv",
+                "core.backtrace.unwind",
+                "core.backtrace.unwind_types",
+                "core.adapter",
+                "core.presentation",
+                "core.printers",
+                "core.cli",
+                "core.commands",
+                "core.api",
+            },
+        ),
+        (
+            "core.layout",
+            {
+                "core.gdb_bridge",
+                "core.gdb_macros",
+                "core.gdb_layout",
+                "core.printers",
+                "core.cli",
+                "core.commands",
+                "core.api",
+                "core.adapter",
+            },
+        ),
+        (
+            "core.version",
+            {
+                "core.gdb_bridge",
+                "core.gdb_macros",
+                "core.gdb_layout",
+                "core.printers",
+                "core.cli",
+                "core.commands",
+                "core.api",
+                "core.adapter",
+            },
+        ),
+        (
+            "core.gdb_bridge",
+            {
+                "core.printers",
+                "core.cli",
+                "core.commands",
+                "core.api",
+                "core.adapter",
+                "core.help",
+                "core.heapmap",
+                "core.backtrace.unwind",
+                "core.backtrace.unwind_types",
+            },
+        ),
+        (
+            "core.gdb_macros",
+            {
+                "core.printers",
+                "core.cli",
+                "core.commands",
+                "core.api",
+                "core.adapter",
+                "core.help",
+                "core.heapmap",
+                "core.backtrace.unwind",
+                "core.backtrace.unwind_types",
+            },
+        ),
+        (
+            "core.gdb_layout",
+            {
+                "core.printers",
+                "core.cli",
+                "core.commands",
+                "core.api",
+                "core.adapter",
+                "core.help",
+                "core.heapmap",
+                "core.backtrace.unwind",
+                "core.backtrace.unwind_types",
+            },
+        ),
+        (
+            "core.stack_frame_parser",
+            {"core.insn_arm", "core.insn_thumb", "core.insn_riscv"},
+        ),
+        ("core.heapmap", {"core.adapter"}),
+        ("core.cli", {"core.api", "core.commands"}),
+    ):
+        leaked = sorted(edges[source] & forbidden)
+        assert not leaked, f"{source} has forbidden upward import(s): {leaked}"
+    for source in edges:
+        if source.startswith("core.backtrace."):
+            assert "core.adapter" not in edges[source], (
+                f"{source} must not import core.adapter"
+            )
+
+
+def test_import_cycle_detector_reports_cycle_path():
+    cycle = _find_import_cycle(
+        {
+            "core.a": {"core.b"},
+            "core.b": {"core.c"},
+            "core.c": {"core.a"},
+        }
+    )
+    assert cycle == ["core.a", "core.b", "core.c", "core.a"]
+
+
+def test_pure_core_modules_never_import_gdb():
+    """Pure core modules must not import gdb even inside guarded blocks."""
+    missing = [rel for rel in _PURE_CORE_FILES if not (_CORE_DIR / rel).is_file()]
+    assert not missing, "missing pure core module(s): " + ", ".join(missing)
+    violations = []
+    for rel in _PURE_CORE_FILES:
+        source = _CORE_DIR / rel
+        tree = ast.parse(source.read_text(), filename=str(source))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module] if node.module else []
+            else:
+                continue
+            violations.extend(
+                f"{rel}:{node.lineno}: {name}"
+                for name in names
+                if name == "gdb" or name.startswith("gdb.")
+            )
+    assert not violations, "gdb imported by pure core module(s): " + ", ".join(
+        violations
+    )
+
+
+# ---------------------------------------------------------------------------
 # Adapter-internal coupling: kernel ABI names live in the layout, and raw
 # member traversal is layout-driven (read_field), never inline read_path.
 # ---------------------------------------------------------------------------
@@ -202,10 +701,10 @@ def test_rtthread_consumers_own_only_domain_symbols():
 
 
 def test_no_raw_gdb_type_lookup_outside_the_core():
-    """Adapter casts go through core.layout.value_at, never gdb.lookup_type.
+    """Adapter casts go through core.gdb_layout.value_at, never gdb.lookup_type.
 
     The 7 hand-rolled ``gdb.lookup_type(...).pointer()`` casts were
-    consolidated into :func:`core.layout.value_at`; a raw cast in an adapter
+    consolidated into :func:`core.gdb_layout.value_at`; a raw cast in an adapter
     would bypass the layout-described type name and its error handling.
     """
     violations = []
@@ -219,10 +718,10 @@ def test_no_raw_gdb_type_lookup_outside_the_core():
 
 # Member-name-lookup needs DWARF type / field objects (not just names), so
 # freertos.layout.py does its own .fields() traversal inside detect_config /
-# _mini_list_detected, and core.layout.py computes member offsets.
+# _mini_list_detected, and core.gdb_layout.py computes member offsets.
 _KEEP_DWARF_ACCESS = {
     "freertos/layout.py",
-    "core/layout.py",
+    "core/gdb_layout.py",
 }
 
 
@@ -230,7 +729,7 @@ def test_no_raw_dwarf_attribute_access_outside_whitelist():
     """Raw ``.sizeof`` / ``.range()[1]`` / ``.fields()`` live in the bridge.
 
     freertos.layout.py's own ``.fields()`` traversal (member-name lookup in
-    detect_config / _mini_list_detected) and core.layout.py.s offset math need
+    detect_config / _mini_list_detected) and core.gdb_layout.py's offset math need
     the DWARF field objects, so they are whitelisted; every other adapter
     reads type size / array bounds / member names through the bridge
     primitives ``type_size`` / ``array_bound`` / ``type_field_names``.

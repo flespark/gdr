@@ -15,13 +15,6 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import (
-    ObjectTable,
-    address_cell,
-    number_cell,
-    raw_cell,
-    text_cell,
-)
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.formatting import (
     format_address,
@@ -47,6 +40,13 @@ from core.gdb_bridge import (
     warn,
 )
 from core.gdb_layout import read_field, value_at
+from core.presentation import (
+    ObjectTable,
+    address_cell,
+    number_cell,
+    raw_cell,
+    text_cell,
+)
 from freertos.layout import FreeRtosLayout
 from freertos.navigation import (
     current_tasks,

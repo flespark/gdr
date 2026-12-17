@@ -38,13 +38,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from core.adapter import (
-    CheckFinding,
-    CheckReport,
-    CheckScopeError,
-    active,
-    check_findings,
-)
+from core.adapter import active
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
@@ -62,6 +56,12 @@ from core.gdb_bridge import (
 )
 from core.gdb_layout import member_offset, read_field
 from core.object_ref import ObjectCandidate, resolve_object_ref
+from core.presentation import (
+    CheckFinding,
+    CheckReport,
+    CheckScopeError,
+    check_findings,
+)
 from core.printers import ProgressReporter, print_table
 from freertos.heap import heap_snapshot
 from freertos.navigation import (

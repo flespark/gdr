@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
-from ..adapter import BacktraceReport, build_backtrace_report
 from ..elf import (
     Arch,
     Cpu,
@@ -23,6 +22,7 @@ from ..gdb_bridge import (
     read_bytes,
     source_location_at,
 )
+from ..presentation import BacktraceReport, build_backtrace_report
 from ..stack_frame_parser import StackContextSelection
 from .unwind import (
     SeedFrame,

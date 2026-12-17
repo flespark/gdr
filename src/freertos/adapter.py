@@ -9,29 +9,7 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import (
-    BacktraceReport,
-    Capabilities,
-    Cell,
-    CheckFinding,
-    CheckReport,
-    HeapMap,
-    HeapMapBlock,
-    HeapReport,
-    KindCapability,
-    ObjectDetail,
-    ObjectTable,
-    RtosAdapter,
-    SystemSummary,
-    address_cell,
-    check_findings,
-    count_cell,
-    number_cell,
-    raw_cell,
-    symbol_cell,
-    text_cell,
-    waiters_cell,
-)
+from core.adapter import RtosAdapter
 from core.backtrace.unwind import ElfImage, UnwindMetadata
 from core.backtrace.unwind_gdb import arm_boot_state
 from core.elf import macro_definitions_from_elf
@@ -54,6 +32,28 @@ from core.object_ref import (
     ObjectResolution,
     resolve_object_ref,
     resolve_or_legacy,
+)
+from core.presentation import (
+    BacktraceReport,
+    Capabilities,
+    Cell,
+    CheckFinding,
+    CheckReport,
+    HeapMap,
+    HeapMapBlock,
+    HeapReport,
+    KindCapability,
+    ObjectDetail,
+    ObjectTable,
+    SystemSummary,
+    address_cell,
+    check_findings,
+    count_cell,
+    number_cell,
+    raw_cell,
+    symbol_cell,
+    text_cell,
+    waiters_cell,
 )
 from core.stack_frame_parser import StackContextSelection
 from freertos import diagnostics

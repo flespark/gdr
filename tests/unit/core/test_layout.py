@@ -6,7 +6,8 @@ import pytest
 
 import core.adapter as adapter_api
 import core.commands as functions
-from core.adapter import ObjectTable, RtosAdapter
+from core.adapter import RtosAdapter
+from core.presentation import ObjectTable
 
 
 class _Adapter(RtosAdapter):

@@ -214,6 +214,7 @@ def _environment_options() -> dict[str, str]:
 
 @cache
 def _cli() -> CommandParser:
+    from core import api
     from core.adapter import session_meta
 
     return build_bootstrap_cli(
@@ -221,6 +222,7 @@ def _cli() -> CommandParser:
         init=_init_command,
         probe=_probe_command,
         backtrace=_backtrace_command,
+        api=lambda args: api.run_api_command(args, warn),
         reset=lambda: _reset_command(),
         adapter_names=lambda: [*_ADAPTER_REGISTRATIONS, *_RTOS_ALIASES],
         session_rtos=lambda: session_meta()[0],

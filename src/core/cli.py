@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn
 
-from .gdb_bridge import gdb_command_guard, info
+from .gdb_bridge import gdb_command_guard
 from .help import HelpTopic, HelpTree, command_topics, find_topic, render_terminal
 
 _HELP = ("-h", "--help")
@@ -492,6 +491,7 @@ def build_bootstrap_cli(
     init: Callable[[argparse.Namespace], None],
     probe: Callable[[argparse.Namespace], None],
     backtrace: Callable[[argparse.Namespace], None],
+    api: Callable[[argparse.Namespace], None],
     reset: Callable[[], None],
     adapter_names: Callable[[], list[str]],
     session_rtos: Callable[[], str | None],
@@ -513,7 +513,7 @@ def build_bootstrap_cli(
         "probe": (probe, (json_flag,)),
         "backtrace": (backtrace, (BACKTRACE_DEPTH, json_flag)),
         "reset": (lambda _args: reset(), ()),
-        "api": (lambda args: _api_command(args, warn), (json_flag, Argument("--out"))),
+        "api": (api, (json_flag, Argument("--out"))),
     }
     commands = tuple(
         Command(
@@ -559,29 +559,3 @@ def _unknown_bootstrap(
             message
             + f"listed by the active RTOS command tree, so try '{rtos} {token}' or '{rtos} help'"
         )
-
-
-def _api_command(args: argparse.Namespace, warn: Callable[[str], None]) -> None:
-    from .api import response_json
-
-    if not args.argv:
-        raise CommandError("an API subcommand is required")
-    subcommand, *operands = args.argv
-    document = response_json(subcommand, *operands)
-    if args.out is not None:
-        try:
-            with open(args.out, "w", encoding="utf-8") as handle:
-                handle.write(document)
-        except OSError as exc:
-            warn(f"gdr api --out {args.out}: {exc}")
-            return
-        info(f"gdr api {subcommand}: wrote {len(document)} bytes to {args.out}")
-        return
-    if not args.json:
-        try:
-            parsed = json.loads(document)
-        except json.JSONDecodeError:
-            pass
-        else:
-            document = json.dumps(parsed, indent=2)
-    print(document)

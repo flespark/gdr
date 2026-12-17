@@ -8,13 +8,13 @@ import pytest
 
 import rtthread.backtrace.unwind_context as unwind_context
 import rtthread.backtrace.unwind_gdb as bridge
-from core.adapter import BacktraceReport
 from core.backtrace.scheduler_seed import SchedulerSeed
 from core.backtrace.unwind import SeedFrame, UnwindFrame, UnwindMetadata, UnwindResult
 from core.backtrace.unwind_cfi import CfiTable
 from core.backtrace.unwind_gdb import HandlerSetup, SchedulerHandlerContext
 from core.elf import ElfImage
 from core.object_ref import ObjectResolution
+from core.presentation import BacktraceReport
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import Thread
 from rtthread.backtrace.arm_scheduler_switch import ARM_SCHEDULER_SYMBOLS

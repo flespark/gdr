@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import time
+from argparse import Namespace
 from collections.abc import Callable, Sequence
 
 try:
@@ -24,24 +25,14 @@ except ImportError:
 
 from core import __version__ as GDR_VERSION
 from core.adapter import (
-    BacktraceReport,
-    Capabilities,
-    CheckFinding,
-    CheckScopeError,
-    DetailSection,
-    HeapMap,
-    HeapReport,
-    ObjectDetail,
-    ObjectTable,
     RtosAdapter,
-    SystemSummary,
     active,
     current_generation,
     default_capabilities,
     session_meta,
-    system_summary_pairs,
     verification_note,
 )
+from core.cli import CommandError
 from core.commands import (
     BacktraceArgumentError,
     collect_detail_table,
@@ -62,6 +53,7 @@ from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     format_exception,
     gdb_function_guard,
+    info,
     is_debug,
     loaded_object_path,
     propagate_exception,
@@ -69,6 +61,19 @@ from core.gdb_bridge import (
     show_last_exception,
 )
 from core.heapmap import build_palette, grid_layout
+from core.presentation import (
+    BacktraceReport,
+    Capabilities,
+    CheckFinding,
+    CheckScopeError,
+    DetailSection,
+    HeapMap,
+    HeapReport,
+    ObjectDetail,
+    ObjectTable,
+    SystemSummary,
+    system_summary_pairs,
+)
 from core.version import ProbeCandidate, collect_candidates, resolve_candidate
 
 # Transport thresholds live in core.constants; this module only consumes them.
@@ -822,6 +827,31 @@ def api_call(operation: str, *args: str) -> dict[str, object]:
 def response_json(operation: str, *args: str) -> str:
     """Serialize one API response as compact JSON."""
     return json.dumps(api_call(operation, *args), default=str, separators=(",", ":"))
+
+
+def run_api_command(args: Namespace, warn: Callable[[str], None]) -> None:
+    """Run one ``gdr api`` invocation and print or write its JSON response."""
+    if not args.argv:
+        raise CommandError("an API subcommand is required")
+    subcommand, *operands = args.argv
+    document = response_json(subcommand, *operands)
+    if args.out is not None:
+        try:
+            with open(args.out, "w", encoding="utf-8") as handle:
+                handle.write(document)
+        except OSError as exc:
+            warn(f"gdr api --out {args.out}: {exc}")
+            return
+        info(f"gdr api {subcommand}: wrote {len(document)} bytes to {args.out}")
+        return
+    if not args.json:
+        try:
+            parsed = json.loads(document)
+        except json.JSONDecodeError:
+            pass
+        else:
+            document = json.dumps(parsed, indent=2)
+    print(document)
 
 
 def dump_response(path: str, operation: str, *args: str) -> int:

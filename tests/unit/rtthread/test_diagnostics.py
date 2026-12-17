@@ -9,13 +9,13 @@ import rtthread.diagnostics as checks_module
 import rtthread.diagnostics as detail
 import rtthread.layout as layout_module
 from core import gdb_bridge
-from core.adapter import CheckFinding, CheckReport
 from core.layout import (
     KernelLayout,
     StructField,
     StructLayout,
 )
 from core.object_ref import ObjectResolution
+from core.presentation import CheckFinding, CheckReport
 from rtthread import diagnostics
 from rtthread.adapter import (
     RtThreadAdapter,
@@ -2097,7 +2097,7 @@ def test_collect_check_all_isolates_target_access_errors(monkeypatch):
 
 def test_collect_check_rejects_invalid_scopes_and_non_object_targets():
     """Invalid names and targets on non-object scopes raise CheckScopeError."""
-    from core.adapter import CheckScopeError
+    from core.presentation import CheckScopeError
 
     adapter = RtThreadAdapter(KernelLayout(), heap_type="none")
     for scope, target in (

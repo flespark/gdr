@@ -15,18 +15,7 @@ except ImportError:
     gdb = None  # type: ignore[assignment]
 
 from core import heapmap
-from core.adapter import (
-    BacktraceReport,
-    ColumnSpec,
-    HeapReport,
-    ObjectDetail,
-    ObjectTable,
-    RtosAdapter,
-    active,
-    current_generation,
-    right_aligned_keys,
-    system_summary_pairs,
-)
+from core.adapter import RtosAdapter, active, current_generation
 from core.cli import (
     BACKTRACE_DEPTH,
     DEFAULT_BACKTRACE_DEPTH,
@@ -52,6 +41,15 @@ from core.gdb_bridge import (
 )
 from core.help import CommandHelp, HelpTree, command_topics
 from core.object_ref import ObjectResolution
+from core.presentation import (
+    BacktraceReport,
+    ColumnSpec,
+    HeapReport,
+    ObjectDetail,
+    ObjectTable,
+    right_aligned_keys,
+    system_summary_pairs,
+)
 from core.printers import print_detail, print_table
 from core.source_paths import (
     display_path,

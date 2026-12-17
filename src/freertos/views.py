@@ -14,13 +14,6 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import (
-    Cell,
-    ColumnSpec,
-    ObjectDetail,
-    merged_detail_table,
-    symbol_cell,
-)
 from core.formatting import (
     align_detail_addresses,
     format_address,
@@ -36,6 +29,13 @@ from core.gdb_bridge import (
     source_location_at,
 )
 from core.gdb_layout import read_field
+from core.presentation import (
+    Cell,
+    ColumnSpec,
+    ObjectDetail,
+    merged_detail_table,
+    symbol_cell,
+)
 from freertos.layout import FreeRtosLayout, queue_type_label
 from freertos.navigation import (
     iter_queue_items,

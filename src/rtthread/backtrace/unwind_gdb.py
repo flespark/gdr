@@ -10,9 +10,6 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-from core.adapter import (
-    BacktraceReport,
-)
 from core.backtrace.unwind import (
     ElfImage,
     UnwindMetadata,
@@ -39,6 +36,7 @@ from core.gdb_bridge import (
 )
 from core.gdb_layout import member_offset
 from core.object_ref import resolve_or_legacy
+from core.presentation import BacktraceReport
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import value_to_thread
 from rtthread.backtrace import unwind_context

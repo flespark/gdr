@@ -19,9 +19,9 @@ import freertos.navigation as navigation
 import freertos.objects as objects_module
 import freertos.symbol_channel as symbol_channel
 import freertos.views as details_module
-from core.adapter import Cell
 from core.formatting import SourceLoc
 from core.gdb_bridge import TARGET_ACCESS_ERRORS
+from core.presentation import Cell
 from freertos.adapter import (
     FreeRtosAdapter,
     FreeRtosQueueObject,

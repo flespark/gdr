@@ -545,7 +545,7 @@ class _FakeHeapAdapter(commands.RtThreadAdapter):
 
 def test_render_heap_prints_basics_and_verdict_free_of_removed_rows(monkeypatch):
     """``rtt heap`` prints the basics and Blocks line; no Holes or occupancy rows."""
-    from core.adapter import HeapReport
+    from core.presentation import HeapReport
 
     adapter = _FakeHeapAdapter(
         HeapReport(
@@ -573,7 +573,7 @@ def test_render_heap_prints_basics_and_verdict_free_of_removed_rows(monkeypatch)
 
 def test_render_heap_degrades_to_na_without_a_walk(monkeypatch):
     """An unresolvable block chain keeps the basics and marks the Blocks line N/A."""
-    from core.adapter import HeapReport
+    from core.presentation import HeapReport
 
     adapter = _FakeHeapAdapter(
         HeapReport(pairs=[("Algorithm", "small_mem"), ("Blocks", "N/A")])

@@ -306,9 +306,9 @@ def test_block_reader_checks_size_bounds_and_short_reads():
 def test_live_backtrace_handles_missing_symbol_file_and_caches_boot_elf(
     monkeypatch, tmp_path
 ):
-    from core.adapter import BacktraceReport
     from core.backtrace import unwind_gdb as bt_gdb
     from core.elf import EM_ARM, SHT_ATTRIBUTES
+    from core.presentation import BacktraceReport
     from tests.unit.core.test_cpus import _attributes
     from tests.unit.core.test_unwind import _elf
 

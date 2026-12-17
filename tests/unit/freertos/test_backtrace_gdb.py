@@ -10,7 +10,6 @@ import pytest
 import freertos.backtrace.unwind_context as unwind_context
 import freertos.backtrace.unwind_gdb as bridge
 import freertos.stack_frame_profile as ports
-from core.adapter import BacktraceReport
 from core.backtrace import unwind_gdb as core_unwind_gdb
 from core.backtrace.unwind import SeedFrame, UnwindFrame, UnwindResult, unwind_chain
 from core.backtrace.unwind_arm import (
@@ -21,6 +20,7 @@ from core.backtrace.unwind_cfi import CfiTable
 from core.backtrace.unwind_gdb import HandlerSetup
 from core.backtrace.unwind_segments import StackSegment
 from core.elf import Cpu
+from core.presentation import BacktraceReport
 from core.stack_frame_parser import StackContextSelection
 from freertos.adapter import FreeRtosTask
 from freertos.backtrace.arm_scheduler_switch import SchedulerProfile

@@ -10,7 +10,6 @@ import pytest
 import core.commands as commands_module
 import core.gdb_bridge as gdb_bridge
 import core.object_ref as object_ref
-from core.adapter import BacktraceReport, ObjectDetail
 from core.gdb_bridge import lookup_symbols
 from core.object_ref import (
     ObjectCandidate,
@@ -18,6 +17,7 @@ from core.object_ref import (
     resolve_object_ref,
     symbol_value_address,
 )
+from core.presentation import BacktraceReport, ObjectDetail
 
 
 def test_resolve_object_ref_follows_name_symbol_address_tiers():

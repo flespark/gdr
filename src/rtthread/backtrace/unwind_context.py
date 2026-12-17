@@ -5,9 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from core.adapter import (
-    BacktraceReport,
-)
 from core.backtrace.scheduler_seed import SchedulerSeed
 from core.backtrace.unwind import (
     ElfImage,
@@ -60,6 +57,7 @@ from core.gdb_bridge import (
     value_address,
 )
 from core.gdb_layout import member_offset
+from core.presentation import BacktraceReport
 from core.stack_frame_parser import StackContextSelection, armv8m_psplim_valid
 from rtthread.adapter import Thread
 from rtthread.backtrace.arm_scheduler_switch import (

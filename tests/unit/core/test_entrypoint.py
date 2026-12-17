@@ -398,7 +398,7 @@ def test_api_command_writes_a_json_file(monkeypatch, tmp_path, quote):
 
     entrypoint = _load_entrypoint()
     notes: list[str] = []
-    monkeypatch.setattr("core.cli.info", notes.append)
+    monkeypatch.setattr("core.api.info", notes.append)
     monkeypatch.setattr(
         "core.api.response_json",
         lambda _operation, *_args: '{"ok":true,"operation":"tasks"}',
@@ -679,7 +679,7 @@ def test_gdr_backtrace_command_supports_text_json_and_arg_guards(monkeypatch, ca
     import sys
     from types import SimpleNamespace
 
-    from core.adapter import BacktraceFrame, BacktraceReport
+    from core.presentation import BacktraceFrame, BacktraceReport
 
     entrypoint = _load_entrypoint()
     report = BacktraceReport(

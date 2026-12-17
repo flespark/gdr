@@ -25,8 +25,8 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TypedDict
 
-from core.adapter import HeapMap, HeapMapBlock
 from core.constants import GDR_HEAP_MAX_PIXEL_WIDTH, GDR_HEAP_MIN_PIXEL_WIDTH
+from core.presentation import HeapMap, HeapMapBlock
 
 # One visible cell per block; gaps inside the arena stay unknown.
 MAX_CELLS = 16384

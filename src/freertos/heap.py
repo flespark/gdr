@@ -24,7 +24,6 @@ try:
 except ImportError:
     gdb = None  # type: ignore[assignment]
 
-from core.adapter import ObjectTable, address_cell, number_cell, raw_cell
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.formatting import format_address, format_optional_bytes
 from core.gdb_bridge import (
@@ -40,6 +39,7 @@ from core.gdb_layout import read_field_at
 from core.gdb_macros import (
     read_macro_int_in_source,
 )
+from core.presentation import ObjectTable, address_cell, number_cell, raw_cell
 from freertos.layout import FreeRtosLayout
 from freertos.views import HEAP_FREE_LIST_SPECS, HEAP_LINEAR_SPECS
 

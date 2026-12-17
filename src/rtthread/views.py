@@ -10,11 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from core.adapter import (
-    Cell,
-    ColumnSpec,
-    symbol_cell,
-)
 from core.constants import GDR_MAX_TRAVERSAL_COUNT
 from core.formatting import (
     align_detail_addresses,
@@ -33,6 +28,7 @@ from core.gdb_bridge import (
 )
 from core.gdb_layout import read_field
 from core.layout import KernelLayout
+from core.presentation import Cell, ColumnSpec, symbol_cell
 from rtthread import diagnostics
 from rtthread.layout import ThreadState
 from rtthread.navigation import find_thread

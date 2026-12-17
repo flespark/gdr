@@ -18,8 +18,8 @@ import pytest
 
 import freertos.diagnostics as diagnostics
 from core import gdb_bridge
-from core.adapter import CheckReport, merged_detail_table
 from core.gdb_bridge import TARGET_ACCESS_ERRORS
+from core.presentation import CheckReport, merged_detail_table
 from freertos import adapter, commands, heap
 from freertos.layout import (
     FreeRtosConfig,
@@ -2093,7 +2093,7 @@ def test_streambuffer_scope_reports_native_verdicts(monkeypatch, fields, expecte
 
 def test_collect_check_rejects_unknown_scopes_and_non_object_targets():
     """Scope spelling is stripped and case-folded; non-object targets are illegal."""
-    from core.adapter import CheckScopeError
+    from core.presentation import CheckScopeError
 
     selected = adapter.FreeRtosAdapter(build_layout(FreeRtosConfig()))
     for scope, target in (

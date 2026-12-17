@@ -10,7 +10,7 @@ import zlib
 import pytest
 
 from core import heapmap
-from core.adapter import HeapMap, HeapMapBlock
+from core.presentation import HeapMap, HeapMapBlock
 
 
 def _map(blocks, *, base=0, end=65536, owners=True, truncated=False) -> HeapMap:

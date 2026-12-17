@@ -11,9 +11,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from core.adapter import (
-    BacktraceReport,
-)
 from core.backtrace.unwind import (
     UnwindMetadata,
     unwind_chain,
@@ -44,6 +41,7 @@ from core.gdb_bridge import (
     value_address,
 )
 from core.object_ref import resolve_or_legacy
+from core.presentation import BacktraceReport
 from freertos.adapter import FreeRtosTask, find_task, resolve_task, value_to_task
 from freertos.adapter import find_task as _adapter_find_task
 from freertos.backtrace import unwind_context
