@@ -7,6 +7,7 @@ import pytest
 import core.adapter as adapter_api
 import core.commands as functions
 from core.adapter import RtosAdapter
+from core.layout import FieldKind, ListHook, StructField, StructLayout, SupportsStructs
 from core.presentation import ObjectTable
 
 
@@ -103,3 +104,32 @@ def test_register_functions_resumes_after_a_partial_failure(monkeypatch):
         "gdr_tasks",
         "gdr_object",
     }
+
+
+def test_layout_metadata_defaults_and_supports_structs_protocol():
+    """Core layout metadata dataclasses carry stable defaults and satisfy SupportsStructs."""
+    field_spec = StructField(("stat",))
+    assert field_spec.kind == ""
+    assert field_spec.summary is False
+    assert field_spec.enum_map is None
+    assert field_spec.pointee_string_path is None
+    assert field_spec.formatter is None
+
+    struct_spec = StructLayout("struct item")
+    assert struct_spec.fields == {}
+    assert struct_spec.display_name is None
+
+    hook = ListHook("head", ("node",), "struct item", ("next",))
+    assert hook.head_index is None
+
+    class _AdapterLayout:
+        def __init__(self, structs: dict[str, StructLayout]) -> None:
+            self.structs = structs
+
+    def _accept_structs(layout: SupportsStructs) -> dict[str, StructLayout]:
+        return layout.structs
+
+    adapter_layout = _AdapterLayout({"struct item": struct_spec})
+    assert _accept_structs(adapter_layout) == {"struct item": struct_spec}
+    kind: FieldKind = "hex"
+    assert StructField(("mask",), kind=kind).kind == "hex"

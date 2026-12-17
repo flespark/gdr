@@ -175,7 +175,7 @@ def test_mempool_layout_describes_suspend_thread_list():
     mempool = layout.structs["struct rt_mempool"].fields
 
     assert mempool["suspend_thread"].path == ("suspend_thread",)
-    assert mempool["suspend_thread"].kind == "list"
+    assert mempool["suspend_thread"].kind == ""
     # The old cached count field is deliberately not part of the layout.
     assert "suspend_thread_count" not in mempool
 
@@ -843,10 +843,13 @@ def test_resolve_object_type_code_rejects_an_unnamed_type():
 
 def test_resolve_object_type_code_falls_back_to_the_registry_names():
     """A layout without semantic codes still resolves through the type names."""
-    from core.layout import KernelLayout, ObjectTypeInfo
-    from rtthread.layout import resolve_object_type_code
+    from rtthread.layout import (
+        ObjectTypeInfo,
+        RtThreadLayout,
+        resolve_object_type_code,
+    )
 
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         object_types={
             7: ObjectTypeInfo(
                 7,
@@ -993,7 +996,8 @@ def test_build_layouts_describes_event_mailbox_and_memheap_structs():
     assert mailbox["size"].summary is True
     assert mailbox["in_offset"].summary is True
     assert mailbox["out_offset"].summary is True
-    assert mailbox["suspend_sender_thread"].kind == "list"
+    assert mailbox["suspend_sender_thread"].path == ("suspend_sender_thread",)
+    assert mailbox["suspend_sender_thread"].kind == ""
     assert memheap["start_addr"].kind == "ptr"
     assert memheap["pool_size"].summary is True
     assert memheap["available_size"].summary is True
@@ -1032,7 +1036,7 @@ def test_detect_target_version_is_none_without_any_exported_constant(monkeypatch
 
 def test_object_information_layout_is_read_from_the_kernel_layout():
     """Registry traversal borrows the struct layout instead of rebuilding it."""
-    from core.layout import KernelLayout
+    from rtthread.layout import RtThreadLayout
 
     layout = build_layouts(RtConfig())
 
@@ -1040,4 +1044,4 @@ def test_object_information_layout_is_read_from_the_kernel_layout():
         layout_module.object_information_layout(layout)
         is layout.structs["struct rt_object_information"]
     )
-    assert layout_module.object_information_layout(KernelLayout()) is None
+    assert layout_module.object_information_layout(RtThreadLayout()) is None

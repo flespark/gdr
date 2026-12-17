@@ -58,7 +58,6 @@ class HelpTree:
 
 
 class _StructField(Protocol):
-    name: str
     path: tuple[str | int, ...]
     kind: str
     summary: bool

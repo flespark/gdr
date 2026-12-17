@@ -8,7 +8,7 @@ import rtthread.adapter as adapter_module
 import rtthread.commands as commands
 from core import commands as core_commands
 from core.help import command_topics, render_terminal
-from core.layout import KernelLayout
+from rtthread.layout import RtThreadLayout
 
 
 class _FakeAdapter:
@@ -608,7 +608,7 @@ def test_render_heap_degrades_an_adapter_without_heap_report(monkeypatch):
 
 
 def test_adapter_owns_its_layout():
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     selected = adapter_module.RtThreadAdapter(layout)
 
     assert selected.layout is layout

@@ -79,7 +79,7 @@ from core.printers import _format_field
 from core.layout import StructField
 
 entry = gdb.parse_and_eval('$gdr_task("worker1").entry')
-print(_format_field(entry, StructField("entry", ("entry",), kind="ptr")))
+print(_format_field(entry, StructField(("entry",), kind="ptr")))
 """
         )
         assert "<" in out and ">" in out, f"expected symbolized pointer, got:\n{out}"

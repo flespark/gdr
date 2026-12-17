@@ -10,10 +10,9 @@ from typing import Any
 import pytest
 
 import rtthread.layout as version
-from core.layout import KernelLayout
 from core.version import TargetVerdict
 from freertos.layout import FreeRtosConfig, FreeRtosLayout
-from rtthread.layout import RtConfig
+from rtthread.layout import RtConfig, RtThreadLayout
 
 
 def _load_entrypoint():
@@ -78,7 +77,7 @@ def test_setup_rtthread_passes_the_parsed_version_to_layout_builder(monkeypatch)
     monkeypatch.setattr(
         "rtthread.layout.build_layouts",
         lambda _config, target_version: (
-            received.append(target_version) or KernelLayout()
+            received.append(target_version) or RtThreadLayout()
         ),
     )
     monkeypatch.setattr("core.commands.register_functions", lambda: None)
@@ -123,7 +122,7 @@ def test_setup_rtthread_commits_only_after_all_registration_steps(
     monkeypatch.setattr("rtthread.layout.detect_config", RtConfig)
     monkeypatch.setattr(
         "rtthread.layout.build_layouts",
-        lambda _config, _version: KernelLayout(),
+        lambda _config, _version: RtThreadLayout(),
     )
     monkeypatch.setattr(
         "rtthread.adapter.RtThreadAdapter",

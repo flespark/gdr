@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from unittest.mock import patch
 
 import pytest
 
 import core.gdb_bridge as gdb_bridge
 import core.printers as printers
-from core.layout import KernelLayout, StructLayout
+from core.layout import FieldKind, StructLayout
+
+
+@dataclass
+class _StructMap:
+    """Minimal ``SupportsStructs`` stand-in for printer tests."""
+
+    structs: dict[str, StructLayout] = field(default_factory=dict)
 
 
 class _ProgressGdb:
@@ -175,8 +183,8 @@ class _FakeValue:
 def test_register_printers_is_idempotent(monkeypatch):
     fake_gdb = _PrinterGdb()
     monkeypatch.setattr(printers, "gdb", fake_gdb)
-    printers.register_printers(KernelLayout())
-    printers.register_printers(KernelLayout())
+    printers.register_printers(_StructMap())
+    printers.register_printers(_StructMap())
     assert len(fake_gdb.pretty_printers) == 1
 
 
@@ -185,7 +193,7 @@ def test_unregister_printers_preserves_non_gdr_lookups(monkeypatch):
     external_lookup = object()
     fake_gdb.pretty_printers.append(external_lookup)
     monkeypatch.setattr(printers, "gdb", fake_gdb)
-    printers.register_printers(KernelLayout())
+    printers.register_printers(_StructMap())
     printers.unregister_printers()
     assert fake_gdb.pretty_printers == [external_lookup]
 
@@ -198,7 +206,7 @@ def test_printer_lookup_folds_values_reached_through_a_typedef():
     Reading the tag off the alias layer would silently disable every fold
     outside an explicit ``struct`` cast.
     """
-    layout = KernelLayout()
+    layout = _StructMap()
     layout.structs["struct kernel_object"] = StructLayout(
         "struct kernel_object", display_name="Object"
     )
@@ -215,7 +223,7 @@ def test_printer_lookup_folds_values_reached_through_a_typedef():
 
 def test_printer_lookup_ignores_values_without_a_resolvable_type():
     """A value whose type cannot be inspected degrades to no printer."""
-    layout = KernelLayout()
+    layout = _StructMap()
     layout.structs["struct kernel_object"] = StructLayout("struct kernel_object")
     lookup = printers._make_lookup_function(layout)
 
@@ -444,8 +452,8 @@ def _install_field_io(monkeypatch, *, strings=None, symbols=None) -> None:
     )
 
 
-def _spec(kind: str = "", **kwargs) -> printers.StructField:
-    return printers.StructField("f", ("f",), kind=kind, **kwargs)
+def _spec(kind: FieldKind = "", **kwargs) -> printers.StructField:
+    return printers.StructField(("f",), kind=kind, **kwargs)
 
 
 def test_format_field_reports_missing_values(monkeypatch):
@@ -545,7 +553,8 @@ def test_format_field_reports_unreadable_scalars(monkeypatch):
     _install_field_io(monkeypatch)
     monkeypatch.setattr(printers, "read_int", lambda _value: None)
 
-    for kind in ("ptr", "enum", "flags", "hex", ""):
+    kinds: tuple[FieldKind, ...] = ("ptr", "enum", "flags", "hex", "")
+    for kind in kinds:
         assert printers._format_field(_RawValue(1), _spec(kind)) == "N/A"
 
 
@@ -553,11 +562,9 @@ def test_layout_printer_folds_only_summary_fields(monkeypatch):
     layout = StructLayout(
         "struct item",
         fields={
-            "name": printers.StructField(
-                "name", ("name",), kind="string", summary=True
-            ),
-            "stat": printers.StructField("stat", ("stat",), kind="enum", summary=True),
-            "hidden": printers.StructField("hidden", ("hidden",), summary=False),
+            "name": printers.StructField(("name",), kind="string", summary=True),
+            "stat": printers.StructField(("stat",), kind="enum", summary=True),
+            "hidden": printers.StructField(("hidden",), summary=False),
         },
         display_name="Item",
     )
@@ -585,7 +592,7 @@ def test_layout_printer_names_unlabelled_layouts_by_struct_name():
 
 
 def test_lookup_function_ignores_non_struct_layout_keys():
-    layout = KernelLayout()
+    layout = _StructMap()
     layout.structs["kernel_object"] = StructLayout("kernel_object")
     lookup = printers._make_lookup_function(layout)
 
@@ -596,7 +603,7 @@ def test_register_and_unregister_printers_require_gdb(monkeypatch):
     monkeypatch.setattr(printers, "gdb", None)
 
     with pytest.raises(RuntimeError, match="not running inside GDB"):
-        printers.register_printers(KernelLayout())
+        printers.register_printers(_StructMap())
     assert printers.unregister_printers() is None
 
 

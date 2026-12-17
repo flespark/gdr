@@ -41,7 +41,7 @@ When GDR documents vertically coupled core modules (`docs/dev/rtos-adapter.md`, 
 #### Scenario: RTOS adapter doc and per-RTOS subfolder own version scope, API auto-detection, and adapter limits
 
 - **WHEN** a reader opens `docs/dev/rtos-adapter.md` and `docs/dev/rtos-adapter/{rtthread,freertos}.md`
-- **THEN** `docs/dev/rtos-adapter.md` specifies the RTOS-agnostic `RtosAdapter`, explicit initialization, config-probing, `KernelLayout`, `object_ref`, and `VersionPolicy`/`ProbeCandidate` contracts first, followed by a demarcated RTOS-vertical section covering supported RTOS ranges (`RT-Thread 3.1.0–3.1.5, 4.0.0–4.1.1`; `FreeRTOS 10.3.0–11.3.x`), API-only OS type auto-detection (`gdr probe` / `gdr init <rtos> auto`), and links to `docs/dev/rtos-adapter/rtthread.md` and `docs/dev/rtos-adapter/freertos.md` (which own per-RTOS version probing, heap/stack/diagnostic limits, and FreeRTOS 6-channel object discovery)
+- **THEN** `docs/dev/rtos-adapter.md` specifies the RTOS-agnostic `RtosAdapter`, explicit initialization, config-probing, `SupportsStructs`/`StructLayout`/`StructField`/`ListHook`, `object_ref`, and `VersionPolicy`/`ProbeCandidate` contracts first, followed by a demarcated RTOS-vertical section covering supported RTOS ranges (`RT-Thread 3.1.0–3.1.5, 4.0.0–4.1.1`; `FreeRTOS 10.3.0–11.3.x`), API-only OS type auto-detection (`gdr probe` / `gdr init <rtos> auto`), and links to `docs/dev/rtos-adapter/rtthread.md` and `docs/dev/rtos-adapter/freertos.md` (which own per-RTOS version probing, heap/stack/diagnostic limits, and FreeRTOS 6-channel object discovery)
 
 #### Scenario: Runtime output doc illustrates adapter binding with concrete RTOS commands
 

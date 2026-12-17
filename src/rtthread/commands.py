@@ -12,9 +12,9 @@ from core.help import (
     functions_topic,
     pretty_printer_topic,
 )
-from core.layout import KernelLayout
 from rtthread.adapter import RtThreadAdapter
 from rtthread.diagnostics import render_check
+from rtthread.layout import RtThreadLayout
 from rtthread.navigation import iter_object_names
 
 
@@ -351,7 +351,7 @@ _CHECK_SCOPES = (
 )
 
 
-def build_help_tree(layout: KernelLayout | None = None) -> HelpTree:
+def build_help_tree(layout: RtThreadLayout | None = None) -> HelpTree:
     """Build the RT-Thread help tree, optionally with live printer metadata."""
     commands = (
         _threads_list(),

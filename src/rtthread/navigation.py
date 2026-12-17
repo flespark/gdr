@@ -26,7 +26,7 @@ from core.gdb_bridge import (
     value_address,
 )
 from core.gdb_layout import iter_list, read_field, resolve_list_head
-from core.layout import KernelLayout, ListHook, StructLayout
+from core.layout import ListHook, StructLayout
 from core.object_ref import (
     ObjectCandidate,
     ObjectResolution,
@@ -34,10 +34,14 @@ from core.object_ref import (
     symbol_addresses_for,
     symbol_value_address,
 )
-from rtthread.layout import RT_THREAD_STACK_FILL, object_information_layout
+from rtthread.layout import (
+    RT_THREAD_STACK_FILL,
+    RtThreadLayout,
+    object_information_layout,
+)
 
 
-def _object_code(kl: KernelLayout, name: str) -> int | None:
+def _object_code(kl: RtThreadLayout, name: str) -> int | None:
     """Return an active target's numeric code for a semantic object name."""
     return kl.object_codes.get(name)
 
@@ -57,7 +61,7 @@ def _object_container() -> gdb.Value | None:
     return None
 
 
-def get_object_information(type_code: int, kl: KernelLayout) -> gdb.Value | None:
+def get_object_information(type_code: int, kl: RtThreadLayout) -> gdb.Value | None:
     """Obtain RT-Thread object registry information for an object type code.
 
     Reads the static ``_object_container`` / ``rt_object_container`` array.
@@ -85,7 +89,7 @@ def get_object_information(type_code: int, kl: KernelLayout) -> gdb.Value | None
     return None
 
 
-def iter_objects(type_code: int, kl: KernelLayout) -> Iterator[gdb.Value]:
+def iter_objects(type_code: int, kl: RtThreadLayout) -> Iterator[gdb.Value]:
     """Iterate all RT-Thread objects of a given type."""
     type_info = kl.object_types.get(type_code)
     if type_info is None or not type_info.enabled:
@@ -120,7 +124,7 @@ def _symbol_object_addresses(name: str) -> list[int]:
 
 
 def resolve_object(
-    type_code: int, name: str, kl: KernelLayout, *, kind: str | None = None
+    type_code: int, name: str, kl: RtThreadLayout, *, kind: str | None = None
 ) -> ObjectResolution[gdb.Value]:
     """Resolve an RT-Thread object by name, symbol, or address."""
     type_info = kl.object_types.get(type_code)
@@ -145,7 +149,7 @@ def resolve_object(
     )
 
 
-def find_object(type_code: int, name: str, kl: KernelLayout) -> gdb.Value | None:
+def find_object(type_code: int, name: str, kl: RtThreadLayout) -> gdb.Value | None:
     """Find an RT-Thread object by name, symbol, or address."""
     resolution = resolve_object(type_code, name, kl)
     return resolution.value if resolution.status == "found" else None
@@ -162,7 +166,7 @@ def iter_suspend_threads(
     Each wait-list node is a ``struct rt_thread.tlist`` embedded node, so
     ``container_of`` recovers the containing thread. Traversal is bounded by
     :data:`MAX_SUSPEND_THREADS` and inherits cycle / bad-pointer / node-limit
-    protection from :func:`core.layout.iter_list`.
+    protection from :func:`core.gdb_layout.iter_list`.
     """
     hook = ListHook(
         head_symbol="",
@@ -174,7 +178,7 @@ def iter_suspend_threads(
 
 
 def suspend_thread_names(
-    value: gdb.Value, kl: KernelLayout, struct_name: str, field_name: str
+    value: gdb.Value, kl: RtThreadLayout, struct_name: str, field_name: str
 ) -> list[str]:
     """Return a stable waiter-name list for one object's wait list.
 
@@ -203,14 +207,14 @@ def suspend_thread_names(
     return names
 
 
-def iter_threads(kl: KernelLayout) -> Iterator[gdb.Value]:
+def iter_threads(kl: RtThreadLayout) -> Iterator[gdb.Value]:
     """Iterate all RT-Thread thread objects."""
     type_code = _object_code(kl, "thread")
     if type_code is not None:
         yield from iter_objects(type_code, kl)
 
 
-def resolve_thread(name: str, kl: KernelLayout) -> ObjectResolution[gdb.Value]:
+def resolve_thread(name: str, kl: RtThreadLayout) -> ObjectResolution[gdb.Value]:
     """Resolve an RT-Thread thread by name, symbol, or address."""
     type_code = _object_code(kl, "thread")
     if type_code is None:
@@ -218,13 +222,13 @@ def resolve_thread(name: str, kl: KernelLayout) -> ObjectResolution[gdb.Value]:
     return resolve_object(type_code, name, kl, kind="thread")
 
 
-def find_thread(name: str, kl: KernelLayout) -> gdb.Value | None:
+def find_thread(name: str, kl: RtThreadLayout) -> gdb.Value | None:
     """Find an RT-Thread thread by name, symbol, or address."""
     type_code = _object_code(kl, "thread")
     return find_object(type_code, name, kl) if type_code is not None else None
 
 
-def resolve_timer(text: str, kl: KernelLayout) -> ObjectResolution[gdb.Value]:
+def resolve_timer(text: str, kl: RtThreadLayout) -> ObjectResolution[gdb.Value]:
     """Resolve an RT-Thread timer by name, symbol, or address."""
     timer_layout = kl.structs.get("struct rt_timer")
     if timer_layout is None:
@@ -242,7 +246,7 @@ def resolve_timer(text: str, kl: KernelLayout) -> ObjectResolution[gdb.Value]:
     )
 
 
-def find_timer_by_target(text: str, kl: KernelLayout) -> gdb.Value | None:
+def find_timer_by_target(text: str, kl: RtThreadLayout) -> gdb.Value | None:
     """Find an RT-Thread timer by name, symbol, or address."""
     resolution = resolve_timer(text, kl)
     return resolution.value if resolution.status == "found" else None
@@ -251,7 +255,7 @@ def find_timer_by_target(text: str, kl: KernelLayout) -> gdb.Value | None:
 def resolve_adapter_target(
     kind: str,
     target: str,
-    kl: KernelLayout,
+    kl: RtThreadLayout,
     *,
     find_thread_fn=find_thread,
     find_timer_fn=find_timer_by_target,
@@ -284,7 +288,7 @@ def resolve_adapter_target(
     )
 
 
-def iter_object_names(kind: str, kl: KernelLayout) -> Iterator[str]:
+def iter_object_names(kind: str, kl: RtThreadLayout) -> Iterator[str]:
     """Yield object names of a semantic kind for command completion.
 
     Args:
@@ -409,7 +413,7 @@ def get_current_thread() -> gdb.Value | None:
     return _smp_current_thread()
 
 
-def _iter_active_timers(kl: KernelLayout) -> Iterator[gdb.Value]:
+def _iter_active_timers(kl: RtThreadLayout) -> Iterator[gdb.Value]:
     """Yield timers linked on the hard/soft active timer lists only."""
     for hook_name in ("timer_list", "soft_timer_list"):
         hook = kl.list_hooks.get(hook_name)
@@ -421,7 +425,7 @@ def _iter_active_timers(kl: KernelLayout) -> Iterator[gdb.Value]:
         yield from iter_list(head, hook)
 
 
-def active_timer_addresses(kl: KernelLayout) -> set[int]:
+def active_timer_addresses(kl: RtThreadLayout) -> set[int]:
     """Addresses on the active timer lists, for provenance and checks.
 
     An empty set means no active timer was reachable -- either none is
@@ -436,7 +440,7 @@ def active_timer_addresses(kl: KernelLayout) -> set[int]:
     return addresses
 
 
-def iter_timers(kl: KernelLayout) -> Iterator[gdb.Value]:
+def iter_timers(kl: RtThreadLayout) -> Iterator[gdb.Value]:
     """Iterate RT-Thread timers via active lists and the object registry."""
     seen: set[int] = set()
 
@@ -603,7 +607,7 @@ def _memheap_snapshot(
     return HeapSnapshot(algorithm="memheap", used=used, total=pool, max_used=max_used)
 
 
-def _system_heap_snapshot(heap_type: str, kl: KernelLayout) -> HeapSnapshot | None:
+def _system_heap_snapshot(heap_type: str, kl: RtThreadLayout) -> HeapSnapshot | None:
     """Snapshot the 4.1 ``system_heap`` handle (rt_memory or rt_memheap)."""
     heap = _deref_system_heap()
     if heap is None:
@@ -641,14 +645,14 @@ def _globals_small_mem_snapshot(algorithm: str) -> HeapSnapshot | None:
     return HeapSnapshot(algorithm=algorithm, used=used, total=total, max_used=max_used)
 
 
-def _globals_memheap_snapshot(kl: KernelLayout) -> HeapSnapshot | None:
+def _globals_memheap_snapshot(kl: RtThreadLayout) -> HeapSnapshot | None:
     """Snapshot the 4.0 ``_heap`` memheap-as-heap static object."""
     return _memheap_snapshot(
         lookup_symbol("_heap"), kl.structs.get("struct rt_memheap")
     )
 
 
-def get_heap_snapshot(heap_type: str, kl: KernelLayout) -> HeapSnapshot:
+def get_heap_snapshot(heap_type: str, kl: RtThreadLayout) -> HeapSnapshot:
     """Read a halted-state system-heap snapshot without inferior calls.
 
     Prefers the 4.1 ``system_heap`` handle, then 4.0 static globals, mirroring

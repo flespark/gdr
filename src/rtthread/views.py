@@ -27,10 +27,9 @@ from core.gdb_bridge import (
     source_location_at,
 )
 from core.gdb_layout import read_field
-from core.layout import KernelLayout
 from core.presentation import Cell, ColumnSpec, symbol_cell
 from rtthread import diagnostics
-from rtthread.layout import ThreadState
+from rtthread.layout import RtThreadLayout, ThreadState
 from rtthread.navigation import find_thread
 
 if TYPE_CHECKING:
@@ -159,7 +158,7 @@ KIND_SPECS: dict[str, tuple[ColumnSpec, ...]] = {
 }
 
 
-def smp_columns_present(layout: KernelLayout) -> bool:
+def smp_columns_present(layout: RtThreadLayout) -> bool:
     """Whether the thread struct carries SMP-only fields in this build."""
     thread_layout = layout.structs.get("struct rt_thread")
     return bool(
@@ -217,7 +216,7 @@ DETAIL_SPECS = (
 )
 
 
-def detail_cells(kind: str, value, layout: KernelLayout, pairs) -> dict[str, Cell]:
+def detail_cells(kind: str, value, layout: RtThreadLayout, pairs) -> dict[str, Cell]:
     """Keep typed waiter/slot values and timer navigation alongside CLI text."""
     from rtthread.adapter import value_to_timer
 
@@ -425,7 +424,7 @@ def event_detail(event: Event) -> list[tuple[str, str]]:
 def mailbox_detail(
     mailbox: Mailbox,
     value=None,
-    layout: KernelLayout | None = None,
+    layout: RtThreadLayout | None = None,
     *,
     read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
@@ -446,7 +445,7 @@ def mailbox_detail(
 def _mailbox_slot_pairs(
     mailbox: Mailbox,
     value,
-    layout: KernelLayout,
+    layout: RtThreadLayout,
     *,
     read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
@@ -482,7 +481,7 @@ def _mailbox_slot_pairs(
 def messagequeue_detail(
     msgqueue: MessageQueue,
     value=None,
-    layout: KernelLayout | None = None,
+    layout: RtThreadLayout | None = None,
     *,
     read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
@@ -502,7 +501,7 @@ def messagequeue_detail(
 def _messagequeue_node_pairs(
     msgqueue: MessageQueue,
     value,
-    layout: KernelLayout,
+    layout: RtThreadLayout,
     *,
     read_payloads: bool = True,
 ) -> list[tuple[str, str]]:
@@ -560,7 +559,7 @@ def _messagequeue_node_pairs(
 
 
 def memorypool_detail(
-    pool: MemoryPool, value=None, layout: KernelLayout | None = None
+    pool: MemoryPool, value=None, layout: RtThreadLayout | None = None
 ) -> list[tuple[str, str]]:
     """Detail pairs for a memory pool, including free-list validation."""
     pairs = _common_pairs(pool) + [
@@ -574,7 +573,7 @@ def memorypool_detail(
 
 
 def _memorypool_block_pairs(
-    pool: MemoryPool, value, layout: KernelLayout
+    pool: MemoryPool, value, layout: RtThreadLayout
 ) -> list[tuple[str, str]]:
     """Show the pool range and validate block alignment and free count."""
     ptrsize, _endian = arch_or_default()

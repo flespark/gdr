@@ -22,7 +22,7 @@ Design notes
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 
 try:
@@ -43,9 +43,7 @@ from core.gdb_macros import (
     read_macro_int_in_source,
 )
 from core.layout import (
-    KernelLayout,
     ListHook,
-    ObjectTypeInfo,
     StructField,
     StructLayout,
 )
@@ -66,7 +64,7 @@ from core.version import (
 
 # ---------------------------------------------------------------------------
 # Constants — RT-Thread 4.x object type codes (rtdef.h enum
-# rt_object_class_type). Runtime consumers must use ``KernelLayout.object_codes``
+# rt_object_class_type). Runtime consumers must use ``RtThreadLayout.object_codes``
 # because RT-Thread 3.1.0-3.1.2 used the preceding values.
 # ---------------------------------------------------------------------------
 
@@ -161,7 +159,7 @@ _OBJECT_TYPE_ORDER = (
 )
 
 
-def resolve_object_type_code(type_name: str, layout: KernelLayout) -> int | None:
+def resolve_object_type_code(type_name: str, layout: RtThreadLayout) -> int | None:
     """Resolve a human type name to the active target's numeric object code.
 
     Accepts semantic names (``semaphore``) and display names (``SEMAPHORE``),
@@ -290,6 +288,53 @@ class RtConfig:
     thread_has_pthread_data: bool = False
     heap_type: str = "none"  # "small_mem", "slab", "memheap", "none"
     using_memtrace: bool = False
+    stack_grows_up: bool | None = None
+    cpu_count: int | None = None
+
+
+@dataclass
+class ObjectTypeInfo:
+    """Maps an RT-Thread object type code to its struct and list member path.
+
+    Attributes:
+        type_code: Numeric object type (e.g. ``0x01`` for Thread).
+        struct_name: GDB type name of the container struct.
+        list_path: Path from the container to its object-registry list node.
+        next_path: Path from that list node to its next node.
+        enabled: Whether this object type is present in the current config.
+        name: Human-readable object type name.
+    """
+
+    type_code: int
+    struct_name: str
+    list_path: tuple[str | int, ...]
+    next_path: tuple[str | int, ...]
+    enabled: bool = True
+    name: str = ""
+
+
+@dataclass
+class RtThreadLayout:
+    """Complete layout description for an RT-Thread target.
+
+    Attributes:
+        structs: Mapping of struct name to ``StructLayout``.
+        list_hooks: Mapping of hook name to ``ListHook``.
+        object_types: Mapping of type code to ``ObjectTypeInfo``.
+        object_codes: Mapping from stable semantic object names to
+            version-specific numeric type codes.
+        stack_grows_up: Whether thread stacks grow toward higher addresses, or
+            ``None`` when the target direction cannot be determined.
+        cpu_count: Number of configured CPUs for SMP kernels, or ``None`` for
+            UP targets or when the count cannot be probed. SMP capability
+            fields (e.g. ``oncpu``/``bind_cpu``) are only meaningful relative
+            to this bound.
+    """
+
+    structs: dict[str, StructLayout] = field(default_factory=dict)
+    list_hooks: dict[str, ListHook] = field(default_factory=dict)
+    object_types: dict[int, ObjectTypeInfo] = field(default_factory=dict)
+    object_codes: dict[str, int] = field(default_factory=dict)
     stack_grows_up: bool | None = None
     cpu_count: int | None = None
 
@@ -494,27 +539,22 @@ def _object_fields(
     """
     p = ("parent",) * depth
     return {
-        "name": StructField("name", (*p, "name"), kind="string", summary=True),
-        "type": StructField(
-            "type", (*p, "type"), kind="enum", enum_map=object_type_names
-        ),
-        "flag": StructField("flag", (*p, flag_field), kind="flags"),
-        "list": StructField("list", (*p, "list"), kind="list"),
+        "name": StructField((*p, "name"), kind="string", summary=True),
+        "type": StructField((*p, "type"), kind="enum", enum_map=object_type_names),
+        "flag": StructField((*p, flag_field), kind="flags"),
+        "list": StructField((*p, "list")),
     }
 
 
 def _ipc_fields(object_type_names: dict[int, str]) -> dict[str, StructField]:
     """Fields for structs inheriting from ``rt_ipc_object`` (depth 2)."""
     fields = _object_fields(2, object_type_names)
-    fields["suspend_thread"] = StructField(
-        "suspend_thread", ("parent", "suspend_thread"), kind="list"
-    )
+    fields["suspend_thread"] = StructField(("parent", "suspend_thread"))
     # NOTE: IPC scheduling policy lives in ``rt_object.flag`` (0=FIFO, 1=PRIO).
     # Decoding stays in the adapter's ``_ipc_policy``; the pretty-printer calls
     # it through ``StructField.formatter`` so the RTOS-neutral core reuses the
     # same decoder instead of duplicating the mapping as an enum_map.
     fields["policy"] = StructField(
-        "policy",
         ("parent", "parent", "flag"),
         summary=True,
     )
@@ -544,60 +584,52 @@ def build_thread_layout(
     f.update(_object_fields(0, object_type_names, thread_flag_field))
 
     # Thread scheduling list (separate from object list)
-    f["tlist"] = StructField("tlist", ("tlist",), kind="list")
+    f["tlist"] = StructField(("tlist",))
 
     # Stack and entry
-    f["sp"] = StructField("sp", ("sp",), kind="ptr", summary=True)
-    f["entry"] = StructField("entry", ("entry",), kind="ptr", summary=True)
-    f["parameter"] = StructField("parameter", ("parameter",), kind="ptr")
-    f["stack_addr"] = StructField("stack_addr", ("stack_addr",), kind="ptr")
-    f["stack_size"] = StructField("stack_size", ("stack_size",), summary=True)
+    f["sp"] = StructField(("sp",), kind="ptr", summary=True)
+    f["entry"] = StructField(("entry",), kind="ptr", summary=True)
+    f["parameter"] = StructField(("parameter",), kind="ptr")
+    f["stack_addr"] = StructField(("stack_addr",), kind="ptr")
+    f["stack_size"] = StructField(("stack_size",), summary=True)
 
     # Error and state
-    f["error"] = StructField("error", ("error",))
+    f["error"] = StructField(("error",))
     f["stat"] = StructField(
-        "stat", ("stat",), kind="enum", summary=True, enum_map=THREAD_STAT_NAMES
+        ("stat",), kind="enum", summary=True, enum_map=THREAD_STAT_NAMES
     )
 
     # SMP-conditional fields
     if cfg.smp:
-        f["bind_cpu"] = StructField("bind_cpu", ("bind_cpu",), summary=True)
-        f["oncpu"] = StructField("oncpu", ("oncpu",), summary=True)
-        f["scheduler_lock_nest"] = StructField(
-            "scheduler_lock_nest", ("scheduler_lock_nest",)
-        )
-        f["cpus_lock_nest"] = StructField("cpus_lock_nest", ("cpus_lock_nest",))
-        f["critical_lock_nest"] = StructField(
-            "critical_lock_nest", ("critical_lock_nest",)
-        )
+        f["bind_cpu"] = StructField(("bind_cpu",), summary=True)
+        f["oncpu"] = StructField(("oncpu",), summary=True)
+        f["scheduler_lock_nest"] = StructField(("scheduler_lock_nest",))
+        f["cpus_lock_nest"] = StructField(("cpus_lock_nest",))
+        f["critical_lock_nest"] = StructField(("critical_lock_nest",))
 
     # Priority
-    f["current_priority"] = StructField(
-        "current_priority", ("current_priority",), summary=True
-    )
+    f["current_priority"] = StructField(("current_priority",), summary=True)
     if cfg.thread_has_init_priority:
-        f["init_priority"] = StructField(
-            "init_priority", ("init_priority",), summary=True
-        )
-    f["number_mask"] = StructField("number_mask", ("number_mask",))
+        f["init_priority"] = StructField(("init_priority",), summary=True)
+    f["number_mask"] = StructField(("number_mask",))
 
     # Ticks
-    f["init_tick"] = StructField("init_tick", ("init_tick",))
-    f["remaining_tick"] = StructField("remaining_tick", ("remaining_tick",))
+    f["init_tick"] = StructField(("init_tick",))
+    f["remaining_tick"] = StructField(("remaining_tick",))
 
     # Embedded timer and cleanup
-    f["thread_timer"] = StructField("thread_timer", ("thread_timer",))
-    f["cleanup"] = StructField("cleanup", ("cleanup",), kind="ptr")
-    f["user_data"] = StructField("user_data", ("user_data",), kind="ptr")
+    f["thread_timer"] = StructField(("thread_timer",))
+    f["cleanup"] = StructField(("cleanup",), kind="ptr")
+    f["user_data"] = StructField(("user_data",), kind="ptr")
 
     # Optional config-conditional fields
     if cfg.using_event:
-        f["event_set"] = StructField("event_set", ("event_set",))
-        f["event_info"] = StructField("event_info", ("event_info",))
+        f["event_set"] = StructField(("event_set",))
+        f["event_info"] = StructField(("event_info",))
     if cfg.using_cpu_usage:
-        f["duration_tick"] = StructField("duration_tick", ("duration_tick",))
+        f["duration_tick"] = StructField(("duration_tick",))
     if cfg.thread_has_pthread_data:
-        f["pthread_data"] = StructField("pthread_data", ("pthread_data",), kind="ptr")
+        f["pthread_data"] = StructField(("pthread_data",), kind="ptr")
 
     return sl
 
@@ -610,23 +642,16 @@ def build_timer_layout(object_type_names: dict[int, str]) -> StructLayout:
     # timer interpretation is meaningful here; override the field with a
     # timer-specific bit map so the printer renders ``flag=ACTIVE|PERIODIC``.
     sl.fields["flag"] = StructField(
-        "flag",
         ("parent", "flag"),
         kind="flags",
         summary=True,
         enum_map=TIMER_FLAG_NAMES,
     )
-    sl.fields["row"] = StructField(
-        "row", ("row", 0), kind="list"
-    )  # row[0] for skip-list level 1
-    sl.fields["timeout_func"] = StructField(
-        "timeout_func", ("timeout_func",), kind="ptr", summary=True
-    )
-    sl.fields["parameter"] = StructField("parameter", ("parameter",), kind="ptr")
-    sl.fields["init_tick"] = StructField("init_tick", ("init_tick",), summary=True)
-    sl.fields["timeout_tick"] = StructField(
-        "timeout_tick", ("timeout_tick",), summary=True
-    )
+    sl.fields["row"] = StructField(("row", 0))  # row[0] for skip-list level 1
+    sl.fields["timeout_func"] = StructField(("timeout_func",), kind="ptr", summary=True)
+    sl.fields["parameter"] = StructField(("parameter",), kind="ptr")
+    sl.fields["init_tick"] = StructField(("init_tick",), summary=True)
+    sl.fields["timeout_tick"] = StructField(("timeout_tick",), summary=True)
     return sl
 
 
@@ -636,9 +661,9 @@ def build_semaphore_layout(
     """Build ``rt_semaphore`` layout (COUPLED: rtdef.h struct rt_semaphore)."""
     sl = StructLayout("struct rt_semaphore", display_name="Semaphore")
     sl.fields.update(_ipc_fields(object_type_names))  # parent.parent = rt_object
-    sl.fields["value"] = StructField("value", ("value",), summary=True)
+    sl.fields["value"] = StructField(("value",), summary=True)
     if version >= (3, 1, 3):
-        sl.fields["reserved"] = StructField("reserved", ("reserved",))
+        sl.fields["reserved"] = StructField(("reserved",))
     return sl
 
 
@@ -646,13 +671,10 @@ def build_mutex_layout(object_type_names: dict[int, str]) -> StructLayout:
     """Build ``rt_mutex`` layout (COUPLED: rtdef.h struct rt_mutex)."""
     sl = StructLayout("struct rt_mutex", display_name="Mutex")
     sl.fields.update(_ipc_fields(object_type_names))
-    sl.fields["value"] = StructField("value", ("value",), summary=True)
-    sl.fields["original_priority"] = StructField(
-        "original_priority", ("original_priority",), summary=True
-    )
-    sl.fields["hold"] = StructField("hold", ("hold",), summary=True)
+    sl.fields["value"] = StructField(("value",), summary=True)
+    sl.fields["original_priority"] = StructField(("original_priority",), summary=True)
+    sl.fields["hold"] = StructField(("hold",), summary=True)
     sl.fields["owner"] = StructField(
-        "owner",
         ("owner",),
         kind="ptr",
         summary=True,
@@ -667,7 +689,7 @@ def build_event_layout(object_type_names: dict[int, str]) -> StructLayout:
     sl.fields.update(_ipc_fields(object_type_names))
     # NOTE: the event bit-set is a mask, so hex keeps the individual bits
     # readable and matches the ``rtt events`` table's ``Set`` column.
-    sl.fields["set"] = StructField("set", ("set",), kind="hex", summary=True)
+    sl.fields["set"] = StructField(("set",), kind="hex", summary=True)
     return sl
 
 
@@ -675,14 +697,12 @@ def build_mailbox_layout(object_type_names: dict[int, str]) -> StructLayout:
     """Build ``rt_mailbox`` layout (COUPLED: rtdef.h struct rt_mailbox)."""
     sl = StructLayout("struct rt_mailbox", display_name="Mailbox")
     sl.fields.update(_ipc_fields(object_type_names))
-    sl.fields["msg_pool"] = StructField("msg_pool", ("msg_pool",), kind="ptr")
-    sl.fields["size"] = StructField("size", ("size",), summary=True)
-    sl.fields["entry"] = StructField("entry", ("entry",), summary=True)
-    sl.fields["in_offset"] = StructField("in_offset", ("in_offset",), summary=True)
-    sl.fields["out_offset"] = StructField("out_offset", ("out_offset",), summary=True)
-    sl.fields["suspend_sender_thread"] = StructField(
-        "suspend_sender_thread", ("suspend_sender_thread",), kind="list"
-    )
+    sl.fields["msg_pool"] = StructField(("msg_pool",), kind="ptr")
+    sl.fields["size"] = StructField(("size",), summary=True)
+    sl.fields["entry"] = StructField(("entry",), summary=True)
+    sl.fields["in_offset"] = StructField(("in_offset",), summary=True)
+    sl.fields["out_offset"] = StructField(("out_offset",), summary=True)
+    sl.fields["suspend_sender_thread"] = StructField(("suspend_sender_thread",))
     return sl
 
 
@@ -696,23 +716,15 @@ def build_messagequeue_layout(
     """
     sl = StructLayout("struct rt_messagequeue", display_name="MsgQueue")
     sl.fields.update(_ipc_fields(object_type_names))
-    sl.fields["msg_pool"] = StructField("msg_pool", ("msg_pool",), kind="ptr")
-    sl.fields["msg_size"] = StructField("msg_size", ("msg_size",), summary=True)
-    sl.fields["max_msgs"] = StructField("max_msgs", ("max_msgs",), summary=True)
-    sl.fields["entry"] = StructField("entry", ("entry",), summary=True)
-    sl.fields["msg_queue_head"] = StructField(
-        "msg_queue_head", ("msg_queue_head",), kind="ptr"
-    )
-    sl.fields["msg_queue_tail"] = StructField(
-        "msg_queue_tail", ("msg_queue_tail",), kind="ptr"
-    )
-    sl.fields["msg_queue_free"] = StructField(
-        "msg_queue_free", ("msg_queue_free",), kind="ptr"
-    )
+    sl.fields["msg_pool"] = StructField(("msg_pool",), kind="ptr")
+    sl.fields["msg_size"] = StructField(("msg_size",), summary=True)
+    sl.fields["max_msgs"] = StructField(("max_msgs",), summary=True)
+    sl.fields["entry"] = StructField(("entry",), summary=True)
+    sl.fields["msg_queue_head"] = StructField(("msg_queue_head",), kind="ptr")
+    sl.fields["msg_queue_tail"] = StructField(("msg_queue_tail",), kind="ptr")
+    sl.fields["msg_queue_free"] = StructField(("msg_queue_free",), kind="ptr")
     if _messagequeue_has_sender_list(version):
-        sl.fields["suspend_sender_thread"] = StructField(
-            "suspend_sender_thread", ("suspend_sender_thread",), kind="list"
-        )
+        sl.fields["suspend_sender_thread"] = StructField(("suspend_sender_thread",))
     return sl
 
 
@@ -720,12 +732,10 @@ def build_memheap_layout(object_type_names: dict[int, str]) -> StructLayout:
     """Build ``rt_memheap`` layout (COUPLED: rtdef.h struct rt_memheap)."""
     sl = StructLayout("struct rt_memheap", display_name="MemHeap")
     sl.fields.update(_object_fields(1, object_type_names))  # parent = rt_object
-    sl.fields["start_addr"] = StructField("start_addr", ("start_addr",), kind="ptr")
-    sl.fields["pool_size"] = StructField("pool_size", ("pool_size",), summary=True)
-    sl.fields["available_size"] = StructField(
-        "available_size", ("available_size",), summary=True
-    )
-    sl.fields["max_used_size"] = StructField("max_used_size", ("max_used_size",))
+    sl.fields["start_addr"] = StructField(("start_addr",), kind="ptr")
+    sl.fields["pool_size"] = StructField(("pool_size",), summary=True)
+    sl.fields["available_size"] = StructField(("available_size",), summary=True)
+    sl.fields["max_used_size"] = StructField(("max_used_size",))
     return sl
 
 
@@ -733,26 +743,18 @@ def build_mempool_layout(object_type_names: dict[int, str]) -> StructLayout:
     """Build ``rt_mempool`` layout (COUPLED: rtdef.h struct rt_mempool)."""
     sl = StructLayout("struct rt_mempool", display_name="MemPool")
     sl.fields.update(_object_fields(1, object_type_names))  # parent = rt_object
-    sl.fields["start_address"] = StructField(
-        "start_address", ("start_address",), kind="ptr"
-    )
-    sl.fields["size"] = StructField("size", ("size",), summary=True)
-    sl.fields["block_size"] = StructField("block_size", ("block_size",), summary=True)
-    sl.fields["block_total_count"] = StructField(
-        "block_total_count", ("block_total_count",), summary=True
-    )
-    sl.fields["block_free_count"] = StructField(
-        "block_free_count", ("block_free_count",), summary=True
-    )
+    sl.fields["start_address"] = StructField(("start_address",), kind="ptr")
+    sl.fields["size"] = StructField(("size",), summary=True)
+    sl.fields["block_size"] = StructField(("block_size",), summary=True)
+    sl.fields["block_total_count"] = StructField(("block_total_count",), summary=True)
+    sl.fields["block_free_count"] = StructField(("block_free_count",), summary=True)
     # NOTE: block_list is the free-block singly-linked list head; it is only
     # consumed by detail diagnostics, never by the default table.
-    sl.fields["block_list"] = StructField("block_list", ("block_list",), kind="ptr")
+    sl.fields["block_list"] = StructField(("block_list",), kind="ptr")
     # NOTE: waiters are counted by traversing the suspend list on every
     # version; the cached suspend_thread_count was removed in later releases
     # so the layout must describe the list itself.
-    sl.fields["suspend_thread"] = StructField(
-        "suspend_thread", ("suspend_thread",), kind="list"
-    )
+    sl.fields["suspend_thread"] = StructField(("suspend_thread",))
     return sl
 
 
@@ -760,11 +762,11 @@ def build_memory_layout(object_type_names: dict[int, str]) -> StructLayout:
     """Build ``rt_memory`` layout (RT-Thread 4.1.x heap object)."""
     sl = StructLayout("struct rt_memory")
     sl.fields.update(_object_fields(1, object_type_names))  # parent = rt_object
-    sl.fields["algorithm"] = StructField("algorithm", ("algorithm",), kind="string")
-    sl.fields["address"] = StructField("address", ("address",), kind="ptr")
-    sl.fields["total"] = StructField("total", ("total",), summary=True)
-    sl.fields["used"] = StructField("used", ("used",), summary=True)
-    sl.fields["max"] = StructField("max", ("max",), summary=True)
+    sl.fields["algorithm"] = StructField(("algorithm",), kind="string")
+    sl.fields["address"] = StructField(("address",), kind="ptr")
+    sl.fields["total"] = StructField(("total",), summary=True)
+    sl.fields["used"] = StructField(("used",), summary=True)
+    sl.fields["max"] = StructField(("max",), summary=True)
     return sl
 
 
@@ -775,24 +777,22 @@ def build_heap_mem_layout(cfg: RtConfig) -> StructLayout:
     array between the prev/next links and the data payload.
     """
     sl = StructLayout("struct heap_mem")
-    sl.fields["magic"] = StructField("magic", ("magic",))
-    sl.fields["used"] = StructField("used", ("used",))
-    sl.fields["next"] = StructField("next", ("next",))
-    sl.fields["prev"] = StructField("prev", ("prev",))
+    sl.fields["magic"] = StructField(("magic",))
+    sl.fields["used"] = StructField(("used",))
+    sl.fields["next"] = StructField(("next",))
+    sl.fields["prev"] = StructField(("prev",))
     if cfg.using_memtrace:
-        sl.fields["thread"] = StructField("thread", ("thread",), kind="string")
+        sl.fields["thread"] = StructField(("thread",), kind="string")
     return sl
 
 
 def build_small_mem_layout() -> StructLayout:
     """Build the 4.1 small_mem object ``struct rt_small_mem`` (COUPLED)."""
     sl = StructLayout("struct rt_small_mem")
-    sl.fields["heap_ptr"] = StructField("heap_ptr", ("heap_ptr",), kind="ptr")
-    sl.fields["heap_end"] = StructField("heap_end", ("heap_end",), kind="ptr")
-    sl.fields["lfree"] = StructField("lfree", ("lfree",), kind="ptr")
-    sl.fields["mem_size_aligned"] = StructField(
-        "mem_size_aligned", ("mem_size_aligned",)
-    )
+    sl.fields["heap_ptr"] = StructField(("heap_ptr",), kind="ptr")
+    sl.fields["heap_end"] = StructField(("heap_end",), kind="ptr")
+    sl.fields["lfree"] = StructField(("lfree",), kind="ptr")
+    sl.fields["mem_size_aligned"] = StructField(("mem_size_aligned",))
     return sl
 
 
@@ -803,11 +803,11 @@ def build_small_mem_item_layout(cfg: RtConfig) -> StructLayout:
     exactly like ``struct heap_mem``.
     """
     sl = StructLayout("struct rt_small_mem_item")
-    sl.fields["pool_ptr"] = StructField("pool_ptr", ("pool_ptr",))
-    sl.fields["next"] = StructField("next", ("next",))
-    sl.fields["prev"] = StructField("prev", ("prev",))
+    sl.fields["pool_ptr"] = StructField(("pool_ptr",))
+    sl.fields["next"] = StructField(("next",))
+    sl.fields["prev"] = StructField(("prev",))
     if cfg.using_memtrace:
-        sl.fields["thread"] = StructField("thread", ("thread",), kind="string")
+        sl.fields["thread"] = StructField(("thread",), kind="string")
     return sl
 
 
@@ -818,13 +818,13 @@ def build_memheap_item_layout(cfg: RtConfig) -> StructLayout:
     thread's name for per-thread occupancy diagnostics.
     """
     sl = StructLayout("struct rt_memheap_item")
-    sl.fields["magic"] = StructField("magic", ("magic",))
-    sl.fields["pool_ptr"] = StructField("pool_ptr", ("pool_ptr",), kind="ptr")
-    sl.fields["next"] = StructField("next", ("next",), kind="ptr")
-    sl.fields["prev"] = StructField("prev", ("prev",), kind="ptr")
+    sl.fields["magic"] = StructField(("magic",))
+    sl.fields["pool_ptr"] = StructField(("pool_ptr",), kind="ptr")
+    sl.fields["next"] = StructField(("next",), kind="ptr")
+    sl.fields["prev"] = StructField(("prev",), kind="ptr")
     if cfg.using_memtrace:
         sl.fields["owner_thread_name"] = StructField(
-            "owner_thread_name", ("owner_thread_name",), kind="string"
+            ("owner_thread_name",), kind="string"
         )
     return sl
 
@@ -832,23 +832,23 @@ def build_memheap_item_layout(cfg: RtConfig) -> StructLayout:
 def build_slab_layout() -> StructLayout:
     """Build the 4.1 slab object ``struct rt_slab`` fields used by page walks."""
     sl = StructLayout("struct rt_slab")
-    sl.fields["heap_start"] = StructField("heap_start", ("heap_start",))
-    sl.fields["heap_end"] = StructField("heap_end", ("heap_end",))
-    sl.fields["memusage"] = StructField("memusage", ("memusage",), kind="ptr")
+    sl.fields["heap_start"] = StructField(("heap_start",))
+    sl.fields["heap_end"] = StructField(("heap_end",))
+    sl.fields["memusage"] = StructField(("memusage",), kind="ptr")
     return sl
 
 
 def build_object_information_layout() -> StructLayout:
     """Build ``rt_object_information`` layout (COUPLED: rtdef.h)."""
     sl = StructLayout("struct rt_object_information")
-    sl.fields["type"] = StructField("type", ("type",), kind="enum")
-    sl.fields["object_list"] = StructField("object_list", ("object_list",), kind="list")
-    sl.fields["object_size"] = StructField("object_size", ("object_size",))
+    sl.fields["type"] = StructField(("type",), kind="enum")
+    sl.fields["object_list"] = StructField(("object_list",))
+    sl.fields["object_size"] = StructField(("object_size",))
     return sl
 
 
-def object_information_layout(kl: KernelLayout) -> StructLayout | None:
-    """Return the RT-Thread object-registry layout from a kernel layout."""
+def object_information_layout(kl: RtThreadLayout) -> StructLayout | None:
+    """Return the RT-Thread object-registry layout from an adapter layout."""
     return kl.structs.get("struct rt_object_information")
 
 
@@ -939,12 +939,12 @@ def _build_list_hooks(
 
 def build_layouts(
     cfg: RtConfig, version: tuple[int, int, int] = (4, 1, 1)
-) -> KernelLayout:
-    """Assemble a complete ``KernelLayout`` from the probed configuration.
+) -> RtThreadLayout:
+    """Assemble a complete ``RtThreadLayout`` from the probed configuration.
 
     This is the main entry point for the RT-Thread adapter. The resulting
-    ``KernelLayout`` is passed to ``rtthread.navigation`` and
-    ``core.layout`` for traversal and pretty-printer registration.
+    ``RtThreadLayout`` is passed to ``rtthread.navigation`` and
+    ``core.printers`` for traversal and pretty-printer registration.
 
     Args:
         cfg: Probed ``RtConfig`` from ``detect_config``.
@@ -952,11 +952,11 @@ def build_layouts(
             preserves the historical 4.x behavior for direct API callers.
 
     Returns:
-        ``KernelLayout`` with struct layouts, list hooks, and object types.
+        ``RtThreadLayout`` with struct layouts, list hooks, and object types.
     """
     object_codes = _object_codes(version)
     object_type_names = _object_type_names(object_codes)
-    kl = KernelLayout(
+    kl = RtThreadLayout(
         stack_grows_up=cfg.stack_grows_up,
         cpu_count=cfg.cpu_count,
         object_codes=object_codes,

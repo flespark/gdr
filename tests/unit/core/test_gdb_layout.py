@@ -252,7 +252,7 @@ def test_value_at_degrades_on_zero_or_missing_type(monkeypatch):
 
 
 def _sl_with_field(name: str, path) -> StructLayout:
-    return StructLayout("struct item", fields={name: StructField(name, path)})
+    return StructLayout("struct item", fields={name: StructField(path)})
 
 
 class _OffsetGdb(_FakeGdb):

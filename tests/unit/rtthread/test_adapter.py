@@ -7,7 +7,7 @@ from collections.abc import Mapping
 import pytest
 
 import rtthread.adapter as adapter_module
-from core.layout import KernelLayout, StructField, StructLayout
+from core.layout import StructField, StructLayout
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import (
     Event,
@@ -19,13 +19,12 @@ from rtthread.adapter import (
     Timer,
 )
 from rtthread.diagnostics import HeapInfo
+from rtthread.layout import ObjectTypeInfo, RtThreadLayout
 from rtthread.stackpc import SavedPc, SavedPcLayout, selected_saved_pc_layout
 
 
 def _type_info(code: int, struct_name: str, name: str, *, enabled: bool = True):
     """Build an ObjectTypeInfo with the registry-path fields these tests ignore."""
-    from core.layout import ObjectTypeInfo
-
     return ObjectTypeInfo(
         type_code=code,
         struct_name=struct_name,
@@ -38,7 +37,7 @@ def _type_info(code: int, struct_name: str, name: str, *, enabled: bool = True):
 
 def test_task_table_entry_cell_carries_the_entry_source(monkeypatch):
     """The Entry cell names the source line its thread entry starts at."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     thread = adapter_module.Thread(name="tshell", entry=0x600BCC00)
     monkeypatch.setattr(adapter_module, "get_current_thread", lambda: None)
     monkeypatch.setattr(adapter_module, "value_address", lambda _value: 0x1234)
@@ -70,7 +69,7 @@ def test_task_table_entry_cell_carries_the_entry_source(monkeypatch):
 def test_high_water_build_advice_only_when_all_tasks_are_unavailable(
     monkeypatch, marks, hint
 ):
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     threads = [
         adapter_module.Thread(name="worker", max_stack_used=value) for value in marks
     ]
@@ -90,7 +89,7 @@ def test_task_table_reads_current_task_once(monkeypatch):
     current_reads = 0
     converted: list[tuple[object, int]] = []
     values = [object(), object(), object()]
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
 
     def current_task():
         nonlocal current_reads
@@ -130,7 +129,7 @@ def test_smp_task_summary_uses_real_oncpu(monkeypatch):
         oncpu=1,
         bind_cpu=0,
     )
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(cpu_count=2))
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(cpu_count=2))
     monkeypatch.setattr(
         adapter_module, "value_to_thread", lambda _value, _layout: current_thread
     )
@@ -147,7 +146,7 @@ def test_up_task_summary_keeps_core_zero_marker(monkeypatch):
     from rtthread.adapter import Thread
 
     current_thread = Thread(name="main", address=0x3000, oncpu=None, bind_cpu=None)
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         adapter_module, "value_to_thread", lambda _value, _layout: current_thread
     )
@@ -165,7 +164,7 @@ def test_timer_table_symbolizes_and_falls_back_to_addresses(monkeypatch):
         Timer(name="null", callback=0),
     ]
     looked_up: list[int] = []
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(adapter_module, "iter_timers", lambda _layout: iter(timers))
     monkeypatch.setattr(adapter_module, "value_to_timer", lambda value, _layout: value)
     monkeypatch.setattr(adapter_module, "get_tick", lambda: 123)
@@ -294,11 +293,11 @@ def test_ipc_object_tables_use_their_own_registry_route(
     """Each IPC command converts only its own registered object type."""
     value = object()
     type_code = 7
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={struct_name: StructLayout(struct_name)},
         object_codes={kind: type_code},
     )
-    calls: list[tuple[int, KernelLayout]] = []
+    calls: list[tuple[int, RtThreadLayout]] = []
     monkeypatch.setattr(
         adapter_module,
         "iter_objects",
@@ -330,13 +329,13 @@ def test_ipc_object_tables_use_their_own_registry_route(
 
 def test_object_detail_returns_none_for_unknown_kind():
     """A kind outside the adapter's tables is reported as not enumerable."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     assert adapter.object_detail("device", "whatever") is None
 
 
 def test_object_detail_reports_not_found(monkeypatch):
     """A missing object yields an explicit ``found=False`` result."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(adapter_module, "find_thread", lambda _name, _layout: None)
 
     detail = adapter.object_detail("task", "missing")
@@ -349,7 +348,7 @@ def test_object_detail_task_uses_thread_builder(monkeypatch):
     """Thread detail includes the public thread fields at one shared address width."""
     thread = object()
     detail_pairs = [("Name", "worker1"), ("Address", "0x1000")]
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(adapter_module, "find_thread", lambda _name, _layout: thread)
     monkeypatch.setattr(
         adapter_module, "value_to_thread", lambda _value, _layout: thread
@@ -379,7 +378,7 @@ def test_object_detail_ipc_kinds_use_their_converter_and_builder(
     kind, expected_pairs, monkeypatch
 ):
     """Every IPC kind converts its value then builds its own detail pairs."""
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     adapter = adapter_module.RtThreadAdapter(layout)
     value = object()
     converted = object()
@@ -416,7 +415,7 @@ def test_object_detail_ipc_kinds_use_their_converter_and_builder(
 
 def test_event_detail_appends_waiter_conditions(monkeypatch):
     """Event detail pairs each waiter with its mask and AND/OR/CLEAR mode."""
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     adapter = adapter_module.RtThreadAdapter(layout)
     event = object()
     type_code = 7
@@ -454,15 +453,13 @@ def test_event_detail_appends_waiter_conditions(monkeypatch):
 
 def test_ipc_detail_pairs_include_policy_and_waiters(monkeypatch):
     """Singular IPC detail reuses table policy and waiter diagnostics."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_semaphore": StructLayout(
                 "struct rt_semaphore",
                 fields={
-                    "flag": StructField("flag", ("flag",)),
-                    "suspend_thread": StructField(
-                        "suspend_thread", ("suspend_thread",)
-                    ),
+                    "flag": StructField(("flag",)),
+                    "suspend_thread": StructField(("suspend_thread",)),
                 },
             )
         }
@@ -493,7 +490,7 @@ def test_ipc_detail_pairs_include_policy_and_waiters(monkeypatch):
 
 def test_timer_detail_includes_tick_detail(monkeypatch):
     """Timer detail reports the tick snapshot used for its expiry calculation."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     value = object()
     timer = Timer(name="heartbeat", active=True, timeout_tick=125)
     monkeypatch.setattr(
@@ -525,7 +522,7 @@ def test_event_mode_decodes_and_or_clear_bits():
 
 def test_waiter_summary_leads_with_count(monkeypatch):
     """The ``count@names`` summary keeps the count first for truncation."""
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     value = object()
     monkeypatch.setattr(
         adapter_module,
@@ -542,7 +539,7 @@ def test_waiter_summary_leads_with_count(monkeypatch):
 
 def test_waiter_summary_shows_zero_for_an_empty_list(monkeypatch):
     """An empty wait list renders as ``0``, never a fabricated N/A."""
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     monkeypatch.setattr(
         adapter_module, "suspend_thread_names", lambda _v, _l, _s, _f: []
     )
@@ -556,7 +553,7 @@ def test_waiter_summary_shows_zero_for_an_empty_list(monkeypatch):
 
 def test_waiter_summary_shows_na_when_field_is_unavailable():
     """A missing field (e.g. old MQ sender list) is N/A, not a fake 0."""
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     summary = adapter_module._waiter_summary(
         object(),
         layout,
@@ -570,7 +567,7 @@ def test_waiter_summary_shows_na_when_field_is_unavailable():
 
 def test_mailbox_table_splits_receiver_and_sender_waiters(monkeypatch):
     """Mailbox waiters distinguish receiver and sender suspend lists."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")},
         object_codes={"mailbox": 5},
     )
@@ -627,7 +624,7 @@ def test_mailbox_table_splits_receiver_and_sender_waiters(monkeypatch):
 
 def test_messagequeue_table_honors_sender_list_availability(monkeypatch):
     """MQ sender waiters render as N/A when the field is absent by version."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_messagequeue": StructLayout("struct rt_messagequeue")},
         object_codes={"msgqueue": 6},
     )
@@ -687,7 +684,7 @@ def test_system_summary_copies_heap_snapshot_fields(monkeypatch):
     """System summary carries structured heap snapshot fields, not a display line."""
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -714,7 +711,7 @@ def test_system_summary_keeps_missing_heap_counters(monkeypatch):
     """Missing heap symbols do not fall back to calling ``rt_memory_info``."""
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -739,7 +736,7 @@ def test_system_summary_keeps_partial_heap_counters(monkeypatch):
     """A one-sided snapshot still exposes the known counter as an int."""
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(adapter, "_task_views", list)
     monkeypatch.setattr(adapter, "scheduler_state", lambda: None)
     monkeypatch.setattr(adapter_module, "get_tick", lambda: None)
@@ -771,7 +768,7 @@ def test_system_summary_omits_none_heap_allocator(monkeypatch):
     """``heap_type=none`` reports allocator unavailable and omits heap_status."""
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="none")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="none")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -797,7 +794,7 @@ def test_system_summary_falls_back_to_a_closed_heap_walk(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -830,7 +827,7 @@ def test_system_summary_does_not_use_truncated_or_slab_estimates(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -864,7 +861,7 @@ def test_system_summary_reports_a_corrupt_heap_walk(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -898,7 +895,7 @@ def test_system_summary_reports_overrun_when_used_exceeds_total(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(adapter, "_task_views", list)
     monkeypatch.setattr(adapter, "scheduler_state", lambda: None)
     monkeypatch.setattr(adapter_module, "get_tick", lambda: None)
@@ -945,7 +942,7 @@ def test_heap_basic_pairs_report_na_missing_values(monkeypatch):
     """Basics render missing counters as N/A and MEMTRACE status explicitly."""
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="none")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="none")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -970,7 +967,7 @@ def test_heap_basic_pairs_report_enabled_memtrace(monkeypatch):
     """MEMTRACE renders ``enabled`` when a block header carries owner names."""
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -992,7 +989,7 @@ def test_heap_basic_pairs_report_enabled_memtrace(monkeypatch):
 
 
 def test_a9_stackpc_fallback_requires_arm_application_isa_and_version(monkeypatch):
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), version=(3, 1, 2))
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), version=(3, 1, 2))
     monkeypatch.setattr(adapter_module, "gdb", object())
 
     class _Address:
@@ -1039,7 +1036,7 @@ def test_a9_saved_pc_layout_requires_arm_application_isa_and_exit_path():
 
 
 def test_unverified_m_profile_does_not_use_version_width_saved_pc_guess(monkeypatch):
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), version=(4, 0, 5))
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), version=(4, 0, 5))
     monkeypatch.setattr(adapter_module, "gdb", object())
     monkeypatch.setattr(
         "rtthread.backtrace.unwind_gdb.eval_identifier",
@@ -1060,7 +1057,7 @@ def test_unverified_m_profile_does_not_use_version_width_saved_pc_guess(monkeypa
 
 
 def test_unknown_isa_does_not_use_version_based_saved_pc_guess(monkeypatch):
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), version=(3, 1, 2))
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), version=(3, 1, 2))
     monkeypatch.setattr(adapter_module, "gdb", object())
     monkeypatch.setattr(
         "rtthread.backtrace.unwind_gdb._backtrace_context",
@@ -1080,7 +1077,7 @@ def test_heap_basic_pairs_fall_back_to_a_closed_walk(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -1114,7 +1111,7 @@ def test_heap_basic_pairs_do_not_use_truncated_walk_sizes(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -1148,7 +1145,7 @@ def test_heap_report_walks_the_heap_once(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     walks = {"count": 0}
 
     def walk(_heap_type, _kl):
@@ -1194,7 +1191,7 @@ def test_heap_detail_formats_the_blocks_line(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     adapter = adapter_module.RtThreadAdapter(layout, heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
@@ -1222,7 +1219,7 @@ def test_heap_detail_is_none_when_walk_unresolvable(monkeypatch):
     """An unresolvable block chain keeps the snapshot but no walk result."""
     from rtthread.navigation import HeapSnapshot
 
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     adapter = adapter_module.RtThreadAdapter(layout, heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
@@ -1241,7 +1238,7 @@ def test_heap_detail_marks_corrupt_walks(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="memheap")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="memheap")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -1267,7 +1264,7 @@ def test_heap_detail_marks_truncated_walks_without_changing_status(monkeypatch):
     from rtthread.diagnostics import HeapWalk
     from rtthread.navigation import HeapSnapshot
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter_module,
         "get_heap_snapshot",
@@ -1334,18 +1331,18 @@ def test_event_detail_pairs_each_waiter_with_its_wait_condition(monkeypatch):
     Without this the reader sees the event's current set and a waiter list but
     cannot tell which bits that waiter is still missing.
     """
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_event": StructLayout(
                 "struct rt_event",
-                {"suspend_thread": StructField("suspend_thread", ("suspend_thread",))},
+                {"suspend_thread": StructField(("suspend_thread",))},
             ),
             "struct rt_thread": StructLayout(
                 "struct rt_thread",
                 {
-                    "name": StructField("name", ("name",)),
-                    "event_set": StructField("event_set", ("event_set",)),
-                    "event_info": StructField("event_info", ("event_info",)),
+                    "name": StructField(("name",)),
+                    "event_set": StructField(("event_set",)),
+                    "event_info": StructField(("event_info",)),
                 },
             ),
         }
@@ -1380,7 +1377,9 @@ def test_event_detail_pairs_each_waiter_with_its_wait_condition(monkeypatch):
 
 def test_event_detail_without_thread_layout_keeps_the_base_pairs(monkeypatch):
     """A build with no rt_thread layout still renders the event itself."""
-    layout = KernelLayout(structs={"struct rt_event": StructLayout("struct rt_event")})
+    layout = RtThreadLayout(
+        structs={"struct rt_event": StructLayout("struct rt_event")}
+    )
     monkeypatch.setattr(
         adapter_module.views, "event_detail", lambda _event: [("Set", "0x1")]
     )
@@ -1396,20 +1395,16 @@ def test_event_detail_without_thread_layout_keeps_the_base_pairs(monkeypatch):
     ("fields", "expected"),
     [
         ({}, False),
-        ({"thread": StructField("thread", ("thread",))}, True),
+        ({"thread": StructField(("thread",))}, True),
         (
-            {
-                "owner_thread_name": StructField(
-                    "owner_thread_name", ("owner_thread_name",)
-                )
-            },
+            {"owner_thread_name": StructField(("owner_thread_name",))},
             True,
         ),
     ],
 )
 def test_memtrace_enabled_follows_the_probed_block_header(fields, expected):
     """MEMTRACE owner names are reported from the header layout, not a guess."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_small_mem_item": StructLayout("item", fields)}
     )
 
@@ -1424,7 +1419,7 @@ def test_object_counts_skips_disabled_object_types(monkeypatch):
     Zero would read as "none exist" when the truth is "this build cannot have
     any", which is the distinction the object summary exists to preserve.
     """
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         object_types={
             0: _type_info(0, "struct rt_thread", "thread"),
             1: _type_info(1, "struct rt_semaphore", "semaphore"),
@@ -1445,14 +1440,14 @@ def test_object_counts_skips_disabled_object_types(monkeypatch):
 
 def test_registered_objects_returns_none_without_a_route():
     """A missing struct or type code means "not enumerable", not an empty list."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
 
     assert adapter._registered_objects("semaphore", "struct rt_semaphore") is None
     assert adapter.object_table("semaphore") is None
 
 
 def _converter_layout(struct_name: str, *, stack_grows_up=None, cpu_count=None):
-    return KernelLayout(
+    return RtThreadLayout(
         structs={struct_name: StructLayout(struct_name)},
         stack_grows_up=stack_grows_up,
         cpu_count=cpu_count,
@@ -1764,7 +1759,7 @@ def test_value_to_mempool_reads_the_block_counts(monkeypatch):
 
 def test_event_detail_without_a_wait_list_head_keeps_the_base_pairs(monkeypatch):
     """An unreadable event wait-list head is not an empty waiter list."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_event": StructLayout("struct rt_event"),
             "struct rt_thread": StructLayout("struct rt_thread"),
@@ -1783,8 +1778,8 @@ def test_event_detail_without_a_wait_list_head_keeps_the_base_pairs(monkeypatch)
 
 def test_adapter_installs_the_ipc_policy_formatter_on_layout_fields():
     """The IPC policy decoder reaches the pretty-printer through the layout."""
-    policy = StructField("policy", ("policy",))
-    layout = KernelLayout(
+    policy = StructField(("policy",))
+    layout = RtThreadLayout(
         structs={
             "struct rt_semaphore": StructLayout(
                 "struct rt_semaphore", fields={"policy": policy}
@@ -1799,7 +1794,7 @@ def test_adapter_installs_the_ipc_policy_formatter_on_layout_fields():
 
 def test_find_task_and_find_object_return_only_found_values(monkeypatch):
     """Both finders report ``None`` for anything but an unambiguous match."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         adapter,
         "resolve_target",
@@ -1821,7 +1816,7 @@ def test_find_task_and_find_object_return_only_found_values(monkeypatch):
 
 def test_object_summary_table_counts_every_enabled_kind(monkeypatch):
     """Counts come from the registry with an explicit provenance column."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         object_types={
             1: _type_info(1, "struct rt_thread", "thread"),
             2: _type_info(2, "struct rt_semaphore", "semaphore"),
@@ -1850,14 +1845,14 @@ def test_object_summary_table_counts_every_enabled_kind(monkeypatch):
 )
 def test_object_table_is_none_without_a_registry_route(kind):
     """A kind the layout does not register has no table to print."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
 
     assert adapter.object_table(kind) is None
 
 
 def test_object_table_is_none_for_an_unknown_kind():
     """An unrecognized kind falls through every table branch."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
 
     assert adapter.object_table("device") is None
 
@@ -1871,7 +1866,7 @@ class _TimerValue:
 
 def test_timer_table_records_registry_and_active_list_provenance(monkeypatch):
     """Registry-only, active-only and unproven timers each say so in ``Src``."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(object_codes={"timer": 9}))
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(object_codes={"timer": 9}))
     registered_only, active_only, unproven = (
         _TimerValue(0x1000),
         _TimerValue(0x2000),
@@ -1923,7 +1918,7 @@ def test_timer_table_without_a_timer_object_code_has_no_registry_evidence(
     monkeypatch,
 ):
     """A layout without a timer code proves only the active skip-lists."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     timer = _TimerValue(0x2000)
     monkeypatch.setattr(adapter_module, "get_tick", lambda: None)
     monkeypatch.setattr(
@@ -1955,7 +1950,7 @@ def test_timer_table_without_a_timer_object_code_has_no_registry_evidence(
 
 def test_object_detail_carries_the_ambiguity_message(monkeypatch):
     """An ambiguous reference keeps its explanation instead of a bare miss."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         adapter,
         "resolve_target",
@@ -1973,7 +1968,7 @@ def test_object_detail_carries_the_ambiguity_message(monkeypatch):
 
 def test_object_detail_is_none_for_a_kind_without_a_builder(monkeypatch):
     """A resolved object of a non-detail kind has no property list."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(object_codes={"device": 4}))
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(object_codes={"device": 4}))
     monkeypatch.setattr(
         adapter,
         "resolve_target",
@@ -1985,7 +1980,7 @@ def test_object_detail_is_none_for_a_kind_without_a_builder(monkeypatch):
 
 def test_iter_tasks_yields_the_registry_threads(monkeypatch):
     """Task iteration is the registry walk, in registry order."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(adapter_module, "iter_threads", lambda _layout: iter([1, 2]))
 
     assert list(adapter.iter_tasks()) == [1, 2]
@@ -1993,7 +1988,7 @@ def test_iter_tasks_yields_the_registry_threads(monkeypatch):
 
 def test_task_view_names_an_unknown_thread_state(monkeypatch):
     """An out-of-range stat byte renders as Unknown rather than a real state."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         adapter_module,
         "value_to_thread",
@@ -2012,7 +2007,7 @@ def test_task_view_names_an_unknown_thread_state(monkeypatch):
 
 def test_reset_drops_the_image_derived_decisions():
     """Reset clears the cached saved-PC layout and unwind tables."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     adapter._saved_pc_resolved = True
     adapter._unwind_cache = ("key", None)
 
@@ -2027,7 +2022,7 @@ def test_backtrace_delegates_to_the_rtthread_driver(monkeypatch):
     """The adapter's backtrace is the RT-Thread driver, not a second unwinder."""
     import rtthread.backtrace.unwind_gdb as unwind_gdb
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         unwind_gdb,
         "backtrace",
@@ -2039,7 +2034,7 @@ def test_backtrace_delegates_to_the_rtthread_driver(monkeypatch):
 
 def test_detail_table_merges_every_object_of_a_kind(monkeypatch):
     """One row per object; repeated per-entry keys collapse into one column."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         adapter_module, "iter_threads", lambda _layout: iter([object(), object()])
     )
@@ -2065,7 +2060,7 @@ def test_detail_table_merges_every_object_of_a_kind(monkeypatch):
 def test_detail_table_drops_the_kind_and_tick_columns_for_ipc_kinds(monkeypatch):
     """``Type`` and ``KernelTick`` repeat the table and System rows."""
     adapter = adapter_module.RtThreadAdapter(
-        KernelLayout(object_codes={"semaphore": 2})
+        RtThreadLayout(object_codes={"semaphore": 2})
     )
     monkeypatch.setattr(
         adapter_module, "iter_objects", lambda _code, _layout: iter([object()])
@@ -2085,14 +2080,14 @@ def test_detail_table_drops_the_kind_and_tick_columns_for_ipc_kinds(monkeypatch)
 
 def test_detail_table_is_none_for_a_kind_that_is_not_enumerable():
     """A kind with no registry route produces no table at all."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
 
     assert adapter.detail_table("device") is None
 
 
 def test_detail_table_is_none_when_a_row_has_no_builder(monkeypatch):
     """A single unbuildable row drops the whole table rather than half of it."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         adapter_module, "iter_threads", lambda _layout: iter([object()])
     )
@@ -2103,7 +2098,7 @@ def test_detail_table_is_none_when_a_row_has_no_builder(monkeypatch):
 
 def test_detail_table_iterates_timers_for_the_timer_kind(monkeypatch):
     """The timer kind reads the timer traversal, not the object registry."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(adapter_module, "iter_timers", lambda _layout: iter(()))
     monkeypatch.setattr(
         adapter_module,
@@ -2121,7 +2116,7 @@ def test_ipc_detail_dispatch_ignores_a_kind_outside_the_wait_list_map(
     monkeypatch,
 ):
     """A builder kind without a wait-list struct appends no waiter pairs."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setitem(
         adapter_module._DETAIL_BUILDERS,
         "device",
@@ -2165,7 +2160,7 @@ def test_thread_pc_degrades_when_the_newest_frame_cannot_be_read(monkeypatch):
 
     monkeypatch.setattr(adapter_module, "gdb", _BacktraceGdb())
     monkeypatch.setattr(unwind_gdb, "is_arm_pre_first_task", lambda _gdb: False)
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
 
     assert adapter._thread_pc(adapter_module.Thread(sp=0x1000), is_current=True) is (
         None
@@ -2184,7 +2179,7 @@ def test_thread_pc_skips_the_running_frame_before_the_first_task(monkeypatch):
         "verified_thread_pc",
         lambda _sp, _entry, endian=None: 0x1234 if endian == "little" else None,
     )
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(adapter, "_saved_pc_setup", lambda: None)
 
     assert (
@@ -2198,7 +2193,7 @@ def test_thread_pc_skips_the_running_frame_before_the_first_task(monkeypatch):
 def test_thread_pc_is_none_without_a_saved_stack_pointer(monkeypatch):
     """A thread that has never run has no saved frame to decode."""
     monkeypatch.setattr(adapter_module, "gdb", _BacktraceGdb())
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
 
     assert adapter._thread_pc(adapter_module.Thread(sp=0), is_current=False) is None
 
@@ -2217,7 +2212,7 @@ def test_thread_pc_decodes_the_switch_frame_through_the_proven_layout(monkeypatc
         return SavedPc(0x4444, "switch")
 
     monkeypatch.setattr(adapter_module, "decode_saved_pc", fake_decode)
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(adapter, "_saved_pc_setup", lambda: (layout, 0x3000))
 
     pc = adapter._thread_pc(
@@ -2235,7 +2230,7 @@ def test_thread_pc_is_none_when_the_switch_frame_is_unproven(monkeypatch):
     monkeypatch.setattr(adapter_module, "gdb", _BacktraceGdb())
     monkeypatch.setattr(adapter_module, "arch_or_default", lambda: (4, "little"))
     monkeypatch.setattr(adapter_module, "decode_saved_pc", lambda *_a, **_k: None)
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     monkeypatch.setattr(
         adapter, "_saved_pc_setup", lambda: (SavedPcLayout(0, 4, "arm_bl"), 0x3000)
     )
@@ -2247,13 +2242,13 @@ def test_thread_pc_is_none_when_the_switch_frame_is_unproven(monkeypatch):
 
 def test_smp_task_table_adds_the_cpu_affinity_columns(monkeypatch):
     """An SMP thread struct widens the table with CPU and Bind."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_thread": StructLayout(
                 "struct rt_thread",
                 fields={
-                    "oncpu": StructField("oncpu", ("oncpu",)),
-                    "bind_cpu": StructField("bind_cpu", ("bind_cpu",)),
+                    "oncpu": StructField(("oncpu",)),
+                    "bind_cpu": StructField(("bind_cpu",)),
                 },
             )
         }
@@ -2282,7 +2277,7 @@ def test_smp_task_table_adds_the_cpu_affinity_columns(monkeypatch):
 
 def test_system_summary_counts_states_and_names_the_current_thread(monkeypatch):
     """State counts and the current-task name come from the same task walk."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout())
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout())
     tasks = [
         (adapter_module.Thread(name="main", address=0x1000), "Running", 0),
         (adapter_module.Thread(name="worker", address=0x2000), "Ready", None),
@@ -2305,7 +2300,7 @@ def test_system_summary_counts_states_and_names_the_current_thread(monkeypatch):
 
 def test_diagnostics_report_degrades_when_the_system_checks_raise(monkeypatch):
     """An unreadable target yields one skipped finding, not a failure."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="none")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="none")
 
     def unreadable(_layout):
         raise TypeError("unreadable target")
@@ -2325,7 +2320,7 @@ def test_heap_map_names_a_truncated_walk(monkeypatch):
     """A bounded walk still draws what it read and says why it stopped."""
     from rtthread.diagnostics import HeapWalk, WalkBlock
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     walk = HeapWalk(
         used_blocks=1,
         free_blocks=0,
@@ -2350,7 +2345,7 @@ def test_heap_map_names_a_truncated_walk(monkeypatch):
 
 def test_heap_report_marks_blocks_unavailable_without_a_walk(monkeypatch):
     """An unresolvable block chain leaves Blocks as N/A beside the basics."""
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="small_mem")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="small_mem")
     monkeypatch.setattr(
         adapter,
         "heap_info",
@@ -2369,7 +2364,7 @@ def test_check_report_and_scoped_api_entries(monkeypatch):
     from core import api
     from core.presentation import CheckFinding, CheckReport
 
-    adapter = adapter_module.RtThreadAdapter(KernelLayout(), heap_type="none")
+    adapter = adapter_module.RtThreadAdapter(RtThreadLayout(), heap_type="none")
     calls = []
 
     def collect(selected, scope, target, *, on_progress=None):

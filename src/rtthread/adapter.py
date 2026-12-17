@@ -46,7 +46,6 @@ from core.gdb_bridge import (
     value_address,
 )
 from core.gdb_layout import read_field
-from core.layout import KernelLayout
 from core.object_ref import ObjectResolution
 from core.presentation import (
     BacktraceReport,
@@ -86,6 +85,7 @@ from rtthread.layout import (
     RT_TIMER_FLAG_ACTIVATED,
     RT_TIMER_FLAG_PERIODIC,
     RT_TIMER_FLAG_SOFT_TIMER,
+    RtThreadLayout,
     ThreadState,
     resolve_object_type_code,
 )
@@ -255,7 +255,7 @@ def _max_stack_used(stack: bytes, stack_grows_up: bool | None) -> int | None:
 
 def value_to_thread(
     val: gdb.Value,
-    layout: KernelLayout,
+    layout: RtThreadLayout,
     *,
     collect_stack_metrics: bool = True,
 ) -> Thread:
@@ -297,7 +297,7 @@ def value_to_thread(
     )
 
 
-def value_to_semaphore(val: gdb.Value, layout: KernelLayout) -> Semaphore:
+def value_to_semaphore(val: gdb.Value, layout: RtThreadLayout) -> Semaphore:
     """Convert a ``struct rt_semaphore`` gdb.Value to ``Semaphore``."""
     sl = layout.structs["struct rt_semaphore"]
     return Semaphore(
@@ -307,7 +307,7 @@ def value_to_semaphore(val: gdb.Value, layout: KernelLayout) -> Semaphore:
     )
 
 
-def value_to_mutex(val: gdb.Value, layout: KernelLayout) -> Mutex:
+def value_to_mutex(val: gdb.Value, layout: RtThreadLayout) -> Mutex:
     """Convert a ``struct rt_mutex`` gdb.Value to ``Mutex``."""
     sl = layout.structs["struct rt_mutex"]
     owner_val = read_field(val, sl, "owner")
@@ -328,7 +328,7 @@ def value_to_mutex(val: gdb.Value, layout: KernelLayout) -> Mutex:
     )
 
 
-def value_to_timer(val: gdb.Value, layout: KernelLayout) -> Timer:
+def value_to_timer(val: gdb.Value, layout: RtThreadLayout) -> Timer:
     """Convert a ``struct rt_timer`` gdb.Value to ``Timer``."""
     sl = layout.structs["struct rt_timer"]
     flag = read_int(read_field(val, sl, "flag")) or 0
@@ -346,7 +346,7 @@ def value_to_timer(val: gdb.Value, layout: KernelLayout) -> Timer:
     )
 
 
-def value_to_event(val: gdb.Value, layout: KernelLayout) -> Event:
+def value_to_event(val: gdb.Value, layout: RtThreadLayout) -> Event:
     """Convert a ``struct rt_event`` gdb.Value to ``Event``."""
     sl = layout.structs["struct rt_event"]
     return Event(
@@ -356,7 +356,7 @@ def value_to_event(val: gdb.Value, layout: KernelLayout) -> Event:
     )
 
 
-def value_to_mailbox(val: gdb.Value, layout: KernelLayout) -> Mailbox:
+def value_to_mailbox(val: gdb.Value, layout: RtThreadLayout) -> Mailbox:
     """Convert a ``struct rt_mailbox`` gdb.Value to ``Mailbox``."""
     sl = layout.structs["struct rt_mailbox"]
     return Mailbox(
@@ -369,7 +369,7 @@ def value_to_mailbox(val: gdb.Value, layout: KernelLayout) -> Mailbox:
     )
 
 
-def value_to_messagequeue(val: gdb.Value, layout: KernelLayout) -> MessageQueue:
+def value_to_messagequeue(val: gdb.Value, layout: RtThreadLayout) -> MessageQueue:
     """Convert a ``struct rt_messagequeue`` gdb.Value to a dataclass."""
     sl = layout.structs["struct rt_messagequeue"]
 
@@ -382,7 +382,7 @@ def value_to_messagequeue(val: gdb.Value, layout: KernelLayout) -> MessageQueue:
     )
 
 
-def value_to_mempool(val: gdb.Value, layout: KernelLayout) -> MemoryPool:
+def value_to_mempool(val: gdb.Value, layout: RtThreadLayout) -> MemoryPool:
     """Convert a ``struct rt_mempool`` gdb.Value to ``MemoryPool``."""
     sl = layout.structs["struct rt_mempool"]
     return MemoryPool(
@@ -443,7 +443,7 @@ def _timer_expires_in(timeout_tick: int, current_tick: int | None) -> str | None
 
 def _waiter_summary(
     value: gdb.Value,
-    layout: KernelLayout,
+    layout: RtThreadLayout,
     struct_name: str,
     field_name: str,
     *,
@@ -471,7 +471,7 @@ def _waiter_summary(
 
 def _waiter_cell(
     value: gdb.Value,
-    layout: KernelLayout,
+    layout: RtThreadLayout,
     struct_name: str,
     field_name: str,
     *,
@@ -498,7 +498,7 @@ def _count_cell(text: str | None) -> Cell:
 
 def _waiter_detail_pairs(
     value: gdb.Value,
-    layout: KernelLayout,
+    layout: RtThreadLayout,
     struct_name: str,
     wait_lists: tuple[tuple[str, str], ...],
 ) -> list[tuple[str, str]]:
@@ -523,7 +523,7 @@ def _waiter_detail_pairs(
 
 def _ipc_detail_pairs(
     value: gdb.Value,
-    layout: KernelLayout,
+    layout: RtThreadLayout,
     struct_name: str,
     wait_lists: tuple[tuple[str, str], ...],
 ) -> list[tuple[str, str]]:
@@ -552,7 +552,7 @@ def _event_mode(info: int) -> str:
 
 
 def _event_detail_with_waiters(
-    value: gdb.Value, layout: KernelLayout
+    value: gdb.Value, layout: RtThreadLayout
 ) -> list[tuple[str, str]]:
     """Build event detail pairs plus each waiter's wait condition.
 
@@ -602,7 +602,7 @@ class RtThreadAdapter(RtosAdapter):
 
     def __init__(
         self,
-        layout: KernelLayout,
+        layout: RtThreadLayout,
         heap_type: str = "none",
         version: tuple[int, int, int] | None = None,
     ) -> None:

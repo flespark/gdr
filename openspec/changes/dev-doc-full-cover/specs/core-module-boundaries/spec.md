@@ -50,8 +50,8 @@ When GDR runs host-only unit tests without GDB installed, the designated pure mo
 
 #### Scenario: Kernel layout metadata stays separate from GDB layout accessors
 
-- **WHEN** an adapter, `src/core/printers.py`, or a unit test imports `StructField`, `StructLayout`, `ListHook`, `ObjectTypeInfo`, `KernelLayout`, or `SupportsStructs` from `src/core/layout.py` outside GDB
-- **THEN** the import succeeds with zero `gdb`, `core.gdb_bridge`, or `core.printers` import, while GDB-backed accessors (`member_offset`, `container_of`, `value_at`, `read_field`, `read_field_at`, `read_path`, `resolve_list_head`, `iter_list`) reside in `src/core/gdb_layout.py`
+- **WHEN** an adapter, `src/core/printers.py`, or a unit test imports `StructField`, `StructLayout`, `ListHook`, or `SupportsStructs` from `src/core/layout.py` outside GDB
+- **THEN** the import succeeds with zero `gdb`, `core.gdb_bridge`, or `core.printers` import, RT-Thread-only `RtThreadLayout` and `ObjectTypeInfo` live in `src/rtthread/layout.py` (symmetric with `FreeRtosLayout` in `src/freertos/layout.py`), and GDB-backed accessors (`member_offset`, `container_of`, `value_at`, `read_field`, `read_field_at`, `read_path`, `resolve_list_head`, `iter_list`) reside in `src/core/gdb_layout.py`
 
 #### Scenario: Presentation dataclasses stay separate from the RTOS adapter registry
 

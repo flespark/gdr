@@ -8,7 +8,6 @@ import rtthread.adapter as adapter_module
 from core import gdb_bridge
 from core.formatting import SourceLoc
 from core.layout import (
-    KernelLayout,
     StructField,
     StructLayout,
 )
@@ -30,18 +29,18 @@ from rtthread.diagnostics import (
     HeapWalk,
     WalkBlock,
 )
-from rtthread.layout import ThreadState
+from rtthread.layout import RtThreadLayout, ThreadState
 from rtthread.navigation import HeapSnapshot
 from rtthread.views import task_specs
 
 
 def _adapter(*, smp: bool = False, heap_type: str = "small_mem") -> RtThreadAdapter:
     """Adapter whose layout carries (or omits) the SMP thread fields."""
-    layout = KernelLayout()
+    layout = RtThreadLayout()
     fields = (
         {
-            "oncpu": StructField("oncpu", ("oncpu",)),
-            "bind_cpu": StructField("bind_cpu", ("bind_cpu",)),
+            "oncpu": StructField(("oncpu",)),
+            "bind_cpu": StructField(("bind_cpu",)),
         }
         if smp
         else {}
@@ -254,7 +253,7 @@ def test_thread_stack_used_is_unavailable_without_a_known_direction():
 
 
 def _heap_adapter(**kwargs) -> RtThreadAdapter:
-    return RtThreadAdapter(KernelLayout(), **kwargs)
+    return RtThreadAdapter(RtThreadLayout(), **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -467,7 +466,7 @@ def test_mailbox_detail_validates_offsets_and_walks_slots(monkeypatch):
     mailbox = Mailbox(
         name="input", entry=2, size=8, in_offset=3, out_offset=1, address=0x1000
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
     )
     value = object()
@@ -505,7 +504,7 @@ def test_mailbox_detail_reports_out_of_range_offsets(monkeypatch):
     mailbox = Mailbox(
         name="input", entry=8, size=4, in_offset=2, out_offset=4, address=0x1000
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
     )
     monkeypatch.setattr(detail, "read_field", lambda _v, _sl, _f: 0x8000)
@@ -526,7 +525,7 @@ def test_mailbox_detail_reports_out_of_range_offsets(monkeypatch):
 def test_mailbox_detail_reports_unavailable_slot_memory(monkeypatch):
     """An unreadable message pool preserves the offset verdict and slot status."""
     mailbox = Mailbox(name="input", entry=1, size=4, address=0x1000)
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
     )
     monkeypatch.setattr(detail, "read_field", lambda _v, _sl, _f: None)
@@ -544,7 +543,7 @@ def test_messagequeue_detail_validates_node_counts(monkeypatch):
     msgqueue = MessageQueue(
         name="work", entry=2, msg_size=16, max_msgs=8, address=0x2000
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_messagequeue": StructLayout("struct rt_messagequeue")}
     )
     node_addrs = [0x9000, 0x9010]
@@ -600,7 +599,7 @@ def test_messagequeue_detail_flags_entry_mismatch(monkeypatch):
     msgqueue = MessageQueue(
         name="work", entry=5, msg_size=16, max_msgs=8, address=0x2000
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_messagequeue": StructLayout("struct rt_messagequeue")}
     )
 
@@ -628,7 +627,7 @@ def test_messagequeue_detail_flags_entry_mismatch(monkeypatch):
 def test_messagequeue_detail_reports_unavailable_list_pointers(monkeypatch):
     """Unreadable active/free heads are not misreported as empty lists."""
     msgqueue = MessageQueue(name="work", entry=0, max_msgs=8, address=0x2000)
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_messagequeue": StructLayout("struct rt_messagequeue")}
     )
     monkeypatch.setattr(detail, "read_field", lambda _v, _sl, _f: None)
@@ -651,7 +650,7 @@ def test_memorypool_detail_validates_alignment_and_free_count(monkeypatch):
         block_free_count=3,
         address=0x3000,
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mempool": StructLayout("struct rt_mempool")}
     )
     free_addrs = [0xA000, 0xA020, 0xA040]
@@ -700,7 +699,7 @@ def test_memorypool_detail_flags_alignment_and_count(monkeypatch):
         block_free_count=5,
         address=0x3000,
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mempool": StructLayout("struct rt_mempool")}
     )
     monkeypatch.setattr(detail, "read_field", lambda _v, _sl, _f: 0xA000)
@@ -717,7 +716,7 @@ def test_memorypool_detail_flags_alignment_and_count(monkeypatch):
 
 def test_detail_cells_records_each_waiter_with_its_thread_source(monkeypatch):
     """A waiter cell carries the thread entry address and its source line."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_thread": StructLayout("struct rt_thread")}
     )
     thread = Thread(name="worker", address=0x2000)
@@ -760,7 +759,7 @@ def test_detail_cells_keeps_a_waiter_whose_thread_cannot_be_found(monkeypatch):
     monkeypatch.setattr(detail, "find_thread", lambda _name, _layout: None)
 
     cells = detail.detail_cells(
-        "mutex", object(), KernelLayout(), [("RecvWait", "1 @worker")]
+        "mutex", object(), RtThreadLayout(), [("RecvWait", "1 @worker")]
     )
 
     assert cells["RecvWait"].value == [
@@ -771,7 +770,7 @@ def test_detail_cells_keeps_a_waiter_whose_thread_cannot_be_found(monkeypatch):
 def test_detail_cells_keeps_na_waiters_distinct_from_an_empty_list():
     """A missing wait list stays ``None`` instead of an empty record list."""
     cells = detail.detail_cells(
-        "mempool", object(), KernelLayout(), [("Waiters", "N/A")]
+        "mempool", object(), RtThreadLayout(), [("Waiters", "N/A")]
     )
 
     assert cells["Waiters"].text == "N/A"
@@ -781,7 +780,7 @@ def test_detail_cells_keeps_na_waiters_distinct_from_an_empty_list():
 def test_detail_cells_keeps_an_unparsable_slot_address():
     """A slot whose value is not an address keeps its text and a ``None`` value."""
     cells = detail.detail_cells(
-        "mailbox", object(), KernelLayout(), [("Slot[1]", "<invalid>")]
+        "mailbox", object(), RtThreadLayout(), [("Slot[1]", "<invalid>")]
     )
 
     assert cells["Slot"].text == "Slot[1]: <invalid>"
@@ -804,7 +803,7 @@ def test_detail_cells_resolves_the_timer_callback_and_parameter(monkeypatch):
         detail, "source_definition_at", lambda _address: SourceLoc("/s/t.c", 3, "t.c")
     )
 
-    cells = detail.detail_cells("timer", object(), KernelLayout(), [("Name", "hb")])
+    cells = detail.detail_cells("timer", object(), RtThreadLayout(), [("Name", "hb")])
 
     assert cells["Callback"].text == "<heartbeat_cb>"
     assert cells["Callback"].value == 0x1000
@@ -821,7 +820,7 @@ def test_detail_cells_leaves_a_timer_without_pointers_unresolved(monkeypatch):
     looked_up: list[int] = []
     monkeypatch.setattr(detail, "lookup_symbol_at", looked_up.append)
 
-    cells = detail.detail_cells("timer", object(), KernelLayout(), [("Name", "t")])
+    cells = detail.detail_cells("timer", object(), RtThreadLayout(), [("Name", "t")])
 
     assert cells["Callback"].text == "N/A"
     assert cells["Callback"].source is None
@@ -867,7 +866,7 @@ def test_semaphore_mutex_and_event_detail_share_the_common_pairs():
 def test_mailbox_detail_flags_a_zero_capacity_ring(monkeypatch):
     """A zero-size ring is reported rather than read as an empty slot list."""
     mailbox = Mailbox(name="input", entry=0, size=0, address=0x1000)
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
     )
     monkeypatch.setattr(detail, "read_field", lambda _v, _sl, _f: 0x8000)
@@ -887,7 +886,7 @@ def test_mailbox_detail_without_the_struct_layout_reports_no_pool(monkeypatch):
     mailbox = Mailbox(name="input", entry=1, size=4, address=0x1000)
     monkeypatch.setattr(detail, "arch_or_default", lambda: (4, "little"))
 
-    pairs = dict(detail.mailbox_detail(mailbox, object(), KernelLayout()))
+    pairs = dict(detail.mailbox_detail(mailbox, object(), RtThreadLayout()))
 
     assert pairs["MsgPool"] == "N/A"
     assert pairs["SlotCheck"] == "N/A"
@@ -918,7 +917,7 @@ def test_memorypool_detail_flags_a_negative_pool_size(monkeypatch):
     pool = MemoryPool(
         name="blocks", block_size=32, block_total_count=1, block_free_count=0
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mempool": StructLayout("struct rt_mempool")}
     )
     monkeypatch.setattr(
@@ -964,7 +963,7 @@ def test_heap_detail_from_walk_is_none_without_a_walk():
 def test_mailbox_check_only_skips_slot_reads_and_keeps_offsets(monkeypatch):
     """Check-only mailbox detail reads no slots while retaining OffsetCheck."""
     mailbox = Mailbox(name="input", entry=2, size=8, address=0x1000)
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
     )
     monkeypatch.setattr(detail, "read_field", lambda *_a: 0x8000)
@@ -982,7 +981,7 @@ def test_mailbox_check_only_skips_slot_reads_and_keeps_offsets(monkeypatch):
 def test_mailbox_check_only_without_pool_marks_slot_check_na(monkeypatch):
     """An unavailable message pool skips SlotCheck without a payload read."""
     mailbox = Mailbox(name="input", entry=2, size=8, address=0x1000)
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_mailbox": StructLayout("struct rt_mailbox")}
     )
     monkeypatch.setattr(detail, "read_field", lambda *_a: None)
@@ -994,7 +993,7 @@ def test_mailbox_check_only_without_pool_marks_slot_check_na(monkeypatch):
 def test_messagequeue_check_only_skips_payload_reads(monkeypatch):
     """Check-only queue detail walks both chains but reads no payload bytes."""
     msgqueue = MessageQueue(name="work", entry=1, msg_size=16, max_msgs=2)
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_messagequeue": StructLayout("struct rt_messagequeue")}
     )
     monkeypatch.setattr(detail, "arch_or_default", lambda: (4, "little"))

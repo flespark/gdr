@@ -165,9 +165,7 @@ def test_unknown_topic_renders_an_empty_document():
 
 
 def test_duplicate_display_names_keep_distinct_printer_slugs():
-    name_field = SimpleNamespace(
-        name="name", path=("name",), kind="string", summary=True
-    )
+    name_field = SimpleNamespace(path=("name",), kind="string", summary=True)
     layout = SimpleNamespace(
         structs={
             "struct a_b": SimpleNamespace(

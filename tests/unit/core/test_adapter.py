@@ -94,9 +94,10 @@ def test_data_symbol_definition_and_code_fallback(monkeypatch):
 
 
 def test_rtthread_waiter_slot_and_parameter_cells(monkeypatch):
-    from core.layout import KernelLayout, StructLayout
+    from core.layout import StructLayout
     from rtthread import adapter
     from rtthread import views as tableviews
+    from rtthread.layout import RtThreadLayout
 
     location = SourceLoc("/src/main.c", 9, "main.c")
     monkeypatch.setattr(tableviews, "find_thread", lambda _name, _layout: object())
@@ -110,7 +111,7 @@ def test_rtthread_waiter_slot_and_parameter_cells(monkeypatch):
         "value_to_timer",
         lambda *_args: SimpleNamespace(callback=0x2000, parameter=0x3000),
     )
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={"struct rt_thread": StructLayout("struct rt_thread")}
     )
     cells = cast(
@@ -137,10 +138,10 @@ def test_rtthread_waiter_slot_and_parameter_cells(monkeypatch):
 
 
 def test_rtthread_table_omits_redundant_type_and_tick_but_keeps_cli(monkeypatch):
-    from core.layout import KernelLayout
     from rtthread.adapter import RtThreadAdapter
+    from rtthread.layout import RtThreadLayout
 
-    adapter = RtThreadAdapter(KernelLayout())
+    adapter = RtThreadAdapter(RtThreadLayout())
     pairs = [
         ("Name", "t"),
         ("Address", "0x1000"),

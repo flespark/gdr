@@ -500,108 +500,81 @@ def build_layout(
 ) -> FreeRtosLayout:
     # --- TCB fields (config-gated) ---------------------------------
     tcb_fields: dict[str, StructField] = {
-        "top_of_stack": StructField("top_of_stack", ("pxTopOfStack",)),
-        "state_list_item": StructField("state_list_item", ("xStateListItem",)),
-        "event_list_item": StructField("event_list_item", ("xEventListItem",)),
-        "current_priority": StructField(
-            "current_priority", ("uxPriority",), summary=True
-        ),
-        "stack_base": StructField("stack_base", ("pxStack",)),
-        "name": StructField("name", ("pcTaskName",), kind="string", summary=True),
+        "top_of_stack": StructField(("pxTopOfStack",)),
+        "state_list_item": StructField(("xStateListItem",)),
+        "event_list_item": StructField(("xEventListItem",)),
+        "current_priority": StructField(("uxPriority",), summary=True),
+        "stack_base": StructField(("pxStack",)),
+        "name": StructField(("pcTaskName",), kind="string", summary=True),
     }
     if "uxBasePriority" in cfg.tcb_fields:
-        tcb_fields["base_priority"] = StructField(
-            "base_priority", ("uxBasePriority",), summary=True
-        )
+        tcb_fields["base_priority"] = StructField(("uxBasePriority",), summary=True)
     if "ulRunTimeCounter" in cfg.tcb_fields:
-        tcb_fields["runtime_counter"] = StructField(
-            "runtime_counter", ("ulRunTimeCounter",)
-        )
+        tcb_fields["runtime_counter"] = StructField(("ulRunTimeCounter",))
     if cfg.stack_end_field:
-        tcb_fields["stack_end"] = StructField("stack_end", (cfg.stack_end_field,))
+        tcb_fields["stack_end"] = StructField((cfg.stack_end_field,))
     if cfg.mpu_context:
-        tcb_fields["mpu_context"] = StructField(
-            "mpu_context", ("xMPUSettings", "ulContext")
-        )
+        tcb_fields["mpu_context"] = StructField(("xMPUSettings", "ulContext"))
     if cfg.tls_field:
-        tcb_fields["tls"] = StructField("tls", (cfg.tls_field,))
+        tcb_fields["tls"] = StructField((cfg.tls_field,))
     if cfg.smp:
         if "xTaskRunState" in cfg.tcb_fields:
-            tcb_fields["run_state"] = StructField(
-                "run_state", ("xTaskRunState",), summary=True
-            )
+            tcb_fields["run_state"] = StructField(("xTaskRunState",), summary=True)
         if "uxCoreAffinityMask" in cfg.tcb_fields:
-            tcb_fields["core_affinity"] = StructField(
-                "core_affinity", ("uxCoreAffinityMask",)
-            )
+            tcb_fields["core_affinity"] = StructField(("uxCoreAffinityMask",))
     # Detail-only fields for ``frt task <name>``.  Each is gated on the actual
     # DWARF member so absent members never render a fabricated column/pair.
     if "uxMutexesHeld" in cfg.tcb_fields:
-        tcb_fields["mutexes_held"] = StructField("mutexes_held", ("uxMutexesHeld",))
+        tcb_fields["mutexes_held"] = StructField(("uxMutexesHeld",))
     if cfg.notifications:
-        tcb_fields["notify_value"] = StructField("notify_value", ("ulNotifiedValue",))
-        tcb_fields["notify_state"] = StructField("notify_state", ("ucNotifyState",))
+        tcb_fields["notify_value"] = StructField(("ulNotifiedValue",))
+        tcb_fields["notify_state"] = StructField(("ucNotifyState",))
     if "ucStaticallyAllocated" in cfg.tcb_fields:
-        tcb_fields["statically_allocated"] = StructField(
-            "statically_allocated", ("ucStaticallyAllocated",)
-        )
+        tcb_fields["statically_allocated"] = StructField(("ucStaticallyAllocated",))
     if "ucDelayAborted" in cfg.tcb_fields:
-        tcb_fields["delay_aborted"] = StructField("delay_aborted", ("ucDelayAborted",))
+        tcb_fields["delay_aborted"] = StructField(("ucDelayAborted",))
     if "iTaskErrno" in cfg.tcb_fields:
-        tcb_fields["errno"] = StructField("errno", ("iTaskErrno",))
+        tcb_fields["errno"] = StructField(("iTaskErrno",))
     if cfg.critical_nesting_in_tcb:
-        tcb_fields["critical_nesting"] = StructField(
-            "critical_nesting", ("uxCriticalNesting",)
-        )
+        tcb_fields["critical_nesting"] = StructField(("uxCriticalNesting",))
     if cfg.preemption_disable:
-        tcb_fields["preemption_disable"] = StructField(
-            "preemption_disable", ("xPreemptionDisable",)
-        )
+        tcb_fields["preemption_disable"] = StructField(("xPreemptionDisable",))
     if cfg.task_attributes:
-        tcb_fields["task_attributes"] = StructField(
-            "task_attributes", ("uxTaskAttributes",)
-        )
+        tcb_fields["task_attributes"] = StructField(("uxTaskAttributes",))
     # --- Queue fields (config-gated) -------------------------------
     queue_fields: dict[str, StructField] = {
-        "length": StructField("length", ("uxLength",), summary=True),
-        "count": StructField("count", ("uxMessagesWaiting",), summary=True),
+        "length": StructField(("uxLength",), summary=True),
+        "count": StructField(("uxMessagesWaiting",), summary=True),
         # Detail-only fields for the queue family.  The storage-window and
         # lock fields feed ``frt queue/semaphore/mutex <name>`` and the
         # consistency checks; the ``u`` union arms are read through DWARF so
         # a semaphore's QueuePointers_t ``u`` is never misread as
         # SemaphoreData_t (queue.c) -- the adapter still gates the mutex
         # arms on the discriminated kind.
-        "item_size": StructField("item_size", ("uxItemSize",)),
-        "head": StructField("head", ("pcHead",), kind="ptr"),
-        "write_to": StructField("write_to", ("pcWriteTo",), kind="ptr"),
-        "tail": StructField("tail", ("u", "xQueue", "pcTail"), kind="ptr"),
-        "read_from": StructField(
-            "read_from", ("u", "xQueue", "pcReadFrom"), kind="ptr"
-        ),
-        "rx_lock": StructField("rx_lock", ("cRxLock",)),
-        "tx_lock": StructField("tx_lock", ("cTxLock",)),
-        "send_waiters": StructField("send_waiters", ("xTasksWaitingToSend",)),
-        "recv_waiters": StructField("recv_waiters", ("xTasksWaitingToReceive",)),
-        "mutex_holder": StructField(
-            "mutex_holder", ("u", "xSemaphore", "xMutexHolder"), kind="ptr"
-        ),
-        "recursive_count": StructField(
-            "recursive_count", ("u", "xSemaphore", "uxRecursiveCallCount")
-        ),
+        "item_size": StructField(("uxItemSize",)),
+        "head": StructField(("pcHead",), kind="ptr"),
+        "write_to": StructField(("pcWriteTo",), kind="ptr"),
+        "tail": StructField(("u", "xQueue", "pcTail"), kind="ptr"),
+        "read_from": StructField(("u", "xQueue", "pcReadFrom"), kind="ptr"),
+        "rx_lock": StructField(("cRxLock",)),
+        "tx_lock": StructField(("cTxLock",)),
+        "send_waiters": StructField(("xTasksWaitingToSend",)),
+        "recv_waiters": StructField(("xTasksWaitingToReceive",)),
+        "mutex_holder": StructField(("u", "xSemaphore", "xMutexHolder"), kind="ptr"),
+        "recursive_count": StructField(("u", "xSemaphore", "uxRecursiveCallCount")),
     }
     if cfg.queue_sets:
         # NOTE: pxQueueSetContainer only exists under
         # configUSE_QUEUE_SETS (queue.h); describing it unconditionally
         # would fabricate a Set column on builds without queue sets.
         queue_fields["set_container"] = StructField(
-            "set_container", ("pxQueueSetContainer",), kind="ptr"
+            ("pxQueueSetContainer",), kind="ptr"
         )
     if cfg.trace_facility:
         # NOTE: ucQueueType only exists under configUSE_TRACE_FACILITY == 1
         # (queue.c). configUSE_TRACE_FACILITY defaults to 0, so describing the
         # field unconditionally would fold every queue as ``type=N/A``.
         queue_fields["type"] = StructField(
-            "type",
             ("ucQueueType",),
             kind="enum",
             summary=True,
@@ -615,24 +588,24 @@ def build_layout(
         "struct xLIST": StructLayout(
             "struct xLIST",
             fields={
-                "count": StructField("count", ("uxNumberOfItems",), summary=True),
-                "index": StructField("index", ("pxIndex",)),
-                "end": StructField("end", ("xListEnd",)),
+                "count": StructField(("uxNumberOfItems",), summary=True),
+                "index": StructField(("pxIndex",)),
+                "end": StructField(("xListEnd",)),
             },
             display_name="List",
         ),
         "struct xLIST_ITEM": StructLayout(
             "struct xLIST_ITEM",
             fields={
-                "value": StructField("value", ("xItemValue",), summary=True),
-                "next": StructField("next", ("pxNext",)),
-                "previous": StructField("previous", ("pxPrevious",)),
-                "owner": StructField("owner", ("pvOwner",), kind="ptr", summary=True),
+                "value": StructField(("xItemValue",), summary=True),
+                "next": StructField(("pxNext",)),
+                "previous": StructField(("pxPrevious",)),
+                "owner": StructField(("pvOwner",), kind="ptr", summary=True),
                 # NOTE: member name follows the probed spelling (pvContainer
                 # under the default backward-compat build, pxContainer
                 # otherwise); falling back to pxContainer when unknown.
                 "container": StructField(
-                    "container", (cfg.list_item_container_field or "pxContainer",)
+                    (cfg.list_item_container_field or "pxContainer",)
                 ),
             },
             display_name="ListItem",
@@ -640,9 +613,9 @@ def build_layout(
         "struct xMINI_LIST_ITEM": StructLayout(
             "struct xMINI_LIST_ITEM",
             fields={
-                "value": StructField("value", ("xItemValue",), summary=True),
-                "next": StructField("next", ("pxNext",)),
-                "previous": StructField("previous", ("pxPrevious",)),
+                "value": StructField(("xItemValue",), summary=True),
+                "next": StructField(("pxNext",)),
+                "previous": StructField(("pxPrevious",)),
             },
             display_name="MiniListItem",
         ),
@@ -654,31 +627,27 @@ def build_layout(
         "struct tmrTimerControl": StructLayout(
             "struct tmrTimerControl",
             fields={
-                "name": StructField(
-                    "name", ("pcTimerName",), kind="string", summary=True
-                ),
-                "period": StructField("period", ("xTimerPeriodInTicks",), summary=True),
+                "name": StructField(("pcTimerName",), kind="string", summary=True),
+                "period": StructField(("xTimerPeriodInTicks",), summary=True),
                 # Detail-only fields for ``frt timer <name>`` (plus the
                 # ``number`` member gated below on configUSE_TRACE_FACILITY).
-                "id": StructField("id", ("pvTimerID",), kind="ptr"),
+                "id": StructField(("pvTimerID",), kind="ptr"),
                 "callback": StructField(
-                    "callback", ("pxCallbackFunction",), kind="ptr", summary=True
+                    ("pxCallbackFunction",), kind="ptr", summary=True
                 ),
-                "status": StructField("status", ("ucStatus",)),
-                "list_item": StructField("list_item", ("xTimerListItem",)),
+                "status": StructField(("ucStatus",)),
+                "list_item": StructField(("xTimerListItem",)),
                 # The list-item membership fields are declared as nested
                 # paths here (composing through the ListItem layout): the
                 # container member name follows the probed spelling
                 # (pvContainer under the default backward-compat build,
                 # pxContainer otherwise), so the probe lives only here.
-                "expiry": StructField("expiry", ("xTimerListItem", "xItemValue")),
+                "expiry": StructField(("xTimerListItem", "xItemValue")),
                 "owner": StructField(
-                    "owner",
                     ("xTimerListItem", "pvOwner"),
                     kind="ptr",
                 ),
                 "container": StructField(
-                    "container",
                     ("xTimerListItem", cfg.list_item_container_field or "pxContainer"),
                 ),
             },
@@ -687,32 +656,32 @@ def build_layout(
         "struct EventGroupDef_t": StructLayout(
             "struct EventGroupDef_t",
             fields={
-                "value": StructField("value", ("uxEventBits",), summary=True),
+                "value": StructField(("uxEventBits",), summary=True),
                 # Detail-only fields for ``frt eventgroup <name>``.  The
                 # waiter list is walked the same way the scheduler lists are;
                 # ``number``/``static_alloc`` are injected below on their
                 # config gates.
-                "waiting": StructField("waiting", ("xTasksWaitingForBits",)),
+                "waiting": StructField(("xTasksWaitingForBits",)),
             },
             display_name="EventGroup",
         ),
         "struct StreamBufferDef_t": StructLayout(
             "struct StreamBufferDef_t",
             fields={
-                "size": StructField("size", ("xLength",), summary=True),
+                "size": StructField(("xLength",), summary=True),
                 # Detail-only geometry for ``frt streambuffer <name>``.
                 # Upstream StreamBufferDef_t (stream_buffer.c) carries no
                 # byte-count member: bytes/space are derived from the
                 # head/tail/trigger offsets by freertos.streams (never via
                 # inferior arithmetic).  Waiter fields are a single
                 # TaskHandle_t, not a list.
-                "head": StructField("head", ("xHead",)),
-                "tail": StructField("tail", ("xTail",)),
-                "trigger": StructField("trigger", ("xTriggerLevelBytes",)),
-                "flags": StructField("flags", ("ucFlags",)),
-                "buffer": StructField("buffer", ("pucBuffer",)),
-                "recv_waiter": StructField("recv_waiter", ("xTaskWaitingToReceive",)),
-                "send_waiter": StructField("send_waiter", ("xTaskWaitingToSend",)),
+                "head": StructField(("xHead",)),
+                "tail": StructField(("xTail",)),
+                "trigger": StructField(("xTriggerLevelBytes",)),
+                "flags": StructField(("ucFlags",)),
+                "buffer": StructField(("pucBuffer",)),
+                "recv_waiter": StructField(("xTaskWaitingToReceive",)),
+                "send_waiter": StructField(("xTaskWaitingToSend",)),
             },
             display_name="StreamBuffer",
         ),
@@ -756,25 +725,21 @@ def build_layout(
         "struct tmrTimerQueueMessage": StructLayout(
             "struct tmrTimerQueueMessage",
             fields={
-                "message_id": StructField("message_id", ("xMessageID",)),
-                "timer": StructField(
-                    "timer", ("u", "xTimerParameters", "pxTimer"), kind="ptr"
-                ),
+                "message_id": StructField(("xMessageID",)),
+                "timer": StructField(("u", "xTimerParameters", "pxTimer"), kind="ptr"),
                 "message_value": StructField(
-                    "message_value", ("u", "xTimerParameters", "xMessageValue")
+                    ("u", "xTimerParameters", "xMessageValue")
                 ),
                 "callback_fn": StructField(
-                    "callback_fn",
                     ("u", "xCallbackParameters", "pxCallbackFunction"),
                     kind="ptr",
                 ),
                 "callback_p1": StructField(
-                    "callback_p1",
                     ("u", "xCallbackParameters", "pvParameter1"),
                     kind="ptr",
                 ),
                 "callback_p2": StructField(
-                    "callback_p2", ("u", "xCallbackParameters", "ulParameter2")
+                    ("u", "xCallbackParameters", "ulParameter2")
                 ),
             },
         ),
@@ -785,8 +750,8 @@ def build_layout(
     internal_structs["struct A_BLOCK_LINK"] = StructLayout(
         "struct A_BLOCK_LINK",
         fields={
-            "next_free": StructField("next_free", ("pxNextFreeBlock",), kind="ptr"),
-            "block_size": StructField("block_size", ("xBlockSize",)),
+            "next_free": StructField(("pxNextFreeBlock",), kind="ptr"),
+            "block_size": StructField(("xBlockSize",)),
         },
     )
     if cfg.queue_registry:
@@ -795,8 +760,8 @@ def build_layout(
         internal_structs["struct QUEUE_REGISTRY_ITEM"] = StructLayout(
             "struct QUEUE_REGISTRY_ITEM",
             fields={
-                "name": StructField("name", ("pcQueueName",), kind="string"),
-                "handle": StructField("handle", ("xHandle",), kind="ptr"),
+                "name": StructField(("pcQueueName",), kind="string"),
+                "handle": StructField(("xHandle",), kind="ptr"),
             },
         )
     if cfg.mpu_object_pool:
@@ -806,11 +771,9 @@ def build_layout(
         internal_structs["struct KernelObject"] = StructLayout(
             "struct KernelObject",
             fields={
-                "internal_handle": StructField(
-                    "internal_handle", ("xInternalObjectHandle",)
-                ),
-                "type": StructField("type", ("ulKernelObjectType",)),
-                "data": StructField("data", ("pvKernelObjectData",), kind="ptr"),
+                "internal_handle": StructField(("xInternalObjectHandle",)),
+                "type": StructField(("ulKernelObjectType",)),
+                "data": StructField(("pvKernelObjectData",), kind="ptr"),
             },
         )
     if cfg.trace_facility:
@@ -820,7 +783,7 @@ def build_layout(
         # sets it); gating on the same probe as ucQueueType keeps a trace-off
         # build from fabricating a stable-looking timer id.
         structs["struct tmrTimerControl"].fields["number"] = StructField(
-            "number", ("uxTimerNumber",)
+            ("uxTimerNumber",)
         )
         # NOTE: uxEventGroupNumber / uxStreamBufferNumber only exist under
         # configUSE_TRACE_FACILITY and, like uxTimerNumber, are never written
@@ -829,24 +792,24 @@ def build_layout(
         # fabricating a stable-looking object id (timers.c / stream_buffer.c /
         # event_groups.c).
         structs["struct EventGroupDef_t"].fields["number"] = StructField(
-            "number", ("uxEventGroupNumber",)
+            ("uxEventGroupNumber",)
         )
         structs["struct StreamBufferDef_t"].fields["number"] = StructField(
-            "number", ("uxStreamBufferNumber",)
+            ("uxStreamBufferNumber",)
         )
     if cfg.static_and_dynamic:
         # NOTE: ucStaticallyAllocated only exists when both static and
         # dynamic allocation are possible (FreeRTOS.h tstSTATIC_AND_DYNAMIC_
         # ALLOCATION_POSSIBLE), mirroring the TCB probe in detect_config.
         structs["struct EventGroupDef_t"].fields["static_alloc"] = StructField(
-            "static_alloc", ("ucStaticallyAllocated",)
+            ("ucStaticallyAllocated",)
         )
     if cfg.stream_buffer_notification_index:
         # NOTE: uxNotificationIndex only exists from V11.1.0 (stream_buffer.c);
         # declaring it unconditionally would fabricate a silent N/A on older
         # kernels instead of surfacing the version gate.
         structs["struct StreamBufferDef_t"].fields["notification_index"] = StructField(
-            "notification_index", ("uxNotificationIndex",)
+            ("uxNotificationIndex",)
         )
     return FreeRtosLayout(
         structs=structs,

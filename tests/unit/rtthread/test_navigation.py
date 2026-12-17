@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import rtthread.navigation as navigation
 from core.layout import (
-    KernelLayout,
-    ObjectTypeInfo,
+    ListHook,
+    StructField,
     StructLayout,
 )
+from rtthread.layout import ObjectTypeInfo, RtThreadLayout
 
 
 class _FakeType:
@@ -66,7 +67,7 @@ def test_cpu_table_fallback_accepts_array_and_pointer_shapes(monkeypatch):
 def test_find_thread_uses_the_active_layout_object_code(monkeypatch):
     """3.1.0's thread code is resolved from the selected version profile."""
     calls: list[tuple[int, str]] = []
-    layout = navigation.KernelLayout(object_codes={"thread": 0})
+    layout = navigation.RtThreadLayout(object_codes={"thread": 0})
 
     def find_object(type_code, name, _layout):
         calls.append((type_code, name))
@@ -80,7 +81,7 @@ def test_find_thread_uses_the_active_layout_object_code(monkeypatch):
 
 def test_suspend_thread_names_recovers_thread_names_via_tlist(monkeypatch):
     """Waiters are recovered through ``struct rt_thread.tlist`` nodes."""
-    layout = navigation.KernelLayout(
+    layout = navigation.RtThreadLayout(
         structs={
             "struct rt_semaphore": StructLayout("struct rt_semaphore"),
             "struct rt_thread": StructLayout("struct rt_thread"),
@@ -118,7 +119,7 @@ def test_suspend_thread_names_recovers_thread_names_via_tlist(monkeypatch):
 
 def test_suspend_thread_names_renders_invalid_for_unreadable_names(monkeypatch):
     """An unreadable waiter name renders as ``<invalid>``, never crashes."""
-    layout = navigation.KernelLayout(
+    layout = navigation.RtThreadLayout(
         structs={
             "struct rt_semaphore": StructLayout("struct rt_semaphore"),
             "struct rt_thread": StructLayout("struct rt_thread"),
@@ -139,7 +140,7 @@ def test_suspend_thread_names_renders_invalid_for_unreadable_names(monkeypatch):
 
 def test_suspend_thread_names_returns_empty_when_layout_missing():
     """A missing struct or head field degrades to an empty waiter list."""
-    layout = navigation.KernelLayout()
+    layout = navigation.RtThreadLayout()
     assert (
         navigation.suspend_thread_names(
             object(), layout, "struct rt_semaphore", "suspend_thread"
@@ -171,16 +172,15 @@ def test_iter_suspend_threads_uses_tlist_container_hook(monkeypatch):
 
 def test_iter_object_names_skips_missing_type_code():
     """An unknown semantic kind yields no names."""
-    layout = navigation.KernelLayout()
+    layout = navigation.RtThreadLayout()
 
     assert list(navigation.iter_object_names("device", layout)) == []
 
 
 def test_iter_object_names_disabled_type_yields_nothing(monkeypatch):
     """A type the target does not compile is skipped for completion."""
-    from core.layout import ObjectTypeInfo
 
-    layout = navigation.KernelLayout(
+    layout = navigation.RtThreadLayout(
         object_codes={"semaphore": 2},
         object_types={
             2: ObjectTypeInfo(
@@ -204,9 +204,8 @@ def test_iter_object_names_disabled_type_yields_nothing(monkeypatch):
 
 def test_iter_object_names_walks_the_object_registry(monkeypatch):
     """Completion names come from a live kernel-registry traversal."""
-    from core.layout import ObjectTypeInfo
 
-    layout = navigation.KernelLayout(
+    layout = navigation.RtThreadLayout(
         object_codes={"semaphore": 2},
         structs={"struct rt_semaphore": StructLayout("struct rt_semaphore")},
         object_types={
@@ -239,9 +238,8 @@ def test_iter_object_names_walks_the_object_registry(monkeypatch):
 
 def test_iter_object_names_filters_unreadable_and_task_mapping(monkeypatch):
     """Task maps to thread and unreadable names are dropped."""
-    from core.layout import ObjectTypeInfo
 
-    layout = navigation.KernelLayout(
+    layout = navigation.RtThreadLayout(
         object_codes={"thread": 1},
         structs={"struct rt_thread": StructLayout("struct rt_thread")},
         object_types={
@@ -260,7 +258,7 @@ def test_iter_object_names_filters_unreadable_and_task_mapping(monkeypatch):
 
 def test_iter_object_names_uses_timer_traversal(monkeypatch):
     """Timers complete from the live timer list, not the object registry."""
-    layout = navigation.KernelLayout(
+    layout = navigation.RtThreadLayout(
         structs={"struct rt_timer": StructLayout("struct rt_timer")}
     )
     timers = [object(), object()]
@@ -342,7 +340,6 @@ class _Thread:
 
 def test_get_object_information_scans_the_static_container(monkeypatch):
     """Object registry lookup never calls ``rt_object_get_information()``."""
-    from core.layout import KernelLayout, StructField, StructLayout
 
     class _Entry:
         def __init__(self, type_code: int):
@@ -354,11 +351,11 @@ def test_get_object_information_scans_the_static_container(monkeypatch):
                 raise IndexError
             return _Entry(index)
 
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_object_information": StructLayout(
                 "struct rt_object_information",
-                fields={"type": StructField("type", ("type",))},
+                fields={"type": StructField(("type",))},
             )
         }
     )
@@ -381,7 +378,6 @@ def test_get_object_information_scans_the_static_container(monkeypatch):
 
 def test_get_object_information_falls_back_to_31_container_symbol(monkeypatch):
     """3.1.x keeps the historical ``rt_object_container`` registry spelling."""
-    from core.layout import KernelLayout, StructField, StructLayout
 
     class _Entry:
         def __init__(self, type_code: int):
@@ -393,11 +389,11 @@ def test_get_object_information_falls_back_to_31_container_symbol(monkeypatch):
                 raise IndexError
             return _Entry(index)
 
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_object_information": StructLayout(
                 "struct rt_object_information",
-                fields={"type": StructField("type", ("type",))},
+                fields={"type": StructField(("type",))},
             )
         }
     )
@@ -495,7 +491,6 @@ def test_get_current_thread_reads_selected_cpu_from_table(monkeypatch):
 
 def test_iter_timers_uses_resolved_list_heads(monkeypatch):
     """Active timer walks look up the array symbol, then index in Python."""
-    from core.layout import KernelLayout, ListHook
 
     hook = ListHook(
         head_symbol="_timer_list",
@@ -504,7 +499,7 @@ def test_iter_timers_uses_resolved_list_heads(monkeypatch):
         next_path=("next",),
         head_index=0,
     )
-    layout = KernelLayout(list_hooks={"timer_list": hook})
+    layout = RtThreadLayout(list_hooks={"timer_list": hook})
     head = object()
     timer = type("Timer", (), {"address": 0x100})()
     monkeypatch.setattr(
@@ -522,7 +517,6 @@ def test_iter_timers_uses_resolved_list_heads(monkeypatch):
 
 def test_get_heap_snapshot_reads_40_small_mem_globals(monkeypatch):
     """4.0 small_mem usage comes from ``used_mem``/``mem_size_aligned``."""
-    from core.layout import KernelLayout
 
     def lookup(name: str):
         return {
@@ -534,7 +528,7 @@ def test_get_heap_snapshot_reads_40_small_mem_globals(monkeypatch):
     monkeypatch.setattr(navigation, "lookup_symbol", lookup)
     monkeypatch.setattr(navigation, "read_int", lambda value: value)
 
-    snap = navigation.get_heap_snapshot("small_mem", KernelLayout())
+    snap = navigation.get_heap_snapshot("small_mem", RtThreadLayout())
 
     assert snap.algorithm == "small_mem"
     assert snap.used == 4096
@@ -544,7 +538,6 @@ def test_get_heap_snapshot_reads_40_small_mem_globals(monkeypatch):
 
 def test_get_heap_snapshot_reads_slab_total_from_heap_bounds(monkeypatch):
     """slab total falls back to ``heap_end - heap_start`` when unaligned."""
-    from core.layout import KernelLayout
 
     def lookup(name: str):
         return {
@@ -557,7 +550,7 @@ def test_get_heap_snapshot_reads_slab_total_from_heap_bounds(monkeypatch):
     monkeypatch.setattr(navigation, "lookup_symbol", lookup)
     monkeypatch.setattr(navigation, "read_int", lambda value: value)
 
-    snap = navigation.get_heap_snapshot("slab", KernelLayout())
+    snap = navigation.get_heap_snapshot("slab", RtThreadLayout())
 
     assert snap.algorithm == "slab"
     assert snap.used == 2048
@@ -567,19 +560,16 @@ def test_get_heap_snapshot_reads_slab_total_from_heap_bounds(monkeypatch):
 
 def test_get_heap_snapshot_reads_40_memheap_pool_fields(monkeypatch):
     """4.0 memheap-as-heap usage is ``pool_size - available_size`` on ``_heap``."""
-    from core.layout import KernelLayout, StructField, StructLayout
 
     heap = object()
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_memheap": StructLayout(
                 "struct rt_memheap",
                 fields={
-                    "pool_size": StructField("pool_size", ("pool_size",)),
-                    "available_size": StructField(
-                        "available_size", ("available_size",)
-                    ),
-                    "max_used_size": StructField("max_used_size", ("max_used_size",)),
+                    "pool_size": StructField(("pool_size",)),
+                    "available_size": StructField(("available_size",)),
+                    "max_used_size": StructField(("max_used_size",)),
                 },
             )
         }
@@ -608,7 +598,6 @@ def test_get_heap_snapshot_reads_40_memheap_pool_fields(monkeypatch):
 
 def test_get_heap_snapshot_reads_41_system_heap_rt_memory(monkeypatch):
     """4.1 small_mem/slab read ``system_heap->total/used/max``."""
-    from core.layout import KernelLayout
 
     class _FakeSystemHeap:
         def __getitem__(self, key: str):
@@ -618,7 +607,7 @@ def test_get_heap_snapshot_reads_41_system_heap_rt_memory(monkeypatch):
     monkeypatch.setattr(navigation, "_deref_system_heap", lambda: _FakeSystemHeap())
     monkeypatch.setattr(navigation, "read_int", lambda value: value)
 
-    snap = navigation.get_heap_snapshot("small_mem", KernelLayout())
+    snap = navigation.get_heap_snapshot("small_mem", RtThreadLayout())
 
     assert snap.algorithm == "small_mem"
     assert snap.used == 4096
@@ -628,19 +617,16 @@ def test_get_heap_snapshot_reads_41_system_heap_rt_memory(monkeypatch):
 
 def test_get_heap_snapshot_reads_41_system_heap_memheap(monkeypatch):
     """4.1 memheap-as-heap reads ``system_heap`` as a ``struct rt_memheap``."""
-    from core.layout import KernelLayout, StructField, StructLayout
 
     heap = object()
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_memheap": StructLayout(
                 "struct rt_memheap",
                 fields={
-                    "pool_size": StructField("pool_size", ("pool_size",)),
-                    "available_size": StructField(
-                        "available_size", ("available_size",)
-                    ),
-                    "max_used_size": StructField("max_used_size", ("max_used_size",)),
+                    "pool_size": StructField(("pool_size",)),
+                    "available_size": StructField(("available_size",)),
+                    "max_used_size": StructField(("max_used_size",)),
                 },
             )
         }
@@ -668,12 +654,11 @@ def test_get_heap_snapshot_reads_41_system_heap_memheap(monkeypatch):
 
 def test_get_heap_snapshot_degrades_without_memheap_layout(monkeypatch):
     """A memheap handle without ``struct rt_memheap`` layout is not a crash."""
-    from core.layout import KernelLayout
 
     monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: object())
     monkeypatch.setattr(navigation, "_deref_system_heap", lambda: object())
 
-    snap = navigation.get_heap_snapshot("memheap", KernelLayout())
+    snap = navigation.get_heap_snapshot("memheap", RtThreadLayout())
 
     assert snap.algorithm == "memheap"
     assert snap.used is None
@@ -683,12 +668,11 @@ def test_get_heap_snapshot_degrades_without_memheap_layout(monkeypatch):
 
 def test_get_heap_snapshot_is_unavailable_without_target_state(monkeypatch):
     """Missing heap symbols do not fall back to calling ``rt_memory_info``."""
-    from core.layout import KernelLayout
 
     monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
     monkeypatch.setattr(navigation, "_deref_system_heap", lambda: None)
 
-    snap = navigation.get_heap_snapshot("small_mem", KernelLayout())
+    snap = navigation.get_heap_snapshot("small_mem", RtThreadLayout())
 
     assert snap.algorithm == "small_mem"
     assert snap.used is None
@@ -696,8 +680,8 @@ def test_get_heap_snapshot_is_unavailable_without_target_state(monkeypatch):
     assert snap.max_used is None
 
 
-def _registry_layout() -> KernelLayout:
-    return KernelLayout(
+def _registry_layout() -> RtThreadLayout:
+    return RtThreadLayout(
         structs={"struct rt_semaphore": StructLayout("struct rt_semaphore")},
         object_types={
             1: ObjectTypeInfo(
@@ -792,7 +776,9 @@ def test_find_object_rejects_unknown_name_and_null_address(monkeypatch):
 
 
 def test_find_timer_by_target_matches_name_then_address(monkeypatch):
-    layout = KernelLayout(structs={"struct rt_timer": StructLayout("struct rt_timer")})
+    layout = RtThreadLayout(
+        structs={"struct rt_timer": StructLayout("struct rt_timer")}
+    )
     first, second = _Obj(0x1000), _Obj(0x2000)
 
     monkeypatch.setattr(navigation, "iter_timers", lambda _kl: iter([first, second]))
@@ -836,13 +822,11 @@ def test_resolve_object_reports_duplicate_name_and_duplicate_symbol(monkeypatch)
 
 
 def _registry_struct() -> StructLayout:
-    from core.layout import StructField
-
     return StructLayout(
         "struct rt_object_information",
         fields={
-            "type": StructField("type", ("type",)),
-            "object_list": StructField("object_list", ("object_list",)),
+            "type": StructField(("type",)),
+            "object_list": StructField(("object_list",)),
         },
     )
 
@@ -862,8 +846,8 @@ def _registered_layout(
     *,
     structs: dict[str, StructLayout] | None = None,
     object_types: dict[int, ObjectTypeInfo] | None = None,
-) -> KernelLayout:
-    return KernelLayout(
+) -> RtThreadLayout:
+    return RtThreadLayout(
         structs=structs
         if structs is not None
         else {"struct rt_object_information": _registry_struct()},
@@ -889,7 +873,7 @@ def test_get_object_information_is_none_without_the_information_layout(monkeypat
 
     monkeypatch.setattr(navigation, "lookup_symbol", unexpected)
 
-    assert navigation.get_object_information(1, KernelLayout()) is None
+    assert navigation.get_object_information(1, RtThreadLayout()) is None
 
 
 def test_get_object_information_is_none_without_the_container(monkeypatch):
@@ -900,7 +884,7 @@ def test_get_object_information_is_none_without_the_container(monkeypatch):
 
     assert (
         navigation.get_object_information(
-            1, KernelLayout(structs={"struct rt_object_information": info_layout})
+            1, RtThreadLayout(structs={"struct rt_object_information": info_layout})
         )
         is None
     )
@@ -956,7 +940,7 @@ def test_iter_objects_skips_an_unknown_type_code(monkeypatch):
         lambda *_args: (_ for _ in ()).throw(AssertionError("unused")),
     )
 
-    assert list(navigation.iter_objects(99, KernelLayout())) == []
+    assert list(navigation.iter_objects(99, RtThreadLayout())) == []
 
 
 def test_iter_objects_skips_a_disabled_type(monkeypatch):
@@ -996,7 +980,6 @@ def test_iter_objects_requires_an_object_list_head(monkeypatch):
 
 def test_iter_objects_walks_the_registry_list(monkeypatch):
     """The registry is traversed through the type's embedded list node."""
-    from core.layout import ListHook
 
     info, head = object(), object()
     values = [object(), object()]
@@ -1024,7 +1007,7 @@ def test_iter_objects_walks_the_registry_list(monkeypatch):
 
 def test_resolve_object_rejects_an_unknown_type_code():
     """An unregistered type code resolves to nothing."""
-    resolution = navigation.resolve_object(42, "work_sem", KernelLayout())
+    resolution = navigation.resolve_object(42, "work_sem", RtThreadLayout())
 
     assert resolution.status == "not_found"
     assert resolution.value is None
@@ -1042,7 +1025,7 @@ def test_resolve_object_requires_the_object_struct_layout():
 
 def test_suspend_thread_names_returns_empty_without_a_wait_list_head(monkeypatch):
     """An unreadable wait-list field yields no waiters rather than a crash."""
-    layout = KernelLayout(
+    layout = RtThreadLayout(
         structs={
             "struct rt_semaphore": StructLayout("struct rt_semaphore"),
             "struct rt_thread": StructLayout("struct rt_thread"),
@@ -1066,19 +1049,19 @@ def test_iter_threads_walks_the_thread_object_code(monkeypatch):
         lambda code, _layout: iter(values) if code == 1 else iter(()),
     )
 
-    threads = list(navigation.iter_threads(KernelLayout(object_codes={"thread": 1})))
+    threads = list(navigation.iter_threads(RtThreadLayout(object_codes={"thread": 1})))
 
     assert threads == values
 
 
 def test_iter_threads_is_empty_without_a_thread_object_code():
     """A layout without a thread code yields no threads instead of failing."""
-    assert list(navigation.iter_threads(KernelLayout())) == []
+    assert list(navigation.iter_threads(RtThreadLayout())) == []
 
 
 def test_resolve_thread_requires_the_thread_object_code():
     """Without a thread type code a thread reference cannot be resolved."""
-    resolution = navigation.resolve_thread("worker1", KernelLayout())
+    resolution = navigation.resolve_thread("worker1", RtThreadLayout())
 
     assert resolution.status == "not_found"
     assert resolution.value is None
@@ -1095,7 +1078,7 @@ def test_resolve_thread_resolves_as_the_thread_kind(monkeypatch):
     monkeypatch.setattr(navigation, "resolve_object", fake_resolve)
 
     resolution = navigation.resolve_thread(
-        "worker1", KernelLayout(object_codes={"thread": 1})
+        "worker1", RtThreadLayout(object_codes={"thread": 1})
     )
 
     assert resolution.value == "thread-value"
@@ -1104,7 +1087,7 @@ def test_resolve_thread_resolves_as_the_thread_kind(monkeypatch):
 
 def test_resolve_timer_requires_the_timer_struct_layout():
     """Timers resolve by name only when the timer struct is in the layout."""
-    resolution = navigation.resolve_timer("heartbeat", KernelLayout())
+    resolution = navigation.resolve_timer("heartbeat", RtThreadLayout())
 
     assert resolution.status == "not_found"
     assert resolution.value is None
@@ -1112,7 +1095,7 @@ def test_resolve_timer_requires_the_timer_struct_layout():
 
 def test_resolve_adapter_target_rejects_a_kind_without_a_type_code():
     """An IPC kind the kernel does not compile resolves to nothing."""
-    resolution = navigation.resolve_adapter_target("device", "uart0", KernelLayout())
+    resolution = navigation.resolve_adapter_target("device", "uart0", RtThreadLayout())
 
     assert resolution.status == "not_found"
     assert resolution.value is None
@@ -1251,7 +1234,6 @@ def test_smp_current_thread_is_none_when_no_cpu_table_resolves(monkeypatch):
 
 def test_iter_active_timers_skips_a_list_that_cannot_be_resolved(monkeypatch):
     """An unresolved timer-list symbol is skipped, not treated as empty."""
-    from core.layout import ListHook
 
     hook = ListHook(
         head_symbol="_timer_list",
@@ -1259,7 +1241,7 @@ def test_iter_active_timers_skips_a_list_that_cannot_be_resolved(monkeypatch):
         container_type="struct rt_timer",
         next_path=("next",),
     )
-    layout = KernelLayout(list_hooks={"timer_list": hook})
+    layout = RtThreadLayout(list_hooks={"timer_list": hook})
     monkeypatch.setattr(navigation, "resolve_list_head", lambda _hook: None)
     monkeypatch.setattr(
         navigation,
@@ -1276,7 +1258,7 @@ def test_active_timer_addresses_collects_only_addressable_timers(monkeypatch):
     monkeypatch.setattr(navigation, "_iter_active_timers", lambda _layout: iter(timers))
     monkeypatch.setattr(navigation, "value_address", lambda value: value._address)
 
-    assert navigation.active_timer_addresses(KernelLayout()) == {0x1000, 0x2000}
+    assert navigation.active_timer_addresses(RtThreadLayout()) == {0x1000, 0x2000}
 
 
 def test_iter_timers_adds_registry_timers_once(monkeypatch):
@@ -1293,7 +1275,7 @@ def test_iter_timers_adds_registry_timers_once(monkeypatch):
     )
     monkeypatch.setattr(navigation, "value_address", lambda value: value._address)
 
-    timers = list(navigation.iter_timers(KernelLayout(object_codes={"timer": 5})))
+    timers = list(navigation.iter_timers(RtThreadLayout(object_codes={"timer": 5})))
 
     assert timers == [on_list, registered[2]]
 
@@ -1304,7 +1286,7 @@ def test_iter_timers_stops_after_the_active_lists_without_a_timer_code(monkeypat
     monkeypatch.setattr(navigation, "_iter_active_timers", lambda _layout: iter(timers))
     monkeypatch.setattr(navigation, "iter_objects", lambda *_args: iter([_Obj(0x9000)]))
 
-    assert list(navigation.iter_timers(KernelLayout())) == timers
+    assert list(navigation.iter_timers(RtThreadLayout())) == timers
 
 
 class _IrqCpu:
@@ -1599,7 +1581,7 @@ def test_system_heap_snapshot_degrades_when_the_memory_fields_are_unreadable(
     monkeypatch.setattr(navigation, "gdb", _FakeGdb)
     monkeypatch.setattr(navigation, "_deref_system_heap", lambda: _UnreadableMemory())
 
-    snapshot = navigation._system_heap_snapshot("slab", KernelLayout())
+    snapshot = navigation._system_heap_snapshot("slab", RtThreadLayout())
 
     assert snapshot == navigation.HeapSnapshot(algorithm="slab")
 
@@ -1612,7 +1594,7 @@ def test_get_heap_snapshot_reports_a_heap_less_build(monkeypatch):
         lambda *_args: (_ for _ in ()).throw(AssertionError("unused")),
     )
 
-    snapshot = navigation.get_heap_snapshot("none", KernelLayout())
+    snapshot = navigation.get_heap_snapshot("none", RtThreadLayout())
 
     assert snapshot == navigation.HeapSnapshot(algorithm="none")
 
@@ -1627,7 +1609,7 @@ def test_resolve_adapter_target_routes_task_and_thread_aliases(monkeypatch):
         ),
     )
 
-    layout = KernelLayout()
+    layout = RtThreadLayout()
 
     assert (
         navigation.resolve_adapter_target("task", "worker", layout).value
@@ -1647,7 +1629,9 @@ def test_resolve_adapter_target_routes_timer_targets(monkeypatch):
         lambda target, _layout: navigation.ObjectResolution("found", f"timer:{target}"),
     )
 
-    resolution = navigation.resolve_adapter_target("timer", "heartbeat", KernelLayout())
+    resolution = navigation.resolve_adapter_target(
+        "timer", "heartbeat", RtThreadLayout()
+    )
 
     assert resolution.value == "timer:heartbeat"
 
@@ -1665,7 +1649,7 @@ def test_resolve_adapter_target_routes_ipc_kinds_through_the_type_code(monkeypat
     resolution = navigation.resolve_adapter_target(
         "semaphore",
         "work",
-        KernelLayout(),
+        RtThreadLayout(),
         type_code_resolver=lambda name, _layout: {"semaphore": 2}.get(name),
     )
 
@@ -1687,7 +1671,9 @@ def test_current_thread_from_cpu_degrades_on_an_uninspectable_descriptor(monkeyp
 
 def test_iter_object_names_drops_an_unreadable_timer_name(monkeypatch):
     """Timers without a readable name are not offered as completions."""
-    layout = KernelLayout(structs={"struct rt_timer": StructLayout("struct rt_timer")})
+    layout = RtThreadLayout(
+        structs={"struct rt_timer": StructLayout("struct rt_timer")}
+    )
     timers = [object(), object()]
     names = {id(timers[0]): None, id(timers[1]): "watchdog"}
     monkeypatch.setattr(navigation, "iter_timers", lambda _layout: iter(timers))

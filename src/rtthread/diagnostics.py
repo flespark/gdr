@@ -6,7 +6,7 @@ field names and version conditionals stay in the RT-Thread package, while the
 generic renderer in ``core.commands`` only prints the pairs.
 
 The advanced builders (mailbox slots, message-queue nodes, memory-pool free
-list) take the raw ``gdb.Value`` plus the active ``KernelLayout`` so they can
+list) take the raw ``gdb.Value`` plus the active ``RtThreadLayout`` so they can
 walk kernel memory with bounded, corruption-guarded traversal and report
 consistency checks alongside the readable summary.
 """
@@ -41,7 +41,7 @@ from core.gdb_bridge import (
 )
 from core.gdb_layout import member_offset, read_field, read_field_at
 from core.gdb_macros import read_macro_int
-from core.layout import KernelLayout, StructLayout
+from core.layout import StructLayout
 from core.object_ref import ObjectCandidate, resolve_object_ref
 from core.presentation import (
     CheckFinding,
@@ -51,7 +51,7 @@ from core.presentation import (
     verdict_severity,
 )
 from core.printers import ProgressReporter, print_table
-from rtthread.layout import RT_TIMER_FLAG_ACTIVATED
+from rtthread.layout import RT_TIMER_FLAG_ACTIVATED, RtThreadLayout
 from rtthread.navigation import (
     _symbol_object_addresses,
     active_timer_addresses,
@@ -328,7 +328,7 @@ def _walk_small_mem_chain(
     )
 
 
-def _walk_small_mem(kl: KernelLayout) -> HeapWalk | None:
+def _walk_small_mem(kl: RtThreadLayout) -> HeapWalk | None:
     """Resolve small_mem bounds and dispatch the block-chain walk."""
     ptrsize, endian = arch_or_default()
     system_heap = lookup_symbol("system_heap")
@@ -376,7 +376,7 @@ def _walk_small_mem(kl: KernelLayout) -> HeapWalk | None:
     )
 
 
-def _walk_memheap(kl: KernelLayout) -> HeapWalk | None:
+def _walk_memheap(kl: RtThreadLayout) -> HeapWalk | None:
     """Walk the memheap ``block_list`` circular item chain (used+free blocks).
 
     The 0-size tailer whose ``next`` points back at ``block_list`` is skipped,
@@ -490,7 +490,7 @@ def _walk_memheap(kl: KernelLayout) -> HeapWalk | None:
     )
 
 
-def _walk_slab_pages(kl: KernelLayout) -> HeapWalk | None:
+def _walk_slab_pages(kl: RtThreadLayout) -> HeapWalk | None:
     """Walk slab ``memusage`` page descriptors for a page/zone summary.
 
     Slab has no chunk-owner ABI, so its blocks carry no owner. Contiguous
@@ -563,7 +563,7 @@ def _walk_slab_pages(kl: KernelLayout) -> HeapWalk | None:
     )
 
 
-def walk_system_heap(heap_type: str, kl: KernelLayout) -> HeapWalk | None:
+def walk_system_heap(heap_type: str, kl: RtThreadLayout) -> HeapWalk | None:
     """Walk the active system-heap allocator with bounded, guarded reads.
 
     Returns ``None`` when the allocator's block chain is not resolvable so the
@@ -595,7 +595,7 @@ _STATIC_OBJECT_FLAG = 0x80
 
 
 def object_identity_checks(
-    value, layout: KernelLayout, struct_name: str, expected_code: int | None
+    value, layout: RtThreadLayout, struct_name: str, expected_code: int | None
 ) -> list[tuple[str, str]]:
     """Type-byte and static/dynamic lifetime checks for one raw object."""
     sl = layout.structs.get(struct_name)
@@ -621,7 +621,7 @@ def object_identity_checks(
     return [("ObjectType", "ok"), ("Lifetime", "ok: dynamic object")]
 
 
-def thread_checks(value, layout: KernelLayout) -> list[tuple[str, str]]:
+def thread_checks(value, layout: RtThreadLayout) -> list[tuple[str, str]]:
     """Stack-pointer and priority checks for one raw thread value."""
     sl = layout.structs.get("struct rt_thread")
     if sl is None:
@@ -662,7 +662,7 @@ def thread_checks(value, layout: KernelLayout) -> list[tuple[str, str]]:
 
 
 def timer_checks(
-    value, layout: KernelLayout, in_active_list: bool | None
+    value, layout: RtThreadLayout, in_active_list: bool | None
 ) -> list[tuple[str, str]]:
     """Active-flag against active-list membership for one raw timer value."""
     sl = layout.structs.get("struct rt_timer")
@@ -689,7 +689,7 @@ def timer_checks(
     return [("ListMembership", "ok")]
 
 
-def system_checks(layout: KernelLayout) -> list[tuple[str, str]]:
+def system_checks(layout: RtThreadLayout) -> list[tuple[str, str]]:
     """Scheduler identity, tick and registry type-byte checks."""
     results: list[tuple[str, str]] = []
     current = get_current_thread()
@@ -733,7 +733,7 @@ def system_checks(layout: KernelLayout) -> list[tuple[str, str]]:
     return results
 
 
-def _registry_type_checks(layout: KernelLayout) -> list[tuple[str, str]]:
+def _registry_type_checks(layout: RtThreadLayout) -> list[tuple[str, str]]:
     """Every registered object's type byte against its container's class."""
     total = 0
     for type_code, type_info in layout.object_types.items():
