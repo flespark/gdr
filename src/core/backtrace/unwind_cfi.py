@@ -25,15 +25,17 @@ from ..elf import (
     DW_EH_PE_UDATA4,
     DW_EH_PE_UDATA8,
     DW_EH_PE_ULEB128,
+    Endian,
+    Reader,
+    _read_sleb,
+    read_uleb128,
+)
+from .unwind_types import (
     MAX_CFI_EXPRESSION_BYTES,
     MAX_CFI_OPCODES,
     MAX_CIE_COUNT,
     MAX_FDE_COUNT,
     MAX_STATE_DEPTH,
-    Endian,
-    Reader,
-    _read_sleb,
-    read_uleb128,
 )
 
 

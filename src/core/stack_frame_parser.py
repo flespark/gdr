@@ -12,9 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from .backtrace.unwind_types import MAX_FRAME_READ
 from .elf import (
     ARM_CONVENTION,
-    MAX_FRAME_READ,
     RISCV_CONVENTION,
     Cpu,
     CpuFamily,
@@ -22,17 +22,6 @@ from .elf import (
     Reader,
     RegisterConvention,
     convention_for_arch,
-)
-from .insn_riscv import (
-    EvidenceError,
-    RiscvCodeParser,
-    riscv_all_store_offsets,
-    riscv_code_decoder,
-    riscv_frame_accesses,
-    riscv_next_pc,
-    riscv_slot_map,
-    riscv_stack_frame_size,
-    riscv_target_loads,
 )
 
 
@@ -420,8 +409,6 @@ def armv8m_psplim_valid(
 
 __all__ = [
     "DecodedProfileSlots",
-    "EvidenceError",
-    "RiscvCodeParser",
     "SavedStackContext",
     "StackContextSelection",
     "StatusKind",
@@ -430,11 +417,4 @@ __all__ = [
     "decode_profile_slots",
     "read_block",
     "read_slot",
-    "riscv_all_store_offsets",
-    "riscv_code_decoder",
-    "riscv_frame_accesses",
-    "riscv_next_pc",
-    "riscv_slot_map",
-    "riscv_stack_frame_size",
-    "riscv_target_loads",
 ]

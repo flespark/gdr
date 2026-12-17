@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from core.elf import CodeSymbol, ElfImage
-from core.stack_frame_parser import (
+from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
     riscv_all_store_offsets,
@@ -323,7 +323,8 @@ def test_helper_maps_project_frame_accesses_and_loads():
 
 
 def test_read_slot_and_read_block_enforce_bounds_and_width():
-    from core.elf import ARM_CONVENTION, MAX_FRAME_READ, RISCV_CONVENTION, Cpu
+    from core.backtrace.unwind_types import MAX_FRAME_READ
+    from core.elf import ARM_CONVENTION, RISCV_CONVENTION, Cpu
     from core.stack_frame_parser import (
         SavedStackContext,
         StackContextSelection,
@@ -555,7 +556,8 @@ def test_decode_profile_slots_bounds_tcb_riscv_and_psplim():
 
 
 def test_stack_frame_parser_contracts_and_boundary_assertions():
-    from core.elf import MAX_FRAME_READ, Cpu
+    from core.backtrace.unwind_types import MAX_FRAME_READ
+    from core.elf import Cpu
     from core.stack_frame_parser import (
         DecodedProfileSlots,
         SavedStackContext,

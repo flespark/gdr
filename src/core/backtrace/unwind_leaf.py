@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from ..elf import CodeSymbol, Cpu, ElfImage, cpu_of
 from ..insn_arm import decode_arm
-from ..insn_riscv import EvidenceError, riscv_code_decoder
+from ..insn_riscv import EvidenceError, riscv_code_decoder, riscv_instruction_size
 from ..insn_thumb import decode_thumb
 
 MAX_LEAF_INSTRUCTIONS = 32
@@ -153,7 +153,7 @@ def _riscv_step(
     raw = elf.read_at(pc, 2)
     if raw is None:
         return None
-    size = 4 if int.from_bytes(raw, "little") & 3 == 3 else 2
+    size = riscv_instruction_size(raw)
     raw = elf.read_at(pc, size) if pc + size <= end else None
     if raw is None:
         return None

@@ -287,6 +287,7 @@ def _build_elf(
 
 
 def test_elf_image_bounds_headers_and_from_path(tmp_path: Path):
+    from core.backtrace.unwind_types import UnwindError
     from core.elf import (
         EM_ARM,
         MAX_ELF_BYTES,
@@ -298,7 +299,6 @@ def test_elf_image_bounds_headers_and_from_path(tmp_path: Path):
         SHT_STRTAB,
         ElfImage,
         ElfSection,
-        UnwindError,
         iter_elf_section_headers,
     )
 
@@ -793,7 +793,7 @@ def test_elf_mutation_hardening_contracts(tmp_path: Path):
         EM_RISCV,
         MAX_ATTRIBUTE_BYTES,
         MAX_ELF_BYTES,
-        MAX_FRAME_READ,
+        MAX_ELF_READ,
         PT_GNU_EH_FRAME,
         RISCV_CONVENTION,
         SHF_EXECINSTR,
@@ -1108,19 +1108,19 @@ def test_elf_mutation_hardening_contracts(tmp_path: Path):
         EM_ARM,
         sections=(
             ElfSection(".rodata", 0x8000, b"\x01\x02", 0, 1),
-            ElfSection(".text", 1, b"\xaa" * MAX_FRAME_READ, SHF_EXECINSTR, 1),
+            ElfSection(".text", 1, b"\xaa" * MAX_ELF_READ, SHF_EXECINSTR, 1),
             ElfSection(".empty", 0x5000, b"", SHF_EXECINSTR, 1),
         ),
         symbols=(CodeSymbol("other.constprop.0", 0x10, 4),),
         nobits_sections=((".bss1", 0x9000, 1),),
     )
     assert img_misc.read_at(1, 1) == b"\xaa"
-    assert img_misc.read_at(1, MAX_FRAME_READ) == b"\xaa" * MAX_FRAME_READ
-    assert img_misc.read_at(1, MAX_FRAME_READ + 1) is None
+    assert img_misc.read_at(1, MAX_ELF_READ) == b"\xaa" * MAX_ELF_READ
+    assert img_misc.read_at(1, MAX_ELF_READ + 1) is None
     assert (
         img_misc.is_code(1) and not img_misc.is_code(0) and not img_misc.is_code(0x8000)
     )
-    assert img_misc.code_end() == 1 + MAX_FRAME_READ
+    assert img_misc.code_end() == 1 + MAX_ELF_READ
     assert img_misc.section_bounds(".bss1") == (0x9000, 0x9001)
     assert img_misc.resolve_static_symbol("fn") is None
     assert convention_for_arch("arm") == ARM_CONVENTION

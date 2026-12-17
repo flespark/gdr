@@ -15,9 +15,6 @@ from typing import Literal, NamedTuple
 
 Endian = Literal["little", "big"]
 Arch = Literal["arm", "riscv"]
-Method = Literal[
-    "seed", "ehabi", "cfi", "epilogue", "leaf", "frame-pointer", "exception"
-]
 
 Reader = Callable[[int, int], "bytes | None"]
 
@@ -50,26 +47,7 @@ DW_EH_PE_OMIT = 0xFF
 
 MAX_ELF_BYTES = 64 * 1024 * 1024
 MAX_SECTION_COUNT = 8192
-MAX_CIE_COUNT = 4096
-MAX_FDE_COUNT = 65536
-MAX_CFI_OPCODES = 200_000
-MAX_CFI_EXPRESSION_BYTES = 1024
-MAX_CFI_EXPRESSION_STEPS = 4096
-MAX_CFI_EXPRESSION_STACK = 64
-MAX_CFI_EXPRESSION_READS = 32
-MAX_CFI_EXPRESSION_READ_BYTES = 256
-MAX_EHABI_OPCODES = 4096
-MAX_STATE_DEPTH = 64
-MAX_FRAMES = 64
-MAX_FRAME_READ = 4096
-
-
-class UnwindError(ValueError):
-    """A bounded parse or unwind failure with a machine-readable reason."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
+MAX_ELF_READ = 4096
 
 
 @dataclass(frozen=True)
@@ -183,7 +161,7 @@ class ElfImage:
 
     def read_at(self, address: int, size: int) -> bytes | None:
         """Read *size* file-backed bytes at a virtual address, or ``None``."""
-        if size <= 0 or size > MAX_FRAME_READ:
+        if size <= 0 or size > MAX_ELF_READ:
             return None
         for section in self.sections:
             start = section.address

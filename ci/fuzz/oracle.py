@@ -14,7 +14,8 @@ from core.backtrace.unwind_epilogue import (
     MAX_EPILOGUE_LOOKAHEAD,
     _in_it_shadow,
 )
-from core.elf import MAX_FRAMES, cpu_of
+from core.backtrace.unwind_types import MAX_FRAMES
+from core.elf import cpu_of
 from core.insn_arm import decode_arm
 from core.insn_thumb import decode_thumb
 

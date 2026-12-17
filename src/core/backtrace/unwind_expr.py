@@ -13,15 +13,17 @@ from collections.abc import Callable, Mapping
 from typing import Literal
 
 from ..elf import (
+    Endian,
+    Reader,
+    _read_sleb,
+    read_uleb128,
+)
+from .unwind_types import (
     MAX_CFI_EXPRESSION_BYTES,
     MAX_CFI_EXPRESSION_READ_BYTES,
     MAX_CFI_EXPRESSION_READS,
     MAX_CFI_EXPRESSION_STACK,
     MAX_CFI_EXPRESSION_STEPS,
-    Endian,
-    Reader,
-    _read_sleb,
-    read_uleb128,
 )
 
 ExpressionPurpose = Literal["cfa", "address", "value"]

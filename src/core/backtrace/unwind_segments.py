@@ -12,7 +12,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from ..elf import Method, Reader
+from ..elf import Reader
+from .unwind_types import Method
 
 MAX_EXCEPTION_DEPTH = 8
 MAX_EXCEPTION_READ_BYTES = 256

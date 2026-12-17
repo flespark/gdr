@@ -10,7 +10,8 @@ from core.backtrace.unwind_riscv import (
     RiscvTrapFrameLayout,
     RiscvTrapSpan,
 )
-from core.elf import EM_RISCV, MAX_FRAME_READ, Cpu, ElfImage, Isa, cpu_of
+from core.backtrace.unwind_types import MAX_FRAME_READ
+from core.elf import EM_RISCV, Cpu, ElfImage, Isa, cpu_of
 from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,

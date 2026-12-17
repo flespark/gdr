@@ -6,7 +6,8 @@ import struct
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from ..elf import MAX_EHABI_OPCODES, Endian, Reader, _prel31, read_uleb128
+from ..elf import Endian, Reader, _prel31, read_uleb128
+from .unwind_types import MAX_EHABI_OPCODES
 
 
 @dataclass(frozen=True)

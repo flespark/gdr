@@ -23,7 +23,8 @@ from core.backtrace.unwind_epilogue import (
     EpilogueProof,
     unwind_arm_epilogue,
 )
-from core.elf import EM_ARM, EM_RISCV, ElfImage, ElfSection, Method, Reader
+from core.backtrace.unwind_types import Method
+from core.elf import EM_ARM, EM_RISCV, ElfImage, ElfSection, Reader
 from tests.unit.core.test_unwind import _Memory
 
 from .oracle_support import (

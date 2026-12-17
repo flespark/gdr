@@ -14,10 +14,9 @@ from ci.fuzz.shadow_stack import (
     StaticControlFlowTable,
 )
 from core.backtrace.unwind import SeedFrame, UnwindMetadata, UnwindResult, unwind_chain
+from core.backtrace.unwind_types import MAX_FRAME_READ, MAX_FRAMES
 from core.elf import (
     ARM_CONVENTION,
-    MAX_FRAME_READ,
-    MAX_FRAMES,
     RISCV_CONVENTION,
     Cpu,
     ElfImage,

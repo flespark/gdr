@@ -143,6 +143,18 @@
         "tests/unit/core/test_unwind_riscv.py"
       ]
     },
+    "src/core/backtrace/unwind_types.py": {
+      "tests": [
+        "tests/unit/core/test_elf.py",
+        "tests/unit/core/test_stack_frame_parser.py",
+        "tests/unit/core/test_unwind.py",
+        "tests/unit/core/test_unwind_cfi.py",
+        "tests/unit/core/test_unwind_driver.py",
+        "tests/unit/core/test_unwind_ehabi.py",
+        "tests/unit/core/test_unwind_epilogue.py",
+        "tests/unit/core/test_unwind_expr.py"
+      ]
+    },
     "src/freertos/stackpc.py": {
       "tests": [
         "tests/unit/freertos/test_stackpc.py",

@@ -14,7 +14,8 @@ from ci.fuzz.harness.runner import (
 from ci.fuzz.oracle import OracleCellPolicy, OracleTelemetry, classify_evaluation
 from ci.fuzz.shadow_stack import ShadowFrame, StaticControlFlowTable
 from core.backtrace.unwind import UnwindFrame, UnwindMetadata, UnwindResult
-from core.elf import MAX_FRAMES, ElfImage
+from core.backtrace.unwind_types import MAX_FRAMES
+from core.elf import ElfImage
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,

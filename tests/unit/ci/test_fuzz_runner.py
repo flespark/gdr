@@ -13,9 +13,9 @@ import pytest
 from ci.fuzz.harness import runner
 from ci.fuzz.shadow_stack import ShadowFrame
 from core.backtrace.unwind import UnwindMetadata
+from core.backtrace.unwind_types import MAX_FRAME_READ
 from core.elf import (
     ARM_CONVENTION,
-    MAX_FRAME_READ,
     RISCV_CONVENTION,
     ElfImage,
 )

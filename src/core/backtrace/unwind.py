@@ -17,12 +17,10 @@ from dataclasses import dataclass
 
 from ..elf import (
     EM_RISCV,
-    MAX_FRAMES,
     Arch,
     CodeSymbol,
     ElfImage,
     Endian,
-    Method,
     Reader,
     RegisterConvention,
     convention_for_arch,
@@ -55,6 +53,7 @@ from .unwind_segments import (
     StackSegment,
     TransitionGuard,
 )
+from .unwind_types import MAX_FRAMES, Method
 
 # ---------------------------------------------------------------------------
 # Unwind driver
