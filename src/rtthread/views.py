@@ -31,7 +31,8 @@ from core.gdb_bridge import (
     source_definition_at,
     source_location_at,
 )
-from core.layout import KernelLayout, read_field
+from core.gdb_layout import read_field
+from core.layout import KernelLayout
 from rtthread import diagnostics
 from rtthread.layout import ThreadState
 from rtthread.navigation import find_thread

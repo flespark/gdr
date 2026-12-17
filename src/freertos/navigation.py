@@ -31,14 +31,14 @@ from core.gdb_bridge import (
     safe_int,
     type_size,
     value_address,
+    warn,
 )
-from core.layout import member_offset, read_field, value_at
+from core.gdb_layout import member_offset, read_field, value_at
 from core.object_ref import (
     ObjectResolution,
     resolve_object_ref,
     symbol_addresses_for,
 )
-from core.printers import warn
 from freertos.layout import (
     KIND_BY_HANDLE_TYPE,
     KIND_BY_STATIC_TYPE,

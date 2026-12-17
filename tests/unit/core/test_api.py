@@ -445,7 +445,7 @@ def test_scoped_check_operation_passes_the_target_and_emits_no_progress(
     """A targeted API check forwards its selector and stays completely silent."""
     from types import SimpleNamespace
 
-    from core import printers
+    from core import gdb_bridge
 
     session.check_reports["thread"] = CheckReport(
         findings=[CheckFinding("PriorityRange", "ok", scope="worker@0x1000")]
@@ -454,7 +454,7 @@ def test_scoped_check_operation_passes_the_target_and_emits_no_progress(
     fake_gdb = SimpleNamespace(
         STDERR=object(), write=lambda *args, **kwargs: writes.append((args, kwargs))
     )
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     response = api.api_call("check", "thread", "worker")
 

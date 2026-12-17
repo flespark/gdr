@@ -71,7 +71,8 @@ from core.gdb_bridge import (
     source_location_at,
     value_address,
 )
-from core.layout import KernelLayout, read_field
+from core.gdb_layout import read_field
+from core.layout import KernelLayout
 from core.object_ref import ObjectResolution
 from rtthread import diagnostics, views
 from rtthread.diagnostics import HeapInfo

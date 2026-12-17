@@ -59,7 +59,7 @@ from core.gdb_bridge import (
     read_int,
     value_address,
 )
-from core.layout import member_offset
+from core.gdb_layout import member_offset
 from core.stack_frame_parser import StackContextSelection, armv8m_psplim_valid
 from rtthread.adapter import Thread
 from rtthread.backtrace.arm_scheduler_switch import (

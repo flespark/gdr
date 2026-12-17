@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 import core.gdb_bridge as bridge
-import core.printers as printers
 
 
 class _Pointer:
@@ -852,8 +851,8 @@ def test_gdb_command_guard_warns_for_target_errors(monkeypatch):
     warnings: list[str] = []
     errors: list[str] = []
     monkeypatch.setattr(bridge, "gdb", fake_gdb)
-    monkeypatch.setattr(printers, "warn", warnings.append)
-    monkeypatch.setattr(printers, "err", errors.append)
+    monkeypatch.setattr(bridge, "warn", warnings.append)
+    monkeypatch.setattr(bridge, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
 
     @bridge.gdb_command_guard
@@ -873,7 +872,7 @@ def test_gdb_command_guard_reports_unexpected_errors(monkeypatch):
     """Unexpected command failures use the error channel without escaping."""
     errors: list[str] = []
     monkeypatch.setattr(bridge, "gdb", _FakeArchGdb(4, "little endian"))
-    monkeypatch.setattr(printers, "err", errors.append)
+    monkeypatch.setattr(bridge, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
 
     @bridge.gdb_command_guard
@@ -904,7 +903,7 @@ def test_gdb_command_guard_debug_uses_show_last_exception(monkeypatch):
     monkeypatch.setattr(bridge, "show_last_exception", lambda: shown.append(True))
     monkeypatch.setattr(bridge, "propagate_exception", lambda: False)
     errors: list[str] = []
-    monkeypatch.setattr(printers, "err", errors.append)
+    monkeypatch.setattr(bridge, "err", errors.append)
 
     @bridge.gdb_command_guard
     def command():
@@ -1019,7 +1018,6 @@ def test_show_last_exception_renders_a_full_diagnostic(monkeypatch):
     writes: list[str] = []
     fake_gdb = types.SimpleNamespace(write=writes.append)
     monkeypatch.setattr(bridge, "gdb", fake_gdb)
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
 
     def explode():
         raise ValueError("bad value")
@@ -1071,7 +1069,7 @@ def test_gdb_execute_refuses_commands_outside_the_allowlist(monkeypatch):
             return ""
 
     monkeypatch.setattr(bridge, "gdb", _CommandGdb())
-    monkeypatch.setattr(printers, "err", messages.append)
+    monkeypatch.setattr(bridge, "err", messages.append)
 
     assert bridge._gdb_execute("shell rm -rf /") == ""
     assert executed == []
@@ -1079,6 +1077,131 @@ def test_gdb_execute_refuses_commands_outside_the_allowlist(monkeypatch):
 
     assert bridge._gdb_execute("info symbol 0x1000") == ""
     assert executed == ["info symbol 0x1000"]
+
+
+class _OutputGdb:
+    """GDB stand-in recording stream writes and flushes."""
+
+    STDERR = object()
+
+    def __init__(self):
+        self.writes: list[tuple[str, object]] = []
+        self.flushes: list[object] = []
+
+    def write(self, text: str, stream=None):
+        self.writes.append((text, stream))
+
+    def flush(self, stream):
+        self.flushes.append(stream)
+
+
+def test_output_helpers_require_gdb(monkeypatch):
+    monkeypatch.setattr(bridge, "gdb", None)
+
+    for action in (
+        lambda: bridge.write_stdout("text"),
+        lambda: bridge.write_stderr("trace"),
+        lambda: bridge.warn("w"),
+        lambda: bridge.err("e"),
+        lambda: bridge.info("i"),
+    ):
+        with pytest.raises(RuntimeError, match="not running inside GDB"):
+            action()
+
+
+def test_output_helpers_write_prefixed_and_raw_text(monkeypatch):
+    fake_gdb = _OutputGdb()
+    monkeypatch.setattr(bridge, "gdb", fake_gdb)
+
+    bridge.warn("list degraded")
+    bridge.err("command failed")
+    bridge.info("session ready")
+    bridge.write_stdout("raw text")
+    bridge.write_stderr("trace\n")
+
+    assert fake_gdb.writes == [
+        ("[gdr] warning: list degraded\n", fake_gdb.STDERR),
+        ("[gdr] error: command failed\n", fake_gdb.STDERR),
+        ("[gdr] session ready\n", None),
+        ("raw text", None),
+        ("trace\n", fake_gdb.STDERR),
+    ]
+    assert fake_gdb.flushes == []
+
+
+def test_output_helpers_route_warnings_and_errors_to_stderr(monkeypatch):
+    streams: list[tuple[str, object]] = []
+
+    class _StreamGdb:
+        STDERR = object()
+
+        def write(self, text: str, stream=None):
+            streams.append((text, stream))
+
+    monkeypatch.setattr(bridge, "gdb", _StreamGdb())
+
+    bridge.warn("careful")
+    bridge.err("broken")
+    bridge.info("ready")
+
+    assert streams == [
+        ("[gdr] warning: careful\n", _StreamGdb.STDERR),
+        ("[gdr] error: broken\n", _StreamGdb.STDERR),
+        ("[gdr] ready\n", None),
+    ]
+
+
+def test_write_stderr_flushes_when_requested_and_tolerates_missing_flush(monkeypatch):
+    fake_gdb = _OutputGdb()
+    monkeypatch.setattr(bridge, "gdb", fake_gdb)
+    bridge.write_stderr("line\n", flush=True)
+    assert fake_gdb.writes == [("line\n", fake_gdb.STDERR)]
+    assert fake_gdb.flushes == [fake_gdb.STDERR]
+
+    class _NoFlush:
+        STDERR = object()
+
+        def __init__(self):
+            self.writes: list[str] = []
+
+        def write(self, text: str, stream=None):  # noqa: ARG002
+            self.writes.append(text)
+
+    minimal = _NoFlush()
+    monkeypatch.setattr(bridge, "gdb", minimal)
+    bridge.write_stderr("next\n", flush=True)
+    assert minimal.writes == ["next\n"]
+
+
+def test_classify_value_type_classifies_pointer_composite_other_and_unavailable(
+    monkeypatch,
+):
+    fake_gdb = types.SimpleNamespace(
+        TYPE_CODE_PTR=1,
+        TYPE_CODE_STRUCT=2,
+        TYPE_CODE_UNION=3,
+        error=RuntimeError,
+    )
+
+    def _value(code, *, broken=False):
+        def strip():
+            if broken:
+                raise fake_gdb.error("unreadable type")
+            return types.SimpleNamespace(code=code)
+
+        return types.SimpleNamespace(type=types.SimpleNamespace(strip_typedefs=strip))
+
+    monkeypatch.setattr(bridge, "gdb", fake_gdb)
+    assert bridge.classify_value_type(_value(1)) == "ptr"
+    assert bridge.classify_value_type(_value(2)) == "composite"
+    assert bridge.classify_value_type(_value(3)) == "composite"
+    assert bridge.classify_value_type(_value(4)) == "other"
+    assert bridge.classify_value_type(_value(None)) is None
+    assert bridge.classify_value_type(_value(1, broken=True)) is None
+    assert bridge.classify_value_type(None) is None
+    assert bridge.classify_value_type(types.SimpleNamespace(type=None)) is None
+    monkeypatch.setattr(bridge, "gdb", None)
+    assert bridge.classify_value_type(_value(1)) is None
 
 
 class _BrokenDeref:
@@ -1424,7 +1547,7 @@ def test_show_last_exception_outside_a_handler_reports_the_misuse(monkeypatch):
     monkeypatch.setattr(
         bridge, "gdb", types.SimpleNamespace(write=lambda *_a, **_k: None)
     )
-    monkeypatch.setattr(printers, "err", messages.append)
+    monkeypatch.setattr(bridge, "err", messages.append)
 
     bridge.show_last_exception()
 
@@ -1438,7 +1561,6 @@ def test_show_last_exception_omits_unavailable_source_lines(monkeypatch):
     writes: list[str] = []
     shared = types.SimpleNamespace(write=writes.append, VERSION="13.2")
     monkeypatch.setattr(bridge, "gdb", shared)
-    monkeypatch.setattr(printers, "gdb", shared)
     monkeypatch.setattr(
         bridge,
         "_traceback",

@@ -202,7 +202,6 @@ def test_invoke_command_guards_setup_errors(monkeypatch):
     """An unexpected ``gdr init`` failure surfaces as an error, never a traceback."""
     entrypoint = _load_entrypoint()
     from core import gdb_bridge as bridge
-    from core import printers
 
     errors: list[str] = []
 
@@ -210,7 +209,7 @@ def test_invoke_command_guards_setup_errors(monkeypatch):
         raise ValueError("broken layout probe")
 
     monkeypatch.setattr(entrypoint, "_setup_rtos", _broken_setup)
-    monkeypatch.setattr(printers, "err", errors.append)
+    monkeypatch.setattr(bridge, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
 
     assert _invoke(entrypoint, "init rtthread 4.0.5") is None
@@ -703,7 +702,7 @@ def test_gdr_backtrace_command_supports_text_json_and_arg_guards(monkeypatch, ca
         STDERR=2,
         write=lambda text, _stream=None: sys.stdout.write(text),
     )
-    monkeypatch.setattr("core.printers.gdb", fake_gdb)
+    monkeypatch.setattr("core.gdb_bridge.gdb", fake_gdb)
     monkeypatch.setattr("core.printers.terminal_width", lambda: 120)
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
     monkeypatch.setattr(
@@ -744,7 +743,7 @@ def test_gdr_backtrace_refused_when_rtos_adapter_is_active(monkeypatch, capsys):
         STDERR=2,
         write=lambda text, _stream=None: sys.stdout.write(text),
     )
-    monkeypatch.setattr("core.printers.gdb", fake_gdb)
+    monkeypatch.setattr("core.gdb_bridge.gdb", fake_gdb)
     monkeypatch.setattr(entrypoint, "warn", warnings.append)
     monkeypatch.setattr(
         "core.backtrace.unwind_gdb.live_backtrace",

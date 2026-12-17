@@ -264,6 +264,15 @@
         "tests/unit/rtthread/test_stackpc.py",
         "tests/unit/core/test_saved_context.py"
       ]
+    },
+    "src/core/layout.py": {
+      "tests": [
+        "tests/unit/core/test_layout.py",
+        "tests/unit/core/test_gdb_layout.py",
+        "tests/unit/core/test_printers.py",
+        "tests/unit/freertos/test_layout.py",
+        "tests/unit/rtthread/test_layout.py"
+      ]
     }
   },
   "tier2": {
@@ -289,9 +298,6 @@
       "pragma_ceiling": 0
     },
     "src/core/help.py": {
-      "pragma_ceiling": 0
-    },
-    "src/core/layout.py": {
       "pragma_ceiling": 0
     },
     "src/core/object_ref.py": {
@@ -367,6 +373,9 @@
       "pragma_ceiling": 0
     },
     "src/rtthread/backtrace/unwind_gdb.py": {
+      "pragma_ceiling": 0
+    },
+    "src/core/gdb_layout.py": {
       "pragma_ceiling": 0
     }
   }

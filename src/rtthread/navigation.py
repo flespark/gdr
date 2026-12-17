@@ -25,14 +25,8 @@ from core.gdb_bridge import (
     safe_int,
     value_address,
 )
-from core.layout import (
-    KernelLayout,
-    ListHook,
-    StructLayout,
-    iter_list,
-    read_field,
-    resolve_list_head,
-)
+from core.gdb_layout import iter_list, read_field, resolve_list_head
+from core.layout import KernelLayout, ListHook, StructLayout
 from core.object_ref import (
     ObjectCandidate,
     ObjectResolution,

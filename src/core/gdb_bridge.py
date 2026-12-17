@@ -46,6 +46,45 @@ def _ensure_gdb() -> None:
         raise RuntimeError("not running inside GDB")
 
 
+def write_stdout(text: str) -> None:
+    """Write raw text to GDB stdout without any prefix or wrapping."""
+    _ensure_gdb()
+    gdb.write(text)
+
+
+def write_stderr(text: str, *, flush: bool = False) -> None:
+    """Write raw text to GDB stderr, optionally flushing the stream."""
+    _ensure_gdb()
+    gdb.write(text, stream=gdb.STDERR)
+    if flush:
+        flush_fn = getattr(gdb, "flush", None)
+        if flush_fn is not None:
+            flush_fn(gdb.STDERR)
+
+
+def warn(msg: str) -> None:
+    """Print a warning-prefixed message to GDB stderr."""
+    _ensure_gdb()
+    gdb.write(f"[gdr] warning: {msg}\n", stream=gdb.STDERR)
+
+
+def err(msg: str) -> None:
+    """Print an error-prefixed message to GDB stderr.
+
+    Distinct from :func:`warn` in severity: ``warn`` is for recoverable
+    degradation (e.g. symbol not found), ``err`` is for a command that
+    failed outright.
+    """
+    _ensure_gdb()
+    gdb.write(f"[gdr] error: {msg}\n", stream=gdb.STDERR)
+
+
+def info(msg: str) -> None:
+    """Print an info-prefixed message to GDB stdout."""
+    _ensure_gdb()
+    gdb.write(f"[gdr] {msg}\n")
+
+
 # The GDB CLI commands GDR issues through the single execution helper below.
 # NOTE: every command is internally constructed from one of these command names
 # plus identifiers, addresses or source paths GDB itself reported, so an
@@ -66,8 +105,6 @@ def _gdb_execute(command: str) -> str:
         return ""
     command_name = command.strip().split(" ", 1)[0]
     if command_name not in _ALLOWED_GDB_COMMANDS:
-        from .printers import err
-
         err(f"refusing a GDB command outside the allowlist: {command_name!r}")
         return ""
     try:
@@ -97,6 +134,34 @@ if gdb is not None:
     )
 else:
     TARGET_ACCESS_ERRORS = (IndexError, TypeError, ValueError, AttributeError)
+
+
+def classify_value_type(value) -> Literal["ptr", "composite", "other"] | None:
+    """Classify a GDB value's type as pointer, composite, other, or unavailable."""
+    if gdb is None or value is None:
+        return None
+    vtype = getattr(value, "type", None)
+    if vtype is None:
+        return None
+    error_types: tuple[type[BaseException], ...] = (
+        AttributeError,
+        TypeError,
+        ValueError,
+    )
+    gdb_error = getattr(gdb, "error", None)
+    if isinstance(gdb_error, type) and issubclass(gdb_error, BaseException):
+        error_types = (gdb_error, *error_types)
+    try:
+        code = vtype.strip_typedefs().code
+    except error_types:
+        return None
+    if code == gdb.TYPE_CODE_PTR:
+        return "ptr"
+    if code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+        return "composite"
+    if code is not None:
+        return "other"
+    return None
 
 
 def safe_int(value) -> int | None:
@@ -684,7 +749,7 @@ def read_bytes(addr: int, size: int) -> bytes | None:
 def is_debug() -> bool:
     """Whether verbose diagnostics are enabled.
 
-    Reflects :data:`core.constants.GDR_DEBUG`.  When true, :func:`core.printers.err`
+    Reflects :data:`core.constants.GDR_DEBUG`.  When true, :func:`core.gdb_bridge.err`
     formatting and the guards use the full :func:`show_last_exception`
     diagnostic instead of a one-line message.
     """
@@ -731,14 +796,12 @@ def show_last_exception() -> None:
 
     Call from an exception handler so ``sys.exc_info()`` supplies the traceback.
     """
-    from . import printers
-
     _ensure_gdb()
     _exc_type, exc_value, exc_traceback = sys.exc_info()
     # NOTE: test exc_value (not the type) so the value is narrowed to a real
     # exception for format_exception below; the triple is all-or-nothing.
     if exc_value is None:
-        printers.err("show_last_exception() called outside of an exception handler")
+        err("show_last_exception() called outside of an exception handler")
         return
 
     lines: list[str] = [""]
@@ -759,7 +822,7 @@ def show_last_exception() -> None:
         f"{sys.version_info.micro:d}"
     )
     lines.append(f"OS: {platform.system()} {platform.release()} ({platform.machine()})")
-    printers.write_stdout("\n".join(lines) + "\n")
+    write_stdout("\n".join(lines) + "\n")
 
 
 def gdb_command_guard(func):
@@ -770,8 +833,8 @@ def gdb_command_guard(func):
     guard such errors bubble up as GDB "Python Exception" noise and abort
     the rest of the command.  With it:
 
-    * ``gdb.error`` / ``gdb.MemoryError`` → :func:`core.printers.warn` (recoverable).
-    * any other ``Exception`` → :func:`core.printers.err` one-liner, or
+    * ``gdb.error`` / ``gdb.MemoryError`` → :func:`core.gdb_bridge.warn` (recoverable).
+    * any other ``Exception`` → :func:`core.gdb_bridge.err` one-liner, or
       :func:`show_last_exception` plus an optional re-raise when
       :data:`core.constants.GDR_DEBUG` is set (see :func:`is_debug` /
       :func:`propagate_exception`).
@@ -791,8 +854,6 @@ def gdb_command_guard(func):
         try:
             return func(*args, **kwargs)
         except target_errors as e:
-            from .printers import warn
-
             warn(f"{func.__name__}: {format_exception(e)}")
             return None
         except Exception as e:
@@ -801,8 +862,6 @@ def gdb_command_guard(func):
                 if propagate_exception():
                     raise
             else:
-                from .printers import err
-
                 err(f"{func.__name__}: {format_exception(e)}")
             return None
 

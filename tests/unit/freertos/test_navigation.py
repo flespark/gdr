@@ -219,7 +219,7 @@ def test_tcb_field_at_contains_expected_probe_errors(monkeypatch):
 def test_tcb_field_at_propagates_unexpected_errors(monkeypatch):
     """Anything outside the expected set bubbles to a command guard."""
     import core.gdb_bridge as gdb_bridge
-    import core.layout as gdr_layout
+    import core.gdb_layout as gdr_layout
 
     layout = build_layout(FreeRtosConfig())
 

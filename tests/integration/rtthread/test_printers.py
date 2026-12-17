@@ -75,7 +75,7 @@ class TestPrinters:
         out = gdb_session.run_python(
             """
 import gdb
-from core.layout import _format_field
+from core.printers import _format_field
 from core.layout import StructField
 
 entry = gdb.parse_and_eval('$gdr_task("worker1").entry')

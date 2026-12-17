@@ -35,7 +35,7 @@ from core.gdb_bridge import (
     source_definition_at,
     source_location_at,
 )
-from core.layout import read_field
+from core.gdb_layout import read_field
 from freertos.layout import FreeRtosLayout, queue_type_label
 from freertos.navigation import (
     iter_queue_items,

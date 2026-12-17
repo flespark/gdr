@@ -18,11 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Generic, Literal, TypeVar
 
-try:
-    import gdb
-except ImportError:
-    gdb = None  # type: ignore[assignment]
-
+from . import gdb_bridge
 from .gdb_bridge import (
     is_plain_identifier,
     lookup_symbols,
@@ -118,6 +114,8 @@ def symbol_value_address(
     *,
     safe_int_fn: Callable[[object], int | None] = safe_int,
     value_address_fn: Callable[[object], int] = value_address,
+    classify_fn: Callable[[object], Literal["ptr", "composite", "other"] | None]
+    | None = None,
 ) -> int | None:
     """Return the object address referenced by a data symbol value, or ``None``.
 
@@ -128,20 +126,15 @@ def symbol_value_address(
     """
     if value is None:
         return None
-    vtype = getattr(value, "type", None)
-    if gdb is not None and vtype is not None:
-        try:
-            stripped = vtype.strip_typedefs()
-            code = stripped.code
-        except (gdb.error, AttributeError, TypeError, ValueError):
-            code = None
-        if code == gdb.TYPE_CODE_PTR:
-            pointed = safe_int_fn(value)
-            return pointed or None
-        if code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
-            return value_address_fn(value) or None
-        if code is not None:
-            return None
+    classify = gdb_bridge.classify_value_type if classify_fn is None else classify_fn
+    classification = classify(value)
+    if classification == "ptr":
+        pointed = safe_int_fn(value)
+        return pointed or None
+    if classification == "composite":
+        return value_address_fn(value) or None
+    if classification == "other":
+        return None
     pointed = safe_int_fn(value)
     if pointed is not None:
         return pointed or None

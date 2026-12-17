@@ -44,18 +44,15 @@ from core.gdb_bridge import (
     gdb_command_guard,
     gdb_function_guard,
     get_arch_info,
+    info,
     is_debug,
     read_cstring,
-)
-from core.help import CommandHelp, HelpTree, command_topics
-from core.object_ref import ObjectResolution
-from core.printers import (
-    info,
-    print_detail,
-    print_table,
     warn,
     write_stdout,
 )
+from core.help import CommandHelp, HelpTree, command_topics
+from core.object_ref import ObjectResolution
+from core.printers import print_detail, print_table
 from core.source_paths import (
     display_path,
     format_source_loc,

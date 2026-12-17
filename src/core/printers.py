@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from io import StringIO
 
+from . import gdb_bridge
 from .constants import GDR_DEFAULT_TERMINAL_WIDTH
 from .formatting import ElasticMode, format_address, format_table
 from .gdb_bridge import (
@@ -19,7 +20,8 @@ from .gdb_bridge import (
     read_cstring,
     read_int,
 )
-from .layout import StructField, StructLayout, SupportsStructs, read_field, read_path
+from .gdb_layout import read_field, read_path
+from .layout import StructField, StructLayout, SupportsStructs
 
 try:
     import gdb
@@ -61,14 +63,10 @@ class ProgressReporter:
         """Report one stage once the delay threshold has elapsed."""
         if self._finished or self._clock() - self._started < self._delay_s:
             return
-        _ensure_gdb()
         text = f"[gdr] checking ({index}/{total}) {label}..."
         self._width = max(self._width, len(text))
         output = f"\r{text.ljust(self._width)}" if self._is_tty else f"{text}\n"
-        gdb.write(output, stream=gdb.STDERR)
-        flush = getattr(gdb, "flush", None)
-        if flush is not None:
-            flush(gdb.STDERR)
+        gdb_bridge.write_stderr(output, flush=True)
 
     def finish(self) -> None:
         """Clear a reported TTY line once; non-TTY output needs no cleanup."""
@@ -77,11 +75,7 @@ class ProgressReporter:
         self._finished = True
         if not self._is_tty or not self._width:
             return
-        _ensure_gdb()
-        gdb.write("\r" + " " * self._width + "\r", stream=gdb.STDERR)
-        flush = getattr(gdb, "flush", None)
-        if flush is not None:
-            flush(gdb.STDERR)
+        gdb_bridge.write_stderr("\r" + " " * self._width + "\r", flush=True)
 
 
 def _struct_tag(value) -> str | None:
@@ -268,12 +262,6 @@ def _is_gdr_printer(printer: object) -> bool:
     return getattr(printer, _PRINTER_MARKER, False) is True
 
 
-def _ensure_gdb() -> None:
-    """Raise RuntimeError if not running inside GDB."""
-    if gdb is None:
-        raise RuntimeError("not running inside GDB")
-
-
 def _has_tty() -> bool:
     """Return whether standard output is attached to a controlling TTY."""
     with contextlib.suppress(OSError):
@@ -363,11 +351,10 @@ def print_table(
         right_align: Headers whose data cells render right-aligned.
         width: Explicit terminal width; ``None`` probes the active width.
     """
-    _ensure_gdb()
     if width is None:
         width = terminal_width()
     # NOTE: one write prevents asynchronous GDB output from splitting rows.
-    gdb.write(
+    gdb_bridge.write_stdout(
         format_table(
             rows,
             headers,
@@ -386,42 +373,9 @@ def print_detail(pairs: Sequence[tuple[str, str]]) -> None:
     which makes values easier to scan.  Args:
         pairs: Ordered ``(key, value)`` pairs describing one object.
     """
-    _ensure_gdb()
     output = StringIO()
     if pairs:
         width = max(len(key) for key, _value in pairs)
         for key, value in pairs:
             output.write(f"{key:>{width}}: {value}\n")
-    gdb.write(output.getvalue())
-
-
-def warn(msg: str) -> None:
-    """Print a warning-prefixed message to GDB stderr."""
-    _ensure_gdb()
-    gdb.write(f"[gdr] warning: {msg}\n", stream=gdb.STDERR)
-
-
-def err(msg: str) -> None:
-    """Print an error-prefixed message to GDB stderr.
-
-    Distinct from :func:`warn` in severity: ``warn`` is for recoverable
-    degradation (e.g. symbol not found), ``err`` is for a command that
-    failed outright.
-    """
-    _ensure_gdb()
-    gdb.write(f"[gdr] error: {msg}\n", stream=gdb.STDERR)
-
-
-def info(msg: str) -> None:
-    """Print an info-prefixed message to GDB stdout."""
-    _ensure_gdb()
-    gdb.write(f"[gdr] {msg}\n")
-
-
-def write_stdout(text: str) -> None:
-    """Write raw text to GDB stdout without any prefix or wrapping.
-
-    Preserves terminal escape sequences used by inline images.
-    """
-    _ensure_gdb()
-    gdb.write(text)
+    gdb_bridge.write_stdout(output.getvalue())

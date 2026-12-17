@@ -36,10 +36,10 @@ from core.gdb_bridge import (
     type_size,
     value_address,
 )
+from core.gdb_layout import read_field_at
 from core.gdb_macros import (
     read_macro_int_in_source,
 )
-from core.layout import read_field_at
 from freertos.layout import FreeRtosLayout
 from freertos.views import HEAP_FREE_LIST_SPECS, HEAP_LINEAR_SPECS
 

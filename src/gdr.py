@@ -43,6 +43,7 @@ from core.cli import (  # noqa: E402
     build_bootstrap_cli,
     register_gdb_command,
 )
+from core.gdb_bridge import info, warn  # noqa: E402
 from core.help import (  # noqa: E402
     CommandHelp,
     HelpField,
@@ -51,13 +52,11 @@ from core.help import (  # noqa: E402
     pretty_printer_topic,
     render_terminal,
 )
+from core.layout import SupportsStructs  # noqa: E402
 from core.printers import (  # noqa: E402
-    SupportsStructs,
     configure_non_tty_width,
-    info,
     print_table,
     register_printers,
-    warn,
 )
 from core.version import TargetVerdict, Version  # noqa: E402
 

@@ -1385,7 +1385,7 @@ def _rv_thread_name(session, expr: str, *, from_sp_ptr: bool = False) -> str:
         else f"val = gdb.parse_and_eval({expr!r})"
     )
     return session.run_python(
-        f"import gdb\nfrom core.layout import member_offset\n{body}\nprint(val['name'].string().rstrip('\\x00'))"
+        f"import gdb\nfrom core.gdb_layout import member_offset\n{body}\nprint(val['name'].string().rstrip('\\x00'))"
     ).strip()
 
 
@@ -1471,7 +1471,7 @@ def test_riscv_context_switch_and_restore_stages(gdb_session):
             gdb_session.run_python(
                 """
 import gdb, json
-from core.layout import member_offset
+from core.gdb_layout import member_offset
 frame = gdb.newest_frame()
 mask = (1 << (64 if gdb.lookup_type('rt_ubase_t').sizeof == 8 else 32)) - 1
 off = member_offset("struct rt_thread", ("sp",))

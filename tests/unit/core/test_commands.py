@@ -11,7 +11,6 @@ import pytest
 
 import core.commands as commands
 import core.gdb_bridge as bridge
-import core.printers as printers
 from core import commands as watch_module
 from core.adapter import (
     ObjectDetail,
@@ -301,7 +300,7 @@ def test_shared_renderer_guard_contains_unexpected_adapter_errors(monkeypatch):
             raise ValueError("corrupt task list")
 
     monkeypatch.setattr(commands, "active", _BrokenAdapter)
-    monkeypatch.setattr(printers, "err", errors.append)
+    monkeypatch.setattr(bridge, "err", errors.append)
     monkeypatch.setattr(bridge, "is_debug", lambda: False)
 
     assert commands.render_tasks() is None

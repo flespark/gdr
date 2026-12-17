@@ -89,7 +89,7 @@ def test_symbol_value_address_distinguishes_null_pointer_struct_and_scalar(monke
         TYPE_CODE_INT=4,
         error=RuntimeError,
     )
-    monkeypatch.setattr(object_ref, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     def _val(code: int, int_val: int | None, addr: int):
         vtype = SimpleNamespace(
@@ -238,7 +238,7 @@ def test_symbol_addresses_for_extracts_non_zero_addresses(monkeypatch):
 
 
 def test_symbol_value_address_without_gdb_type_metadata(monkeypatch):
-    monkeypatch.setattr(object_ref, "gdb", None)
+    monkeypatch.setattr(gdb_bridge, "gdb", None)
 
     def _get_int(v: Any) -> int | None:
         return v._int
@@ -270,7 +270,7 @@ def test_symbol_value_address_degrades_when_the_type_cannot_be_stripped(monkeypa
     fake_gdb = SimpleNamespace(
         TYPE_CODE_PTR=1, TYPE_CODE_STRUCT=2, TYPE_CODE_UNION=3, error=RuntimeError
     )
-    monkeypatch.setattr(object_ref, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     def _explode():
         raise ValueError("no type information")

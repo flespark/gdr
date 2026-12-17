@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+import core.gdb_bridge as gdb_bridge
 import core.printers as printers
 from core.layout import KernelLayout, StructLayout
 
@@ -38,7 +39,7 @@ def test_progress_reporter_stays_silent_before_the_delay(monkeypatch):
     """Fast checks produce no progress and no TTY cleanup."""
     fake_gdb = _ProgressGdb()
     clock = _Clock()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     with printers.ProgressReporter(clock=clock, is_tty=True) as progress:
         progress.update(1, 4, "system")
@@ -52,7 +53,7 @@ def test_progress_reporter_overwrites_and_clears_tty_line(monkeypatch):
     """TTY updates erase longer previous lines and finish clears the row."""
     fake_gdb = _ProgressGdb()
     clock = _Clock()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     with printers.ProgressReporter(delay_s=0.5, clock=clock, is_tty=True) as progress:
         clock.value = 0.5
@@ -74,7 +75,7 @@ def test_progress_reporter_uses_plain_lines_on_non_tty(monkeypatch):
     """Non-TTY progress is newline-terminated and finish adds no cleanup."""
     fake_gdb = _ProgressGdb()
     clock = _Clock()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     with printers.ProgressReporter(clock=clock, is_tty=False) as progress:
         clock.value = 1.0
@@ -93,7 +94,7 @@ def test_progress_reporter_finishes_after_an_exception(monkeypatch):
     """Leaving through an exception clears progress without suppressing the failure."""
     fake_gdb = _ProgressGdb()
     clock = _Clock()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     with (
         pytest.raises(RuntimeError, match="check failed"),
@@ -111,7 +112,7 @@ def test_progress_reporter_defaults_probe_stderr_and_ignore_late_updates(monkeyp
     """Default TTY detection probes stderr and explicit finish is idempotent."""
     fake_gdb = _ProgressGdb()
     clock = _Clock()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
     monkeypatch.setattr(printers.sys.stderr, "isatty", lambda: False)
 
     progress = printers.ProgressReporter(clock=clock)
@@ -128,7 +129,7 @@ def test_progress_reporter_tolerates_gdb_without_flush(monkeypatch):
     """Minimal GDB stubs can still receive progress without a flush method."""
     fake_gdb = _TableGdb()
     clock = _Clock()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     with printers.ProgressReporter(clock=clock, is_tty=False) as progress:
         clock.value = 1.0
@@ -236,7 +237,7 @@ class _TableGdb:
 def test_print_table_writes_complete_table_once(monkeypatch):
     """A table is formatted before one GDB write to avoid row interleaving."""
     fake_gdb = _TableGdb()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     printers.print_table([["worker", "20"], ["idle", "3"]], ["Name", "Prio"])
 
@@ -248,7 +249,7 @@ def test_print_table_writes_complete_table_once(monkeypatch):
 def test_print_table_writes_empty_table_once(monkeypatch):
     """The empty-table path uses the same single-write isolation."""
     fake_gdb = _TableGdb()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     printers.print_table([], ["Name"])
 
@@ -362,7 +363,7 @@ def test_configure_non_tty_width_clears_pipe_fallback(monkeypatch):
 def test_print_table_honors_explicit_width_with_elastic_columns(monkeypatch):
     """Elastic columns shrink and truncate when the natural width exceeds."""
     fake_gdb = _TableGdb()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     printers.print_table(
         [["2@worker,logger", "3"]],
@@ -376,7 +377,7 @@ def test_print_table_honors_explicit_width_with_elastic_columns(monkeypatch):
 
 def test_print_table_forwards_right_align(monkeypatch):
     fake_gdb = _TableGdb()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     printers.print_table(
         [["0", "0x00005a6c"], ["1", "N/A"]],
@@ -393,11 +394,22 @@ def test_print_table_forwards_right_align(monkeypatch):
 def test_print_detail_writes_key_value_pairs_once(monkeypatch):
     """Detail output is one write with a colon-aligned ``Key: Value`` layout."""
     fake_gdb = _TableGdb()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
+    monkeypatch.setattr(gdb_bridge, "gdb", fake_gdb)
 
     printers.print_detail([("Name", "worker1"), ("Value", "3")])
 
     assert fake_gdb.writes == [" Name: worker1\nValue: 3\n"]
+
+
+def test_print_table_and_detail_require_gdb(monkeypatch):
+    monkeypatch.setattr(gdb_bridge, "gdb", None)
+
+    for action in (
+        lambda: printers.print_table([], ["Name"]),
+        lambda: printers.print_detail([]),
+    ):
+        with pytest.raises(RuntimeError, match="not running inside GDB"):
+            action()
 
 
 class _FieldGdb:
@@ -586,61 +598,6 @@ def test_register_and_unregister_printers_require_gdb(monkeypatch):
     with pytest.raises(RuntimeError, match="not running inside GDB"):
         printers.register_printers(KernelLayout())
     assert printers.unregister_printers() is None
-
-
-def test_output_helpers_require_gdb(monkeypatch):
-    monkeypatch.setattr(printers, "gdb", None)
-
-    for action in (
-        lambda: printers.write_stdout("text"),
-        lambda: printers.print_detail([]),
-        lambda: printers.warn("w"),
-        lambda: printers.err("e"),
-        lambda: printers.info("i"),
-    ):
-        with pytest.raises(RuntimeError, match="not running inside GDB"):
-            action()
-
-
-def test_output_helpers_write_prefixed_and_raw_text(monkeypatch):
-    fake_gdb = _TableGdb()
-    monkeypatch.setattr(printers, "gdb", fake_gdb)
-
-    printers.warn("list degraded")
-    printers.err("command failed")
-    printers.info("session ready")
-    printers.write_stdout("raw text")
-    printers.print_detail([])
-
-    assert fake_gdb.writes == [
-        "[gdr] warning: list degraded\n",
-        "[gdr] error: command failed\n",
-        "[gdr] session ready\n",
-        "raw text",
-        "",
-    ]
-
-
-def test_output_helpers_route_warnings_and_errors_to_stderr(monkeypatch):
-    streams: list[tuple[str, object]] = []
-
-    class _StreamGdb:
-        STDERR = object()
-
-        def write(self, text: str, stream=None):
-            streams.append((text, stream))
-
-    monkeypatch.setattr(printers, "gdb", _StreamGdb())
-
-    printers.warn("careful")
-    printers.err("broken")
-    printers.info("ready")
-
-    assert streams == [
-        ("[gdr] warning: careful\n", _StreamGdb.STDERR),
-        ("[gdr] error: broken\n", _StreamGdb.STDERR),
-        ("[gdr] ready\n", None),
-    ]
 
 
 def test_has_tty_tolerates_a_missing_controlling_terminal(monkeypatch):

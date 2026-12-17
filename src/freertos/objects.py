@@ -44,9 +44,9 @@ from core.gdb_bridge import (
     type_field_names,
     type_size,
     value_address,
+    warn,
 )
-from core.layout import read_field, value_at
-from core.printers import warn
+from core.gdb_layout import read_field, value_at
 from freertos.layout import FreeRtosLayout
 from freertos.navigation import (
     current_tasks,

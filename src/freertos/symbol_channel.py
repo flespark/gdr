@@ -25,9 +25,9 @@ from core.gdb_bridge import (
     read_cstring,
     safe_int,
     value_address,
+    warn,
 )
-from core.layout import read_field, value_at
-from core.printers import warn
+from core.gdb_layout import read_field, value_at
 from freertos.layout import (
     KIND_BY_HANDLE_TYPE,
     KIND_BY_STATIC_TYPE,

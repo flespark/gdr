@@ -21,6 +21,7 @@ from core.gdb_bridge import (
     symbol_exists,
     type_field_names,
     type_size,
+    warn,
 )
 from core.gdb_macros import (
     read_macro_int,
@@ -29,7 +30,6 @@ from core.gdb_macros import (
     read_macro_text_in_source,
 )
 from core.layout import StructField, StructLayout
-from core.printers import warn
 from core.version import (
     ProbeCandidate,
     TargetVerdict,

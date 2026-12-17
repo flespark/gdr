@@ -35,6 +35,7 @@ from core.gdb_bridge import (
     TARGET_ACCESS_ERRORS,
     arch_or_default,
     gdb_command_guard,
+    info,
     lookup_symbol,
     lookup_type,
     read_bytes,
@@ -43,22 +44,13 @@ from core.gdb_bridge import (
     read_uint_at,
     type_size,
     value_address,
-)
-from core.gdb_macros import read_macro_int
-from core.layout import (
-    KernelLayout,
-    StructLayout,
-    member_offset,
-    read_field,
-    read_field_at,
-)
-from core.object_ref import ObjectCandidate, resolve_object_ref
-from core.printers import (
-    ProgressReporter,
-    info,
-    print_table,
     warn,
 )
+from core.gdb_layout import member_offset, read_field, read_field_at
+from core.gdb_macros import read_macro_int
+from core.layout import KernelLayout, StructLayout
+from core.object_ref import ObjectCandidate, resolve_object_ref
+from core.printers import ProgressReporter, print_table
 from rtthread.layout import RT_TIMER_FLAG_ACTIVATED
 from rtthread.navigation import (
     _symbol_object_addresses,

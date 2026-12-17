@@ -9,9 +9,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn
 
-from .gdb_bridge import gdb_command_guard
+from .gdb_bridge import gdb_command_guard, info
 from .help import HelpTopic, HelpTree, command_topics, find_topic, render_terminal
-from .printers import info
 
 _HELP = ("-h", "--help")
 _WORD = re.compile(

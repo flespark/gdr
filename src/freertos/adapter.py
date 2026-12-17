@@ -48,7 +48,7 @@ from core.gdb_bridge import (
     source_location_at,
     value_address,
 )
-from core.layout import read_field, value_at
+from core.gdb_layout import read_field, value_at
 from core.object_ref import (
     ObjectCandidate,
     ObjectResolution,

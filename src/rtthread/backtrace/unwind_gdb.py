@@ -37,7 +37,7 @@ from core.gdb_bridge import (
     source_location_at,
     value_address,
 )
-from core.layout import member_offset
+from core.gdb_layout import member_offset
 from core.object_ref import resolve_or_legacy
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import value_to_thread
