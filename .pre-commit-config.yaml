@@ -62,3 +62,13 @@ repos:
         entry: python3 ci/checks/docs_gate.py
         language: system
         pass_filenames: false
+      - id: commit-msg-no-plan-refs
+        name: "commit-msg: no Task/Phase/Stage numbering"
+        entry: '(?i)^[^#].*(\b(tasks?|stages?|phases?|steps?)\s+\d+|\bAC-\d+\b)'
+        language: pygrep
+        stages: [commit-msg]
+      - id: commit-msg-no-meta-narration
+        name: "commit-msg: no PR/review meta narration"
+        entry: '(?i)^[^#].*(\bthis\s+(pr|commit|cut)\b|\breview\s+round\b)'
+        language: pygrep
+        stages: [commit-msg]
