@@ -30,4 +30,4 @@ GDR 将导航与聚合留在辅助层，将结构体展开与表达式求值交�
 | [命令参考：RT-Thread (`rtt`)](reference/generated/rtthread.md) | 由 `src/core/help.py` 自动生成的 `rtt` 命令与 pretty-printer 字段参考 |
 | [命令参考：FreeRTOS (`frt`)](reference/generated/freertos.md) | 由 `src/core/help.py` 自动生成的 `frt` 命令与 pretty-printer 字段参考 |
 
-如需了解内部架构、完整工程边界或参与开发，请参阅 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)、[工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md) 与 [贡献指南](https://github.com/flespark/gdr/blob/main/AGENTS.md)。
+如需了解内部架构、完整工程边界或参与开发，请参阅 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)、[RTOS 适配器参考](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md)、[栈回溯与矩阵参考](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace.md) 与 [贡献指南](https://github.com/flespark/gdr/blob/main/AGENTS.md)。

@@ -6,8 +6,8 @@ Quick lookup for supported RTOS versions, ISA coverage for backtraces and saved 
 
 | RTOS | Supported versions | ISA (backtrace & saved `PC`) | Engineering matrix |
 | --- | --- | --- | --- |
-| RT-Thread | `3.1.x`, `4.0.x`, `4.1.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (no SMP/MPU), Armv7-A, RV32, RV64 (no vendor extensions) | [RT-Thread verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/rtthread.md) |
-| FreeRTOS | `V10.3.0`–`V11.3.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (SMP/MPU), RV32, RV64 (no vendor extensions) | [FreeRTOS verified ports & limits](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/freertos.md) |
+| RT-Thread | `3.1.x`, `4.0.x`, `4.1.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (no SMP/MPU), Armv7-A, RV32, RV64 (no vendor extensions) | [Adapter limits](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter/rtthread.md) · [Backtrace matrix](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace/rtthread.md) |
+| FreeRTOS | `V10.3.0`–`V11.3.x` | Armv6-M, Armv7-M, Armv7E-M, Armv8-M Mainline (SMP/MPU), RV32, RV64 (no vendor extensions) | [Adapter limits](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter/freertos.md) · [Backtrace matrix](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace/freertos.md) |
 
 `task`, `timer`, `IPC`, and `heap` struct inspection rely on DWARF debugging information and work on any GDB target architecture. Only `backtrace` and saved-task `PC` decoding depend on the ISAs listed above; unsupported ISAs report `N/A` for saved `PC` and refuse unwinding with `unverified-port`.
 
@@ -34,6 +34,6 @@ Quick lookup for supported RTOS versions, ISA coverage for backtraces and saved 
 
 For per-target verification matrices, scheduler transition gates, heap cross-check constraints, and adapter-specific edge cases, read the contributor reference documents in GitHub:
 
-- [Boundaries & Limits (`docs/dev/boundary.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)
+- [RTOS Adapter Reference (`docs/dev/rtos-adapter.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md)
 - [Task Backtrace Reference (`docs/dev/backtrace.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace.md)
 - [Architecture (`docs/dev/architecture.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)

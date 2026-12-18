@@ -1,13 +1,13 @@
 # 支持矩阵
 
-本页汇总 GDR 支持的 RTOS 版本、栈回溯 ISA 范围与通用运行边界。完整逐端口测试矩阵、指令级门限与每项排除说明请查阅 GitHub 仓库中的 [工程边界参考](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)。
+本页汇总 GDR 支持的 RTOS 版本、栈回溯 ISA 范围与通用运行边界。完整逐端口测试矩阵、指令级门限与每项排除说明请查阅 GitHub 仓库中的 [RTOS 适配器参考](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md)与[栈回溯参考](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace.md)。
 
 ## 支持的 RTOS 与 ISA
 
 | RTOS | 支持版本 | 栈回溯与已保存 `PC` 支持的 ISA | 命令参考 / 工程边界 |
 | --- | --- | --- | --- |
-| RT-Thread | `3.1.x`（`3.1.0–3.1.5`）、`4.0.x`、`4.1.x`（`4.0.0–4.1.1`） | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（无 SMP/MPU）、Armv7-A、RV32 / RV64（无厂商扩展） | [命令参考](generated/rtthread.md) / [工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/rtthread.md) |
-| FreeRTOS | `V10.3.0–V11.3.x` | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（含 SMP/MPU）、RV32 / RV64（无厂商扩展） | [命令参考](generated/freertos.md) / [工程边界](https://github.com/flespark/gdr/blob/main/docs/dev/boundaries/freertos.md) |
+| RT-Thread | `3.1.x`（`3.1.0–3.1.5`）、`4.0.x`、`4.1.x`（`4.0.0–4.1.1`） | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（无 SMP/MPU）、Armv7-A、RV32 / RV64（无厂商扩展） | [命令参考](generated/rtthread.md) / [适配器](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter/rtthread.md) · [栈回溯](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace/rtthread.md) |
+| FreeRTOS | `V10.3.0–V11.3.x` | Armv6-M / Armv7-M / Armv7E-M / Armv8-M Mainline（含 SMP/MPU）、RV32 / RV64（无厂商扩展） | [命令参考](generated/freertos.md) / [适配器](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter/freertos.md) · [栈回溯](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace/freertos.md) |
 
 - **架构无关能力**：`timer`、`IPC`、`heap` 与 `task` 结构体字段检查仅依赖 DWARF 调试信息，可在任意 GDB 支持的目标架构上运行。
 - **架构相关能力**：仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表所列 ISA；在未支持 ISA 上，已保存任务的 `PC` 列显示为 `N/A`。
@@ -50,4 +50,4 @@
 - **ARM M-profile**：IRQ 跨栈回溯限制外部向量容量 `<= 47`，拒绝 `NMI` 与 `DebugMonitor`（`exception-number-unverified`）；非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
 - **RISC-V**：要求直接模式 `mtvec` 分发（`mstatus.MPP == M`）、已知 ISR 栈边界及已验证的调度器/陷阱指令序列；厂商中断扩展、RISC-V FPU 与非 `ecall` 同步故障不受支持。
 
-固件构建与链接配置步骤见 [栈回溯指南](../guides/backtrace.md#固件编译与配置要求)；完整逐靶机、逐变体边界与排除清单见 GitHub 仓库的 [docs/dev/boundary.md](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)。
+固件构建与链接配置步骤见 [栈回溯指南](../guides/backtrace.md#固件编译与配置要求)；完整逐靶机、逐变体边界与排除清单见 GitHub 仓库的 [docs/dev/rtos-adapter.md](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md) 与 [docs/dev/backtrace.md](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace.md)。

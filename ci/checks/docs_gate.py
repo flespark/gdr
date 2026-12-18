@@ -3,9 +3,10 @@
 
 Verifies document size budgets, Markdown relative links and heading anchors,
 backticked repository paths in live reference documents, CHANGELOG user-facing
-scope hygiene, auto-generated documentation checks, and per-RTOS adapter
-documentation and boundary-test completeness using only the Python 3.10+
-standard library.
+scope hygiene, auto-generated documentation checks, per-RTOS adapter
+documentation and boundary-test completeness, and `docs/dev/` module layout,
+`src/core/` inventory, hub routing, and horizontal RTOS isolation using only
+the Python 3.10+ standard library.
 """
 
 from __future__ import annotations
@@ -35,13 +36,60 @@ ALL_CHECKS: tuple[str, ...] = (
     "changelog",
     "generated",
     "adapters",
+    "modules",
 )
 
 DEFAULT_BUDGETS_REL: str = "docs/budgets.json"
 DEFAULT_GENERATED_REL: str = "docs/generated.json"
-_BOUNDARY_HUB_REL: str = "docs/dev/boundary.md"
+_RTOS_ADAPTER_HUB_REL: str = "docs/dev/rtos-adapter.md"
+_BACKTRACE_HUB_REL: str = "docs/dev/backtrace.md"
+_ARCHITECTURE_REL: str = "docs/dev/architecture.md"
+_DOCS_AGENTS_REL: str = "docs/AGENTS.md"
 _CI_README_REL: str = "ci/README.md"
 _BOUNDARY_TEST_REL: str = "tests/unit/core/test_boundary.py"
+
+_DEV_GLOBAL_DOCS: frozenset[str] = frozenset(
+    {
+        "architecture.md",
+        "terminology.md",
+        "testing.md",
+    }
+)
+
+_DEV_MODULE_DOCS: tuple[str, ...] = (
+    "rtos-adapter.md",
+    "runtime-output.md",
+    "gdb-bridge.md",
+    "elf-parser.md",
+    "instruction-decoders.md",
+    "backtrace.md",
+    "config-and-debug.md",
+)
+
+_DEV_ALLOWED_SUBDIRS: frozenset[str] = frozenset(
+    {
+        "rtos-adapter",
+        "backtrace",
+    }
+)
+
+_HORIZONTAL_MODULE_DOCS: tuple[str, ...] = (
+    "docs/dev/gdb-bridge.md",
+    "docs/dev/elf-parser.md",
+    "docs/dev/instruction-decoders.md",
+    "docs/dev/config-and-debug.md",
+)
+
+_HORIZONTAL_RTOS_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b_*(?:rt-?thread(?:_[a-z0-9_]*)?|rt_[a-z0-9_]+)\b", re.IGNORECASE),
+    re.compile(
+        r"\b_*(?:free-?rtos(?:_[a-z0-9_]*)?|frt_[a-z0-9_]+|tsk[a-z0-9_]+|"
+        r"Queue_t|TCB_t|List_t|ListItem_t|MiniListItem_t|StreamBuffer_t|"
+        r"pvOwner|pvPortMalloc|vTaskStartScheduler|pxCurrentTCB[a-z0-9_]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"`(?:rtt|frt)\s", re.IGNORECASE),
+)
 
 _ADAPTER_REGISTRY_NAMES: frozenset[str] = frozenset(
     {
@@ -1279,7 +1327,8 @@ def check_adapters(root: Path) -> list[Violation]:
         violations.append(_adapter_err(rel, f"{label} is missing"))
         return None
 
-    boundary_links = _load_links(_BOUNDARY_HUB_REL, "boundary index document")
+    rtos_adapter_links = _load_links(_RTOS_ADAPTER_HUB_REL, "RTOS adapter hub document")
+    backtrace_links = _load_links(_BACKTRACE_HUB_REL, "backtrace hub document")
     ci_links = _load_links(_CI_README_REL, "CI overview document")
 
     gen_outputs, gen_violations = _load_generated_outputs(root_resolved)
@@ -1305,10 +1354,16 @@ def check_adapters(root: Path) -> list[Violation]:
     for rtos in adapters:
         for rel, hub_rel, hub_links, desc in (
             (
-                f"docs/dev/boundaries/{rtos}.md",
-                _BOUNDARY_HUB_REL,
-                boundary_links,
-                "per-adapter boundary document",
+                f"docs/dev/rtos-adapter/{rtos}.md",
+                _RTOS_ADAPTER_HUB_REL,
+                rtos_adapter_links,
+                "per-adapter RTOS reference document",
+            ),
+            (
+                f"docs/dev/backtrace/{rtos}.md",
+                _BACKTRACE_HUB_REL,
+                backtrace_links,
+                "per-adapter backtrace reference document",
             ),
             (
                 f"ci/fixture/{rtos}/README.md",
@@ -1366,6 +1421,158 @@ def check_adapters(root: Path) -> list[Violation]:
     return violations
 
 
+def _module_err(path: str, message: str, *, line: int = 1) -> Violation:
+    return Violation(path, line, "modules", message)
+
+
+def _extract_core_inventory_entries(arch_text: str) -> set[str]:
+    """Extract backticked ``src/core/`` file paths from the ``### `src/core/` `` table."""
+    entries: set[str] = set()
+    in_core_section = False
+    for _lineno, line in _iter_non_fenced_lines(arch_text):
+        atx = _ATX_HEADING_RE.match(line)
+        if atx is not None:
+            level = len(atx.group(1))
+            heading = atx.group(2)
+            if level == 3 and "`src/core/`" in heading:
+                in_core_section = True
+                continue
+            if in_core_section and level <= 3:
+                break
+            continue
+        if not in_core_section:
+            continue
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if not cells:
+            continue
+        first_cell = cells[0]
+        if first_cell.lower() == "module" or set(first_cell) <= {"-", ":", " "}:
+            continue
+        for is_code, segment in _split_inline_code(first_cell):
+            if is_code and segment.endswith(".py"):
+                entries.add(segment.strip())
+    return entries
+
+
+def check_modules(root: Path) -> list[Violation]:
+    """Verify ``docs/dev/`` layout, ``src/core/`` inventory, routing, and RTOS isolation."""
+    root_resolved = root.resolve()
+    violations: list[Violation] = []
+
+    dev_dir = root_resolved / "docs" / "dev"
+    if not dev_dir.is_dir():
+        return [_module_err("docs/dev", "developer documentation directory is missing")]
+
+    expected_top_files = _DEV_GLOBAL_DOCS | set(_DEV_MODULE_DOCS)
+    actual_top_files: set[str] = set()
+    actual_subdirs: set[str] = set()
+
+    for entry in sorted(dev_dir.iterdir()):
+        if entry.is_dir():
+            actual_subdirs.add(entry.name)
+            if entry.name not in _DEV_ALLOWED_SUBDIRS:
+                violations.append(
+                    _module_err(
+                        f"docs/dev/{entry.name}",
+                        f"disallowed subdirectory under docs/dev/ (allowed: {', '.join(sorted(_DEV_ALLOWED_SUBDIRS))})",
+                    )
+                )
+        elif entry.is_file() and entry.suffix.lower() == ".md":
+            actual_top_files.add(entry.name)
+            if entry.name not in expected_top_files:
+                violations.append(
+                    _module_err(
+                        f"docs/dev/{entry.name}",
+                        "disallowed or legacy top-level Markdown file under docs/dev/",
+                    )
+                )
+
+    violations.extend(
+        _module_err(
+            f"docs/dev/{missing_file}",
+            "required global or module document is missing under docs/dev/",
+        )
+        for missing_file in sorted(expected_top_files - actual_top_files)
+    )
+
+    violations.extend(
+        _module_err(
+            f"docs/dev/{missing_dir}",
+            "required per-RTOS module subdirectory is missing under docs/dev/",
+        )
+        for missing_dir in sorted(_DEV_ALLOWED_SUBDIRS - actual_subdirs)
+    )
+
+    core_dir = root_resolved / "src" / "core"
+    arch_path = root_resolved / _ARCHITECTURE_REL
+    if core_dir.is_dir() and arch_path.is_file():
+        actual_core_files = {
+            path.relative_to(core_dir).as_posix()
+            for path in core_dir.rglob("*.py")
+            if path.name != "__init__.py"
+        }
+        documented_core_files = _extract_core_inventory_entries(
+            arch_path.read_text(encoding="utf-8")
+        )
+        violations.extend(
+            _module_err(
+                _ARCHITECTURE_REL,
+                f"src/core/{missing_core} is missing from the ### `src/core/` inventory table",
+            )
+            for missing_core in sorted(actual_core_files - documented_core_files)
+        )
+        violations.extend(
+            _module_err(
+                _ARCHITECTURE_REL,
+                f"src/core/{stale_core} in ### `src/core/` inventory table does not exist at HEAD",
+            )
+            for stale_core in sorted(documented_core_files - actual_core_files)
+        )
+
+    for hub_rel in (_ARCHITECTURE_REL, _DOCS_AGENTS_REL):
+        hub_path = root_resolved / hub_rel
+        if not hub_path.is_file():
+            violations.append(
+                _module_err(hub_rel, "module routing hub document is missing")
+            )
+            continue
+        hub_links = _extract_markdown_resolved_targets(hub_path, root_resolved)
+        for mod_name in _DEV_MODULE_DOCS:
+            mod_target = (dev_dir / mod_name).resolve()
+            if mod_target not in hub_links:
+                violations.append(
+                    _module_err(
+                        hub_rel,
+                        f"missing link to module document 'docs/dev/{mod_name}'",
+                    )
+                )
+
+    for rel_doc in _HORIZONTAL_MODULE_DOCS:
+        doc_path = root_resolved / rel_doc
+        if not doc_path.is_file():
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        for lineno, line in _strip_html_comments_by_line(
+            enumerate(text.splitlines(), 1)
+        ):
+            for pattern in _HORIZONTAL_RTOS_PATTERNS:
+                match = pattern.search(line)
+                if match is not None:
+                    violations.append(
+                        _module_err(
+                            rel_doc,
+                            f"RTOS-specific identifier {match.group(0)!r} is prohibited in strictly horizontal module document",
+                            line=lineno,
+                        )
+                    )
+                    break
+
+    return violations
+
+
 def run_docs_gate(
     root: Path,
     *,
@@ -1401,6 +1608,8 @@ def run_docs_gate(
         violations.extend(gen_violations)
     if "adapters" in checks:
         violations.extend(check_adapters(root_resolved))
+    if "modules" in checks:
+        violations.extend(check_modules(root_resolved))
 
     violations.sort(key=lambda item: (item.path, item.line, item.rule, item.message))
     return GateReport(

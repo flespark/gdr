@@ -3,7 +3,7 @@
 This fixture isolates `.eh_frame` from RTOS saved-context decoding. Coverage
 and CI placement live in [testing](../../../../docs/dev/testing.md#isolated-eh_frame-variant);
 runtime rules and limitations live in [architecture](../../../../docs/dev/architecture.md)
-and [boundaries](../../../../docs/dev/boundary.md#task-backtraces).
+and [backtrace boundaries](../../../../docs/dev/backtrace.md#cross-rtos-backtrace-boundaries-and-exclusions).
 
 ## Tools and build
 

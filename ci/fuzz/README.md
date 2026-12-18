@@ -5,7 +5,7 @@ against a dynamic shadow stack, verify compiled task initializers against
 saved-frame decoders, and verify both task call stacks across scheduler
 switches. See [`docs/dev/testing.md`](../../docs/dev/testing.md) for the
 verification tiers and
-[`docs/dev/boundary.md`](../../docs/dev/boundary.md#task-backtraces) for
+[`docs/dev/backtrace.md`](../../docs/dev/backtrace.md#cross-rtos-backtrace-boundaries-and-exclusions) for
 operational limits.
 
 ## Container and host commands

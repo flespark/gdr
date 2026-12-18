@@ -136,4 +136,4 @@ GDR uses the same collectors for text commands and JSON responses. Responses fol
 - **After `gdr init`** the subcommands also include `system`, `tasks`, `objects` (`list`), `detail <kind> <target>`, `table <kind>`, `heap`, `heap-dump`, `check` (`checks`), `capabilities`, and `snapshot [--no-heap] [--no-details]`.
 - Unknown API operations return `error.code = "unknown_verb"` after initialization. The error message lists the available operations.
 
-For the JSON schema and chunk transport, see [Architecture (`docs/dev/architecture.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md).
+For the JSON schema and chunk transport, see [Runtime Output (`docs/dev/runtime-output.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/runtime-output.md#json-schema-and-chunked-transport).

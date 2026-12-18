@@ -16,8 +16,8 @@ GDR never resumes the target, invokes inferior calls, writes target memory, or a
 
 | RTOS | Versions | ISA (backtrace & saved `PC`) | Details |
 | --- | --- | --- | --- |
-| RT-Thread | 3.1.x, 4.0.x, 4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline (no SMP/MPU), Armv7-A, RV32/RV64 (no vendor extensions) | [Support matrix](docs/user/en/reference/support-matrix.md) / [verified limits](docs/dev/boundaries/rtthread.md) |
-| FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline (SMP/MPU), RV32/RV64 (no vendor extensions) | [Support matrix](docs/user/en/reference/support-matrix.md) / [verified limits](docs/dev/boundaries/freertos.md) |
+| RT-Thread | 3.1.x, 4.0.x, 4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline (no SMP/MPU), Armv7-A, RV32/RV64 (no vendor extensions) | [Support matrix](docs/user/en/reference/support-matrix.md) / [adapter](docs/dev/rtos-adapter/rtthread.md) · [backtrace](docs/dev/backtrace/rtthread.md) |
+| FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline (SMP/MPU), RV32/RV64 (no vendor extensions) | [Support matrix](docs/user/en/reference/support-matrix.md) / [adapter](docs/dev/rtos-adapter/freertos.md) · [backtrace](docs/dev/backtrace/freertos.md) |
 
 `task`, `timer`, `IPC`, and `heap` struct inspection use DWARF debugging information on any GDB target; unsupported ISAs report `N/A` for saved `PC`.
 
@@ -57,8 +57,9 @@ Load GDR in GDB and initialize your RTOS adapter:
 ### Contributor Docs
 
 - [Contributor Guide](AGENTS.md) — Repository layout, setup, and workflow commands
-- [Architecture](docs/dev/architecture.md) — Layering, module contracts, and the JSON schema
-- [Boundaries & Limits](docs/dev/boundary.md) — Full per-RTOS/ISA verification matrices and exclusions
+- [Architecture](docs/dev/architecture.md) — Layering, module routing, and per-file inventory
+- [Runtime Output & JSON API](docs/dev/runtime-output.md) — Presentation models, CLI/help, JSON schema, and chunk transport
+- [RTOS Adapters & Limits](docs/dev/rtos-adapter.md) and [Backtrace Matrices](docs/dev/backtrace.md) — Per-RTOS adapter contracts, verification matrices, and exclusions
 
 ## Acknowledgements
 

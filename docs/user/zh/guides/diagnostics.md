@@ -110,3 +110,4 @@ frt heap dump [path] [--cell-pixel N] [--width W] [--row-bytes N]
 
 - RT-Thread 与 FreeRTOS 的 `check` 和 `heap` 字段详见 [RT-Thread 命令参考](../reference/generated/rtthread.md)与 [FreeRTOS 命令参考](../reference/generated/freertos.md)。
 - 命令树与 JSON API 用法详见[日常调试工作流](workflow.md)。
+- 分配器与诊断边界详见 GitHub 仓库中的 [RTOS 适配器参考（`docs/dev/rtos-adapter.md`）](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md)。

@@ -106,4 +106,4 @@ GDR 的 JSON 响应遵循带版本号的 JSON schema。JSON API 与文本命令�
 - `p $gdr_json_chunk(0, "tasks")` / `p $gdr_json_chunk(1, "tasks")`：索引 `0` 返回元帧，`1..total` 返回冻结快照的 base64 分块（在同一 `generation` 内保持一致性）。
 - `p $gdr_dump("/tmp/gdr-probe.json", "probe")`：将 JSON 响应写入文件并返回写入字节数（失败返回 `-1`）。
 
-每个 JSON 响应均携带 `schema_version`、`ok`、`data`、`rtos`、`rtos_version`、`gdr_version`、`generation`、`elapsed_ms`，并在存在告警或失败时附带 `warnings` 或 `error` 字段。JSON schema 和分块传输方式见 GitHub 仓库中的 [架构设计](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)。
+每个 JSON 响应均携带 `schema_version`、`ok`、`data`、`rtos`、`rtos_version`、`gdr_version`、`generation`、`elapsed_ms`，并在存在告警或失败时附带 `warnings` 或 `error` 字段。JSON schema 和分块传输方式见 GitHub 仓库中的 [运行时输出参考](https://github.com/flespark/gdr/blob/main/docs/dev/runtime-output.md#json-schema-and-chunked-transport)。

@@ -102,7 +102,7 @@ operations:
         without syncing delta specs into openspec/specs/, because GDR's
         complete Markdown documentation framework under docs/, README*.md, and
         ci/ is the sole HEAD reference home.
-      - Record durable shipped architectural decisions in docs/dev/decisions.md
-        and ship HEAD reference updates under docs/ rather than maintaining
-        standalone specs in openspec/specs/ or copying proposal prose into
-        reference docs.
+      - Record cross-cutting architectural rules in docs/dev/architecture.md
+        and module-scoped contracts in the owning docs/dev/<module>.md rather
+        than maintaining standalone specs in openspec/specs/ or copying
+        proposal prose into reference docs.

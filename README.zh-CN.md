@@ -14,8 +14,8 @@ GDR 运行在 GDB Python 解释器中，在目标停机时以只读、无 inferi
 
 | RTOS | 版本 | 栈回溯与已保存 `PC` 支持的 ISA | 状态 |
 | --- | --- | --- | --- |
-| RT-Thread | 3.1.x、4.0.x、4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（无 SMP/MPU）、Armv7-A、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundaries/rtthread.md) |
-| FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（SMP/MPU）、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [工程边界](docs/dev/boundaries/freertos.md) |
+| RT-Thread | 3.1.x、4.0.x、4.1.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（无 SMP/MPU）、Armv7-A、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [适配器](docs/dev/rtos-adapter/rtthread.md) · [栈回溯](docs/dev/backtrace/rtthread.md) |
+| FreeRTOS | V10.3.0–V11.3.x | Armv6-M/v7-M/v7E-M/v8-M Mainline（SMP/MPU）、RV32/RV64（无厂商扩展） | 已实现；[支持矩阵](docs/user/zh/reference/support-matrix.md) / [适配器](docs/dev/rtos-adapter/freertos.md) · [栈回溯](docs/dev/backtrace/freertos.md) |
 
 `timer`、`IPC`、`heap` 与 `task` 结构体字段仅依赖 DWARF 调试信息，适用于任意 GDB 支持的架构；仅 `backtrace` 与已保存任务的 `PC` 列解码依赖上表 ISA（未支持 ISA 显示 `N/A`）。
 
@@ -53,7 +53,8 @@ GDR 运行在 GDB Python 解释器中，在目标停机时以只读、无 inferi
 - **贡献者与设计文档**：
   - [贡献指南](AGENTS.md)
   - [架构设计](docs/dev/architecture.md)
-  - [工程边界](docs/dev/boundary.md)
+  - [运行时输出与 JSON API](docs/dev/runtime-output.md)
+  - [RTOS 适配器与边界](docs/dev/rtos-adapter.md)与[栈回溯矩阵](docs/dev/backtrace.md)
 
 ## 致谢
 

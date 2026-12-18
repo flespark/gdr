@@ -48,7 +48,7 @@ Classify failures into six buckets:
 - **Reviewer-addressed justification**: defensive claims aimed at a PR reviewer rather than a maintainer reading `HEAD`. Replace with the exact precondition or invariant, or delete when the code states it directly.
 - **Derivation transcript**: step-by-step control-flow restatement or test-run narration. Keep only the resulting contract or invariant.
 - **Hedges and planning residue**: unverified confidence qualifiers or temporary-work markers. Replace with the exact verified bound or a tracked `# TODO:` comment.
-- **Misplaced rationale**: exploratory comparisons, rejected alternatives, or experiment logs embedded in comments or durable docs. Relocate them to `openspec/changes/<change>/` (or `docs/dev/decisions.md` for shipped architectural decisions).
+- **Misplaced rationale**: exploratory comparisons, rejected alternatives, or experiment logs embedded in comments or durable docs. Relocate them to `openspec/changes/<change>/` (record cross-cutting shipped architectural rules in `docs/dev/architecture.md` and module-scoped contracts in the owning `docs/dev/<module>.md`).
 
 **What is not leakage**: keep instrumental phrasing (`"key used to sign"`), runtime state transitions (`"the old task saves context before the new task resumes"`), counterfactual-present regression guards (`"Without X, Y happens"`), measured bounds, external standard citations (`DWARF §6.4`), and `# NOTE:` contract comments.
 
@@ -67,7 +67,7 @@ Never drop a factual clause to shorten a paragraph or satisfy a word budget.
 
 Rewrite each passage so every enumerated proposition survives in current-state technical prose:
 
-- **Name exact GDR subjects**: treat `GDR.ControlledProse` flags as terms to check before use, not blind bans. Replace vague architectural metaphors with concrete nouns (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON schema fields`, `CLI arguments`, `StackSegment`, `StructLayout`); keep a term when it names the exact technical subject or path (such as `docs/dev/boundary.md`).
+- **Name exact GDR subjects**: treat `GDR.ControlledProse` flags as terms to check before use, not blind bans. Replace vague architectural metaphors with concrete nouns (`RtosAdapter`, `ELF section`, `DWARF CFI`, `EHABI`, `QemuProfile`, `JSON schema fields`, `CLI arguments`, `StackSegment`, `StructLayout`); keep a term when it names the exact technical subject or path (such as `tests/unit/core/test_boundary.py`).
 - **Keep terminology fixed**: use one term per concept across the repository and give every sentence an explicit executing actor.
 - **Apply controlled emphasis**: bold only a clause that changes runtime behavior or a primary comparison key. Remove decorative bolding on routine lead-ins or full sentences.
 - **Audit Python docstrings explicitly**: `uv run vale` enforces `GDR.CoTLeakage` and `GDR.CoTLeakageZH` on Python docstrings with the `python` grammar installed. Check modified docstrings manually for [imprecise terms](../../../.vale/styles/GDR/ControlledProse.yml) because `GDR.ControlledProse` is disabled for source files. Docstrings state inputs, outputs, side effects, and failure modes.

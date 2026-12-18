@@ -12,8 +12,9 @@ else:
 | Tier | Audience | Owns |
 | --- | --- | --- |
 | `README*.md`, `docs/user/{en,zh}/`, `zensical*.toml` | Users | Landing summary, bilingual guides, support matrix, generated CLI references |
-| `docs/dev/` (`architecture`, `backtrace`, `boundary`, `boundaries/<rtos>`, `testing`, `terminology`) | Design readers, contributors | Architecture and sole per-file inventory (`architecture.md`), RTOS-agnostic backtrace design/limits (`backtrace.md`), per-RTOS boundaries, test/verification design (`testing.md`), canonical terms |
-| `docs/dev/decisions.md` | Design readers | Cross-cutting RTOS-agnostic key design points (one paragraph, `<= 50` words per entry) |
+| `docs/dev/` global docs (`architecture.md`, `terminology.md`, `testing.md`) | Design readers, contributors | Architecture, core layering, decoupling rule, and sole per-file inventory ([`architecture.md`](dev/architecture.md)); canonical EN/zh-CN terms ([`terminology.md`](dev/terminology.md)); test/verification design ([`testing.md`](dev/testing.md)) |
+| `docs/dev/` strictly horizontal module docs | Design readers, contributors | Strictly RTOS-agnostic core contracts: [`gdb-bridge.md`](dev/gdb-bridge.md), [`elf-parser.md`](dev/elf-parser.md), [`instruction-decoders.md`](dev/instruction-decoders.md), [`config-and-debug.md`](dev/config-and-debug.md) |
+| `docs/dev/` vertically coupled module docs & per-RTOS subfolders | Design readers, contributors | RTOS-agnostic contracts plus demarcated RTOS-vertical sections: [`rtos-adapter.md`](dev/rtos-adapter.md) + `docs/dev/rtos-adapter/<rtos>.md`, [`runtime-output.md`](dev/runtime-output.md), [`backtrace.md`](dev/backtrace.md) + `docs/dev/backtrace/<rtos>.md` |
 | `openspec/changes/` | Contributors, agents | Proposals, trade-offs, experiment logs, rejected alternatives (spillway) |
 | `ci/README.md`, `ci/<tier>/README.md`, `ci/fixture/*/README.md`, `vscode/README.md` | Maintainers, users | CI pipelines, fixture/tier operational docs, extension usage |
 | `CHANGELOG.md` | Users | User-visible behavior changes (`<=3` lines per bullet) |
@@ -22,18 +23,25 @@ else:
 
 1. **Placement and mode separation**: Keep one home per fact and never mix
    goal-oriented tutorials with lookup reference tables inside one section.
-   Place domain-specific design rationale as design explanations in its owning
-   topic document (`docs/dev/testing.md` for testing and verification design;
-   `docs/dev/backtrace.md` for backtrace design). Keep `docs/dev/decisions.md`
-   strictly to cross-cutting, RTOS-agnostic key design points that fit in one
-   paragraph (`<= 50` words per entry), linking to the owning topic document for
-   deeper design details.
+   Place cross-cutting architectural rules in [`docs/dev/architecture.md`](dev/architecture.md)
+   and module-scoped contracts, design rules, and limits in the owning module
+   reference under `docs/dev/` (`rtos-adapter.md`, `runtime-output.md`,
+   `gdb-bridge.md`, `elf-parser.md`, `instruction-decoders.md`, `backtrace.md`,
+   `config-and-debug.md`, with high-volume per-RTOS details in
+   `docs/dev/rtos-adapter/<rtos>.md` and `docs/dev/backtrace/<rtos>.md`).
+   `docs/dev/*.md` contains exclusively the three global docs and seven module
+   docs, and `docs/dev/` subdirectories contain only `rtos-adapter/` and
+   `backtrace/`.
 2. **Granularity and isolation**:
    - Keep per-file module ownership exclusively in `docs/dev/architecture.md`.
    - Omit instruction sequences, raw opcodes, register-bit arithmetic, and
      step-by-step register/stack operation flows in all docs.
-   - Keep non-RTOS docs (`decisions.md`, `boundary.md` above its index table,
-     `backtrace.md`) strictly RTOS-agnostic.
+   - Keep the four strictly horizontal core module docs (`gdb-bridge.md`,
+     `elf-parser.md`, `instruction-decoders.md`, `config-and-debug.md`) free of
+     concrete RTOS names, CLI command prefixes, and kernel symbols (enforced by
+     `ci/checks/docs_gate.py`). In vertically coupled module docs
+     (`rtos-adapter.md`, `runtime-output.md`, `backtrace.md`), keep RTOS-agnostic
+     contracts cleanly separated above the demarcated RTOS-vertical section.
 3. **Generated outputs and user-visible behavior**:
    - Never hand-edit `docs/user/{en,zh}/reference/generated/*.md` (regenerate
      with `python3 ci/scripts/gen_docs.py`) or `vscode/resources/gdr/`.
@@ -67,5 +75,6 @@ else:
   `openspec/changes/<name>/` (`openspec validate <name> --strict --no-interactive`;
   archive via `/opsx:archive`). Localized single-file bugfixes skip OpenSpec.
   Never leak draft reasoning, session context, or rejected alternatives into
-  `docs/`, `README*.md`, or source comments; promote only durable shipped
-  architectural rules to [`docs/dev/decisions.md`](dev/decisions.md).
+  `docs/`, `README*.md`, or source comments; record cross-cutting architectural
+  rules in [`docs/dev/architecture.md`](dev/architecture.md) and module-scoped
+  contracts in the owning `docs/dev/<module>.md`.

@@ -114,4 +114,4 @@ Use `<rtos> heap dump` to render a heap occupancy map as a colour-coded block bi
 
 - See exact `check` and `heap` fields in [RT-Thread Command Reference](../reference/generated/rtthread.md) and [FreeRTOS Command Reference](../reference/generated/freertos.md).
 - See command-tree and JSON API usage in [Debugging Workflow](workflow.md).
-- Review allocator and diagnostic boundaries in [Full Boundaries & Limits (`docs/dev/boundary.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md).
+- Review allocator and diagnostic boundaries in [RTOS Adapter Reference (`docs/dev/rtos-adapter.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md).

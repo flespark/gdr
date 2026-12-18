@@ -26,9 +26,9 @@ facts, linker scripts, and board quirks live in the
 [RT-Thread](../../ci/fixture/rtthread/README.md),
 [FreeRTOS](../../ci/fixture/freertos/README.md), and
 [bare `.eh_frame`](../../ci/fixture/bare/eh-frame/README.md) fixture READMEs.
-Runtime architecture, backtrace mechanics, and verified support matrices live
-in [`architecture.md`](architecture.md), [`backtrace.md`](backtrace.md), and
-[`boundary.md`](boundary.md).
+Runtime architecture, adapter contracts, and backtrace verification matrices
+live in [`architecture.md`](architecture.md),
+[`rtos-adapter.md`](rtos-adapter.md), and [`backtrace.md`](backtrace.md).
 
 ## Verification layering
 
@@ -457,9 +457,9 @@ unproven stops. Unit/synthetic mutations and offline ELF perturbations test
 rejection but do not establish additional live support. Build facts live in the
 [FreeRTOS](../../ci/fixture/freertos/README.md#mps2-an385-armv7-m) and
 [RT-Thread](../../ci/fixture/rtthread/README.md) fixture guides; supported stages
-and exclusions live in [boundaries](boundary.md#task-backtraces)
-([FreeRTOS](boundaries/freertos.md#freertos-backtrace-matrix),
-[RT-Thread](boundaries/rtthread.md#rt-thread-backtrace-matrix)).
+and exclusions live in [`backtrace.md`](backtrace.md#cross-rtos-backtrace-boundaries-and-exclusions)
+([FreeRTOS](backtrace/freertos.md#freertos-backtrace-matrix),
+[RT-Thread](backtrace/rtthread.md#rt-thread-backtrace-matrix)).
 
 ## Strategy comparison: RT-Thread vs FreeRTOS
 

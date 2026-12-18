@@ -41,4 +41,5 @@ Engineering specifications live in the GitHub repository outside the user manual
 
 - [Contributor Guide (`AGENTS.md`)](https://github.com/flespark/gdr/blob/main/AGENTS.md)
 - [Architecture (`docs/dev/architecture.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/architecture.md)
-- [Full Boundaries & Limits (`docs/dev/boundary.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/boundary.md)
+- [RTOS Adapters & Limits (`docs/dev/rtos-adapter.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md)
+- [Task Backtrace & Verification Matrices (`docs/dev/backtrace.md`)](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace.md)

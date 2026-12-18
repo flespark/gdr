@@ -32,7 +32,7 @@ with a ``## `<target>` (<ISA>)`` heading containing a runnable
    or UART), and GDB architecture.
 4. `### Unwind testcase` — scheduled/saved, IRQ, and fault scenarios with
    relative links to [`docs/dev/testing.md`](../docs/dev/testing.md) and
-   [`docs/dev/boundary.md`](../docs/dev/boundary.md).
+   `docs/dev/backtrace/<rtos>.md`.
 
 Include `<!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->`
 at the top of multi-target fixture READMEs so repeated per-target subsection

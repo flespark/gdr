@@ -264,7 +264,7 @@ Check every rewritten passage against these six failure modes before finishing:
    - *Wrong*: Rewriting `"Frame-pointer fallback is prohibited whenever CFI fails to parse"` as `"Frame-pointer fallback is avoided on CFI errors."`
    - *Right*: Preserve the exact modality and stop reason (`refuses`, `must`, `never`, `fault-frame-imprecise`, `smp-no-context`).
 3. **Destroying exact repository or technical terms to dodge a metaphor list**:
-   - *Wrong*: Renaming `tests/unit/core/test_boundary.py` or `docs/dev/boundary.md` references, or replacing `ELF section` / `DWARF CFI` with vaguer words to avoid a warning.
+   - *Wrong*: Renaming `tests/unit/core/test_boundary.py` or `docs/dev/backtrace.md` references, or replacing `ELF section` / `DWARF CFI` with vaguer words to avoid a warning.
    - *Right*: Keep exact filenames, symbols, and technical terms; replace only abstract filler metaphors (`seam`, `shape`, `surface`, `vocabulary`, `provenance`).
 4. **Deleting a legitimate `# NOTE:` contract comment**:
    - *Wrong*: Stripping `# NOTE: strip_typedefs().unqualified().tag is required for typedef-spelled struct values` because it looks explanatory.
@@ -273,5 +273,5 @@ Check every rewritten passage against these six failure modes before finishing:
    - *Wrong*: Deleting a `GDR_API_SCHEMA_VERSION` bump or CLI flag rename while cleaning `CHANGELOG.md`.
    - *Right*: Delete only internal refactors, CI/fixture mechanics, and same-cycle test fixes; keep every user- or client-visible contract change.
 6. **Meeting a `docs/budgets.json` ceiling by deleting constraints instead of relocating**:
-   - *Wrong*: Trimming exclusion clauses or error codes from `docs/dev/boundary.md` to pass `docs_gate.py`.
+   - *Wrong*: Trimming exclusion clauses or error codes from `docs/dev/architecture.md` or `docs/dev/testing.md` to pass `docs_gate.py`.
    - *Right*: Relocate descendant detail (such as per-target build options or experiment logs) to its owning child doc first, condense filler second, and raise `docs/budgets.json` only with justification when every remaining clause belongs in that document.
