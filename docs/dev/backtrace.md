@@ -1,28 +1,49 @@
 # Task Backtrace
 
-RTOS-agnostic design, unwind precedence, cross-stack verification contracts,
-and target firmware build requirements for `gdr backtrace`, adapter backtrace
-commands, and `gdr api backtrace`.
-For per-module ownership see [`architecture.md`](architecture.md); for
-cross-RTOS exclusions and per-RTOS boundary matrices see
-[`boundary.md`](boundary.md); for fixture lanes and acceptance tests see
-[`testing.md`](testing.md).
+Vertically coupled module reference for GDR's bounded unwinding pipeline:
+RTOS-agnostic 3-phase unwind flow, saved-frame profiles, bare-metal
+`gdr backtrace`, cross-stack verification contracts, firmware build
+requirements, and cross-RTOS exclusions, followed by a four-axis capability
+overview and per-RTOS backtrace matrices under `docs/dev/backtrace/`. Per-file
+module ownership lives in [`architecture.md`](architecture.md); ELF parsing
+lives in [`elf-parser.md`](elf-parser.md); instruction decoders live in
+[`instruction-decoders.md`](instruction-decoders.md); verification tiers and
+fixture lanes live in [`testing.md`](testing.md).
 
 ## End-to-End Task Backtrace Flow
 
 GDR unwinds halted targets non-intrusively without inferior function calls,
-memory writes, or raw stack scanning for candidate return addresses. Every task
-backtrace runs through three sequential phases.
+memory writes, or raw stack scanning for candidate return addresses. Both
+bare-metal (`gdr backtrace` / `gdr bt`, refused once an RTOS adapter is active
+— returning `bare_metal_only` with `--json` — plus pre-init `gdr api backtrace`)
+and RTOS task backtraces (`<rtos> bt [<task>]` and post-init
+`gdr api backtrace`) run through three sequential phases under explicit unwind
+budgets (`Method`, `UnwindError`, `MAX_CIE_COUNT`, `MAX_FDE_COUNT`,
+`MAX_CFI_*`, `MAX_EHABI_OPCODES`, `MAX_STATE_DEPTH`, `MAX_FRAMES`, and
+`MAX_FRAME_READ`).
 
 ### 1. Seed, ABI, and Stack-Segment Validation
 
-Before stepping any caller frame, GDR resolves the halted core or requested
-task and validates its initial seed:
+Before stepping any caller frame, GDR resolves the halted core or requested task
+and validates its initial seed:
 
-1. **Adapter identity, version, and layout**: Verified from explicit
-   `gdr init <rtos> <version>` against ELF symbols and `-g3` DWARF macros;
-   kernel feature toggles and task-struct layouts derive from ELF DWARF.
-2. **ISA / ABI, saved-context, and scheduler verification**:
+1. **Bare-metal vs. adapter identity and layout**:
+   - **Bare-metal (`gdr backtrace`)**: Runs only when no RTOS adapter is
+     initialized. Reads live target registers, ELF CPU attributes, ELF unwind
+     tables, and linker/ELF/vector boot-stack bounds directly in core.
+   - **RTOS task backtrace**: Verified from explicit `gdr init <rtos> <version>`
+     against ELF symbols and `-g3` DWARF macros; kernel feature toggles and
+     task-struct layouts derive from ELF DWARF debugging information.
+2. **ISA / ABI, saved-context profiles, and scheduler verification**:
+   - **Saved-frame profiles (`SavedStackContext`, `StackContextSelection`, `decode_profile_slots`)**:
+     Core defines immutable saved-frame profile records (slot offsets,
+     `context_span`, optional `context_in_tcb`, explicit `slot_aliases`,
+     `ValidationLevel` in `"synthetic"` / `"file-only"` / `"live"`, and
+     `StatusKind` for Arm xPSR/CPSR) plus bounded slot readers (`read_slot`,
+     `read_block`, `decode_profile_slots`, `armv8m_psplim_valid`). Only
+     `validation == "live"` profiles pass runtime gates. Saved-frame parsing is
+     strictly pure and performs zero instruction decoding; all instruction
+     decoding stays localized to [`instruction-decoders.md`](instruction-decoders.md).
    - **Saved-context profile selection**: Optimizing compilers (`-O0` through
      `-Ofast`, `-ffunction-sections`, `-Wl,--gc-sections`, shrink-wrapping, and
      save/restore outlining) reshape compiled C prologues, epilogues, and
@@ -102,17 +123,16 @@ below:
      is present, and resolves unique compiler-suffixed static task-exit
      sentinels (`.lto_priv.*`, `.constprop.*`, `.isra.*`, `.part.*`).
 3. **Instruction-proven `leaf` return third**:
-   - Runs **only** on a clean metadata gap (or unexecuted-prologue deferral)
+   - Runs **only** on a clean unwind-table gap (or unexecuted-prologue deferral)
      when unwind tables are structurally intact.
-   - Proves a bounded straight-line stack-neutral return within a sized
-     function and clears clobbered registers so stale values are not reused by
-     callers.
+   - Proves a bounded straight-line stack-neutral return within a sized function
+     and clears clobbered registers so stale values are not reused by callers.
 4. **Arm epilogue proof fourth** *(Arm ELFs only)*:
    - Because `.ARM.exidx` carries a single post-prologue unwind program and
      default Arm builds without `-fasynchronous-unwind-tables` keep body CFA
      rules constant across epilogue teardown in `.debug_frame`, halting
-     mid-epilogue causes post-prologue metadata to overshoot the caller frame.
-     On exact halted Arm instruction PCs inside `.ARM.exidx`-covered sized
+     mid-epilogue causes post-prologue tables to overshoot the caller frame. On
+     exact halted Arm instruction PCs inside `.ARM.exidx`-covered sized
      functions, GDR therefore runs a bounded forward proof over its built-in,
      zero-dependency instruction decoders and bounds-checked stack reads up to
      the lookahead ceiling — recovering callers without an external
@@ -128,11 +148,11 @@ below:
      the built-in decoders with differential decoder parity tests.
 5. **Frame-pointer (`FP`) fallback last — strictly gap-only**:
    - Runs **only** when no earlier mechanism succeeded, frame-pointer fallback
-     is enabled (disabled unconditionally on Armv7-A), and neither EHABI nor
-     CFI covered the frame.
-   - Whenever covering metadata fails to parse or evaluates with an error, `FP`
-     fallback is prohibited and unwinding stops immediately with that metadata
-     error.
+     is enabled (disabled unconditionally on Armv7-A), and neither EHABI nor CFI
+     covered the frame.
+   - Whenever covering unwind tables fail to parse or evaluate with an error,
+     `FP` fallback is prohibited and unwinding stops immediately with that
+     table error.
 
 ### 3. Cross-Stack Transitions, PC Normalization, and Invariants
 
@@ -142,20 +162,20 @@ After each frame step recovers caller state:
   signals an exception boundary, the architecture transition hook validates the
   exception frame and switches segments under independent exception-depth and
   byte-read budgets.
-- **Call-site lookup normalization**: Ordinary call sites resolve unwind
-  tables inside the call instruction rather than the following instruction;
-  halted seeds, signal frames, crossed exception frames, and proven task roots
-  retain exact addresses.
-- **Safety checks**: Every step requires an executable caller address,
-  monotonic stack progression within segment bounds, acyclic `(segment, pc, sp)`
-  state (`loop` rejection), and depth within `max_depth`.
+- **Call-site lookup normalization**: Ordinary call sites resolve unwind tables
+  inside the call instruction rather than the following instruction; halted
+  seeds, signal frames, crossed exception frames, and proven task roots retain
+  exact addresses.
+- **Safety checks**: Every step requires an executable caller address, monotonic
+  stack progression within segment bounds, acyclic `(segment, pc, sp)` state
+  (`loop` rejection), and depth within `max_depth`.
 
 ## Cross-Stack Exception, Fault, and Scheduler Gates
 
 ### ARM M-profile IRQ, Fault, and Vector Resolution
 
-Cross-stack ARM M-profile unwinding requires readable live exception/stack system
-state, proven running-scheduler task ownership, resolved interrupt-stack
+Cross-stack ARM M-profile unwinding requires readable live exception/stack
+system state, proven running-scheduler task ownership, resolved interrupt-stack
 bounds, and external vector capacity verification:
 
 - **Interrupt-stack bounds resolution**: Resolves handler stack bounds from
@@ -164,8 +184,8 @@ bounds, and external vector capacity verification:
 - **Vector capacity and vector base**:
   - **Armv6-M** requires verified Cortex-M0 identity and fixed-zero vector base,
     deriving external IRQ capacity from the vector section or symbol bounds
-    (with explicit GDR override symbols). Cortex-M0+ and relocated vector
-    tables are unverified.
+    (with explicit GDR override symbols). Cortex-M0+ and relocated vector tables
+    are unverified.
   - **Armv7-M / Armv7E-M / Armv8-M Mainline** enforce bounded external vector
     capacity and readable floating-point context state when decoding extended
     VFP exception frames.
@@ -183,11 +203,11 @@ bounds, and external vector capacity verification:
 
 RISC-V unwinding verifies that the direct or vectored trap-vector slot reaches
 the verified trap entry directly or through a single decoded jump. It requires
-resolved interrupt-stack bounds and compiled instruction evidence for the
-port's trap and context-switch blocks (`scheduler-stage-ambiguous:*` when
-unverified). Machine-mode entry requires Machine-mode privilege status; once
-the trap prologue has saved its frame, GDR can validate a cleared live status
-register against a readable saved Machine-mode status slot in the trap frame.
+resolved interrupt-stack bounds and compiled instruction evidence for the port's
+trap and context-switch blocks (`scheduler-stage-ambiguous:*` when unverified).
+Machine-mode entry requires Machine-mode privilege status; once the trap
+prologue has saved its frame, GDR can validate a cleared live status register
+against a readable saved Machine-mode status slot in the trap frame.
 
 ## Firmware Build & Configuration Requirements
 
@@ -196,7 +216,7 @@ register against a readable saved Machine-mode status slot in the trap frame.
 1. **Target architecture and ABI flags**: Pass explicit CPU, ISA, and float ABI
    flags (`-mcpu=... -mthumb -mfloat-abi=...` on Arm; `-march=... -mabi=...` on
    RISC-V) so ELF attributes match target calling conventions.
-2. **DWARF debugging and macro information (`-g3 -gdwarf-4`)**:
+2. **DWARF debugging information and macro tables (`-g3 -gdwarf-4`)**:
    - `-g` emits `.debug_frame` plus kernel struct debug types.
    - `-g3 -gdwarf-4` keeps `.debug_frame` within supported CIE versions
      `1`/`3`/`4` and emits `.debug_macro` tables used by `gdr init` and
@@ -205,14 +225,14 @@ register against a readable saved Machine-mode status slot in the trap frame.
    and `.eh_frame` on RISC-V so every C frame carries deterministic unwind
    tables.
 4. **Unstripped `.elf` and linker section retention**:
-   - Keep full debug info and sized function symbols in the `.elf` loaded into
-     GDB (flashing a separate `.bin` is fine).
+   - Keep full DWARF debugging information and sized function symbols in the
+     `.elf` loaded into GDB (flashing a separate `.bin` is fine).
    - Under `-Wl,--gc-sections`, keep unwind sections alive (`.eh_frame` and
      optional `.eh_frame_hdr` on RISC-V/CFI targets; `.ARM.exidx*` with its
      linker start/end bounds on Arm).
 5. **Stack bounds and IRQ stack symbols**:
    - Enable adapter-required task stack-high-address recording (see per-RTOS
-     boundaries) with downward-growing stacks.
+     adapter references) with downward-growing stacks.
    - Export interrupt-stack bounds symbols or sections for cross-stack IRQ,
      fault, and trap unwinding.
 
@@ -227,7 +247,138 @@ Listed from highest to lowest importance:
    translation units.
 3. **`-O0` or `-Og` (optimization level)**: `-O0` and `-Og` preserve the fullest
    call chains; `-Os`, `-O2`, and `-O3` are supported alongside the mandatory
-   flags above (see [`boundary.md`](boundary.md#task-backtraces) for
-   optimization limits and [`testing.md`](testing.md) for verified `-Os`/`-O2`
-   QEMU lanes). `-fno-omit-frame-pointer` is optional because unwind tables
-   run before frame-pointer fallback.
+   flags above (see
+   [Cross-RTOS Backtrace Boundaries and Exclusions](#cross-rtos-backtrace-boundaries-and-exclusions)
+   and [`testing.md`](testing.md) for verified `-Os`/`-O2` QEMU lanes).
+   `-fno-omit-frame-pointer` is optional because unwind tables run before
+   frame-pointer fallback.
+
+## Cross-RTOS Backtrace Boundaries and Exclusions
+
+The operational limits below apply across bare-metal and all RTOS adapters:
+
+- **SMP core context**: Core assignments and per-core task pointers come from
+  shared kernel memory rather than switching GDB inferiors or per-core register
+  banks (see [`gdb-bridge.md`](gdb-bridge.md#halted-target-non-intrusion-and-smp-contract)).
+  Tasks actively executing on cores other than the halted GDB core always fail
+  backtrace with `smp-no-context`.
+- **Stack direction and bounds**: Unwinding supports downward-growing stacks
+  only and requires kernel-recorded or boot stack bounds
+  (`stack-bounds-unavailable` when absent; see
+  [`rtos-adapter.md`](rtos-adapter.md#downward-stack-direction-and-bounds-prerequisite)).
+- **Unwind-table and fallback limits**: Frame-pointer fallback is prohibited
+  whenever CFI or EHABI tables fail to parse or evaluate with an error, and is
+  disabled on Armv7-A. DWARF expressions are limited to bounded integer value
+  evaluation (register-location expressions are rejected). DWARF CFI tolerates
+  architectural FP/VFP callee-save rules during integer frame recovery while
+  failing closed on unknown or non-core CFA, return, or source registers. Arm
+  epilogue proofs (`method == "epilogue"`) run only on exact halted Arm PCs
+  inside `.ARM.exidx`-covered functions and fail closed on predicated execution,
+  branches, calls, unpopped indirect returns, and RISC-V.
+- **Optimization limits**: GCC `-Os`, `-O2`, and `-O3` are supported with
+  `-fno-lto -g3 -gdwarf-4 -funwind-tables`. Tail-call elision and inlining
+  legitimately omit intermediate frames, and identical code folding
+  (`-fipa-icf`) can alias distinct callbacks to one symbol name. Without
+  `.debug_frame`, shrink-wrapped pre-prologue PCs or merged `.ARM.exidx` gaps
+  can fail closed; stripped compiler save/restore helpers without CFI stop with
+  `no-unwind-info`. `-flto` is unsupported because it renames file-static kernel
+  globals, drops `.debug_macro`, inlines verified port and allocator routines
+  across translation units, and can erase DWARF typedef aliases.
+- **Unicorn verification scope**: Differential fuzzing covers pure core
+  unwinding and Arm epilogue recovery across optimization levels. Compiled
+  initializer checks cover initial-stack decoding across optimization levels,
+  and cached fixture ELFs cover per-PC Cortex-M and RISC-V scheduler switches.
+  Live QEMU/GDB suites remain the sole gate for `ValidationLevel = "live"` port
+  support and IRQ, fault, and scheduler acceptance. See
+  [`ci/fuzz/README.md`](../../ci/fuzz/README.md).
+- **Unicorn exclusions**: Armv8-M Baseline has no supported CPU model. Armv6-M
+  and Armv7-M have no VFP. Armv7-A scheduler switches, Armv8-M MPU, SMP, and
+  TrustZone switches, and hardware fault suites are outside the current Unicorn
+  fixture scope.
+- **ARM M-profile exclusions**: IRQ cross-stack unwinding enforces bounded
+  external vector capacity and rejects `NMI`/`DebugMonitor`
+  (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M vector
+  tables are unverified. Imprecise, stacking, vector-fetch, and debug-event
+  faults refuse (`fault-frame-imprecise`), and `IACCVIOL` has no live QEMU fault
+  path. Armv8-M Mainline requires explicit FPU/TrustZone/MPU compile macros
+  (`port-configuration-unavailable`); Armv8-M Baseline (`Cortex-M23`) is
+  unsupported (`unverified-port`).
+- **RISC-V exclusions**: Unwinding requires the
+  [verified Machine-mode trap and scheduler model](#risc-v-m-mode-trap--scheduler-verification).
+  Vendor IRQ extensions and non-yield synchronous fault fixture suites are
+  outside the current Unicorn scope.
+
+## Cross-Axis Backtrace Capability Overview
+
+This RTOS-vertical section reconciles verified backtrace support across four
+capability axes without conflating ISA architectural limits, board/fixture
+limits, and deferred scope. Detailed per-target matrices and port exclusions
+live in `docs/dev/backtrace/<rtos>.md`.
+
+### 1. Cross-RTOS and ABI Summary
+
+| Runtime / RTOS | Command | Supported versions | Backtrace reference |
+| --- | --- | --- | --- |
+| Bare-metal | `gdr bt` (pre-init) | N/A (ELF-only live registers) | This document |
+| RT-Thread | `rtt bt` | `3.1.x` (Armv7-A saved-PC only), `4.0.0–4.1.1` | [`backtrace/rtthread.md`](backtrace/rtthread.md) |
+| FreeRTOS | `frt bt` | `10.3.0–11.3.x` | [`backtrace/freertos.md`](backtrace/freertos.md) |
+
+### 2. Cross-ISA Support Matrix
+
+| ISA | Bare-metal (`gdr bt`) | RT-Thread (`rtt bt`) | FreeRTOS (`frt bt`) | Limit classification |
+| --- | --- | --- | --- | --- |
+| Armv6-M | Supported (live, IRQ) | Supported (`4.0.5`: saved/live/unstarted/IRQ/scheduler); fault Excluded (ISA architectural limit: no CFSR/MMFAR/BFAR); M0+/relocated VTOR Excluded (board/fixture limit) | Supported (`ARM_CM0`: saved/live/first-start/IRQ/scheduler); fault Excluded (ISA architectural limit); PendSV unstarted Excluded (RTOS ABI: no retained TCB entry) | ISA vs. board/fixture separated |
+| Armv7-M | Supported (live, IRQ, precise fault) | Supported (`4.0.5`: saved/live/unstarted/IRQ/precise fault/scheduler) | Supported (`ARM_CM3`: saved/live/first-start/IRQ/precise fault/scheduler) | Bounded external vector capacity |
+| Armv7E-M (integer + FPU) | Supported (live, IRQ, precise fault) | Supported (`soft`/`softfp`/`fpu`: saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler) | Supported (`ARM_CM3` soft, `ARM_CM4F` `softfp`/`fpu`: saved/live/first-start/IRQ+lazy FPU/precise fault/scheduler) | Unavailable FPU state fails closed |
+| Armv8-M Mainline | Supported (live, IRQ, precise fault; single-Secure NTZ) | Supported (`mps2-an505` single-Secure `tz=0` integer/`fpu`); dual-world TZ/SMP/MPU Deferred; `DACCVIOL` Excluded (board/fixture limit on AN505) | Supported (`ARM_CM33_NTZ` integer/`fpu`; `mps2-an521` separate SMP/MPU saved/live on selected core); other-core SMP Excluded (halted-core limit: `smp-no-context`); SMP/MPU handlers & dual-world TZ Deferred | ISA vs. board/fixture vs. deferred separated |
+| Armv8-M Baseline | Excluded (ISA/port unverified: `unverified-port`) | Excluded (ISA/port unverified; Unicorn lacks CPU model) | Excluded (ISA/port unverified; Unicorn lacks CPU model) | Excluded (ISA/port + fixture) |
+| Armv7-A | Supported (live, no FP fallback) | Supported (`4.0.5` saved/live/SMP/LWP/signal); `3.1.x` saved-PC only; IRQ/fault/scheduler Deferred | Deferred (no FreeRTOS Cortex-A9 adapter lane) | FP fallback disabled by policy |
+| RV32 / RV64 | Supported (live, M-mode trap) | Supported (`4.0.5` RV32 E310, `4.0.4–4.1.1` RV64 virt64: saved/live/unstarted/M-mode IRQ/scheduler); E310 nested trap Excluded (port ABI: `nested-trap-epc-unproven`); RV FPU/SMP/faults Deferred | Supported (`10.3.x–11.3.x` RV32/RV64: saved/live/first-start+incoming unstarted/M-mode IRQ+yield/scheduler); non-yield faults/SMP/RV FPU Deferred | ISA/ABI vs. deferred separated |
+
+### 3. Cross-Hardware-Coupled RTOS Configurations
+
+- **FPU and VFP lazy stacking**: Verified on Armv7E-M (`softfp`/`fpu`) and
+  Armv8-M Mainline (`fpu`) across saved, live, IRQ/lazy-FPU, fault, and
+  scheduler stops. Unreadable or inactive floating-point context fails closed
+  (`exception-fp-state-unavailable` or `unsupported-extension-context`). RISC-V
+  FPU saved contexts remain deferred.
+- **SMP**: Halted-core tasks unwind from live registers and other-core actively
+  running tasks fail closed with `smp-no-context`. Live multi-core SMP unwinding
+  is verified on FreeRTOS Armv8-M Mainline (`mps2-an521` `smp` saved/live on
+  selected core); on RT-Thread Armv7-A (`cortex-a9`), 4.x builds expose `_cpus`
+  SMP globals and cross-core `smp-no-context` refusal is covered by unit tests
+  (no live multi-core RT-Thread QEMU lane).
+- **Armv8-M MPU wrappers v2**: FreeRTOS `mps2-an521` stores task saved contexts
+  in the TCB (`context_in_tcb=True`), recovering the real task SP from the saved
+  SP slot while keeping saved/live unwinding on the selected core; SMP/MPU
+  exception and scheduler handlers remain deferred.
+- **TrustZone**: Single-Secure non-TrustZone (`tz=0` / `ARM_CM33_NTZ`) is
+  supported on Armv8-M Mainline; dual-world TrustZone, non-Secure returns, and
+  `SecureFault` are excluded or deferred.
+
+### 4. Cross-OS Runtime Lifecycles
+
+- **Bare-metal / boot**: Live halted registers with linker, ELF section, or
+  vector-table boot stack bounds (`gdr bt`).
+- **Unstarted tasks**: RT-Thread requires retained `rt_thread.entry` matching
+  the saved PC alongside intact initial fill sentinels; FreeRTOS lacks a
+  retained TCB entry pointer and admits `source=unstarted` only inside verified
+  `first-start` or incoming scheduler selection with ELF entry evidence.
+- **Live and saved tasks**: Current core tasks unwind from live GDB registers;
+  switched-out tasks decode verified `ValidationLevel = "live"` saved frames.
+- **IRQ / M-mode trap and precise synchronous fault**: Cross-stack transitions
+  verify vector capacity, privilege/status, and precise fault status before
+  entering the interrupted task's stack segment.
+- **Scheduler transitions**: Verified pure-assembly switch/trap handlers and
+  three-way static/runtime C scheduler partitioning emit owner-consistent seeds
+  and fail closed (`scheduler-stage-ambiguous:*`) on unreachable or ambiguous
+  sites.
+
+## Related References
+
+- [`architecture.md`](architecture.md) — per-file module inventory and backtrace data flow.
+- [`backtrace/rtthread.md`](backtrace/rtthread.md) — RT-Thread backtrace matrix and port exclusions.
+- [`backtrace/freertos.md`](backtrace/freertos.md) — FreeRTOS backtrace matrix and port exclusions.
+- [`elf-parser.md`](elf-parser.md) — ELF sections, sized function symbols, and CPU ISA/ABI attributes.
+- [`instruction-decoders.md`](instruction-decoders.md) — built-in Arm A32, Thumb/Thumb-2, and RISC-V decoders.
+- [`testing.md`](testing.md) — QEMU integration lanes, Unicorn fuzzing, and unwind acceptance criteria.
