@@ -3,14 +3,14 @@
 # Pipelines:
 #  1. validate — ruff, pyright, docs gate, Vale, pre-commit hooks, and two-tier unit coverage on Python 3.14 & 3.10
 #  2. mutation-pr — incremental Tier 1 mutmut gate (>=95% per modified module) on pull requests
-#  3. mutation-tier1 — full Tier 1 mutmut sweep across all pure logic modules (weekly cron + manual trigger)
+#  3. mutation-tier1 — full Tier 1 mutmut sweep across all pure logic modules (weekly cron via cnb:apply + manual trigger)
 #  4. extension — VSCode client vendor/schema check, type-check, tests, VSIX packaging (+ commit attachment on push)
 #  5. publish-qemu-matrix-image — re-tag cached QEMU matrix image under timestamped & latest tags (push only)
 #  6. publish-gdb12-compat-image — re-tag cached GDB 12 image under timestamped & latest tags (push only)
 #  7. publish-gdb-latest-compat-image — re-tag cached latest-GDB image under timestamped & latest tags (push only)
 #  8. publish-fuzz-image — re-tag cached fuzz image under timestamped & latest tags (push only)
 #  9. compat-gdb — GDB 12/13/15/16/latest API surface + GDB 12 / Python 3.10 Cortex-A9 closed-loop (push, or PR touching runtime/gdb_api/Dockerfile.gdb12)
-# 10. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API surface + Cortex-A9 closed-loop (monthly cron, 1st 03:00 Asia/Shanghai)
+# 10. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API surface + Cortex-A9 closed-loop (monthly cron via cnb:apply, 1st 03:00 Asia/Shanghai)
 # 11. bare-eh-frame — RTOS-independent RISC-V .eh_frame/.eh_frame_hdr CFI decoder suite
 # 12. rtthread — RT-Thread closed-loop suite (ARM Cortex-M ports -> ARM Cortex-A9 -> RISC-V RV32/RV64)
 # 13. freertos — FreeRTOS closed-loop suite (static snapshot -> ARM M3/M0/M4/M33/SMP+MPU -> RISC-V RV32/RV64)
@@ -501,14 +501,36 @@ main: # branch: main
     - <<: *fuzz-unwind
 
   # Monthly upper-bound GDB check (1st of each month, 03:00 Asia/Shanghai)
-  # catches upstream GDB releases without adding push/PR churn.
+  # catches upstream GDB releases without adding push/PR churn. Dispatches via
+  # cnb:apply so the build list shows a task-specific title instead of
+  # "Crontab job".
   "crontab: 0 3 1 * *":
-    - <<: *compat-gdb-latest
+    - name: dispatch-compat-gdb-latest
+      runner:
+        cpus: 1
+      stages:
+        - name: trigger compat-gdb-latest
+          type: cnb:apply
+          options:
+            event: api_trigger_compat_gdb_latest
+            title: "Monthly: compat-gdb-latest"
+            sync: false
 
   # Weekly full Tier 1 mutation sweep (Sunday 04:00 Asia/Shanghai) catches
-  # cross-module regressions when shared helpers or tests change.
+  # cross-module regressions when shared helpers or tests change. Dispatches via
+  # cnb:apply so the build list shows a task-specific title instead of
+  # "Crontab job".
   "crontab: 0 4 * * 0":
-    - <<: *mutation-tier1
+    - name: dispatch-mutation-tier1
+      runner:
+        cpus: 1
+      stages:
+        - name: trigger mutation-tier1
+          type: cnb:apply
+          options:
+            event: api_trigger_mutation_tier1
+            title: "Weekly: mutation-tier1"
+            sync: false
 
   pull_request:
     - <<: *validate
@@ -547,6 +569,8 @@ main: # branch: main
     - <<: *fuzz-unwind
   api_trigger_mutation_tier1:
     - <<: *mutation-tier1
+  api_trigger_compat_gdb_latest:
+    - <<: *compat-gdb-latest
 
 # `$` applies to every reference. CNB sets CNB_BRANCH to the pushed tag when
 # `tag_push` fires. The imported Secret repository file provides

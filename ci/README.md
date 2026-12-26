@@ -210,10 +210,10 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 | --- | --- | --- |
 | `validate` | `main` push, PR | `ruff`, `pyright`, `pre-commit` hooks, and two-tier unit coverage plus pragma audit (`ci/checks/coverage_gate.py`) on Python 3.14 and 3.10 in isolated virtual environments. |
 | `mutation-pr` | PR with `ifModify` (`src/**`, `ci/checks/mutation_gate.py`, `ci/checks/coverage_mutation_tiers.json`) | Installs `--group dev --group mutation` and runs `ci/checks/mutation_gate.py --changed` against `CNB_PULL_REQUEST_TARGET_SHA` (fallback `origin/${CNB_BRANCH:-main}`). |
-| `mutation-tier1` | Weekly cron (`0 4 * * 0`, Sunday 04:00 Asia/Shanghai), `web_trigger_mutation_tier1`, `api_trigger_mutation_tier1` | Runs `ci/checks/mutation_gate.py --all` across all Tier 1 pure logic modules. |
+| `mutation-tier1` | Weekly cron (`0 4 * * 0`, Sunday 04:00 Asia/Shanghai) via `cnb:apply`, `web_trigger_mutation_tier1`, `api_trigger_mutation_tier1` | Runs `ci/checks/mutation_gate.py --all` across all Tier 1 pure logic modules. |
 | `extension` | `main` push, PR | Node 24 vendor/schema check, `check-types`, `npm test`, and VSIX packaging; attaches `vscode/gdb-rtos-views.vsix` via `cnbcool/attachments` on `main` push. |
 | `compat-gdb` | `main` push; PR with `ifModify` (`src/**`, `ci/checks/gdb_api.py`, `ci/containers/Dockerfile.gdb12`) | GDB Python API compatibility checks across GDB 12 (Ubuntu 22.04 / Py 3.10), 13 (Debian bookworm / Py 3.11), 15 (Ubuntu 24.04 / Py 3.12), 16 (Debian trixie / Py 3.13), and latest (Debian sid) via `ci/scripts/gdb-api-apt.sh`, plus `matrix gdb12` Cortex-A9 closed-loop. |
-| `compat-gdb-latest` | Monthly cron (`0 3 1 * *`, 1st 03:00 Asia/Shanghai) | Builds latest stable upstream GNU GDB via `ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest`, checks `gdb_api.py --min-major 16`, and runs `matrix gdb-latest --gdb /opt/gdb-latest/bin/gdb-multiarch`. |
+| `compat-gdb-latest` | Monthly cron (`0 3 1 * *`, 1st 03:00 Asia/Shanghai) via `cnb:apply`, `api_trigger_compat_gdb_latest` | Builds latest stable upstream GNU GDB via `ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest`, checks `gdb_api.py --min-major 16`, and runs `matrix gdb-latest --gdb /opt/gdb-latest/bin/gdb-multiarch`. |
 | `bare-eh-frame` | `main` push, PR | `matrix bare` (RTOS-independent RV64 `.eh_frame`/`.eh_frame_hdr` CFI suite). |
 | `rtthread` | `main` push, PR | `matrix rtthread-arm-ports` → `matrix rtthread-a9` → `matrix rtthread-riscv` → `matrix rtthread-opt`. |
 | `freertos` | `main` push, PR | `matrix freertos-snapshot` → `freertos-config` → `freertos-arm-version` → `freertos-arm-m0` → `freertos-arm-m4` → `freertos-arm-m33` → `freertos-arm-smp-mpu` → `freertos-rv32` → `freertos-rv64` → `freertos-opt`. |
@@ -223,7 +223,13 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 
 Closed-loop pipelines build their environments with `docker.build` scoped via
 `by` and `versionBy` strictly to each Dockerfile, so unchanged Dockerfiles pull
-the cached registry image directly without rebuilding.
+the cached registry image directly without rebuilding. Scheduled crontabs
+dispatch `api_trigger_mutation_tier1` and `api_trigger_compat_gdb_latest` via
+`cnb:apply` (`sync: false`, `cpus: 1`) with custom `options.title` values so
+the CNB build list shows the pipeline name instead of `Crontab job`. Because
+`sync: false` returns immediately after dispatching, the `Crontab job` row
+reports dispatch status while the triggered `api_trigger_*` row carries the
+actual build outcome.
 
 ## Layering and new lanes
 
