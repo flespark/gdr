@@ -21,7 +21,7 @@ src/         GDB Python runtime
   freertos/  FreeRTOS adapter (layouts, navigation, objects/heap, views, diagnostics, backtrace)
 vscode/      VS Code extension client of GDR's JSON API
 docs/        documentation hub (see docs/AGENTS.md; dev/ contributor refs and user/ Zensical site)
-ci/          unified verification CLI (ci/test.py), fixture builders, containers, checks, scripts, and release tools
+ci/          unified verification CLI (ci/test.py), fixture builders, containers, checks, scripts, and release tools (see ci/AGENTS.md)
 tests/       unit suites (tests/unit/), harnesses/oracles (tests/support/), Unicorn/fuzz suites (tests/fuzz/), tier manifest, and QEMU suites (tests/integration/)
 ```
 
@@ -59,7 +59,7 @@ also support fast local loops:
 | `python3 ci/test.py extension [--package]` | Vendor runtime, verify schema handshake, type-check, test, and package `vscode/` |
 | `python3 ci/test.py compat-gdb api\|gdb12\|latest\|all-distros` | Run GDB Python API checks and GDB 12 / latest closed-loop baselines |
 | `python3 ci/test.py fuzz corpus\|smoke\|campaign\|replay\|init-slice\|switch-step` | Run differential unwind fuzzing and Unicorn initializer/scheduler checks (`tests/fuzz/`) |
-| `python3 ci/test.py run RTOS TARGET VERSION [VARIANT] [--opt LEVEL]` | Prepare and run one integration lane with optional orthogonal GCC optimization (`O0\|Og\|O2\|O3\|Os\|Ofast`) |
+| `python3 ci/test.py run RTOS TARGET VERSION [VARIANT] [--opt LEVEL] [--toolchain DIR]` | Prepare and run one integration lane with optional orthogonal GCC optimization (`O0\|Og\|O2\|O3\|Os\|Ofast`) and compiler override |
 | `python3 ci/test.py ci <pipeline\|all>` | Run any `.cnb.yml` verification pipeline locally via Podman |
 | `uv run ruff check .` / `uv run ruff format --check .` | Fast local lint and format check (no separate `black` tool) |
 | `uv run pyright` / `uv run vale <files>` / `python3 ci/checks/docs_gate.py` | Fast local type, prose/comment, and documentation gate checks |
@@ -84,9 +84,11 @@ python3 ci/test.py ci validate
 
 Any work that consumes a config branch (SMP, heap_N, static allocation,
 stream buffers, MPU, runtime stats, IRQ stacks, scheduling transitions, …)
-must first have a fixture or snapshot that can falsify it. Target-specific
-patches belong under `ci/fixture/rtthread/patches/<target>/<version>/`; verify each
-BSP/toolchain before sharing a patch.
+must first have a fixture or snapshot that can falsify it. Keep target- or
+version-specific SDK overrides (patch series, board/config profiles, or
+overlays) scoped under `ci/fixture/<rtos>/` without mutating cached upstream
+checkouts, and verify each target/toolchain before sharing overrides across
+boards or versions.
 
 ### CI pipelines
 
@@ -108,7 +110,7 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 
 - **HEAD state only**: Code comments, docstrings, and repository docs describe current HEAD behavior, contracts, and invariants. Never include change narration outside `CHANGELOG.md`; write regression guards as present-tense counterfactuals (`Without X, Y happens`), and omit reviewer justifications or control-flow restatements.
 - **Spillway and OpenSpec trigger**: Before implementing a new `src/core/` module, a cross-adapter CLI/API/protocol/unwind refactor, a new RTOS adapter, or any multi-option architectural choice, create a concise `openspec/changes/<name>/` (`proposal.md`, `design.md` capturing trade-offs and rejected alternatives, `specs/<cap>/spec.md` with testable `WHEN`/`THEN` behavioral scenarios, and `tasks.md`) and validate it with `openspec validate <name> --strict --no-interactive` before writing production code (archive via `/opsx:archive`). Localized single-file bugfixes and narrow edits skip OpenSpec. Never place exploratory research, proposals, experiment logs, or rejected alternatives in code comments or reference docs; record cross-cutting architectural rules in [`docs/dev/architecture.md`](docs/dev/architecture.md) and module-scoped contracts in the owning `docs/dev/<module>.md`.
-- **Scoped instructions**: Load [`docs/AGENTS.md`](docs/AGENTS.md) before editing repository docs (`README*.md`, `docs/dev/`, `docs/user/`, `CHANGELOG.md`, `vscode/README.md`). Load [`ci/AGENTS.md`](ci/AGENTS.md) before editing CI or fixture docs (`ci/README.md`, `ci/fixture/`).
+- **Scoped instructions**: Load [`docs/AGENTS.md`](docs/AGENTS.md) before editing repository docs (`README*.md`, `docs/dev/`, `docs/user/`, `CHANGELOG.md`, `vscode/README.md`). Load [`ci/AGENTS.md`](ci/AGENTS.md) before changing `ci/`, `tests/fuzz/`, or their documentation (`ci/README.md`, `ci/fixture/*/README.md`, `tests/fuzz/README.md`).
 - **Code comments**: No explanatory inline comments by default; bare code-restating comments (such as `# Positional argument.`) are prohibited. Use `# NOTE:` only for non-obvious contracts (GDB API traps, kernel ABI pitfalls, ordering invariants), `# TODO:` for deferred follow-ups, and `# FIXME:` for known defects. `# ---` section dividers are permitted to separate major logical blocks inside a module. Docstrings state contracts (inputs, outputs, side effects, failure modes).
 - **Skills and gates**: Routine single-doc updates follow [`docs/AGENTS.md`](docs/AGENTS.md) and deterministic gates directly; load `gdr-doc` when restructuring docs, resolving budget overflows, or adding a verification tier/RTOS adapter, and run `gdr-prose-audit` as an independent fresh-context audit pass for new core docs or substantial prose rewrites. Run `uv run vale <files>` (after `uv run vale sync`, checking Markdown, C/TypeScript comments, and Python comments/docstrings; or `uv run pre-commit run vale --all-files`), `python3 ci/checks/docs_gate.py`, and `uv run pre-commit run markdownlint --files <changed-md-files>` before finishing; pre-commit and CI `validate` enforce them.
 
@@ -122,7 +124,7 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 
 ## Workflow
 
-1. Read this file and [`docs/dev/architecture.md`](docs/dev/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
+1. Read this file and [`docs/dev/architecture.md`](docs/dev/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) when editing repository docs and [`ci/AGENTS.md`](ci/AGENTS.md) when changing `ci/` or `tests/fuzz/`.
 2. Run `gdr-arch-audit` before finishing multi-module, cross-adapter, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `src/core/` helper reuse and orphan cleanup, test-to-module alignment, `docs/dev/architecture.md` and manifest sync, and exact behavioral contracts).
 3. Run `python3 ci/test.py plan --changed` to identify required unit, mutation, fuzz, and QEMU checks, and run `python3 ci/test.py validate --scope static` (or `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>`, `python3 ci/checks/docs_gate.py`, and `markdownlint`) before committing; pre-commit and CI enforce them.
 4. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.

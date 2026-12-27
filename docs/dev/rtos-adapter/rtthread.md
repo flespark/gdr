@@ -20,9 +20,9 @@ unsupported.
 GCC `-Os`, `-O2`, and `-O3` builds are supported with
 `-fno-lto -g3 -gdwarf-4 -funwind-tables` (see
 [`backtrace.md`](../backtrace.md#recommended-build-options)); closed-loop
-optimization lanes cover Armv7-M (`-Os`), Armv8-M Mainline FPU (`-Os`), and
-RV32 (`-O2`) (see
-[`ci/fixture/rtthread/README.md`](../../../ci/fixture/rtthread/README.md#optimization-lanes)).
+cross-ISA optimization lanes (`-Os`/`-O2`/`-Ofast`) are tracked in
+[`testing.md`](../testing.md#rt-thread-testsintegrationrtthread) and built via
+[`ci/fixture/rtthread/README.md`](../../../ci/fixture/rtthread/README.md#build-dependencies-and-overrides).
 
 ## Subsystem and Version Probing
 
@@ -51,4 +51,4 @@ walks dispatch from the probed heap manager type and render missing counters as
 
 - [`rtos-adapter.md`](../rtos-adapter.md) — RTOS-agnostic adapter protocol, layout metadata, and object reference resolution.
 - [`backtrace/rtthread.md`](../backtrace/rtthread.md) — RT-Thread backtrace matrix and port exclusions.
-- [`ci/fixture/rtthread/README.md`](../../../ci/fixture/rtthread/README.md) — RT-Thread QEMU targets, build options, and optimization lanes.
+- [`ci/fixture/rtthread/README.md`](../../../ci/fixture/rtthread/README.md) — RT-Thread QEMU targets, build options, and compiler overrides.

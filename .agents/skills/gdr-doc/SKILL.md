@@ -12,7 +12,7 @@ Place every fact in the single repository file that owns it, and link there from
 1. **Locate** the target document in GDR's tier tree (`docs/AGENTS.md`) and identify its direct children.
 2. **Set permitted detail**: full specification for the document's own subject, a one-sentence summary for direct children, and relative links for descendant detail.
 3. **Classify** intended reader use as **tutorial** (ordered steps to a goal; prerequisites declared up front) or **reference** (lookup table, matrix, schema, or contract). Split mixed docs when both parts are substantial; otherwise label a small quick-start block explicitly.
-4. **Relocate descendant detail** (`ci/fixture/<rtos>/README.md`, `ci/<tier>/README.md`, `docs/dev/rtos-adapter/<rtos>.md`, `docs/dev/backtrace/<rtos>.md`, or `openspec/changes/<change>/`) before adding new prose.
+4. **Relocate descendant detail** (`ci/fixture/<rtos>/README.md`, `tests/fuzz/README.md`, `docs/dev/rtos-adapter/<rtos>.md`, `docs/dev/backtrace/<rtos>.md`, or `openspec/changes/<change>/`) before adding new prose.
 5. **Link** each owning document with a `HEAD`-valid relative path (or GitHub URL from `docs/user/` to `docs/dev/`).
 6. **Gate**: run `uv run vale <changed-files>`, `python3 ci/checks/docs_gate.py`, and `uv run pre-commit run markdownlint --files <changed-md-files>`. For new core docs or substantial rewrites, run [gdr-prose-audit](../gdr-prose-audit/SKILL.md) in fresh-context single-language mode.
 
@@ -27,8 +27,8 @@ Place every fact in the single repository file that owns it, and link there from
 ## Checklist: adding a verification tier or test quadrant
 
 - [ ] Put proposals, trade-offs, experiments, and rejected approaches in `openspec/changes/<change>/` (archive via `/opsx:archive` after shipping).
-- [ ] Create the operational README under `ci/` (`ci/<tier>/README.md` or `ci/fixture/<scope>/README.md`) covering setup, commands, corpus/fixture layout, triage, and standalone reproduction.
-- [ ] Add a `<=20`-line tier entry in [`docs/dev/testing.md`](../../../docs/dev/testing.md) stating scope, entry command, and relative link to its `ci/` README without copying build/board recipes.
+- [ ] Create the operational README in the owning tree (`tests/<tier>/README.md` for runtime-coupled tiers such as `tests/fuzz/`, or `ci/fixture/<scope>/README.md` for fixture builders) covering setup, commands, corpus/fixture layout, triage, and standalone reproduction.
+- [ ] Add a `<=20`-line tier entry in [`docs/dev/testing.md`](../../../docs/dev/testing.md) stating scope, entry command, and relative link to its operational README without copying build/board recipes.
 - [ ] Record newly verified compiler, optimization, target, or runtime exclusions in [`docs/dev/backtrace.md`](../../../docs/dev/backtrace.md#cross-rtos-backtrace-boundaries-and-exclusions), `docs/dev/backtrace/<rtos>.md`, or `docs/dev/rtos-adapter/<rtos>.md`.
 - [ ] Register any new CI job or CLI command in [`ci/README.md`](../../../ci/README.md) (and the CI pipeline table in `AGENTS.md` for new pipelines).
 - [ ] Record durable cross-cutting rules in [`docs/dev/architecture.md`](../../../docs/dev/architecture.md) or module-scoped contracts in the owning `docs/dev/<module>.md`.

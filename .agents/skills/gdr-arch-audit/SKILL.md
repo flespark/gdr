@@ -49,6 +49,13 @@ Whenever a production module is added, moved, renamed, or removed, synchronize a
 - The module/layer map in `tests/unit/core/test_boundary.py` (for `src/core/` modules).
 - The coverage/mutation tier manifest in `tests/coverage_mutation_tiers.json`.
 
+Whenever `ci/testing/`, `ci/fixture/`, or `tests/fuzz/` changes CLI options,
+matrix groups, builder overrides, or fixture layouts, load
+[`ci/AGENTS.md`](../../../ci/AGENTS.md) and synchronize
+[`ci/README.md`](../../../ci/README.md),
+[`docs/dev/testing.md`](../../../docs/dev/testing.md), and the owning fixture or
+tier README in the same change.
+
 ## Check 6: Behavioral contracts and dispatch hygiene
 
 - **Assert exact output and state**: verify every CLI/API scenario (`--help`/`-h` renders `HelpTree` without warnings, tab completion works with intermixed flags, invalid/empty arguments fail closed without breaking the GDB session) with exact assertions rather than non-crash checks.

@@ -14,12 +14,9 @@ are described in [testing](../../../docs/dev/testing.md).
 | Isolated `eh-frame` | `../../bare/eh-frame/build.sh` | GNU assembly and linker script; no kernel checkout. |
 | ARM M-profile IRQ / sched / fault fixtures | `build.sh` | Board-specific `irq.c`, `sched.c` and `fault.c` under `profiles/board/<target>/` (`microbit`, `mps2-an385`, `mps2-an386`, `mps2-an505`) plus linker-reserved `.irq_stack`, all linked into `full` (`fpu`/`softfp`/`soft` on `mps2-an386`, `fpu` on `mps2-an505`) under explicit runtime gate symbols. |
 
-The shared runner supplies explicit source, build, compiler and install
-paths. `build.sh` rejects a modified or mismatched tag checkout and never
-changes it. Artifacts are published only after a complete successful build.
-The compiler family follows the board (`arm-none-eabi-*` or
-`riscv-none-elf-*`); the GDB must have Python and the matching target ISA.
-The shared CLI's `doctor` command probes the selected tools before source
+`build.sh` rejects a modified or mismatched tag checkout, never modifies
+cached kernel sources, and publishes artifacts only after a complete successful
+build. The shared CLI's `doctor` command probes selected tools before source
 preparation.
 
 ## BSP and patch selection
@@ -35,62 +32,29 @@ preparation.
 | `qemu-virt-rv32` | RV32 | `10.3.1`, `10.4.6`, `11.1.0`, `11.3.1` | `base` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv32/` | Saved/live CFI (`ilp32`), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.3.x–11.3.1` trap layouts (non-`ecall` sync faults fail closed); no vendor IRQ/fault extensions |
 | `qemu-virt-rv64` | RV64 | `10.4.6`, `11.1.0`, `11.3.1` | `rv64` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv64/` | Saved/live CFI (`lp64`, 64-bit tick), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.4.x–11.3.1` trap layouts (non-`ecall` sync faults fail closed); no vendor IRQ/fault extensions |
 
-## Optimization lanes
+## Build dependencies and overrides
 
-Passing `--opt <O0|Og|O2|O3|Os|Ofast>` to `python3 ci/test.py build|run|matrix`
-(mapped to `--opt-level` in `build.sh`) compiles the selected config, port,
-board, and sources with that GCC optimization flag instead of the default `-Og`
-(`-g3 -fno-lto -funwind-tables`, `-ffunction-sections -fdata-sections`, and
-`-Wl,--gc-sections` unchanged). Builds with an explicit `--opt` flag publish
-under `ci/.cache/fixtures/freertos/<target>/<version>/<variant>/opt-<level>/`,
-keeping baseline cache cells untouched. Test handles stay anchored with
-`GDR_USED` (`__attribute__((used))`) so garbage collection cannot strip them.
+The compiler family follows the board (`arm-none-eabi-*` for Arm targets,
+`riscv-none-elf-*` for RV32 and RV64); GDB must include embedded Python and
+support the matching target ISA. `build.sh` receives explicit source, build,
+install, and `--toolchain-path` directories from the shared runner
+(`python3 ci/test.py ... --toolchain DIR` overrides the registered compiler
+directory without modifying host toolchains).
 
-```bash
-python3 ci/test.py matrix opt
-python3 ci/test.py run freertos mps2-an385 11.1.0 full --opt O2
-```
+Passing `--opt <O0|Og|O2|O3|Os|Ofast>` (mapped to `--opt-level` in `build.sh`)
+replaces only the default `-Og` optimization flag on live FreeRTOS lanes
+(`snapshot` rejects `--opt`) while keeping `-g3 -fno-lto -funwind-tables`,
+`-ffunction-sections -fdata-sections`, `-Wl,--gc-sections`, and
+`-Wl,--no-merge-exidx-entries` (on `mps2-an385`) unchanged; test handles stay
+anchored with `GDR_USED` (`__attribute__((used))`) so garbage collection cannot
+strip them. Per-target `### Build option` sections below list the default `-Og`
+baseline flags overridden by `--opt`.
 
-| Standing lane | Config and optimization |
-| --- | --- |
-| `freertos/microbit/11.1.0/full/opt-Os` | Armv6-M `full`, `-Os` |
-| `freertos/mps2-an385/11.1.0/full/opt-Os` | Armv7-M `full`, `-Os` (includes `-Wl,--no-merge-exidx-entries`) |
-| `freertos/mps2-an385/11.1.0/full/opt-O2` | Armv7-M `full`, `-O2` (includes `-Wl,--no-merge-exidx-entries`) |
-| `freertos/mps2-an386/11.3.1/fpu/opt-O2` | Armv7E-M `fpu` (`fpv4-sp-d16`), `-O2` |
-| `freertos/mps2-an505/11.3.1/fpu/opt-Os` | Armv8-M Mainline `fpu` (`fpv5-sp-d16`), `-Os` |
-| `freertos/qemu-virt-rv32/11.1.0/base/opt-Os` | RV32 `base` (`ilp32`), `-Os` |
-| `freertos/qemu-virt-rv64/11.3.1/rv64/opt-O2` | RV64 `rv64` (`lp64`), `-O2` |
-
-`--opt Ofast` compiles on demand for any FreeRTOS lane but stays outside the
-standing `freertos-opt` matrix because xPack GCC 15 partial-inlining splits
-`vTaskSwitchContext` into `vTaskSwitchContext` plus `vTaskSwitchContext.part.0`.
-
-## Container tools and cache
-
-For container runs, `ci/.cache/tools/linux-*` holds registered tool links,
-not a self-contained installation of the Linux tools. The links resolve
-inside the running container, for example:
-
-```text
-arm/                -> /opt/xpack-arm-none-eabi-gcc-<version>/bin
-riscv/              -> /opt/xpack-riscv-none-elf-gcc-<version>/bin
-bin/qemu-system-arm -> /usr/bin/qemu-system-arm
-bin/gdb-multiarch   -> /usr/bin/gdb-multiarch
-```
-
-`setup` registers installed tools; it does not download or copy them.
-`ci/containers/Dockerfile` and `ci/containers/Dockerfile.gdb12` must retain
-their tool installation steps: without the matching image contents, the
-links have no targets and tool preflight fails. The GDB 12 profile resolves
-`/usr/bin/gdb-multiarch` in its own image, not in the default QEMU image.
-Tool downloads occur when the relevant image build steps execute; repeated
-test runs reuse installed tools through the image, not through the links.
-See the shared [container instructions](../../README.md#containers) for image
-reuse and `--no-build`.
-
-Kernel source checkouts are separate cached data, not links to image
-contents. Their reuse and validation follow the shared
-[cache rules](../../README.md#cache-and-build-inputs).
+CLI flags, `opt-<level>/` and `tc-<slug>/` cache isolation, and container tool
+links live in the [shared CLI guide](../../README.md); standing optimization
+lanes (`freertos-opt`) are declared in `ci/testing/matrix.py`
+(`python3 ci/test.py list freertos-opt`) and summarized in
+[testing](../../../docs/dev/testing.md#freertos-testsintegrationfreertos).
 
 ## `microbit` (Armv6-M)
 

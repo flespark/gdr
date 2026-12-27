@@ -249,7 +249,7 @@ Listed from highest to lowest importance:
    call chains; `-Os`, `-O2`, and `-O3` are supported alongside the mandatory
    flags above (see
    [Cross-RTOS Backtrace Boundaries and Exclusions](#cross-rtos-backtrace-boundaries-and-exclusions)
-   and [`testing.md`](testing.md) for verified `-Os`/`-O2` QEMU lanes).
+   and [`testing.md`](testing.md) for verified `-Os`/`-O2`/`-Ofast` QEMU lanes).
    `-fno-omit-frame-pointer` is optional because unwind tables run before
    frame-pointer fallback.
 

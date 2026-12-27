@@ -16,7 +16,7 @@ else:
 | `docs/dev/` strictly horizontal module docs | Design readers, contributors | Strictly RTOS-agnostic core contracts: [`gdb-bridge.md`](dev/gdb-bridge.md), [`elf-parser.md`](dev/elf-parser.md), [`instruction-decoders.md`](dev/instruction-decoders.md), [`config-and-debug.md`](dev/config-and-debug.md) |
 | `docs/dev/` vertically coupled module docs & per-RTOS subfolders | Design readers, contributors | RTOS-agnostic contracts plus demarcated RTOS-vertical sections: [`rtos-adapter.md`](dev/rtos-adapter.md) + `docs/dev/rtos-adapter/<rtos>.md`, [`runtime-output.md`](dev/runtime-output.md), [`backtrace.md`](dev/backtrace.md) + `docs/dev/backtrace/<rtos>.md` |
 | `openspec/changes/` | Contributors, agents | Proposals, trade-offs, experiment logs, rejected alternatives (spillway) |
-| `ci/README.md`, `ci/<tier>/README.md`, `ci/fixture/*/README.md`, `vscode/README.md` | Maintainers, users | CI pipelines, fixture/tier operational docs, extension usage |
+| `ci/README.md`, `ci/fixture/*/README.md`, `tests/fuzz/README.md`, `vscode/README.md` | Maintainers, users | CI pipelines, fixture/tier operational docs, extension usage |
 | `CHANGELOG.md` | Users | User-visible behavior changes (`<=3` lines per bullet) |
 
 ## Mandatory constraints

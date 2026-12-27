@@ -26,44 +26,33 @@ cleanly to its own BSP and toolchain; do not share patches between the
 Cortex-A9 and RV64 directories without verifying both. Shared coverage and matrix
 policy are documented in [testing](../../../docs/dev/testing.md).
 
-## Build dependencies
+## Build dependencies and overrides
 
-The CLI registers `arm-none-eabi-*` for Arm targets and `riscv-none-elf-*` for RISC-V.
-The RV64 BSP expects `riscv64-unknown-elf-*` aliases; the shared container
-creates them in its compiler distribution. Both compilers must provide
+The CLI registers `arm-none-eabi-*` for Arm targets and `riscv-none-elf-*` for
+RISC-V. The RV64 BSP expects `riscv64-unknown-elf-*` aliases; the shared
+container creates them in its compiler distribution. `build.sh` accepts
+`--toolchain-path` and `--toolchain-prefix` from the shared runner
+(`python3 ci/test.py ... --toolchain DIR` overrides the registered compiler
+directory without modifying host toolchains). Both compilers must provide
 newlib headers. Modern releases use Python 3/SCons 4; 3.1.x uses an isolated
 Python 2/SCons 3 installation linked under the host tool cache.
 
 Every shared-runner build enables `-g3 -gdwarf-4` and publishes a
 `.debug-macros` marker alongside firmware so version-probe tests require
-the corresponding macro evidence. GDB reads the ELF; the RISC-V QEMU machine
-boots its raw BIN sibling as BIOS. Build logs and patched private checkouts
-remain under the shared cache for inspection.
-
-## Optimization lanes
-
-Passing `--opt <O0|Og|O2|O3|Os|Ofast>` to `python3 ci/test.py build|run|matrix`
+the corresponding macro evidence. Passing `--opt <O0|Og|O2|O3|Os|Ofast>`
 (mapped to `--opt-level` in `build.sh`) rewrites the BSP `rtconfig.py`
-optimization flag across both custom `gdr-*` BSPs and upstream `cortex-a9` /
-`rv64` BSPs while keeping patch series, overlay selection, and `-g3 -gdwarf-4`
-macro flags unchanged. Builds with an explicit `--opt` flag publish under
-`ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/opt-<level>/`,
-keeping baseline cache cells untouched.
+optimization flag across both custom `gdr-*` BSPs (default `-O0`) and upstream
+`cortex-a9` / `rv64` BSPs while keeping patch series, overlay selection, and
+`-g3 -gdwarf-4` macro flags unchanged. Per-target `### Build option` sections
+below list baseline default flags overridden by `--opt`.
 
-```bash
-python3 ci/test.py matrix opt
-python3 ci/test.py run rtthread cortex-a9 4.0.5 --opt O2
-```
-
-| Standing lane | Overlay and optimization |
-| --- | --- |
-| `rtthread/microbit/4.0.5/opt-Os` | Armv6-M default config, `-Os` |
-| `rtthread/mps2-an385/4.0.5/opt-Os` | Armv7-M default config, `-Os` |
-| `rtthread/mps2-an385/4.0.5/opt-Ofast` | Armv7-M default config, `-Ofast` |
-| `rtthread/mps2-an505/4.0.5/fpu/opt-Os` | Armv8-M Mainline `fpu` overlay, `-Os` |
-| `rtthread/cortex-a9/4.0.5/opt-O2` | Armv7-A default config, `-O2` |
-| `rtthread/rv32/4.0.5/opt-O2` | RV32 default config, `-O2` |
-| `rtthread/rv64/4.1.1/opt-Os` | RV64 default config, `-Os` |
+GDB reads the ELF; the RISC-V QEMU machine boots its raw BIN sibling as BIOS.
+Build logs and patched private checkouts remain under the shared cache for
+inspection. CLI flags and `opt-<level>/` / `tc-<slug>/` cache isolation live in
+the [shared CLI guide](../../README.md); standing optimization lanes
+(`rtthread-opt`) are declared in `ci/testing/matrix.py`
+(`python3 ci/test.py list rtthread-opt`) and summarized in
+[testing](../../../docs/dev/testing.md#rt-thread-testsintegrationrtthread).
 
 ## `cortex-a9` (Armv7-A)
 

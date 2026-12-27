@@ -277,12 +277,13 @@ and cache `ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/rtthread.e
   run the shared suite plus compiled-port/saved-frame, initial entry/exit,
   IRQ/SysTick, fault, and scheduler-transition checks.
 - **Optimization lanes (`opt` group & `--opt`)**: any live RT-Thread lane
-  accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast`; the standing `rtthread-opt`
-  group exercises `microbit` (`-Os`), `mps2-an385` (`-Os`, `-Ofast`),
-  `mps2-an505` `fpu` (`-Os`), `cortex-a9` (`-O2`), `rv32` (`-O2`), and `rv64`
-  (`-Os`) with DWARF producer checks via `python3 ci/test.py matrix opt`
-  (build mechanics live in the
-  [RT-Thread fixture guide](../../ci/fixture/rtthread/README.md#optimization-lanes)).
+  accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast` (and `--toolchain DIR`); the
+  standing `rtthread-opt` group exercises `microbit` (`-Os`), `mps2-an385`
+  (`-Os`, `-Ofast`), `mps2-an505` `fpu` (`-Os`), `cortex-a9` (`-O2`), `rv32`
+  (`-O2`), and `rv64` (`-Os`) with DWARF producer checks via
+  `python3 ci/test.py matrix opt` (`list opt` prints exact coordinates; build
+  override mechanics live in the
+  [RT-Thread fixture guide](../../ci/fixture/rtthread/README.md#build-dependencies-and-overrides)).
 
 Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
 `locker`) contended on canonical IPC objects (`test_sem`/`wait_sem`,
@@ -354,13 +355,14 @@ Verification spans four execution arms:
      stages, `vTaskSwitchContext` before/after TCB writeback,
      `processed_source` restore stages, and fail-closed non-`ecall` sync faults.
 3. **Optimization lanes (`opt` group & `--opt`)**: any live FreeRTOS lane
-   accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast`; the standing `freertos-opt`
-   group exercises `microbit` `full` (`-Os`), `mps2-an385` `full` (`-Os`,
-   `-O2`), `mps2-an386` `fpu` (`-O2`), `mps2-an505` `fpu` (`-Os`),
-   `qemu-virt-rv32` `base` (`-Os`), and `qemu-virt-rv64` `rv64` (`-O2`) with
-   DWARF producer checks via `python3 ci/test.py matrix opt` (build mechanics
-   live in the
-   [FreeRTOS fixture guide](../../ci/fixture/freertos/README.md#optimization-lanes)).
+   accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast` (and `--toolchain DIR`); the
+   standing `freertos-opt` group exercises `microbit` `full` (`-Os`),
+   `mps2-an385` `full` (`-Os`, `-O2`), `mps2-an386` `fpu` (`-O2`),
+   `mps2-an505` `fpu` (`-Os`), `qemu-virt-rv32` `base` (`-Os`), and
+   `qemu-virt-rv64` `rv64` (`-O2`) with DWARF producer checks via
+   `python3 ci/test.py matrix opt` (`list opt` prints exact coordinates; build
+   override mechanics live in the
+   [FreeRTOS fixture guide](../../ci/fixture/freertos/README.md#build-dependencies-and-overrides)).
 4. **File-only static snapshot for corruption negatives
    (`mps2-an521/11.1.0/snapshot`)**:
    - Loaded via `StaticElfSession` (`tests/support/freertos_elf_harness.py`)
