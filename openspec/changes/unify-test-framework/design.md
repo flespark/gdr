@@ -67,7 +67,7 @@ Constraints from `AGENTS.md` and `openspec/config.yaml`:
     - **`freertos-opt`** (7 standing lanes):
       1. `freertos/microbit/11.1.0/full/opt-Os` (Armv6-M Thumb-1, `-Os`)
       2. `freertos/mps2-an385/11.1.0/full/opt-Os` (Armv7-M, `-Os`)
-      3. `freertos/mps2-an385/11.1.0/full/opt-O2` (Armv7-M, `-O2`; `--opt Ofast` remains available on demand while GCC 15 partial-inlining splits `vTaskSwitchContext.part.0`)
+      3. `freertos/mps2-an385/11.1.0/full/opt-Ofast` (Armv7-M, `-Ofast`, empirically verified in QEMU with split `vTaskSwitchContext.part.0`)
       4. `freertos/mps2-an386/11.3.1/fpu/opt-O2` (Armv7E-M CM4F FPU, `-O2`)
       5. `freertos/mps2-an505/11.3.1/fpu/opt-Os` (Armv8-M Mainline FPU, `-Os`)
       6. `freertos/qemu-virt-rv32/11.1.0/base/opt-Os` (RV32 `ilp32`, `-Os`)

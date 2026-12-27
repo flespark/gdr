@@ -539,7 +539,7 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
                     "width": (second & 0x1F) + 1,
                 },
             )
-    if first & 0xF800 == 0xF000 and second & 0xD000 == 0xD000:
+    if first & 0xF800 == 0xF000 and second & 0xD000 in (0x9000, 0xD000):
         s = (first >> 10) & 1
         i1 = (~(((second >> 13) & 1) ^ s)) & 1
         i2 = (~(((second >> 11) & 1) ^ s)) & 1
@@ -551,7 +551,8 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
             | ((second & 0x7FF) << 1),
             25,
         )
-        return ThumbInstruction(address, 4, "bl", {"target": address + 4 + offset})
+        mnemonic = "bl" if second & 0x4000 else "b"
+        return ThumbInstruction(address, 4, mnemonic, {"target": address + 4 + offset})
     if first & 0xFA00 == 0xF000 and second & 0x8000 == 0:
         operation = (first >> 5) & 0xF
         names = {

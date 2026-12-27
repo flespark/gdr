@@ -32,6 +32,7 @@ from core.backtrace.unwind_riscv import (
 from core.backtrace.unwind_riscv import (
     u_xlen_mask,
 )
+from core.elf import is_clone_symbol
 from core.gdb_bridge import (
     arch_or_default,
     linker_symbol_address,
@@ -201,10 +202,9 @@ def _riscv_active_isr_owner(
     if not is_interrupt:
         return None
     sym = metadata.elf.function_containing(snap.pc)
-    if sym is not None and sym.name in (
-        "vTaskSwitchContext",
-        "processed_source",
-        "xPortStartFirstTask",
+    if sym is not None and (
+        sym.name in ("vTaskSwitchContext", "processed_source", "xPortStartFirstTask")
+        or is_clone_symbol(sym.name, "vTaskSwitchContext")
     ):
         return None
     profile, _ = build_riscv_scheduler_profile(metadata.elf)

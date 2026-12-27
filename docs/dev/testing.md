@@ -357,7 +357,7 @@ Verification spans four execution arms:
 3. **Optimization lanes (`opt` group & `--opt`)**: any live FreeRTOS lane
    accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast` (and `--toolchain DIR`); the
    standing `freertos-opt` group exercises `microbit` `full` (`-Os`),
-   `mps2-an385` `full` (`-Os`, `-O2`), `mps2-an386` `fpu` (`-O2`),
+   `mps2-an385` `full` (`-Os`, `-Ofast`), `mps2-an386` `fpu` (`-O2`),
    `mps2-an505` `fpu` (`-Os`), `qemu-virt-rv32` `base` (`-Os`), and
    `qemu-virt-rv64` `rv64` (`-O2`) with DWARF producer checks via
    `python3 ci/test.py matrix opt` (`list opt` prints exact coordinates; build

@@ -265,8 +265,10 @@ pendsv = int(gdb.parse_and_eval("&PendSV_Handler"))
 svc = int(gdb.parse_and_eval("&{prof.svc_symbol}"))
 start = int(gdb.parse_and_eval("&{prof.start_first_symbol}"))
 switch = int(gdb.parse_and_eval("&vTaskSwitchContext"))
+switch_minsym = gdb.execute("info symbol {prof.switch_entry:#x}", to_string=True).split(" in section ")[0].strip()
 print(json.dumps({{
     "pendsv": pendsv, "svc": svc, "start": start, "switch": switch,
+    "switch_minsym": switch_minsym,
     "pendsv_entry": u32(pendsv),
     "pendsv_save": u32({prof.pendsv_save_pending:#x}),
     "pendsv_psp": u32({prof.pendsv_restored_pending_psp:#x}),

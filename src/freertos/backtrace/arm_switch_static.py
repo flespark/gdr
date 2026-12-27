@@ -12,6 +12,7 @@ from core.insn_thumb import resolved_literal as _resolved_literal
 from core.insn_thumb import semantic_token as _semantic_token
 
 _MAX_SWITCH_INSTRUCTIONS = 512
+_MAX_SWITCH_PARTS = 8
 _AAPCS_CALLER_SAVED = frozenset({0, 1, 2, 3, 12, 14})
 
 # NOTE: Decoder mnemonics grouped by register-write behavior; register-source
@@ -24,6 +25,7 @@ _SINGLE_STORE = frozenset({"str_imm", "str_reg"})
 _STORES = _SINGLE_STORE | _MULTI_STORE
 _CALL_MNEMONICS = frozenset({"bl", "blx", "blx_reg", "bx"})
 _BRANCH_MNEMONICS = frozenset({"b", "b_cond", "cbz", "cbnz"})
+_SWITCH_EDGE_MNEMONICS = _BRANCH_MNEMONICS | {"bl"}
 
 
 def _mapping_code_spans(
@@ -95,11 +97,55 @@ def _code_spans(elf: ElfImage, start: int, end: int) -> tuple[tuple[int, int], .
     return tuple((low, high) for low, high in spans if high > low)
 
 
-def decode_switch_instructions(
+def collect_switch_spans(
     elf: ElfImage, start: int, end: int
+) -> tuple[tuple[int, int], ...]:
+    """Return ``vTaskSwitchContext``'s span plus directly targeted split clones."""
+    clones = elf.clone_symbols("vTaskSwitchContext")
+    if not clones:
+        return ((start, end),)
+    by_start: dict[int, set[int]] = {}
+    for symbol in clones:
+        by_start.setdefault(symbol.start, set()).add(symbol.end)
+    companions = {
+        sym_start: (sym_start, next(iter(ends)))
+        for sym_start, ends in by_start.items()
+        if len(ends) == 1
+    }
+    spans: list[tuple[int, int]] = [(start, end)]
+    seen = {(start, end)}
+    queue: deque[tuple[int, int]] = deque(spans)
+    while queue:
+        cur_start, cur_end = queue.popleft()
+        instructions, _reason = decode_switch_instructions(elf, cur_start, cur_end)
+        if instructions is None:
+            continue
+        for instruction in instructions:
+            if instruction.mnemonic not in _SWITCH_EDGE_MNEMONICS:
+                continue
+            target = instruction.operands.get("target")
+            if isinstance(target, int) and target in companions:
+                comp = companions[target]
+                if comp not in seen:
+                    seen.add(comp)
+                    spans.append(comp)
+                    if len(spans) >= _MAX_SWITCH_PARTS:
+                        return tuple(spans)
+                    queue.append(comp)
+    return tuple(spans)
+
+
+def decode_switch_instructions(
+    elf: ElfImage,
+    start: int,
+    end: int,
+    *,
+    extra_spans: tuple[tuple[int, int], ...] = (),
 ) -> tuple[tuple[ThumbInstruction, ...] | None, str]:
     """Decode every instruction in the switch function's pure-code spans."""
-    spans = _code_spans(elf, start, end)
+    spans: list[tuple[int, int]] = []
+    for raw_start, raw_end in ((start, end), *extra_spans):
+        spans.extend(_code_spans(elf, raw_start, raw_end))
     if not spans:
         return None, "scheduler-profile-mismatch:vTaskSwitchContext:no-code"
     instructions: list[ThumbInstruction] = []
@@ -149,7 +195,12 @@ def _written_registers(instruction: ThumbInstruction) -> set[int] | None:
 
 
 def find_switch_update(
-    elf: ElfImage, start: int, end: int, tcb_pointer: int
+    elf: ElfImage,
+    start: int,
+    end: int,
+    tcb_pointer: int,
+    *,
+    extra_spans: tuple[tuple[int, int], ...] = (),
 ) -> tuple[ThumbInstruction, str] | str:
     """Prove one globally unique pxCurrentTCB store fed by a ready-list owner.
 
@@ -159,7 +210,9 @@ def find_switch_update(
     single ``str rt, [rn, #0]`` whose source is a proven owner.  Control-flow
     joins, calls and opaque instructions invalidate the tracked state.
     """
-    instructions, reason = decode_switch_instructions(elf, start, end)
+    instructions, reason = decode_switch_instructions(
+        elf, start, end, extra_spans=extra_spans
+    )
     if instructions is None:
         return reason
     first = instructions[0]
@@ -169,7 +222,7 @@ def find_switch_update(
         or first.mnemonic in _SINGLE_STORE
     ):
         return "scheduler-profile-mismatch:vTaskSwitchContext:entry"
-    branch_targets = {
+    branch_targets = {es for es, _ in extra_spans} | {
         int(instruction.operands["target"])
         for instruction in instructions
         if instruction.mnemonic in _BRANCH_MNEMONICS
@@ -304,18 +357,29 @@ def find_switch_update(
 def switch_cfg_partition(
     instructions: tuple[ThumbInstruction, ...],
     store_address: int,
+    *,
+    extra_spans: tuple[tuple[int, int], ...] = (),
 ) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
     """Partition ``vTaskSwitchContext`` PCs relative to the unique TCB store.
 
-    Follows intra-function Thumb control flow so cold blocks placed after the
-    normal return (such as ready-list wrap-around or assert paths that branch
-    back before ``store_address``) keep their pre-update ownership. Returns
+    Follows intra-function Thumb control flow (including tail branches and
+    direct ``bl`` calls into compiler-split companion clones) so cold blocks
+    placed after the normal return keep their pre-update ownership. Returns
     the pre-update, post-update and shared sets.
     """
     by_addr = {instruction.address for instruction in instructions}
     edges: dict[int, list[int]] = {
         instruction.address: [] for instruction in instructions
     }
+    companion_entries = {es for es, _ in extra_spans}
+    call_returns: dict[int, list[int]] = {}
+    for instruction in instructions:
+        if instruction.mnemonic == "bl":
+            call_target = instruction.operands.get("target")
+            if isinstance(call_target, int) and call_target in companion_entries:
+                ret_addr = instruction.address + instruction.size
+                if ret_addr in by_addr:
+                    call_returns.setdefault(call_target, []).append(ret_addr)
     it_remaining = 0
     for instruction in instructions:
         in_it = it_remaining > 0
@@ -338,6 +402,8 @@ def switch_cfg_partition(
                 edges[instruction.address].append(target_addr)
             if in_it and fallthrough is not None:
                 edges[instruction.address].append(fallthrough)
+        elif mnemonic == "bl" and target_addr in companion_entries:
+            edges[instruction.address].append(target_addr)
         elif mnemonic in {"b_cond", "cbz", "cbnz"}:
             if fallthrough is not None:
                 edges[instruction.address].append(fallthrough)
@@ -346,6 +412,9 @@ def switch_cfg_partition(
         elif pop_pc or mnemonic == "bx":
             if in_it and fallthrough is not None:
                 edges[instruction.address].append(fallthrough)
+            for es, ee in extra_spans:
+                if es <= instruction.address < ee and es in call_returns:
+                    edges[instruction.address].extend(call_returns[es])
         elif fallthrough is not None:
             edges[instruction.address].append(fallthrough)
 

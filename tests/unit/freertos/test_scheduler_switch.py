@@ -970,12 +970,16 @@ def test_block_transfer_semantic_tokens_distinguish_direction_and_writeback():
 def test_msr_mrs_and_bl_decoders_require_exact_encodings():
     assert _decode_thumb32(0x1000, 0xF380, 0x8811).mnemonic == "msr"
     assert _decode_thumb32(0x1000, 0xF380, 0x8011).mnemonic == "other"
-    assert _decode_thumb32(0x1000, 0xF380, 0x9811).mnemonic == "other"
+    assert _decode_thumb32(0x1000, 0xF380, 0x9811).mnemonic == "b"
     assert _decode_thumb32(0x1000, 0xF3EF, 0x8009).mnemonic == "mrs"
-    assert _decode_thumb32(0x1000, 0xF3EF, 0x9009).mnemonic == "other"
+    assert _decode_thumb32(0x1000, 0xF3EF, 0xC009).mnemonic == "other"
+    assert _decode_thumb32(0x1000, 0xF3EF, 0x9009).mnemonic == "b"
     branch = _decode_thumb32(0x1000, 0xF7FE, 0xFBCC)
     other_target = _decode_thumb32(0x1000, 0xF7FE, 0xDBCC)
+    tail_branch = _decode_thumb32(0x1000, 0xF7FE, 0xBBCC)
     assert branch.mnemonic == "bl" and other_target.mnemonic == "bl"
+    assert tail_branch.mnemonic == "b"
+    assert tail_branch.operands["target"] == branch.operands["target"]
     assert branch.operands["target"] != other_target.operands["target"]
     assert _decode_thumb32(0x1000, 0xF7FE, 0xEBCC).mnemonic == "other"
     assert _decode_thumb32(0x1000, 0xF7FE, 0x1BCC).mnemonic == "other"
@@ -2635,3 +2639,225 @@ def test_live_frame_requires_the_basic_hardware_frame_inside_the_stack():
         xpsr=0x0100000E,
     )
     assert refusal == "scheduler-context-unreadable"
+
+
+def _encode_thumb32_branch(pc: int, target: int, *, link: bool) -> bytes:
+    offset = target - (pc + 4)
+    s = 1 if offset < 0 else 0
+    u = offset & ((1 << 25) - 1)
+    i1 = (u >> 23) & 1
+    i2 = (u >> 22) & 1
+    j1 = (~(i1 ^ s)) & 1
+    j2 = (~(i2 ^ s)) & 1
+    imm10 = (u >> 12) & 0x3FF
+    imm11 = (u >> 1) & 0x7FF
+    first = 0xF000 | (s << 10) | imm10
+    second = (0xD000 if link else 0x9000) | (j1 << 13) | (j2 << 11) | imm11
+    return first.to_bytes(2, "little") + second.to_bytes(2, "little")
+
+
+def test_split_vtask_switch_tail_branch_bl_call_and_discovery():
+    from core.backtrace.unwind import UnwindMetadata
+    from core.backtrace.unwind_gdb import arm_boot_state
+    from core.insn_thumb import ThumbInstruction
+    from freertos.backtrace.arm_scheduler_switch import ARM_SCHEDULER_SYMBOLS
+    from freertos.backtrace.arm_switch_static import (
+        _MAX_SWITCH_PARTS,
+        collect_switch_spans,
+        find_switch_update,
+        switch_cfg_partition,
+    )
+
+    # 1. Tail-branch (b.w) split: vTaskSwitchContext at SWITCH_START -> .part.0 at 0x6000.
+    part_addr = 0x6000
+    part_body = bytearray()
+    part_body.extend(b"\x10\xb5")  # +0: push {r4, lr}
+    part_body.extend(b"\x04\x48")  # +2: ldr r0, [pc, #16] -> +20 ready list
+    part_body.extend(b"\x40\x68")  # +4: ldr r0, [r0, #4] -> list_item
+    part_body.extend(b"\xc2\x68")  # +6: ldr r2, [r0, #12] -> owner
+    part_body.extend(b"\x03\x4b")  # +8: ldr r3, [pc, #12] -> +24 TCB_POINTER
+    part_body.extend(b"\x1a\x60")  # +10: str r2, [r3, #0] -> store_address
+    part_body.extend(b"\x00\xbf")  # +12: nop (post-store)
+    part_body.extend(b"\x10\xbd")  # +14: pop {r4, pc}
+    while len(part_body) < 20:
+        part_body.extend(b"\x00\xbf")
+    part_body.extend((0x200000A4).to_bytes(4, "little"))
+    part_body.extend(TCB_POINTER.to_bytes(4, "little"))
+
+    wrapper = bytearray()
+    wrapper.extend(b"\x01\xb1")  # +0: cbz r1, +4 (internal non-companion branch)
+    wrapper.extend(
+        _encode_thumb32_branch(SWITCH_START + 2, part_addr, link=False)
+    )  # +2: b.w .part.0
+    wrapper.extend(b"\x70\x47")  # +6: bx lr (fast-return)
+
+    base_img = _switch_image(bytes(wrapper))
+    split_elf = replace(
+        base_img,
+        sections=base_img.sections
+        + (ElfSection(".text.part", part_addr, bytes(part_body), SHF_EXECINSTR, 1),),
+        symbols=base_img.symbols
+        + (
+            CodeSymbol("vTaskSwitchContext.part.0", part_addr, len(part_body)),
+            CodeSymbol("vTaskSwitchContext.part.9", 0x6900, 8),
+        ),
+    )
+    spans = collect_switch_spans(split_elf, SWITCH_START, SWITCH_START + len(wrapper))
+    assert spans == (
+        (SWITCH_START, SWITCH_START + len(wrapper)),
+        (part_addr, part_addr + len(part_body)),
+    )
+    profile, reason = build_profile(split_elf)
+    assert reason == "ok" and profile is not None
+    assert profile.all_switch_spans == spans
+    assert profile.in_switch_span(part_addr + 10)
+    assert not profile.in_switch_span(0x6900)
+    assert profile.switch_update == part_addr + 10
+    assert profile.switch_after_update == part_addr + 12
+    before_stage = classify_stage(profile, part_addr + 2)
+    after_stage = classify_stage(profile, part_addr + 12)
+    assert isinstance(before_stage, SchedulerStage)
+    assert before_stage.name == "switch-before-update"
+    assert isinstance(after_stage, SchedulerStage)
+    assert after_stage.name == "switch-after-update"
+    # Verify ambiguous PC inside .part.0 literal pool and build_stage_seed inside .part.0.
+    assert (
+        classify_stage(profile, part_addr + 20)
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    seeded = _build(
+        profile,
+        after_stage,
+        _saved_memory(),
+        _registers(),
+        psp=TASK_TOP + 0x20,
+        xpsr=0x0100000E,
+    )
+    assert not isinstance(seeded, str)
+
+    # Runtime-fallback classification also covers split companion spans.
+    runtime_profile = replace(
+        profile,
+        switch_update=None,
+        switch_after_update=None,
+        switch_pre_pcs=frozenset(),
+        switch_post_pcs=frozenset(),
+    )
+    rt_stage = classify_stage(runtime_profile, part_addr + 2)
+    assert isinstance(rt_stage, SchedulerStage)
+    assert rt_stage.name == "switch-runtime-pending"
+
+    # arm_boot_state recognizes GCC split-clone scheduler symbols.
+    from core.backtrace.unwind_arm import ArmSnapshot
+
+    snap = ArmSnapshot(
+        pc=part_addr + 2,
+        sp=0x20008000,
+        msp=0x20008000,
+        psp=0,
+        xpsr=0x01000000,
+        registers={},
+    )
+    assert (
+        arm_boot_state(
+            "armv7-m",
+            metadata=UnwindMetadata.from_elf(split_elf),
+            scheduler_symbols=ARM_SCHEDULER_SYMBOLS,
+            snapshot_reader=lambda: (snap, "ok"),
+        )
+        == "scheduler-symbol"
+    )
+
+    # 2. Non-tail bl call into companion + shared epilogue + tail bl at span end.
+    insns = (
+        ThumbInstruction(0x1000, 2, "cbz", {"rn": 3, "target": 0x1006}),
+        ThumbInstruction(0x1002, 2, "mov_imm", {"rd": 2, "imm": 1}),
+        ThumbInstruction(0x1004, 2, "pop", {"reglist": 0x110}),  # shared epilogue!
+        ThumbInstruction(0x1006, 4, "bl", {"target": 0x2000}),
+        ThumbInstruction(0x100A, 2, "b", {"target": 0x1004}),
+        ThumbInstruction(0x2000, 2, "mov_imm", {"rd": 0, "imm": 0}),
+        ThumbInstruction(0x2002, 2, "str_imm", {"rt": 2, "rn": 3, "imm": 0}),
+        ThumbInstruction(0x2004, 2, "pop", {"reglist": 0x110}),
+        ThumbInstruction(0x2006, 2, "bx", {"rm": 14}),
+    )
+    pre, post, shared = switch_cfg_partition(
+        insns, 0x2002, extra_spans=((0x2000, 0x2008),)
+    )
+    assert 0x1006 in pre and 0x2000 in pre and 0x2002 in pre
+    assert 0x2004 in post and 0x100A in post
+    assert shared == frozenset({0x1004})
+
+    # Companion bl at end of span (ret_addr not in by_addr) and external bl.
+    tail_bl_insns = (
+        ThumbInstruction(0x1000, 4, "bl", {"target": 0x9999}),
+        ThumbInstruction(0x1004, 4, "bl", {"target": 0x2000}),
+        ThumbInstruction(0x2000, 2, "str_imm", {"rt": 2, "rn": 3, "imm": 0}),
+        ThumbInstruction(0x2002, 2, "bx", {"rm": 14}),
+    )
+    pre2, post2, shared2 = switch_cfg_partition(
+        tail_bl_insns, 0x2000, extra_spans=((0x2000, 0x2004),)
+    )
+    assert 0x1000 in pre2 and 0x1004 in pre2 and 0x2000 in pre2
+    assert 0x2002 in post2 and not shared2
+
+    # 3. collect_switch_spans edge cases: ambiguous start, unreadable part, cycle, cap.
+    chain_base = 0x4000
+    chain_bytes = bytearray()
+    chain_syms = []
+    for idx in range(_MAX_SWITCH_PARTS + 2):
+        addr = chain_base + idx * 8
+        nxt = chain_base + (idx + 1) * 8
+        if idx == 0:
+            # First part also jumps to itself (already seen) and an unreadable part.
+            chain_bytes.extend(_encode_thumb32_branch(addr, nxt, link=False))
+            chain_bytes.extend(_encode_thumb32_branch(addr + 4, 0x5000, link=False))
+            chain_syms.append(CodeSymbol("vTaskSwitchContext", addr, 8))
+        else:
+            chain_bytes.extend(_encode_thumb32_branch(addr, nxt, link=False))
+            chain_bytes.extend(
+                _encode_thumb32_branch(addr + 4, chain_base + 8, link=False)
+            )
+            chain_syms.append(CodeSymbol(f"vTaskSwitchContext.part.{idx}", addr, 8))
+    # Unreadable companion (outside section) + ambiguous duplicate start address.
+    chain_syms.extend(
+        (
+            CodeSymbol("vTaskSwitchContext.part.bad", 0x5000, 4),
+            CodeSymbol("vTaskSwitchContext.part.dup1", 0x6000, 4),
+            CodeSymbol("vTaskSwitchContext.part.dup2", 0x6000, 8),
+        )
+    )
+    chain_elf = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=(
+            ElfSection(".text", chain_base, bytes(chain_bytes), SHF_EXECINSTR, 1),
+        ),
+        symbols=tuple(chain_syms),
+        anchors=(),
+    )
+    capped = collect_switch_spans(chain_elf, chain_base, chain_base + 8)
+    assert len(capped) == _MAX_SWITCH_PARTS
+    assert (0x5000, 0x5004) in capped
+    assert (0x6000, 0x6004) not in capped
+    assert find_switch_update(chain_elf, 0x5000, 0x5004, TCB_POINTER) == (
+        "scheduler-profile-mismatch:vTaskSwitchContext:unreadable"
+    )
+
+    # 4. Companion overlapping PendSV_Handler is refused cleanly.
+    overlap_wrapper = bytearray()
+    overlap_wrapper.extend(b"\x00\x20")
+    overlap_wrapper.extend(
+        _encode_thumb32_branch(SWITCH_START + 2, PENDSV_START + 4, link=False)
+    )
+    overlap_wrapper.extend(b"\x70\x47")
+    overlap_base = _switch_image(bytes(overlap_wrapper))
+    overlap_elf = replace(
+        overlap_base,
+        symbols=overlap_base.symbols
+        + (CodeSymbol("vTaskSwitchContext.part.0", PENDSV_START + 4, 8),),
+    )
+    overlap_prof, overlap_reason = build_profile(overlap_elf)
+    assert overlap_prof is None and overlap_reason.startswith(
+        "scheduler-profile-symbol-overlap:"
+    )

@@ -34,6 +34,9 @@ from .arm_switch_static import (
     code_stream_end as _code_stream_end,
 )
 from .arm_switch_static import (
+    collect_switch_spans as _collect_switch_spans,
+)
+from .arm_switch_static import (
     decode_switch_instructions as _decode_switch_instructions,
 )
 from .arm_switch_static import (
@@ -129,6 +132,16 @@ class SchedulerProfile:
     switch_post_pcs: frozenset[int] = frozenset()
     switch_static_reason: str = "ok"
     switch_shared_pcs: frozenset[int] = frozenset()
+    switch_spans: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def all_switch_spans(self) -> tuple[tuple[int, int], ...]:
+        """Return all verified ``vTaskSwitchContext`` spans (entry plus split parts)."""
+        return self.switch_spans or ((self.switch_start, self.switch_end),)
+
+    def in_switch_span(self, pc: int) -> bool:
+        """Return whether *pc* lies inside ``vTaskSwitchContext`` or a split part."""
+        return any(start <= pc < end for start, end in self.all_switch_spans)
 
 
 @dataclass(frozen=True)
@@ -848,18 +861,24 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
         if isinstance(span, str):
             return None, span
         spans[name] = span
-    ordered = sorted(spans.items(), key=lambda item: item[1][0])
-    for (previous, (_pstart, pend)), (current, (cstart, _cend)) in zip(
-        ordered, ordered[1:], strict=False
-    ):
-        if cstart < pend:
-            return None, (f"scheduler-profile-symbol-overlap:{previous}:{current}")
     pendsv_start, pendsv_end = spans[placeholder.pendsv_symbol]
     svc_start, svc_end = spans[placeholder.svc_symbol]
     start_start, start_end = spans[placeholder.start_first_symbol]
     switch_start, switch_end = spans[placeholder.switch_symbol]
     if min(pendsv_end, svc_end, start_end, switch_end) <= 0:
         return None, "scheduler-profile-symbol-unbounded"
+    switch_spans = _collect_switch_spans(elf, switch_start, switch_end)
+    extra_switch_spans = switch_spans[1:]
+    all_named_spans = list(spans.items()) + [
+        (f"{placeholder.switch_symbol}.part", part_span)
+        for part_span in extra_switch_spans
+    ]
+    ordered = sorted(all_named_spans, key=lambda item: item[1][0])
+    for (previous, (_pstart, pend)), (current, (cstart, _cend)) in zip(
+        ordered, ordered[1:], strict=False
+    ):
+        if cstart < pend:
+            return None, (f"scheduler-profile-symbol-overlap:{previous}:{current}")
     tcb_pointer = elf.symbol_address("pxCurrentTCB")
     if tcb_pointer is None:
         return None, "scheduler-profile-symbol-missing:pxCurrentTCB"
@@ -938,19 +957,25 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
     switch_post_pcs: frozenset[int] = frozenset()
     switch_shared_pcs: frozenset[int] = frozenset()
     switch_static_reason = "ok"
-    update = _find_switch_update(elf, switch_start, switch_end, tcb_pointer)
+    update = _find_switch_update(
+        elf, switch_start, switch_end, tcb_pointer, extra_spans=extra_switch_spans
+    )
     if isinstance(update, str):
         switch_static_reason = update
-        switch_signature = f"vTaskSwitchContext:runtime:{switch_end - switch_start}"
+        total_switch_bytes = sum(hi - lo for lo, hi in switch_spans)
+        switch_signature = f"vTaskSwitchContext:runtime:{total_switch_bytes}"
     else:
         store, switch_signature = update
         switch_insns = (
-            _decode_switch_instructions(elf, switch_start, switch_end)[0] or ()
+            _decode_switch_instructions(
+                elf, switch_start, switch_end, extra_spans=extra_switch_spans
+            )[0]
+            or ()
         )
         switch_update = store.address
         switch_after_update = store.address + store.size
         switch_pre_pcs, switch_post_pcs, switch_shared_pcs = _switch_cfg_partition(
-            switch_insns, store.address
+            switch_insns, store.address, extra_spans=extra_switch_spans
         )
 
     fingerprint = hashlib.sha256(
@@ -1019,6 +1044,7 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
             switch_post_pcs=switch_post_pcs,
             switch_static_reason=switch_static_reason,
             switch_shared_pcs=switch_shared_pcs,
+            switch_spans=switch_spans,
         ),
         "ok",
     )
@@ -1113,10 +1139,7 @@ def classify_stage(profile: SchedulerProfile, pc: int) -> SchedulerStage | str |
         return SchedulerStage(
             "start-first-svc-pending", "pending", "none", profile.start_first_svc
         )
-    if (
-        profile.switch_update is None
-        and profile.switch_start <= pc < profile.switch_end
-    ):
+    if profile.switch_update is None and profile.in_switch_span(pc):
         return SchedulerStage("switch-runtime-pending", "runtime", "saved-tcb", pc)
     for start, end, name in (
         (profile.pendsv_start, profile.pendsv_end, "PendSV_Handler"),
@@ -1126,7 +1149,10 @@ def classify_stage(profile: SchedulerProfile, pc: int) -> SchedulerStage | str |
             profile.start_first_end,
             profile.start_first_symbol,
         ),
-        (profile.switch_start, profile.switch_end, "vTaskSwitchContext"),
+        *(
+            (part_start, part_end, "vTaskSwitchContext")
+            for part_start, part_end in profile.all_switch_spans
+        ),
     ):
         if start <= pc < end:
             return f"scheduler-stage-ambiguous:{name}"

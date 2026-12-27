@@ -128,14 +128,16 @@ class ElfImage:
         exact = self.symbol_address(name)
         if exact is not None:
             return exact
-        prefix = f"{name}."
-        addresses = {
-            symbol.start
-            for symbol in self.symbols
-            if symbol.name.startswith(prefix)
-            and symbol.name[len(name) :].startswith(_STATIC_SYMBOL_SUFFIXES)
-        }
+        addresses = {symbol.start for symbol in self.clone_symbols(name)}
         return next(iter(addresses)) if len(addresses) == 1 else None
+
+    def clone_symbols(self, name: str) -> tuple[CodeSymbol, ...]:
+        """Return sized GCC split/clone code symbols belonging to *name*."""
+        return tuple(
+            symbol
+            for symbol in self.symbols
+            if symbol.size > 0 and is_clone_symbol(symbol.name, name)
+        )
 
     def section(self, name: str) -> ElfSection | None:
         """Return one named section, or ``None`` when it is absent."""
@@ -289,7 +291,17 @@ class ElfImage:
         return cls.from_bytes(blob)
 
 
-_STATIC_SYMBOL_SUFFIXES = (".lto_priv.", ".constprop.", ".isra.", ".part.")
+_STATIC_SYMBOL_SUFFIXES = (".lto_priv.", ".constprop.", ".isra.", ".part.", ".cold.")
+
+
+def is_clone_symbol(symbol_name: str, base_name: str) -> bool:
+    """Return whether *symbol_name* is a GCC split/clone companion of *base_name*."""
+    if not symbol_name.startswith(f"{base_name}."):
+        return False
+    suffix = symbol_name[len(base_name) :]
+    return suffix == ".cold" or suffix.startswith(_STATIC_SYMBOL_SUFFIXES)
+
+
 SHT_SYMTAB = 2
 
 SHT_STRTAB = 3

@@ -12,6 +12,7 @@ from ..elf import (
     ElfImage,
     Reader,
     cpu_of,
+    is_clone_symbol,
     resolve_symbol_or_elf,
 )
 from ..formatting import SourceLoc
@@ -644,7 +645,10 @@ def arm_boot_state(
         return "other"
     if metadata is not None and scheduler_symbols:
         symbol = metadata.elf.function_containing(snapshot.pc & ~1)
-        if symbol is not None and symbol.name in scheduler_symbols:
+        if symbol is not None and (
+            symbol.name in scheduler_symbols
+            or any(is_clone_symbol(symbol.name, base) for base in scheduler_symbols)
+        ):
             return "scheduler-symbol"
     if (
         not (snapshot.xpsr & XPSR_IPSR_MAX_MASK)

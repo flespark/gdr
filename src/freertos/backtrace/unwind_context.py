@@ -71,6 +71,7 @@ from core.backtrace.unwind_riscv import (
 from core.backtrace.unwind_segments import (
     StackSegment,
 )
+from core.elf import is_clone_symbol
 from core.gdb_bridge import (
     arch_or_default,
     eval_identifier,
@@ -471,7 +472,10 @@ def _scheduler_live_decision(
     profile, profile_reason = build_scheduler_profile(elf)
     if profile is None:
         symbol = elf.function_containing(pc)
-        if symbol is not None and symbol.name in ARM_SCHEDULER_SYMBOLS:
+        if symbol is not None and (
+            symbol.name in ARM_SCHEDULER_SYMBOLS
+            or any(is_clone_symbol(symbol.name, base) for base in ARM_SCHEDULER_SYMBOLS)
+        ):
             return _SchedulerDecision(
                 reason=profile_reason,
                 message=(

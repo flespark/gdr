@@ -44,6 +44,7 @@ from core.elf import (
     Reader,
     convention_for_arch,
     cpu_of,
+    is_clone_symbol,
 )
 from core.insn_riscv import EvidenceError, riscv_code_decoder, riscv_instruction_size
 from core.insn_thumb import ThumbInstruction, decode_thumb
@@ -1477,7 +1478,14 @@ def _execute_switch(
         if (
             target.rtos == "freertos"
             and scenario.frame != "initial"
-            and not any(step.symbol == "vTaskSwitchContext" for step in trace.steps)
+            and not any(
+                step.symbol == "vTaskSwitchContext"
+                or (
+                    step.symbol is not None
+                    and is_clone_symbol(step.symbol, "vTaskSwitchContext")
+                )
+                for step in trace.steps
+            )
         ):
             raise ValueError("FreeRTOS did not execute vTaskSwitchContext")
         resumed = replace(new, seed=replace(new.seed, pc=pc, regs=gprs))
@@ -1747,7 +1755,10 @@ class _SwitchOracle:
                 }
             else:
                 symbols = freertos_arm.ARM_SCHEDULER_SYMBOLS
-            return step.symbol in symbols
+            return step.symbol in symbols or (
+                step.symbol is not None
+                and is_clone_symbol(step.symbol, "vTaskSwitchContext")
+            )
         if self.rtt:
             if step.symbol in rtthread_riscv.RISCV_SCHEDULER_SYMBOLS:
                 return True
@@ -1762,7 +1773,10 @@ class _SwitchOracle:
                 "synchronous_exception",
                 "handle_interrupt",
                 "handle_exception",
-            }:
+            } or (
+                step.symbol is not None
+                and is_clone_symbol(step.symbol, "vTaskSwitchContext")
+            ):
                 return True
             probe = freertos_riscv.riscv_pc_in_scheduler_symbol
         if step.symbol is not None:

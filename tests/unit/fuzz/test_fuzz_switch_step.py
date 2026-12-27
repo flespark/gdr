@@ -314,6 +314,8 @@ def _riscv_trace(
     profile.trap_start, profile.trap_end = 0x1000, 0x1040
     profile.start_first_start, profile.start_first_end = 0x1100, 0x1140
     profile.switch_start, profile.switch_end = 0x1200, 0x1240
+    profile.all_switch_spans = ((0x1200, 0x1240),)
+    profile.in_switch_span = lambda pc: 0x1200 <= pc < 0x1240
     profile.switch_update_pc = 0x1204
     profile.switch_shared_pcs = frozenset()
     monkeypatch.setattr(

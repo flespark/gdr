@@ -2231,3 +2231,54 @@ def test_elf_margin_mutant_kills():
         )
     )
     assert step_img is not None and [s.name for s in step_img.symbols] == ["fn_real"]
+
+
+def test_is_clone_symbol_and_clone_symbols() -> None:
+    from core.elf import EM_ARM, CodeSymbol, ElfImage, is_clone_symbol
+
+    for valid in (
+        "vTaskSwitchContext.part.0",
+        "vTaskSwitchContext.cold",
+        "vTaskSwitchContext.cold.1",
+        "vTaskSwitchContext.isra.2",
+        "vTaskSwitchContext.constprop.0",
+        "vTaskSwitchContext.lto_priv.3",
+    ):
+        assert is_clone_symbol(valid, "vTaskSwitchContext"), valid
+    for invalid in (
+        "vTaskSwitchContext",
+        "vTaskSwitchContext_extra.part.0",
+        "vTaskSwitchContext.other",
+        "vTaskSwitchContext.part",
+        "other.part.0",
+    ):
+        assert not is_clone_symbol(invalid, "vTaskSwitchContext"), invalid
+
+    img = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=EM_ARM,
+        sections=(),
+        symbols=(
+            CodeSymbol("vTaskSwitchContext", 0x1000, 0x20),
+            CodeSymbol("vTaskSwitchContext.part.0", 0x2000, 0x40),
+            CodeSymbol("vTaskSwitchContext.cold", 0x2100, 0x10),
+            CodeSymbol("vTaskSwitchContext.part.1", 0x2200, 0),
+            CodeSymbol("vTaskSwitchContext.custom", 0x2300, 0x10),
+        ),
+        anchors=(("vTaskSwitchContext", 0x1000),),
+    )
+    assert [s.name for s in img.clone_symbols("vTaskSwitchContext")] == [
+        "vTaskSwitchContext.part.0",
+        "vTaskSwitchContext.cold",
+    ]
+    assert img.resolve_static_symbol("vTaskSwitchContext") == 0x1000
+    only_cold = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=EM_ARM,
+        sections=(),
+        symbols=(CodeSymbol("helper.cold", 0x3000, 0x10),),
+        anchors=(),
+    )
+    assert only_cold.resolve_static_symbol("helper") == 0x3000

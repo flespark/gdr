@@ -14,7 +14,7 @@ import hashlib
 from collections import deque
 from dataclasses import dataclass
 
-from core.elf import EM_RISCV, ElfImage, cpu_of
+from core.elf import EM_RISCV, ElfImage, cpu_of, is_clone_symbol
 from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
@@ -42,6 +42,7 @@ _RISCV_CALLER_SAVED = frozenset(
 )
 _BRANCH_MNEMONICS = frozenset({"beq", "bne", "blt", "bge", "bltu", "bgeu"})
 _MAX_SWITCH_INSTRUCTIONS = 512
+_MAX_SWITCH_PARTS = 8
 
 RISCV_SWITCH_RESTORE_STAGES = frozenset(
     (
@@ -104,6 +105,16 @@ class RiscvSchedulerProfile:
     stages: dict[int, RiscvSchedulerStage]
     switch_static_reason: str = "ok"
     switch_shared_pcs: frozenset[int] = frozenset()
+    switch_spans: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def all_switch_spans(self) -> tuple[tuple[int, int], ...]:
+        """Return all verified ``vTaskSwitchContext`` spans (entry plus split parts)."""
+        return self.switch_spans or ((self.switch_start, self.switch_end),)
+
+    def in_switch_span(self, pc: int) -> bool:
+        """Return whether *pc* lies inside ``vTaskSwitchContext`` or a split part."""
+        return any(start <= pc < end for start, end in self.all_switch_spans)
 
 
 def _symbol_span(elf: ElfImage, name: str) -> tuple[int, int] | str:
@@ -200,24 +211,77 @@ def _verify_start_first(
     return insns, sp_load_pc, pop_pc, pcs[-1]
 
 
+def _collect_riscv_switch_parts(
+    elf: ElfImage, start: int, end: int
+) -> tuple[tuple[str, int, int], ...]:
+    """Return ``vTaskSwitchContext`` plus directly targeted GCC split clones."""
+    clones = elf.clone_symbols("vTaskSwitchContext")
+    if not clones:
+        return (("vTaskSwitchContext", start, end),)
+    by_start: dict[int, set[tuple[str, int]]] = {}
+    for sym in clones:
+        by_start.setdefault(sym.start, set()).add((sym.name, sym.end))
+    companions = {
+        sym_start: (next(iter(entries))[0], sym_start, next(iter(entries))[1])
+        for sym_start, entries in by_start.items()
+        if len(entries) == 1
+    }
+    parts: list[tuple[str, int, int]] = [("vTaskSwitchContext", start, end)]
+    seen: set[int] = {start}
+    queue: deque[tuple[str, int, int]] = deque(parts)
+    while queue:
+        cur_name, _cur_start, _cur_end = queue.popleft()
+        try:
+            cur_insns = RiscvCodeParser(elf, cur_name).instructions()
+        except EvidenceError:
+            continue
+        for op in cur_insns.values():
+            target = (
+                op[2]
+                if op[0] == "jal"
+                else (op[3] if op[0] in _BRANCH_MNEMONICS else None)
+            )
+            if isinstance(target, int) and target in companions:
+                comp = companions[target]
+                if comp[1] not in seen:
+                    seen.add(comp[1])
+                    parts.append(comp)
+                    if len(parts) >= _MAX_SWITCH_PARTS:
+                        return tuple(parts)
+                    queue.append(comp)
+    return tuple(parts)
+
+
 def _verify_vtask_switch(
-    elf: ElfImage, start: int, end: int, word: int, tcb_ptr: int
-) -> tuple[dict[int, tuple], int, set[int], set[int], frozenset[int], str] | str:
+    elf: ElfImage,
+    start: int,
+    word: int,
+    tcb_ptr: int,
+    switch_parts: tuple[tuple[str, int, int], ...],
+) -> tuple[dict[int, tuple], int, int, set[int], set[int], frozenset[int], str] | str:
     """Prove one unique ``pxCurrentTCB`` store and a 3-way CFG partition.
 
-    Returns the instruction map, the store PC, the pre-store and post-store
-    exclusive PC sets, the PCs both sides share (typically an optimized return
-    epilogue), and a structural signature. An unreachable partition, a store
-    reachable from post-store code, or an empty post-store side is refused.
+    Returns the instruction map, the store PC, the post-store fallthrough PC,
+    the pre-store and post-store exclusive PC sets, the PCs both sides share
+    (typically an optimized return epilogue), and a structural signature. An
+    unreachable partition, a store reachable from post-store code, or an empty
+    post-store side is refused.
     """
+    extra_parts = switch_parts[1:]
+    insns: dict[int, tuple] = {}
+    next_pc: dict[int, int | None] = {}
     try:
-        insns = RiscvCodeParser(elf, "vTaskSwitchContext").instructions()
+        for part_name, _pstart, _pend in switch_parts:
+            part_code = RiscvCodeParser(elf, part_name).instructions()
+            insns.update(part_code)
+            for pc in part_code:
+                next_pc[pc] = riscv_next_pc(part_code, pc)
     except EvidenceError:
         return "scheduler-profile-mismatch:vTaskSwitchContext:decode"
     pcs = sorted(insns)
     if (
         not pcs
-        or pcs[0] != start
+        or start not in insns
         or len(pcs) > _MAX_SWITCH_INSTRUCTIONS
         or insns[start][0] == "nop"
         or insns[start] == ("addi", 0, 0, 0)
@@ -228,11 +292,11 @@ def _verify_vtask_switch(
     store_op = "sd" if word == 8 else "sw"
     mask = (1 << (word * 8)) - 1
 
-    branch_targets: set[int] = set()
+    branch_targets: set[int] = {pstart for _, pstart, _ in switch_parts}
     for op in insns.values():
         if op[0] in _BRANCH_MNEMONICS:
             branch_targets.add(op[3])
-        elif op[0] == "jal" and (op[1] == 0 or start <= op[2] < end):
+        elif op[0] == "jal" and op[2] in insns:
             branch_targets.add(op[2])
 
     initial_addrs = riscv_initial_const_addrs(elf)
@@ -340,26 +404,42 @@ def _verify_vtask_switch(
     if len(candidates) != 1:
         return "scheduler-profile-mismatch:vTaskSwitchContext:update-count"
     store_pc, _rt, owner_proven = candidates[0]
-    if not owner_proven or store_pc <= start:
+    if not owner_proven or store_pc == start:
         return "scheduler-profile-mismatch:vTaskSwitchContext:update-source"
-    after_pc = riscv_next_pc(insns, store_pc)
+    after_pc = next_pc[store_pc]
     if after_pc is None:
         return "scheduler-profile-mismatch:vTaskSwitchContext:update-boundary"
 
     # Partition instructions by CFG reachability around the unique TCB store so
     # cold branches placed after ``ret`` remain classified as pre-store.
+    companion_entries = {pstart for _, pstart, _ in extra_parts}
+    call_returns: dict[int, list[int]] = {}
+    for pc in pcs:
+        op = insns[pc]
+        if op[0] == "jal" and op[1] != 0 and op[2] in companion_entries:
+            ret_pc = next_pc[pc]
+            if ret_pc is not None:
+                call_returns.setdefault(op[2], []).append(ret_pc)
     succs: dict[int, tuple[int, ...]] = {}
     for pc in pcs:
         op = insns[pc]
-        nxt = riscv_next_pc(insns, pc)
+        nxt = next_pc[pc]
         if op[0] == "ret":
-            succs[pc] = ()
+            ret_targets = tuple(
+                ret_pc
+                for _, pstart, pend in extra_parts
+                if pstart <= pc < pend and pstart in call_returns
+                for ret_pc in call_returns[pstart]
+            )
+            succs[pc] = ret_targets
         elif op[0] == "jalr":
             return "scheduler-profile-mismatch:vTaskSwitchContext:indirect-jump"
         elif op[0] == "jal":
             if op[1] == 0:
                 if op[2] not in insns:
                     return "scheduler-profile-mismatch:vTaskSwitchContext:external-tail"
+                succs[pc] = (op[2],)
+            elif op[2] in companion_entries:
                 succs[pc] = (op[2],)
             else:
                 succs[pc] = (nxt,) if nxt is not None else ()
@@ -404,6 +484,7 @@ def _verify_vtask_switch(
     return (
         insns,
         store_pc,
+        after_pc,
         exclusive_pre,
         exclusive_post,
         frozenset(shared_pcs),
@@ -669,25 +750,28 @@ def build_riscv_profile(
         return None, start_res
     start_insns, sp_load_pc, start_pop_pc, start_ret_pc = start_res
 
-    switch_res = _verify_vtask_switch(elf, switch_start, switch_end, word, tcb_ptr)
+    switch_parts = _collect_riscv_switch_parts(elf, switch_start, switch_end)
+    switch_spans = tuple((pstart, pend) for _, pstart, pend in switch_parts)
+    switch_res = _verify_vtask_switch(elf, switch_start, word, tcb_ptr, switch_parts)
     switch_shared_pcs: frozenset[int] = frozenset()
     if isinstance(switch_res, str):
         switch_update_pc: int | None = None
         switch_after_pc: int | None = None
         switch_pre_pcs: set[int] = set()
         switch_post_pcs: set[int] = set()
-        switch_sig = f"vTaskSwitchContext:runtime:{switch_end - switch_start}"
+        total_switch_bytes = sum(hi - lo for lo, hi in switch_spans)
+        switch_sig = f"vTaskSwitchContext:runtime:{total_switch_bytes}"
         switch_static_reason = switch_res
     else:
         (
-            switch_insns,
+            _switch_insns,
             switch_update_pc,
+            switch_after_pc,
             switch_pre_pcs,
             switch_post_pcs,
             switch_shared_pcs,
             switch_sig,
         ) = switch_res
-        switch_after_pc = riscv_next_pc(switch_insns, switch_update_pc)
         switch_static_reason = "ok"
 
     start_first_start = min(start_insns)
@@ -704,7 +788,7 @@ def build_riscv_profile(
         (
             ("xPortStartFirstTask", start_first_start, start_first_end),
             ("freertos_risc_v_trap_handler", trap_start, trap_end),
-            ("vTaskSwitchContext", switch_start, switch_end),
+            *switch_parts,
         ),
         key=lambda item: item[1],
     )
@@ -773,6 +857,7 @@ def build_riscv_profile(
             stages=stages,
             switch_static_reason=switch_static_reason,
             switch_shared_pcs=switch_shared_pcs,
+            switch_spans=switch_spans,
         ),
         "ok",
     )
@@ -794,10 +879,7 @@ def classify_riscv_stage(
             function="vTaskSwitchContext",
             detail="vTaskSwitchContext shared epilogue pending runtime TCB classification",
         )
-    if (
-        profile.switch_update_pc is None
-        and profile.switch_start <= pc < profile.switch_end
-    ):
+    if profile.switch_update_pc is None and profile.in_switch_span(pc):
         return RiscvSchedulerStage(
             name="switch-runtime-pending",
             owner="runtime",
@@ -809,7 +891,10 @@ def classify_riscv_stage(
     for start, end, name in (
         (profile.start_first_start, profile.start_first_end, "xPortStartFirstTask"),
         (profile.trap_start, profile.trap_end, "freertos_risc_v_trap_handler"),
-        (profile.switch_start, profile.switch_end, "vTaskSwitchContext"),
+        *(
+            (part_start, part_end, "vTaskSwitchContext")
+            for part_start, part_end in profile.all_switch_spans
+        ),
     ):
         if start <= pc < end:
             return f"scheduler-stage-ambiguous:{name}"
@@ -833,7 +918,10 @@ _RISCV_SCHEDULER_SYMBOLS = frozenset(
 def riscv_pc_in_scheduler_symbol(elf: ElfImage, pc: int) -> bool:
     """Return whether *pc* lies within any RISC-V FreeRTOS scheduler/trap entry."""
     symbol = elf.function_containing(pc)
-    if symbol is not None and symbol.name in _RISCV_SCHEDULER_SYMBOLS:
+    if symbol is not None and (
+        symbol.name in _RISCV_SCHEDULER_SYMBOLS
+        or is_clone_symbol(symbol.name, "vTaskSwitchContext")
+    ):
         return True
     trap_span = analyze_riscv_trap_profile(elf)
     if trap_span is not None and trap_span.entry <= pc < trap_span.exit_end:

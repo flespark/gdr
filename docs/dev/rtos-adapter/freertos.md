@@ -20,7 +20,7 @@ control flags occupy the top byte). Armv8-M Baseline and grow-up stacks
 GCC `-Os`, `-O2`, and `-O3` builds are supported with
 `-fno-lto -g3 -gdwarf-4 -funwind-tables` (see
 [`backtrace.md`](../backtrace.md#recommended-build-options)); closed-loop
-cross-ISA optimization lanes (`-Os`/`-O2`) are tracked in
+cross-ISA optimization lanes (`-Os`/`-O2`/`-Ofast`) are tracked in
 [`testing.md`](../testing.md#freertos-testsintegrationfreertos) and built via
 [`ci/fixture/freertos/README.md`](../../../ci/fixture/freertos/README.md#build-dependencies-and-overrides).
 Static-allocation probing accepts any linked `x*CreateStatic` API or the TCB

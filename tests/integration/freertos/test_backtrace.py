@@ -832,7 +832,8 @@ def test_compiled_transition_bytes_match_the_independent_oracle(gdb_session):
     assert oracle["pendsv"] == prof.pendsv_entry
     assert oracle["svc"] == prof.svc_entry
     assert oracle["start"] == prof.start_first_start
-    assert oracle["switch"] == prof.switch_entry
+    assert oracle["switch_minsym"] == "vTaskSwitchContext"
+    assert oracle["switch"] in {s for s, _ in prof.all_switch_spans}, (oracle, prof)
     if _PORT == "arm-cm3" and SPEC.version == "10.3.1":
         assert oracle["pendsv_entry"] == 0x8009F3EF, oracle
         assert oracle["pendsv_save"] == 0x0FF0E920, oracle
@@ -989,7 +990,8 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
             gdb_session.run("stepi", timeout=10)
             mid_state = _state(gdb_session)
             if (
-                prof.switch_start < mid_state["pc"]
+                prof.in_switch_span(mid_state["pc"])
+                and mid_state["pc"] != prof.switch_entry
                 and (prof.switch_update is None or mid_state["pc"] < prof.switch_update)
                 and mid_state["current"]
                 == mid_state["handles"]["gdr_sched_task_handle"]
@@ -1003,10 +1005,19 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
                 assert "vTaskSwitchContext" in (
                     mid_data["frames"][0]["symbol"] or ""
                 ), mid_data
-                assert "PendSV_Handler" in (mid_data["frames"][1]["symbol"] or ""), (
+                pendsv_idx = next(
+                    i
+                    for i, frame in enumerate(mid_data["frames"])
+                    if "PendSV_Handler" in (frame["symbol"] or "")
+                )
+                assert pendsv_idx in (1, 2), mid_data
+                assert all(
+                    "vTaskSwitchContext" in (mid_data["frames"][i]["symbol"] or "")
+                    for i in range(pendsv_idx)
+                ), mid_data
+                assert mid_data["frames"][pendsv_idx + 1]["method"] == "exception", (
                     mid_data
                 )
-                assert mid_data["frames"][2]["method"] == "exception", mid_data
                 assert "stage=switch-before-update" in " ".join(mid_data["messages"]), (
                     mid_data
                 )
@@ -1038,9 +1049,21 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
         assert data["source"] == "saved", data
         assert data["frames"][0]["pc"] == after["pc"], (data, after)
         assert "vTaskSwitchContext" in (data["frames"][0]["symbol"] or ""), data
-        assert "PendSV_Handler" in (data["frames"][1]["symbol"] or ""), data
-        assert data["frames"][2]["pc"] == tick["frame"][6] & ~1, (data, after)
-        assert data["frames"][2]["method"] == "exception", data
+        pendsv_idx = next(
+            i
+            for i, frame in enumerate(data["frames"])
+            if "PendSV_Handler" in (frame["symbol"] or "")
+        )
+        assert pendsv_idx in (1, 2), data
+        assert all(
+            "vTaskSwitchContext" in (data["frames"][i]["symbol"] or "")
+            for i in range(pendsv_idx)
+        ), data
+        assert data["frames"][pendsv_idx + 1]["pc"] == tick["frame"][6] & ~1, (
+            data,
+            after,
+        )
+        assert data["frames"][pendsv_idx + 1]["method"] == "exception", data
         _assert_no_cross_task(
             data["frames"], "gdr_sched_tick_hi_task", "gdr_sched_task"
         )
@@ -1976,8 +1999,8 @@ def test_riscv_ecall_yield_and_switch_stages(gdb_session):
             for _ in range(128):
                 gdb_session.run("stepi 1")
                 after_raw = riscv_trap_state(gdb_session)
-                if after_raw["tcb"] != old_tcb or not (
-                    prof.switch_start <= after_raw["pc"] < prof.switch_end
+                if after_raw["tcb"] != old_tcb or not prof.in_switch_span(
+                    after_raw["pc"]
                 ):
                     break
             assert after_raw["tcb"] != old_tcb, after_raw

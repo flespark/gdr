@@ -595,7 +595,7 @@ def build_stage_seed(
         )
         if reason is not None:
             return reason
-    elif stage.pc in range(profile.switch_start, profile.switch_end):
+    elif profile.in_switch_span(stage.pc):
         if ipsr != 14 or registers.get(13) != msp:
             return "scheduler-handler-mode-unproven"
         if stage.name == "switch-entry" and (lr & ~1) != (profile.switch_return & ~1):

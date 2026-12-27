@@ -14,7 +14,7 @@ fixtures live in
 | ISA / Target | Saved / Live task | Unstarted task | IRQ / Trap cross-stack | Fault cross-stack | Scheduler transition stop | SMP / MPU / FPU | Primary exclusion / gate |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Armv6-M (`microbit`, `ARM_CM0`) | Integer Thumb-1 (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Refused (`fault-frame-imprecise`) | `ARM_CM0` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Cortex-M0+ & relocated VTOR unverified |
-| Armv7-M (`mps2-an385`, `ARM_CM3`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`/`-O2`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Bounded external vector capacity |
+| Armv7-M (`mps2-an385`, `ARM_CM3`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`/`-Ofast`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Bounded external vector capacity |
 | Armv7E-M (`mps2-an386`: `ARM_CM3` `soft`, `ARM_CM4F` `softfp`/`fpu`) | Integer (`soft`, `aapcs32`) + basic/extended FPU (`softfp`/`fpu`, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og` plus `fpu` `-O2`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking (`softfp`/`fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` (`soft`) and `ARM_CM4F` basic/FPU (`softfp`/`fpu`) PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable` |
 | Armv8-M Mainline (`mps2-an505`, `ARM_CM33_NTZ`) | Integer & FPU (single-Secure NTZ, lazy FP, live/saved stack limit & control checks, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og`/`-Os`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking | Precise `UsageFault`/`BusFault` (`DACCVIOL` unavailable on AN505) | `ARM_CM33_NTZ` basic & FPU PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`fpu`) | Dual-world TZ, `SecureFault`, MVE/PACBTI, MPU+FPU variants excluded |
 | Armv8-M SMP/MPU (`mps2-an521`) | Integer on selected core (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`) | Refused (no scheduler profile) | Unsupported | Unsupported | Unsupported | SMP or MPU v2 (separate lanes) | Other cores -> `smp-no-context`; SMP/MPU handlers refused |
@@ -25,10 +25,11 @@ fixtures live in
 Without a retained TCB entry pointer, `source=unstarted` is accepted only inside
 verified `first-start` or incoming scheduler selection with ELF entry evidence.
 
-On ARM M-profile and RISC-V ports where static `vTaskSwitchContext` control-flow
-partitioning succeeds, instructions reachable on both pre-update and post-update
-paths delegate to runtime ownership classification, while unreachable tail or
-literal-pool addresses remain refused
+On ARM M-profile and RISC-V ports, static and runtime `vTaskSwitchContext`
+partitioning follows directly targeted compiler-split clones (such as `.part.*`
+or `.cold` companions). Instructions reachable on both pre-update and
+post-update paths delegate to runtime ownership classification, while
+unreachable tail or literal-pool addresses remain refused
 (`scheduler-stage-ambiguous:vTaskSwitchContext`).
 
 On RISC-V, identical-EPC runtime collisions across multiple halted tasks fail

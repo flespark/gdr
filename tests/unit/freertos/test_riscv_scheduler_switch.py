@@ -16,7 +16,11 @@ from freertos.backtrace.riscv_scheduler_switch import (
     classify_riscv_stage,
 )
 from freertos.stack_frame_profile import _unique_port_span, select_context
-from tests.support.loader import cached_elfs, fixture_cache_root
+from tests.support.loader import (
+    cached_elfs,
+    fixture_cache_root,
+    parse_cached_fixture_path,
+)
 from tests.unit.core.oracle_support import attributes_blob
 
 _TEXT_BASE = 0x80001000
@@ -877,23 +881,27 @@ _CACHED_FREERTOS_RISCV_ELFS = tuple(
 @pytest.mark.parametrize(
     "path",
     _CACHED_FREERTOS_RISCV_ELFS,
-    ids=lambda p: "/".join(p.relative_to(fixture_cache_root()).parts[1:4]),
+    ids=lambda p: "/".join(p.relative_to(fixture_cache_root()).parts[1:-1]),
 )
 def test_cached_freertos_riscv_elfs_build_scheduler_profile(path):
     elf = ElfImage.from_path(path)
     assert elf is not None
     profile, reason = build_riscv_profile(elf)
     assert reason == "ok" and profile is not None, reason
-    variant = path.relative_to(fixture_cache_root()).parts[3]
+    parsed = parse_cached_fixture_path(path)
+    variant = parsed[3] if parsed is not None else ""
+    opt_level = parsed[4] if parsed is not None else ""
     if profile.switch_update_pc is not None:
-        assert profile.switch_start < profile.switch_update_pc < profile.switch_end
+        assert profile.in_switch_span(profile.switch_update_pc)
         allowed_switch = (
             "switch-before-update",
             "switch-after-update",
             "switch-runtime-pending",
         )
     else:
-        assert variant.endswith(("-os", "-o2")), profile.switch_static_reason
+        assert opt_level or variant.endswith(("-os", "-o2")), (
+            profile.switch_static_reason
+        )
         assert "vTaskSwitchContext" in profile.switch_static_reason
         allowed_switch = ("switch-runtime-pending",)
     assert profile.trap_start < profile.async_epc_store_pc < profile.trap_end
@@ -1407,6 +1415,7 @@ def test_riscv_switch_profile_start_first_and_symbol_refusals() -> None:
     sf_pc = dict(base.anchors)["xPortStartFirstTask"]
     assert riscv_pc_in_scheduler_symbol(base, _TEXT_BASE + 0x400) is True
     assert riscv_pc_in_scheduler_symbol(base, _APP_EXC_ADDR) is False
+    assert riscv_pc_in_scheduler_symbol(base, trap_pc) is True
     assert riscv_pc_in_scheduler_symbol(base, trap_pc + 8) is True
     assert riscv_pc_in_scheduler_symbol(base, _TEXT_BASE + 0x10) is False
     # When analyze_riscv_trap_profile returns None, fallback bounds on xPortStartFirstTask and trap apply.
@@ -3186,3 +3195,364 @@ def test_riscv_trap_blocks_kernel_global_evidence() -> None:
     assert analyze_riscv_trap_blocks(no_crit_ptr) == (
         "scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots"
     )
+
+
+def test_riscv_split_vtask_switch_clones_tail_call_and_discovery() -> None:
+    from freertos.backtrace.riscv_scheduler_switch import (
+        _MAX_SWITCH_PARTS,
+        _collect_riscv_switch_parts,
+        _verify_vtask_switch,
+        riscv_pc_in_scheduler_symbol,
+    )
+
+    base_elf = _synthetic_freertos_elf(xlen=32)
+    text_sec = base_elf.section(".text")
+    assert text_sec is not None
+    switch_start = dict(base_elf.anchors)["vTaskSwitchContext"]
+    part_start = _TEXT_BASE + 0x700
+
+    # Build a split vTaskSwitchContext wrapper (non-companion branch + tail jump
+    # `j .part.0` + pre-only fast return) and `.part.0` holding the unique TCB
+    # store plus a pre-store cold branch queued alongside the store PC.
+    wrapper_words = [
+        _encode_b(0, 5, 0, 8),  # +0: beq t0, zero, +8 (non-companion fast return)
+        _encode_j(
+            0, part_start - (switch_start + 4)
+        ),  # +4: j vTaskSwitchContext.part.0
+        _encode_i(103, 0, 0, 1, 0),  # +8: ret (strictly pre-store; NOT a call return!)
+    ]
+    part_words: list[int] = []
+    _asm_load_sym(part_words, part_start, 5, _READY_LISTS, 2)  # lw t0, _READY_LISTS
+    part_words.append(_encode_i(3, 6, 2, 5, 4))  # lw t1, 4(t0) -> list_item
+    part_words.append(_encode_i(3, 7, 2, 6, 12))  # lw t2, 12(t1) -> owner
+    pc_tcb = part_start + len(part_words) * 4
+    hi, lo = _split_pcrel(pc_tcb, _TCB_PTR)
+    part_words.append(_encode_u(23, 10, hi))  # auipc a0, hi
+    # Branch right before store: fallthrough is store_pc, target is cold pre block.
+    part_words.append(_encode_b(0, 5, 0, 16))  # +20: beq t0, zero, +16 (-> +36 cold)
+    part_words.append(_encode_s(35, 2, 10, 7, lo))  # +24: sw t2, lo(a0) -> store!
+    part_words.append(_encode_i(19, 5, 0, 0, 0))  # +28: addi t0, zero, 0 (post-store)
+    part_words.append(_encode_i(103, 0, 0, 1, 0))  # +32: ret
+    part_words.append(_encode_i(19, 5, 0, 0, 2))  # +36: addi t0, zero, 2 (pre cold)
+    part_words.append(_encode_i(103, 0, 0, 1, 0))  # +40: ret (pre cold exit)
+
+    blob = bytearray(text_sec.data)
+    need_len = (part_start - text_sec.address) + len(part_words) * 4 + 0x100
+    if len(blob) < need_len:
+        blob.extend(b"\x00" * (need_len - len(blob)))
+    w_off = switch_start - text_sec.address
+    blob[w_off : w_off + len(wrapper_words) * 4] = b"".join(
+        w.to_bytes(4, "little") for w in wrapper_words
+    )
+    p_off = part_start - text_sec.address
+    blob[p_off : p_off + len(part_words) * 4] = b"".join(
+        w.to_bytes(4, "little") for w in part_words
+    )
+
+    split_elf = replace(
+        base_elf,
+        sections=tuple(
+            ElfSection(text_sec.name, text_sec.address, bytes(blob), text_sec.flags, 1)
+            if s.name == ".text"
+            else s
+            for s in base_elf.sections
+        ),
+        symbols=tuple(
+            CodeSymbol("vTaskSwitchContext", switch_start, len(wrapper_words) * 4)
+            if s.name == "vTaskSwitchContext"
+            else s
+            for s in base_elf.symbols
+        )
+        + (
+            CodeSymbol("vTaskSwitchContext.part.0", part_start, len(part_words) * 4),
+            CodeSymbol("vTaskSwitchContext.part.unused", part_start + 0x80, 8),
+        ),
+        anchors=base_elf.anchors + (("vTaskSwitchContext.part.0", part_start),),
+    )
+
+    parts = _collect_riscv_switch_parts(
+        split_elf, switch_start, switch_start + len(wrapper_words) * 4
+    )
+    assert parts == (
+        ("vTaskSwitchContext", switch_start, switch_start + len(wrapper_words) * 4),
+        ("vTaskSwitchContext.part.0", part_start, part_start + len(part_words) * 4),
+    )
+    profile, reason = build_riscv_profile(split_elf)
+    assert reason == "ok" and profile is not None
+    assert profile.all_switch_spans == (
+        (switch_start, switch_start + len(wrapper_words) * 4),
+        (part_start, part_start + len(part_words) * 4),
+    )
+    assert profile.in_switch_span(part_start)
+    assert not profile.in_switch_span(part_start + 0x80)
+    assert profile.switch_update_pc == part_start + 6 * 4
+    assert (switch_start + 8) not in profile.switch_shared_pcs
+    st_fast_ret = classify_riscv_stage(profile, switch_start + 8)
+    assert (
+        isinstance(st_fast_ret, RiscvSchedulerStage)
+        and st_fast_ret.name == "switch-before-update"
+    )
+    assert riscv_pc_in_scheduler_symbol(split_elf, part_start + 4)
+    st_pre = classify_riscv_stage(profile, part_start)
+    st_post = classify_riscv_stage(profile, part_start + 7 * 4)
+    assert (
+        isinstance(st_pre, RiscvSchedulerStage)
+        and st_pre.name == "switch-before-update"
+    )
+    assert (
+        isinstance(st_post, RiscvSchedulerStage)
+        and st_post.name == "switch-after-update"
+    )
+    # Unclassified PC inside .part.0 fails closed as ambiguous; runtime fallback accepts it.
+    assert (
+        classify_riscv_stage(profile, part_start + 2)
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    rt_profile = replace(profile, switch_update_pc=None, stages={})
+    rt_stage = classify_riscv_stage(rt_profile, part_start + 4)
+    assert isinstance(rt_stage, RiscvSchedulerStage)
+    assert rt_stage.name == "switch-runtime-pending"
+
+    # 2. Non-tail `jal ra, .part.0` + shared epilogue `ret` + adjacent 1-insn
+    #    `.part.2` (`ret` at exact `part0_end` boundary, called pre-store).
+    part0_call_words: list[int] = []
+    part2_start = part_start + 9 * 4  # exact exclusive end of part0_call_words
+    part0_call_words.append(
+        _encode_j(1, part2_start - part_start)
+    )  # +0: jal ra, .part.2 (pre-store)
+    _asm_load_sym(part0_call_words, part_start, 5, _READY_LISTS, 2)  # +4,+8
+    part0_call_words.append(_encode_i(3, 6, 2, 5, 4))  # +12: lw t1, 4(t0)
+    part0_call_words.append(_encode_i(3, 7, 2, 6, 12))  # +16: lw t2, 12(t1)
+    pc_tcb2 = part_start + len(part0_call_words) * 4
+    hi2, lo2 = _split_pcrel(pc_tcb2, _TCB_PTR)
+    part0_call_words.append(_encode_u(23, 10, hi2))  # +20: auipc a0, hi
+    part0_call_words.append(_encode_s(35, 2, 10, 7, lo2))  # +24: sw t2, lo(a0)
+    part0_call_words.append(_encode_i(19, 5, 0, 0, 0))  # +28: addi t0, zero, 0
+    part0_call_words.append(_encode_i(103, 0, 0, 1, 0))  # +32: ret
+    assert part_start + len(part0_call_words) * 4 == part2_start
+
+    call_wrapper = [
+        _encode_b(0, 5, 0, 12),  # +0: beq t0, zero, +12 (-> +12 jal ra)
+        _encode_i(19, 5, 0, 0, 1),  # +4: addi t0, zero, 1 (fast path)
+        _encode_i(103, 0, 0, 1, 0),  # +8: ret (shared epilogue!)
+        _encode_j(1, part_start - (switch_start + 12)),  # +12: jal ra, .part.0
+        _encode_j(0, -8),  # +16: j +8 (strictly post-store -> shared ret!)
+    ]
+    call_blob = bytearray(blob)
+    call_blob[w_off : w_off + len(call_wrapper) * 4] = b"".join(
+        w.to_bytes(4, "little") for w in call_wrapper
+    )
+    call_blob[p_off : p_off + len(part0_call_words) * 4] = b"".join(
+        w.to_bytes(4, "little") for w in part0_call_words
+    )
+    part2_words = [_encode_i(103, 0, 0, 1, 0)]  # single `ret` at part2_start
+    p2_off = part2_start - text_sec.address
+    call_blob[p2_off : p2_off + 4] = part2_words[0].to_bytes(4, "little")
+    call_elf = replace(
+        split_elf,
+        sections=tuple(
+            ElfSection(
+                text_sec.name, text_sec.address, bytes(call_blob), text_sec.flags, 1
+            )
+            if s.name == ".text"
+            else s
+            for s in split_elf.sections
+        ),
+        symbols=tuple(
+            CodeSymbol("vTaskSwitchContext", switch_start, len(call_wrapper) * 4)
+            if s.name == "vTaskSwitchContext"
+            else (
+                CodeSymbol(
+                    "vTaskSwitchContext.part.0", part_start, len(part0_call_words) * 4
+                )
+                if s.name == "vTaskSwitchContext.part.0"
+                else s
+            )
+            for s in split_elf.symbols
+        )
+        + (CodeSymbol("vTaskSwitchContext.part.2", part2_start, 4),),
+        anchors=split_elf.anchors + (("vTaskSwitchContext.part.2", part2_start),),
+    )
+    res = _verify_vtask_switch(
+        call_elf,
+        switch_start,
+        4,
+        _TCB_PTR,
+        (
+            ("vTaskSwitchContext", switch_start, switch_start + len(call_wrapper) * 4),
+            (
+                "vTaskSwitchContext.part.0",
+                part_start,
+                part_start + len(part0_call_words) * 4,
+            ),
+            ("vTaskSwitchContext.part.2", part2_start, part2_start + 4),
+        ),
+    )
+    assert not isinstance(res, str)
+    _insns, _upd, _after, pre_pcs, post_pcs, shared_pcs, _sig = res
+    assert (switch_start + 12) in pre_pcs
+    assert (switch_start + 16) in post_pcs
+    assert (switch_start + 16) not in shared_pcs
+    assert shared_pcs == frozenset({switch_start + 8})
+
+    # Tail `jal ra` as last instruction of wrapper (next_pc[pc] is None).
+    tail_call_wrapper = [
+        _encode_i(19, 5, 0, 0, 1),
+        _encode_j(1, part_start - (switch_start + 4)),
+    ]
+    tc_blob = bytearray(blob)
+    tc_blob[w_off : w_off + len(tail_call_wrapper) * 4] = b"".join(
+        w.to_bytes(4, "little") for w in tail_call_wrapper
+    )
+    tc_elf = replace(
+        split_elf,
+        sections=tuple(
+            ElfSection(
+                text_sec.name, text_sec.address, bytes(tc_blob), text_sec.flags, 1
+            )
+            if s.name == ".text"
+            else s
+            for s in split_elf.sections
+        ),
+        symbols=tuple(
+            CodeSymbol("vTaskSwitchContext", switch_start, len(tail_call_wrapper) * 4)
+            if s.name == "vTaskSwitchContext"
+            else s
+            for s in split_elf.symbols
+        ),
+    )
+    tc_res = _verify_vtask_switch(
+        tc_elf,
+        switch_start,
+        4,
+        _TCB_PTR,
+        (
+            (
+                "vTaskSwitchContext",
+                switch_start,
+                switch_start + len(tail_call_wrapper) * 4,
+            ),
+            ("vTaskSwitchContext.part.0", part_start, part_start + len(part_words) * 4),
+        ),
+    )
+    assert not isinstance(tc_res, str)
+
+    # 3. _collect_riscv_switch_parts: 2-part self-cycle stops at 2 without hitting cap.
+    cyc_base = 0x80005000
+    cyc_words = [
+        _encode_j(0, 8),  # +0: vTaskSwitchContext -> .part.0 (+8)
+        _encode_i(103, 0, 0, 1, 0),  # +4: ret
+        _encode_j(0, 0),  # +8: .part.0 -> .part.0 (self-loop!)
+        _encode_j(0, -12),  # +12: .part.0 -> vTaskSwitchContext (+0)
+    ]
+    cyc_elf = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=EM_RISCV,
+        sections=(
+            ElfSection(
+                ".text",
+                cyc_base,
+                b"".join(w.to_bytes(4, "little") for w in cyc_words),
+                SHF_EXECINSTR,
+                1,
+            ),
+        ),
+        symbols=(
+            CodeSymbol("vTaskSwitchContext", cyc_base, 8),
+            CodeSymbol("vTaskSwitchContext.part.0", cyc_base + 8, 8),
+        ),
+        anchors=(
+            ("vTaskSwitchContext", cyc_base),
+            ("vTaskSwitchContext.part.0", cyc_base + 8),
+        ),
+    )
+    assert _collect_riscv_switch_parts(cyc_elf, cyc_base, cyc_base + 8) == (
+        ("vTaskSwitchContext", cyc_base, cyc_base + 8),
+        ("vTaskSwitchContext.part.0", cyc_base + 8, cyc_base + 16),
+    )
+
+    # 4. Contained-span overlap: companion strictly inside trap handler sorts by start.
+    trap_addr = dict(base_elf.anchors)["freertos_risc_v_trap_handler"]
+    contained_wrapper = [
+        _encode_i(19, 5, 0, 0, 1),
+        _encode_j(0, (trap_addr + 8) - (switch_start + 4)),
+    ]
+    ov_blob = bytearray(blob)
+    ov_blob[w_off : w_off + len(contained_wrapper) * 4] = b"".join(
+        w.to_bytes(4, "little") for w in contained_wrapper
+    )
+    ov_elf = replace(
+        base_elf,
+        sections=tuple(
+            ElfSection(
+                text_sec.name, text_sec.address, bytes(ov_blob), text_sec.flags, 1
+            )
+            if s.name == ".text"
+            else s
+            for s in base_elf.sections
+        ),
+        symbols=tuple(
+            CodeSymbol("vTaskSwitchContext", switch_start, len(contained_wrapper) * 4)
+            if s.name == "vTaskSwitchContext"
+            else s
+            for s in base_elf.symbols
+        )
+        + (CodeSymbol("vTaskSwitchContext.part.0", trap_addr + 8, 8),),
+        anchors=base_elf.anchors + (("vTaskSwitchContext.part.0", trap_addr + 8),),
+    )
+    assert build_riscv_profile(ov_elf) == (
+        None,
+        "scheduler-profile-symbol-overlap:freertos_risc_v_trap_handler:vTaskSwitchContext.part.0",
+    )
+
+    # 5. _collect_riscv_switch_parts edge cases: beq edge, cycle, EvidenceError, dup, cap.
+    chain_base = 0x80002000
+    chain_words: list[int] = []
+    chain_syms: list[CodeSymbol] = []
+    chain_anchors: list[tuple[str, int]] = []
+    for idx in range(_MAX_SWITCH_PARTS + 2):
+        addr = chain_base + idx * 8
+        nxt = chain_base + (idx + 1) * 8
+        if idx == 0:
+            # First uses conditional branch to part 1 and jump to bad (unmapped) part.
+            chain_words.append(_encode_b(0, 5, 0, nxt - addr))
+            chain_words.append(_encode_j(0, 0x80003000 - (addr + 4)))
+            name = "vTaskSwitchContext"
+        else:
+            chain_words.append(_encode_j(0, nxt - addr))
+            chain_words.append(
+                _encode_j(0, (chain_base + 8) - (addr + 4))
+            )  # already seen companion
+            name = f"vTaskSwitchContext.part.{idx}"
+        chain_syms.append(CodeSymbol(name, addr, 8))
+        chain_anchors.append((name, addr))
+    # Bad companion (outside .text -> EvidenceError) + ambiguous duplicate start.
+    chain_syms.extend(
+        (
+            CodeSymbol("vTaskSwitchContext.part.bad", 0x80003000, 4),
+            CodeSymbol("vTaskSwitchContext.part.dup1", 0x80004000, 4),
+            CodeSymbol("vTaskSwitchContext.part.dup2", 0x80004000, 8),
+        )
+    )
+    chain_anchors.append(("vTaskSwitchContext.part.bad", 0x80003000))
+    chain_elf = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=EM_RISCV,
+        sections=(
+            ElfSection(
+                ".text",
+                chain_base,
+                b"".join(w.to_bytes(4, "little") for w in chain_words),
+                SHF_EXECINSTR,
+                1,
+            ),
+        ),
+        symbols=tuple(chain_syms),
+        anchors=tuple(chain_anchors),
+    )
+    capped = _collect_riscv_switch_parts(chain_elf, chain_base, chain_base + 8)
+    assert len(capped) == _MAX_SWITCH_PARTS
+    assert any(name == "vTaskSwitchContext.part.bad" for name, _, _ in capped)
+    assert not any(s == 0x80004000 for _, s, _ in capped)

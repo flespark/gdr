@@ -165,7 +165,7 @@ def test_opt_group_registers_expanded_cross_isa_orthogonal_lanes():
     assert tuple(lane.key for lane in lanes) == (
         "freertos/microbit/11.1.0/full/opt-Os",
         "freertos/mps2-an385/11.1.0/full/opt-Os",
-        "freertos/mps2-an385/11.1.0/full/opt-O2",
+        "freertos/mps2-an385/11.1.0/full/opt-Ofast",
         "freertos/mps2-an386/11.3.1/fpu/opt-O2",
         "freertos/mps2-an505/11.3.1/fpu/opt-Os",
         "freertos/qemu-virt-rv32/11.1.0/base/opt-Os",
