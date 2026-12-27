@@ -30,7 +30,7 @@ def _write_manifest(
     }
     if ratchet is not None:
         payload["ratchet"] = ratchet
-    path = root / "ci" / "checks" / "coverage_mutation_tiers.json"
+    path = root / "tests" / "coverage_mutation_tiers.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
@@ -129,6 +129,7 @@ def test_coverage_gate_rejects_missing_or_excluded_mapped_tests(tmp_path: Path, 
     root, _ = _make_sample_repo(tmp_path)
     _write_module(root, "tests/unit/core/test_boundary.py", "def test_b(): pass\n")
     _write_module(root, "tests/unit/ci/test_ci.py", "def test_c(): pass\n")
+    _write_module(root, "tests/unit/fuzz/test_fz.py", "def test_f(): pass\n")
     manifest = _write_manifest(
         root,
         tier1={
@@ -136,6 +137,7 @@ def test_coverage_gate_rejects_missing_or_excluded_mapped_tests(tmp_path: Path, 
                 "tests": [
                     "tests/unit/core/test_boundary.py",
                     "tests/unit/ci/test_ci.py",
+                    "tests/unit/fuzz/test_fz.py",
                     "tests/unit/core/missing.py",
                 ]
             },
@@ -152,6 +154,7 @@ def test_coverage_gate_rejects_missing_or_excluded_mapped_tests(tmp_path: Path, 
     assert rc == 1
     assert "test_boundary.py" in err
     assert "test_ci.py" in err
+    assert "test_fz.py" in err
     assert "missing.py" in err
 
 

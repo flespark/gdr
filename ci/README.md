@@ -143,7 +143,7 @@ python3 ci/test.py container run --profile fuzz -- --mode smoke
 | `qemu` (default) | `ci/containers/Dockerfile` | Full ARM/RISC-V QEMU matrix (`debian:trixie-slim`, xPack ARM/RISC-V GCC, QEMU, `gdb-multiarch`, SCons 4, isolated Python 2 / SCons 3 for RT-Thread 3.1.x). | Host CPU (`linux/amd64` or `linux/arm64`) |
 | `gdb12` | `ci/containers/Dockerfile.gdb12` | Minimum GDB compatibility baseline (`ubuntu:22.04`, GDB 12 / Python 3.10, pinned ARM toolchain + `qemu-system-arm`). | `linux/amd64` only |
 | `gdb-latest` | `ci/containers/Dockerfile.gdb-latest` | Upper-bound GDB compatibility environment (`debian:trixie-slim`, pinned ARM toolchain + `qemu-system-arm` + native GDB build dependencies, omitting distro `gdb-multiarch` so upstream GNU GDB is built into `/opt/gdb-latest`). | `linux/amd64` only |
-| `fuzz` | `ci/containers/Dockerfile.fuzz` | Isolated differential unwind fuzzing (`debian:trixie-slim`, pinned xPack ARM/RISC-V GCC, `AFL++`, `unicornafl`, `angr`, and `capstone` in `/opt/fuzz-venv`), dispatching `ci/fuzz/run.py` directly. | Host CPU (`linux/amd64` or `linux/arm64`) |
+| `fuzz` | `ci/containers/Dockerfile.fuzz` | Isolated differential unwind fuzzing (`debian:trixie-slim`, pinned xPack ARM/RISC-V GCC, `AFL++`, `unicornafl`, `angr`, and `capstone` in `/opt/fuzz-venv`), dispatching `tests/fuzz/run.py` directly. | Host CPU (`linux/amd64` or `linux/arm64`) |
 
 Image builds download pinned toolchains and can be large. `--no-build` requires
 an existing image. `--platform linux/amd64` or `linux/arm64` overrides the
@@ -165,7 +165,7 @@ and stay separate from `ci/testing/`:
 
 | Path | Role and usage |
 | --- | --- |
-| `ci/checks/coverage_mutation_tiers.json` | Authoritative tier manifest classifying every non-`__init__.py` production module under `src/` into Tier 1 (with per-module functional test mappings) or Tier 2 (with per-file `# pragma: no cover` ceilings). |
+| `tests/coverage_mutation_tiers.json` | Authoritative tier manifest classifying every non-`__init__.py` production module under `src/` into Tier 1 (with per-module functional test mappings) or Tier 2 (with per-file `# pragma: no cover` ceilings). |
 | `ci/checks/coverage_gate.py` | Enforces manifest completeness against `src/`, independent per-module statement and pure-branch floors (`100%`/`100%` Tier 1, `>= 95%`/`>= 95%` Tier 2) from `coverage json`, and `# pragma: no cover -- <reason>` format and ceilings. |
 | `ci/checks/mutation_gate.py` | Runs `mutmut` inside a temporary scratch copy of `src/`, `tests/`, and `ci/` using each Tier 1 module's mapped functional unit tests (`--module`, `--changed --base`, `--all`, `--show-survivors`) and enforces a `>= 95.0%` kill rate. |
 | `ci/checks/gdb_api.py` | Parses unguarded `gdb.*` attribute chains and imports from runtime packages via `ast`, pairs them with essential GDB built-in class member probes (`gdb.Value`, `gdb.Type`, `gdb.Frame`, etc.), resolves every attribute inside the target GDB's embedded Python interpreter, and verifies `source src/gdr.py` plus importing every runtime module. Accepts `--gdb`, `--expected-major`, and `--min-major`. |
@@ -209,7 +209,7 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 | Pipeline | Trigger | What it runs |
 | --- | --- | --- |
 | `validate` | `main` push, PR | `ruff`, `pyright`, `pre-commit` hooks, and two-tier unit coverage plus pragma audit (`ci/checks/coverage_gate.py`) on Python 3.14 and 3.10 in isolated virtual environments. |
-| `mutation-pr` | PR with `ifModify` (`src/**`, `ci/checks/mutation_gate.py`, `ci/checks/coverage_mutation_tiers.json`) | Installs `--group dev --group mutation` and runs `ci/checks/mutation_gate.py --changed` against `CNB_PULL_REQUEST_TARGET_SHA` (fallback `origin/${CNB_BRANCH:-main}`). |
+| `mutation-pr` | PR with `ifModify` (`src/**`, `ci/checks/mutation_gate.py`, `tests/coverage_mutation_tiers.json`) | Installs `--group dev --group mutation` and runs `ci/checks/mutation_gate.py --changed` against `CNB_PULL_REQUEST_TARGET_SHA` (fallback `origin/${CNB_BRANCH:-main}`). |
 | `mutation-tier1` | Weekly cron (`0 4 * * 0`, Sunday 04:00 Asia/Shanghai) via `cnb:apply`, `web_trigger_mutation_tier1`, `api_trigger_mutation_tier1` | Runs `ci/checks/mutation_gate.py --all` across all Tier 1 pure logic modules. |
 | `extension` | `main` push, PR | Node 24 vendor/schema check, `check-types`, `npm test`, and VSIX packaging; attaches `vscode/gdb-rtos-views.vsix` via `cnbcool/attachments` on `main` push. |
 | `compat-gdb` | `main` push; PR with `ifModify` (`src/**`, `ci/checks/gdb_api.py`, `ci/containers/Dockerfile.gdb12`) | GDB Python API compatibility checks across GDB 12 (Ubuntu 22.04 / Py 3.10), 13 (Debian bookworm / Py 3.11), 15 (Ubuntu 24.04 / Py 3.12), 16 (Debian trixie / Py 3.13), and latest (Debian sid) via `ci/scripts/gdb-api-apt.sh`, plus `matrix gdb12` Cortex-A9 closed-loop. |
@@ -217,7 +217,7 @@ Hosted verification splits responsibilities across GitHub Actions and CNB:
 | `bare-eh-frame` | `main` push, PR | `matrix bare` (RTOS-independent RV64 `.eh_frame`/`.eh_frame_hdr` CFI suite). |
 | `rtthread` | `main` push, PR | `matrix rtthread-arm-ports` → `matrix rtthread-a9` → `matrix rtthread-riscv` → `matrix rtthread-opt`. |
 | `freertos` | `main` push, PR | `matrix freertos-snapshot` → `freertos-config` → `freertos-arm-version` → `freertos-arm-m0` → `freertos-arm-m4` → `freertos-arm-m33` → `freertos-arm-smp-mpu` → `freertos-rv32` → `freertos-rv64` → `freertos-opt`. |
-| `fuzz-unwind` | `main` push, PR, `web_trigger` / `web_trigger_fuzz_unwind` (`.cnb/web_trigger.yml` `FUZZ_DURATION`), and `api_trigger` / `api_trigger_fuzz_unwind` | Runs `/opt/fuzz-venv/bin/python ci/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"` and `--mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-300}"` inside `Dockerfile.fuzz`, printing summaries/findings to console and uploading `ci/.cache/fuzz-unwind-bundle.tar.gz` via `cnbcool/attachments` (`ttl: 7`). |
+| `fuzz-unwind` | `main` push, PR, `web_trigger` / `web_trigger_fuzz_unwind` (`.cnb/web_trigger.yml` `FUZZ_DURATION`), and `api_trigger` / `api_trigger_fuzz_unwind` | Runs `/opt/fuzz-venv/bin/python tests/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"` and `--mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-300}"` inside `Dockerfile.fuzz`, printing summaries/findings to console and uploading `ci/.cache/fuzz-unwind-bundle.tar.gz` via `cnbcool/attachments` (`ttl: 7`). |
 | `publish-qemu-matrix-image`, `publish-gdb12-compat-image`, `publish-gdb-latest-compat-image`, `publish-fuzz-image` | `main` push with `ifModify` on the corresponding Dockerfile | Reuses the shared `docker:cache` image (`sync: true`, keyed by `by` / `versionBy` on the Dockerfile) and pushes `YYYYMMDD-HHMMSS` and `latest` tags to `docker.cnb.cool/flespark-2026/gdr/{qemu-matrix,gdb12-compat,gdb-latest-compat,fuzz-unwind}`. |
 | `release` | `tag_push` (`$`) | Runs `ci/release/create-archives.sh`, `vscode/scripts/build-vsix.sh`, and `ci/release/publish-cnb.sh` using the imported CNB Secret repository token. |
 
@@ -244,7 +244,7 @@ actual build outcome.
 | `checks/` | Two-tier coverage and pragma gate (`coverage_gate.py`, `coverage_mutation_tiers.json`), isolated Tier 1 mutation gate (`mutation_gate.py`), docs gate (`docs_gate.py`), GDB Python API compatibility check (`gdb_api.py`), and embedded-Python/ISA preflight (`gdb-python.sh`). |
 | `scripts/` | Container helper scripts (`gdb-api-apt.sh`, `build_latest_gdb.py`). |
 | `containers/` | Image definitions (`Dockerfile`, `Dockerfile.gdb12`, `Dockerfile.gdb-latest`, `Dockerfile.fuzz`). |
-| `fuzz/` | Differential unwind fuzzing corpus, `angr` seed synthesis, `unicornafl` harness, oracle, and triage ([fuzz README](fuzz/README.md)). |
+| `fuzz/` | Differential unwind fuzzing corpus, `angr` seed synthesis, `unicornafl` harness, oracle, and triage ([fuzz README](../tests/fuzz/README.md)). |
 | `release/` | Source archive creation, changelog extraction, and CNB Release publishing. |
 | `fixture/freertos/build.sh`, `fixture/freertos/lib.sh` | FreeRTOS compilation and artifact installation ([FreeRTOS fixture README](fixture/freertos/README.md)). |
 | `fixture/rtthread/build.sh` | RT-Thread BSP cloning, patches, and compilation ([RT-Thread fixture README](fixture/rtthread/README.md)). |

@@ -254,7 +254,7 @@ def container_command(
     if profile == "fuzz":
         container_cmd = [
             "/opt/fuzz-venv/bin/python",
-            "ci/fuzz/run.py",
+            "tests/fuzz/run.py",
             *(forwarded or ["--mode", "smoke"]),
         ]
     else:

@@ -973,7 +973,7 @@ def test_container_fuzz_profile_supports_both_arches_and_dispatches_runner(monke
     default_run_cmd = commands[-1]
     assert default_run_cmd[-4:] == [
         "/opt/fuzz-venv/bin/python",
-        "ci/fuzz/run.py",
+        "tests/fuzz/run.py",
         "--mode",
         "smoke",
     ]
@@ -989,7 +989,7 @@ def test_container_fuzz_profile_supports_both_arches_and_dispatches_runner(monke
     custom_run_cmd = commands[-1]
     assert custom_run_cmd[-6:] == [
         "/opt/fuzz-venv/bin/python",
-        "ci/fuzz/run.py",
+        "tests/fuzz/run.py",
         "--mode",
         "campaign",
         "--duration",

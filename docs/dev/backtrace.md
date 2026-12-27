@@ -290,7 +290,7 @@ The operational limits below apply across bare-metal and all RTOS adapters:
   and cached fixture ELFs cover per-PC Cortex-M and RISC-V scheduler switches.
   Live QEMU/GDB suites remain the sole gate for `ValidationLevel = "live"` port
   support and IRQ, fault, and scheduler acceptance. See
-  [`ci/fuzz/README.md`](../../ci/fuzz/README.md).
+  [`tests/fuzz/README.md`](../../tests/fuzz/README.md).
 - **Unicorn exclusions**: Armv8-M Baseline has no supported CPU model. Armv6-M
   and Armv7-M have no VFP. Armv7-A scheduler switches, Armv8-M MPU, SMP, and
   TrustZone switches, and hardware fault suites are outside the current Unicorn

@@ -1,6 +1,7 @@
 # Unwind Fuzzing and Fixture Verification
 
-The runner under `ci/fuzz/` uses Unicorn to compare the pure GDR unwinder
+The Unicorn verification suites under `tests/fuzz/` (dispatched through the
+unified `python3 ci/test.py fuzz <mode>` CLI) compare the pure GDR unwinder
 against a dynamic shadow stack, verify compiled task initializers against
 saved-frame decoders, and verify both task call stacks across scheduler
 switches. See [`docs/dev/testing.md`](../../docs/dev/testing.md) for the
@@ -10,45 +11,44 @@ operational limits.
 
 ## Container and host commands
 
-Host unit tests and `--mode corpus` / `--mode replay` run with the default
-`dev` group. Host smoke emulation (`--mode smoke --no-angr`),
-`--mode init-slice`, and `--mode switch-step` use the optional `fuzz-smoke`
-group, which supplies Unicorn. Full `angr` seed synthesis and `AFL++` /
+Host unit tests (`tests/unit/fuzz/`) and `corpus` / `replay` modes run with the
+default `dev` group. Host smoke emulation (`smoke --no-angr`), `init-slice`,
+and `switch-step` automatically synchronize an isolated `fuzz-smoke` cache
+environment supplying Unicorn. Full `angr` seed synthesis and `AFL++` /
 `unicornafl` campaigns run inside the isolated Podman image defined in
-[`ci/containers/Dockerfile.fuzz`](../containers/Dockerfile.fuzz)
+[`ci/containers/Dockerfile.fuzz`](../../ci/containers/Dockerfile.fuzz)
 (`/opt/fuzz-venv`, xPack ARM `15.2.1-1.1` and RISC-V `15.2.0-1` GCC, `AFL++`,
 `unicornafl`, `unicorn`, `angr`, and `capstone`).
 
 ```bash
 # Host-side corpus build and static ELF/unwind-table validation
-uv run python ci/fuzz/run.py --mode corpus
+python3 ci/test.py fuzz corpus
 
-# Host-side parallel deterministic smoke check (optional fuzz-smoke group; --jobs defaults to auto)
-uv run --locked --group fuzz-smoke python ci/fuzz/run.py --mode smoke --no-angr
-uv sync --locked --group dev -q
+# Host-side parallel deterministic smoke check (--jobs defaults to auto)
+python3 ci/test.py fuzz smoke --no-angr
 
 # Host-side unit tests for fuzzing helpers and CLI modes
-uv run pytest tests/unit/ci/test_fuzz_*.py
+uv run pytest tests/unit/fuzz
 
 # Container image build and parallel smoke run via ci/test.py
 python3 ci/test.py container build --profile fuzz
-python3 ci/test.py container run --profile fuzz -- --mode smoke
+python3 ci/test.py container run --profile fuzz -- fuzz smoke
 
 # Bounded parallel AFL++ + unicornafl campaign inside the fuzz container
 python3 ci/test.py container run --profile fuzz --no-build -- \
-  --mode campaign --duration 120 --target armv7em-fpu
+  fuzz campaign --duration 120 --target armv7em-fpu
 ```
 
-## `run.py` modes
+## `fuzz` subcommand modes
 
 | Mode | Required dependencies | Outputs under `ci/.cache/fuzz/` | Contract |
 | --- | --- | --- | --- |
-| `--mode corpus` | Host Python + xPack GCC | `corpus/manifest.json`, `corpus/summary.json` | Compiles all selected cells atomically and verifies ELF loading, unwind-table parsing, and control-flow pre-decoding. |
-| `--mode smoke` | `unicorn` (`--group fuzz-smoke` or container) + optional `angr` | `seeds/<cell>/`, `telemetry.json`, `findings/` | Synthesizes or loads cached seeds and runs up to `--max-seeds` inputs per cell in Unicorn (parallelized via `--jobs`), exiting non-zero on any defect. |
-| `--mode campaign --duration N` | `afl-fuzz`, `unicornafl` (container) | `campaign/<cell>/`, `campaign_report.json`, `findings/` | Splits `--duration` wall-clock seconds across `--jobs` parallel worker batches, drives persistent `afl-fuzz -U` / `afl-worker` fork-server runs, minimizes crashes, exits non-zero if any cell aborts or reports a defect, and records findings. |
-| `--mode replay --finding PATH` | Host Python | Optional `--promote PATH` pytest file | Rebuilds the compact ELF, re-evaluates unwinding, and optionally exports a standalone regression test. |
-| `--mode init-slice` | Unicorn and cross-compilers for generated slices | `rtos_slices/`, `init_slice_report.json` | Executes compiled task stack initializers and checks their decoded initial frames across stack-top alignments. |
-| `--mode switch-step` | Unicorn and cached fixture ELFs | `switch_step_report.json` | Checks scheduler classification, ownership, and task call stacks at recorded pre-instruction PCs. |
+| `corpus` | Host Python + xPack GCC | `corpus/manifest.json`, `corpus/summary.json` | Compiles all selected cells atomically and verifies ELF loading, unwind-table parsing, and control-flow pre-decoding. |
+| `smoke` | `unicorn` (`fuzz-smoke` group or container) + optional `angr` | `seeds/<cell>/`, `telemetry.json`, `findings/` | Synthesizes or loads cached seeds and runs up to `--max-seeds` inputs per cell in Unicorn (parallelized via `--jobs`), exiting non-zero on any defect. |
+| `campaign --duration N` | `afl-fuzz`, `unicornafl` (container) | `campaign/<cell>/`, `campaign_report.json`, `findings/` | Splits `--duration` wall-clock seconds across `--jobs` parallel worker batches, drives persistent `afl-fuzz -U` / `afl-worker` fork-server runs, minimizes crashes, exits non-zero if any cell aborts or reports a defect, and records findings. |
+| `replay --finding PATH` | Host Python | Optional `--promote PATH` pytest file | Rebuilds the compact ELF, re-evaluates unwinding, and optionally exports a standalone regression test. |
+| `init-slice` | Unicorn and cross-compilers for generated slices | `rtos_slices/`, `init_slice_report.json` | Executes compiled task stack initializers and checks their decoded initial frames across stack-top alignments. |
+| `switch-step` | Unicorn and cached fixture ELFs | `switch_step_report.json` | Checks scheduler classification, ownership, and task call stacks at recorded pre-instruction PCs. |
 
 Common filters and controls: `--target <name>` (repeatable), `--cell <cell_id>`
 (repeatable), `--jobs <auto|N>` (defaults to `auto`, scaled to available CPU
@@ -58,7 +58,7 @@ cores / cgroup quota), `--rebuild`, `--no-angr`, `--cache-dir <dir>`,
 
 ## Corpus targets and ISA matrix
 
-Micro-benchmark C and assembly sources under `ci/fuzz/corpus/targets/` link
+Micro-benchmark C and assembly sources under `tests/fuzz/corpus/targets/` link
 against flat bare-metal linker scripts exporting `fuzz_entry`,
 `fuzz_root_sentinel`, and stack bounds. Any compiler failure, empty `.text`, or
 missing required metadata aborts publication before writing
@@ -118,18 +118,19 @@ replayed or promoted into standalone host regressions under `tests/unit/core/`
 with:
 
 ```bash
-uv run python ci/fuzz/run.py --mode replay \
+python3 ci/test.py fuzz replay \
   --finding ci/.cache/fuzz/findings/<cell_id>/<finding_id>/finding.json \
   --promote tests/unit/core/test_promoted_<id>.py
 ```
 
 ## Initial-stack verification
 
-`--mode init-slice` runs compiled RT-Thread and FreeRTOS task stack
-initializers in Unicorn across both standalone `-O0`–`-Ofast` port slices under
-`ci/fuzz/corpus/rtos_slices/` and cached RTOS fixture ELFs under
-`ci/.cache/fixtures/`. It sweeps stack-top alignments and compares the returned
-stack pointer and decoded initial frame against the expected initializer ABI.
+`init-slice` runs compiled RT-Thread and FreeRTOS task stack initializers in
+Unicorn across both standalone `-O0`–`-Ofast` port slices under
+`tests/fuzz/corpus/rtos_slices/` and cached RTOS fixture ELFs under
+`ci/.cache/fixtures/` (including orthogonal `opt-*` builds). It sweeps
+stack-top alignments and compares the returned stack pointer and decoded
+initial frame against the expected initializer ABI.
 
 Use `--source all|slices|fixtures` to select ELF inputs (default `all`). Use
 `--fixtures-dir` to select a fixture cache, `--rtos` to select an RTOS,
@@ -137,15 +138,13 @@ repeatable `--target` to select targets, and `--rebuild` to recompile generated
 slices.
 
 ```bash
-uv run --locked --group fuzz-smoke python ci/fuzz/run.py --mode init-slice \
-  --source fixtures --rtos rtthread --target microbit
-uv sync --locked --group dev -q
+python3 ci/test.py fuzz init-slice --source fixtures --rtos rtthread --target microbit
 ```
 
 ## Scheduler-switch verification
 
-`--mode switch-step` executes compiled scheduler-switch handlers from cached
-RT-Thread and FreeRTOS fixture ELFs in Unicorn, modeling Cortex-M system
+`switch-step` executes compiled scheduler-switch handlers from cached RT-Thread
+and FreeRTOS fixture ELFs in Unicorn, modeling Cortex-M system
 control/VFP/exception-return semantics and RISC-V Machine-mode trap/interrupt
 semantics. It verifies both ground-truth task call stacks before switching and
 confirms the resumed task matches the incoming frame.
@@ -160,14 +159,12 @@ is a defect, while ordinary helper instructions are counted separately.
 
 Use `--fixtures-dir`, `--rtos`, repeatable `--target`, `--elf`, or `--scenario`
 to narrow the run. Both verification modes save JSON reports under
-`--cache-dir` and exit non-zero on defects or errors.
+`--cache-dir` (plus structured summaries under `ci/.cache/reports/fuzz/`) and
+exit non-zero on defects or errors.
 
 ```bash
-uv run --locked --group fuzz-smoke python ci/fuzz/run.py --mode switch-step \
-  --rtos freertos --target microbit --scenario pendsv
-uv run --locked --group fuzz-smoke python ci/fuzz/run.py --mode smoke --no-angr \
-  --include-init-slice --include-switch-step
-uv sync --locked --group dev -q
+python3 ci/test.py fuzz switch-step --rtos freertos --target microbit --scenario pendsv
+python3 ci/test.py fuzz smoke --no-angr --include-init-slice --include-switch-step
 ```
 
 The smoke inclusion flags write the selected check summaries to

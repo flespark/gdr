@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from ci.fuzz.corpus import build
-from ci.fuzz.shadow_stack import ShadowStackTracker, StaticControlFlowTable
 from core.elf import ElfImage
+from tests.fuzz.corpus import build
+from tests.fuzz.shadow_stack import ShadowStackTracker, StaticControlFlowTable
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,

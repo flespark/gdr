@@ -5,9 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from ci.fuzz.corpus.build import BuiltArtifact
-from ci.fuzz.harness.runner import SnapshotEvaluation
-from ci.fuzz.shadow_stack import StaticControlFlowTable
 from core.backtrace.unwind import UnwindMetadata
 from core.backtrace.unwind_epilogue import (
     MAX_EPILOGUE_BYTES,
@@ -18,6 +15,9 @@ from core.backtrace.unwind_types import MAX_FRAMES
 from core.elf import cpu_of
 from core.insn_arm import decode_arm
 from core.insn_thumb import decode_thumb
+from tests.fuzz.corpus.build import BuiltArtifact
+from tests.fuzz.harness.runner import SnapshotEvaluation
+from tests.fuzz.shadow_stack import StaticControlFlowTable
 
 Classification = Literal["pass", "defect", "expected_fail_closed"]
 

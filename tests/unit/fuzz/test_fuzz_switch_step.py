@@ -11,16 +11,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from ci.fuzz import switch_step
-from ci.fuzz.corpus.rtos_slices.build import Rtos
-from ci.fuzz.slice_init import DEFAULT_FIXTURES_DIR, PAGE_SIZE, InitSliceTarget
-from ci.fuzz.switch_step import (
-    StackBounds,
-    SwitchScenario,
-    SwitchScenarioTrace,
-    SwitchStepSnapshot,
-    SwitchTask,
-)
 from core.backtrace.unwind import SeedFrame, UnwindMetadata
 from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
 from core.elf import EM_ARM, EM_RISCV, SHF_EXECINSTR, ElfImage, ElfSection
@@ -28,6 +18,16 @@ from freertos.backtrace.arm_scheduler_switch import SchedulerProfile
 from freertos.backtrace.riscv_scheduler_switch import (
     RiscvSchedulerProfile,
     RiscvSchedulerStage,
+)
+from tests.fuzz import switch_step
+from tests.fuzz.corpus.rtos_slices.build import Rtos
+from tests.fuzz.slice_init import DEFAULT_FIXTURES_DIR, PAGE_SIZE, InitSliceTarget
+from tests.fuzz.switch_step import (
+    StackBounds,
+    SwitchScenario,
+    SwitchScenarioTrace,
+    SwitchStepSnapshot,
+    SwitchTask,
 )
 from tests.unit.core.oracle_support import SectionSpec, build_elf
 

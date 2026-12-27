@@ -10,8 +10,6 @@ from typing import Any
 
 import pytest
 
-from ci.fuzz.harness import runner
-from ci.fuzz.shadow_stack import ShadowFrame
 from core.backtrace.unwind import UnwindMetadata
 from core.backtrace.unwind_types import MAX_FRAME_READ
 from core.elf import (
@@ -19,6 +17,8 @@ from core.elf import (
     RISCV_CONVENTION,
     ElfImage,
 )
+from tests.fuzz.harness import runner
+from tests.fuzz.shadow_stack import ShadowFrame
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,

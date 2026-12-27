@@ -13,8 +13,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ci.fuzz.harness.runner import ExecutionSnapshot, SnapshotEvaluation
-from ci.fuzz.oracle import OracleCellPolicy, OracleVerdict
 from core.elf import (
     SHF_EXECINSTR,
     SHT_ARM_EXIDX,
@@ -22,6 +20,8 @@ from core.elf import (
     SHT_PROGBITS,
     ElfImage,
 )
+from tests.fuzz.harness.runner import ExecutionSnapshot, SnapshotEvaluation
+from tests.fuzz.oracle import OracleCellPolicy, OracleVerdict
 
 SHF_ALLOC = 0x2
 

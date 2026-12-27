@@ -10,10 +10,10 @@ GDR verifies its runtime across three complementary Python tiers:
 - **Closed-loop suites (`tests/integration/`)**: live QEMU/GDB and static-ELF
   tests against real firmware images that catch silent kernel-state decode
   drift when Python code raises no exception.
-- **Unwind and fixture verification (`ci/fuzz/`)**: differential unwinding of
+- **Unwind and fixture verification (`tests/fuzz/`)**: differential unwinding of
   optimized Arm and RISC-V builds, initial-stack verification, and
   scheduler-switch invariants. See
-  [Unwind fuzzing and fixture verification](#cifuzz--unwind-fuzzing-and-fixture-verification).
+  [Unwind fuzzing and fixture verification](#testsfuzz--unwind-fuzzing-and-fixture-verification).
 
 The VS Code extension has a separate Node 24 test suite under `vscode/test/`
 covering pure panel/transport logic plus an optional QEMU/GDB live-session
@@ -38,7 +38,7 @@ tests/
     core/              core modules, decoders/unwinder, static invariants, differential oracles
     rtthread/          RT-Thread adapter, layouts, diagnostics, backtrace/scheduler profiles
     freertos/          FreeRTOS adapter, layouts, objects, heap, backtrace/scheduler profiles
-    ci/                shared integration runner (ci/testing/), coverage/mutation gates, and host ci/fuzz/ tests
+    ci/                shared integration runner (ci/testing/), coverage/mutation gates, and host tests/fuzz/ tests
   support/             RTOS-neutral harnesses, session transport, independent profiles/oracles
   integration/         closed-loop suites against real firmware (driven via ci/test.py)
     conftest.py        session-scoped QEMU/GDB fixtures and lane collection filter
@@ -53,7 +53,7 @@ tests/
 `uv run pytest tests/unit --cov --cov-report=term-missing --cov-report=json:/tmp/coverage.json`
 measures statement and branch coverage across all non-`__init__.py` production
 modules under `src/`, and `ci/checks/coverage_gate.py` enforces two per-module
-tiers declared in `ci/checks/coverage_mutation_tiers.json` with zero cached
+tiers declared in `tests/coverage_mutation_tiers.json` with zero cached
 fixtures:
 
 - **Tier 1 (pure logic)**: `100%` statement and `100%` pure-branch coverage,
@@ -122,7 +122,7 @@ Locate existing unit tests and place new cases by following four conventions:
   the shared integration framework (`ci/testing/`),
   `tests/unit/ci/test_coverage_mutation_gates.py` tests
   `ci/checks/coverage_gate.py` and `ci/checks/mutation_gate.py`, and `tests/unit/ci/test_fuzz_*.py` exercises
-  host `ci/fuzz/` logic in the default dev environment. Tests that execute an
+  host `tests/fuzz/` logic in the default dev environment. Tests that execute an
   initializer or switch in Unicorn use the optional `fuzz-smoke` group. Keep
   other standalone scripts under `ci/checks/`, `ci/scripts/`, and `ci/release/`
   outside these suites.
@@ -168,9 +168,9 @@ session-scoped `qemu` / `gdb` fixtures and per-test `gdb_session`, and isolates
 - **RTOS-independent unwind encodings**: place standalone DWARF CFI encoding
   and `.eh_frame_hdr` checks in `tests/integration/bare/test_eh_frame.py`.
 
-### `ci/fuzz/` — Unwind fuzzing and fixture verification
+### `tests/fuzz/` — Unwind fuzzing and fixture verification
 
-Host-side Unicorn harnesses under `ci/fuzz/` exercise GDR's GDB-independent
+Host-side Unicorn harnesses under `tests/fuzz/` exercise GDR's GDB-independent
 unwinding, profile-selection, and scheduler-classification layers directly:
 differential unwinder fuzzing with offline concolic seed synthesis in
 `--mode smoke` and `--mode campaign`, multi-optimization initial-stack parity
@@ -186,7 +186,7 @@ default developer installs stay lightweight. Confirmed defects promote into
 standalone deterministic unit regressions under `tests/unit/`, while live
 QEMU/GDB suites in `tests/integration/` remain the sole gate for
 `ValidationLevel = "live"` port support, kernel layouts, hardware faults, and
-GDB wire behavior. See [`ci/fuzz/README.md`](../../ci/fuzz/README.md) for
+GDB wire behavior. See [`tests/fuzz/README.md`](../../tests/fuzz/README.md) for
 commands, fixture inputs, and regression promotion.
 
 ## Closed-loop verification flow

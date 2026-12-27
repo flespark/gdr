@@ -1,4 +1,4 @@
-"""Host-only unit tests for ci/fuzz/run.py (zero angr/unicornafl required)."""
+"""Host-only unit tests for tests/fuzz/run.py (zero angr/unicornafl required)."""
 
 from __future__ import annotations
 
@@ -12,20 +12,20 @@ from unittest.mock import Mock
 
 import pytest
 
-from ci.fuzz import run as fuzz_run
-from ci.fuzz import slice_init, switch_step
-from ci.fuzz.corpus.build import BuiltArtifact, CorpusBuildError
-from ci.fuzz.harness.runner import (
+from core.backtrace.unwind import UnwindFrame, UnwindMetadata, UnwindResult
+from core.elf import ARM_CONVENTION, ElfImage
+from tests.fuzz import run as fuzz_run
+from tests.fuzz import slice_init, switch_step
+from tests.fuzz.corpus.build import BuiltArtifact, CorpusBuildError
+from tests.fuzz.harness.runner import (
     ExecutionSnapshot,
     RunOutcome,
     SnapshotEvaluation,
     StackReaderStats,
 )
-from ci.fuzz.oracle import OracleCellPolicy, classify_evaluation
-from ci.fuzz.shadow_stack import ShadowFrame
-from ci.fuzz.triage import build_finding_record, save_finding
-from core.backtrace.unwind import UnwindFrame, UnwindMetadata, UnwindResult
-from core.elf import ARM_CONVENTION, ElfImage
+from tests.fuzz.oracle import OracleCellPolicy, classify_evaluation
+from tests.fuzz.shadow_stack import ShadowFrame
+from tests.fuzz.triage import build_finding_record, save_finding
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,

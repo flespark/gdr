@@ -7,10 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ci.fuzz.harness.runner import ExecutionSnapshot, evaluate_snapshot
-from ci.fuzz.oracle import OracleCellPolicy, classify_evaluation
-from ci.fuzz.shadow_stack import ShadowFrame
-from ci.fuzz.triage import (
+from core.backtrace.unwind import SeedFrame, UnwindMetadata, unwind_chain
+from core.elf import ARM_CONVENTION, ElfImage
+from tests.fuzz.harness.runner import ExecutionSnapshot, evaluate_snapshot
+from tests.fuzz.oracle import OracleCellPolicy, classify_evaluation
+from tests.fuzz.shadow_stack import ShadowFrame
+from tests.fuzz.triage import (
     build_finding_record,
     finding_fingerprint,
     load_finding,
@@ -19,8 +21,6 @@ from ci.fuzz.triage import (
     rebuild_elf_from_finding,
     save_finding,
 )
-from core.backtrace.unwind import SeedFrame, UnwindMetadata, unwind_chain
-from core.elf import ARM_CONVENTION, ElfImage
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,

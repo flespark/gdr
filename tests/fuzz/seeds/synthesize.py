@@ -13,9 +13,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from ci.fuzz.shadow_stack import StaticControlFlowTable
 from core.elf import EM_ARM, EM_RISCV, ElfImage, cpu_of
 from core.insn_thumb import decode_thumb
+from tests.fuzz.shadow_stack import StaticControlFlowTable
 
 INPUT_BUF_ADDR = 0x30000000
 DEFAULT_MAX_INPUT_BYTES = 64

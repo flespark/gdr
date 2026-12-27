@@ -8,11 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ci.fuzz.shadow_stack import (
-    ShadowFrame,
-    ShadowStackTracker,
-    StaticControlFlowTable,
-)
 from core.backtrace.unwind import SeedFrame, UnwindMetadata, UnwindResult, unwind_chain
 from core.backtrace.unwind_types import MAX_FRAME_READ, MAX_FRAMES
 from core.elf import (
@@ -21,6 +16,11 @@ from core.elf import (
     Cpu,
     ElfImage,
     cpu_of,
+)
+from tests.fuzz.shadow_stack import (
+    ShadowFrame,
+    ShadowStackTracker,
+    StaticControlFlowTable,
 )
 
 DEFAULT_MAX_INSTRUCTIONS = 50_000

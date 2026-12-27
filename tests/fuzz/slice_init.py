@@ -182,12 +182,26 @@ def discover_fixture_targets(fixtures_dir: Path) -> tuple[InitSliceTarget, ...]:
         root = fixtures_dir / rtos
         for path in sorted(root.rglob(f"{rtos}.elf")):
             relative = path.relative_to(root)
-            if len(relative.parts) not in (3, 4):
+            dir_parts = relative.parts[:-1]
+            if len(dir_parts) < 2:
                 continue
-            board, version_text = relative.parts[:2]
+            board, version_text = dir_parts[:2]
             version = parse_version(version_text)
-            variant = relative.parts[2] if len(relative.parts) == 4 else "default"
-            if board not in boards or version is None:
+            variant = "default"
+            opt_flag: str | None = None
+            tc_segment: str | None = None
+            extra_invalid = False
+            for segment in dir_parts[2:]:
+                if segment.startswith("opt-"):
+                    opt_flag = f"-{segment[4:]}"
+                elif segment.startswith("tc-"):
+                    tc_segment = segment
+                elif variant == "default":
+                    variant = segment
+                else:
+                    extra_invalid = True
+                    break
+            if extra_invalid or board not in boards or version is None:
                 continue
             if board == "cortex-a9" and version[0] != 4:
                 continue
@@ -222,9 +236,19 @@ def discover_fixture_targets(fixtures_dir: Path) -> tuple[InitSliceTarget, ...]:
                     and macros.get("configENABLE_FPU") == "1"
                 )
             )
+            target_id = f"fixture/{rtos}/{board}/{version_text}/{variant}"
+            if opt_flag:
+                target_id = f"{target_id}/opt-{opt_flag.lstrip('-')}"
+            if tc_segment:
+                target_id = f"{target_id}/{tc_segment}"
+            inferred_opt = opt_flag or (
+                "-O0"
+                if (macros.get("__NO_INLINE__") == "1" and "__OPTIMIZE__" not in macros)
+                else None
+            )
             targets.append(
                 InitSliceTarget(
-                    target_id=f"fixture/{rtos}/{board}/{version_text}/{variant}",
+                    target_id=target_id,
                     source_kind="fixture",
                     elf_path=path,
                     rtos=rtos,
@@ -232,12 +256,7 @@ def discover_fixture_targets(fixtures_dir: Path) -> tuple[InitSliceTarget, ...]:
                     isa=isa,
                     arch=arch,
                     variant=variant,
-                    opt_flag="-O0"
-                    if (
-                        macros.get("__NO_INLINE__") == "1"
-                        and "__OPTIMIZE__" not in macros
-                    )
-                    else None,
+                    opt_flag=inferred_opt,
                     init_symbol=init,
                     arg_convention=arg_convention,
                     expected_fill_byte=0x23 if rtos == "rtthread" else 0xA5,

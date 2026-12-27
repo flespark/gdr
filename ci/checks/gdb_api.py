@@ -23,13 +23,29 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_ROOTS: tuple[str, ...] = (
-    "src/gdr.py",
-    "src/core",
-    "src/rtthread",
-    "src/freertos",
-)
+DEFAULT_SRC_DIR: str = "src"
 MIN_EMBEDDED_PYTHON: tuple[int, int] = (3, 10)
+
+
+def discover_runtime_roots(repo_root: Path) -> tuple[str, ...]:
+    """Discover the entry module and package roots under ``src/`` dynamically."""
+    src_dir = repo_root / DEFAULT_SRC_DIR
+    if not src_dir.is_dir():
+        return ()
+    roots: list[str] = []
+    entry = src_dir / "gdr.py"
+    if entry.is_file():
+        roots.append(f"{DEFAULT_SRC_DIR}/gdr.py")
+    for child in sorted(src_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith((".", "_")):
+            continue
+        if any(
+            p.suffix == ".py" and "__pycache__" not in p.parts
+            for p in child.rglob("*.py")
+        ):
+            roots.append(f"{DEFAULT_SRC_DIR}/{child.name}")
+    return tuple(roots)
+
 
 # Methods and descriptors GDR calls on objects returned by GDB APIs. Because
 # AST chains rooted at ``gdb`` stop at call boundaries (e.g.
@@ -170,11 +186,12 @@ class _GdbApiVisitor(ast.NodeVisitor):
 
 
 def collect_gdb_api_usage(
-    repo_root: Path, roots: Iterable[str] = DEFAULT_ROOTS
+    repo_root: Path, roots: Iterable[str] | None = None
 ) -> list[ApiUsage]:
     """Scan *roots* under *repo_root* and return all static ``gdb.*`` usages."""
+    resolved_roots = discover_runtime_roots(repo_root) if roots is None else roots
     usages: list[ApiUsage] = []
-    for path in _iter_python_files(repo_root, roots):
+    for path in _iter_python_files(repo_root, resolved_roots):
         rel_path = path.relative_to(repo_root).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel_path)
         visitor = _GdbApiVisitor(rel_path)
@@ -185,11 +202,12 @@ def collect_gdb_api_usage(
 
 
 def collect_runtime_modules(
-    repo_root: Path, roots: Iterable[str] = DEFAULT_ROOTS
+    repo_root: Path, roots: Iterable[str] | None = None
 ) -> list[str]:
     """Return importable package/module names under the runtime package roots."""
+    resolved_roots = discover_runtime_roots(repo_root) if roots is None else roots
     modules: list[str] = []
-    for entry in roots:
+    for entry in resolved_roots:
         target = repo_root / entry
         if not target.is_dir():
             continue
@@ -216,13 +234,16 @@ def parse_gdb_major(version_text: str) -> int | None:
 def build_probe_payload(
     repo_root: Path,
     *,
-    roots: Iterable[str] = DEFAULT_ROOTS,
+    roots: Iterable[str] | None = None,
     expected_major: int | None = None,
     min_major: int | None = None,
     verify_imports: bool = True,
 ) -> dict[str, object]:
     """Assemble the JSON payload consumed by the in-GDB probe script."""
-    usages = collect_gdb_api_usage(repo_root, roots)
+    resolved_roots = (
+        discover_runtime_roots(repo_root) if roots is None else tuple(roots)
+    )
+    usages = collect_gdb_api_usage(repo_root, resolved_roots)
     grouped: dict[str, list[str]] = defaultdict(list)
     for usage in usages:
         grouped[usage.chain].append(f"{usage.path}:{usage.lineno}")
@@ -235,7 +256,9 @@ def build_probe_payload(
         "repo_root": str(repo_root.resolve()),
         "chains": dict(sorted(grouped.items())),
         "class_chains": class_chains,
-        "modules": collect_runtime_modules(repo_root, roots) if verify_imports else [],
+        "modules": collect_runtime_modules(repo_root, resolved_roots)
+        if verify_imports
+        else [],
         "expected_major": expected_major,
         "min_major": min_major,
         "min_python": list(MIN_EMBEDDED_PYTHON),
@@ -337,7 +360,7 @@ def run_gdb_api_check(
     gdb_bin: str,
     repo_root: Path,
     *,
-    roots: Iterable[str] = DEFAULT_ROOTS,
+    roots: Iterable[str] | None = None,
     expected_major: int | None = None,
     min_major: int | None = None,
     verify_imports: bool = True,
@@ -425,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[2],
-        help="Repository root containing src/{gdr.py,core/,rtthread/,freertos/}",
+        help="Repository root containing src/ runtime packages",
     )
     parser.add_argument(
         "--expected-major",

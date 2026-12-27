@@ -21,7 +21,7 @@ Record an explicit disposition for every sibling: **Applied symmetrically** (cha
 
 ## Check 2: Symmetric peer naming
 
-When a second architecture, variant, or domain joins a module or package, qualify **all** peers symmetrically at both file level (`arm_scheduler_switch.py` alongside `riscv_scheduler_switch.py`; `unwind_arm.py` alongside `unwind_riscv.py`) and in-file symbol level (`arm_*` alongside `riscv_*`). Update all imports, [`docs/dev/architecture.md`](../../../docs/dev/architecture.md) (diagram and inventory), `tests/unit/core/test_boundary.py`, and `ci/checks/coverage_mutation_tiers.json` in the same change.
+When a second architecture, variant, or domain joins a module or package, qualify **all** peers symmetrically at both file level (`arm_scheduler_switch.py` alongside `riscv_scheduler_switch.py`; `unwind_arm.py` alongside `unwind_riscv.py`) and in-file symbol level (`arm_*` alongside `riscv_*`). Update all imports, [`docs/dev/architecture.md`](../../../docs/dev/architecture.md) (diagram and inventory), `tests/unit/core/test_boundary.py`, and `tests/coverage_mutation_tiers.json` in the same change.
 
 ## Check 3: Shared `src/core/` reuse and orphaned-symbol cleanup
 
@@ -47,7 +47,7 @@ Whenever a production module is added, moved, renamed, or removed, synchronize a
 - The ASCII layering diagram in [`docs/dev/architecture.md`](../../../docs/dev/architecture.md).
 - The sole per-file responsibility inventory table in [`docs/dev/architecture.md`](../../../docs/dev/architecture.md).
 - The module/layer map in `tests/unit/core/test_boundary.py` (for `src/core/` modules).
-- The coverage/mutation tier manifest in `ci/checks/coverage_mutation_tiers.json`.
+- The coverage/mutation tier manifest in `tests/coverage_mutation_tiers.json`.
 
 ## Check 6: Behavioral contracts and dispatch hygiene
 

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_MANIFEST_REL: str = "ci/checks/coverage_mutation_tiers.json"
+DEFAULT_MANIFEST_REL: str = "tests/coverage_mutation_tiers.json"
 
 DEFAULT_THRESHOLDS: dict[str, float] = {
     "tier1_statement": 100.0,
@@ -30,7 +30,10 @@ EXCLUDED_MUTATION_TEST_FILES: frozenset[str] = frozenset(
         "tests/unit/core/test_code_hygiene.py",
     }
 )
-EXCLUDED_MUTATION_TEST_PREFIXES: tuple[str, ...] = ("tests/unit/ci/",)
+EXCLUDED_MUTATION_TEST_PREFIXES: tuple[str, ...] = (
+    "tests/unit/ci/",
+    "tests/unit/fuzz/",
+)
 
 _PRAGMA_RE = re.compile(r"#\s*pragma:\s*no\s+cover\b(.*)$", re.IGNORECASE)
 _REASON_SUFFIX_RE = re.compile(r"^\s*--\s+\S")
@@ -129,7 +132,7 @@ def _parse_thresholds(raw: Any, errors: list[str]) -> dict[str, float]:
         if key not in raw:
             continue
         value = raw[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, int | float):
             errors.append(f"threshold {key!r} must be a number, got {value!r}")
             continue
         thresholds[key] = float(value)
@@ -220,7 +223,7 @@ def _validate_ratchet(
         for metric in ("statement", "branch"):
             if metric in limits:
                 val = limits[metric]
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                if isinstance(val, bool) or not isinstance(val, int | float):
                     errors.append(f"ratchet {mod!r}.{metric} must be numeric")
                 else:
                     parsed[metric] = float(val)

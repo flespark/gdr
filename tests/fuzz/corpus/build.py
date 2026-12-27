@@ -904,9 +904,11 @@ def build_corpus(
     selected = tuple(cells) if cells is not None else default_matrix()
     if not selected:
         raise CorpusBuildError("corpus cell matrix is empty")
+    families: set[CompilerFamily] = {cell.compiler_family for cell in selected}
     toolchains: dict[CompilerFamily, ToolchainPaths] = {}
-    for family in sorted({cell.compiler_family for cell in selected}):
-        toolchains[family] = resolve_toolchain(family)
+    for family in ("arm", "riscv"):
+        if family in families:
+            toolchains[family] = resolve_toolchain(family)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=output_dir) as tmp:

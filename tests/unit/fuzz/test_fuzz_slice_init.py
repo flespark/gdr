@@ -12,18 +12,18 @@ from pathlib import Path
 
 import pytest
 
-from ci.fuzz import slice_init
-from ci.fuzz.corpus.build import ROOT, CorpusBuildError, resolve_toolchain
-from ci.fuzz.corpus.rtos_slices.build import (
+from core.elf import EM_ARM, EM_RISCV, ElfImage
+from core.stack_frame_parser import SavedStackContext, StackContextSelection
+from freertos.backtrace import unwind as freertos
+from rtthread.backtrace import unwind as rtthread
+from tests.fuzz import slice_init
+from tests.fuzz.corpus.build import ROOT, CorpusBuildError, resolve_toolchain
+from tests.fuzz.corpus.rtos_slices.build import (
     BuiltSliceArtifact,
     Rtos,
     build_rtos_slices,
     default_slice_matrix,
 )
-from core.elf import EM_ARM, EM_RISCV, ElfImage
-from core.stack_frame_parser import SavedStackContext, StackContextSelection
-from freertos.backtrace import unwind as freertos
-from rtthread.backtrace import unwind as rtthread
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,
@@ -240,7 +240,7 @@ def test_slice_init_imports_in_fresh_python_without_unicorn() -> None:
             "import importlib.util, sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "assert importlib.util.find_spec('unicorn') is None\n"
-            "from ci.fuzz import slice_init\n"
+            "from tests.fuzz import slice_init\n"
             "assert 'unicorn' not in sys.modules\n",
             str(ROOT),
         ],
@@ -516,6 +516,8 @@ def test_fixture_discovery_uses_lane_and_configuration_evidence(tmp_path: Path) 
         "rtthread/rv64/4.0.5/rtthread.elf": "riscv64",
         "freertos/microbit/11.1.0/full/freertos.elf": "armv6-m",
         "freertos/mps2-an385/11.1.0/full/freertos.elf": "armv7-m",
+        "freertos/mps2-an385/11.1.0/full/opt-Os/freertos.elf": "armv7-m",
+        "freertos/mps2-an385/11.1.0/full/tc-custom/freertos.elf": "armv7-m",
         **{
             f"freertos/mps2-an386/11.3.1/{variant}/freertos.elf": "armv7e-m"
             for variant in ("soft", "softfp", "fpu")
@@ -574,6 +576,9 @@ def test_fixture_discovery_uses_lane_and_configuration_evidence(tmp_path: Path) 
     a9 = by_id["fixture/rtthread/cortex-a9/4.0.0/default"]
     assert a9.version == (4, 0, 0) and a9.expected_fill_byte == 0x23
     assert a9.arg_convention == ("tentry", "parameter", "stack_addr", "texit")
+    assert by_id["fixture/freertos/mps2-an385/11.1.0/full/opt-Os"].opt_flag == "-Os"
+    assert by_id["fixture/freertos/mps2-an385/11.1.0/full/tc-custom"].variant == "full"
+    assert len(by_id) == len(targets)
 
 
 @pytest.mark.skipif(

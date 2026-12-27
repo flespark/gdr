@@ -6,16 +6,16 @@ from struct import pack
 
 import pytest
 
-from ci.fuzz.harness.runner import (
+from core.backtrace.unwind import UnwindFrame, UnwindMetadata, UnwindResult
+from core.backtrace.unwind_types import MAX_FRAMES
+from core.elf import ElfImage
+from tests.fuzz.harness.runner import (
     ExecutionSnapshot,
     SnapshotEvaluation,
     StackReaderStats,
 )
-from ci.fuzz.oracle import OracleCellPolicy, OracleTelemetry, classify_evaluation
-from ci.fuzz.shadow_stack import ShadowFrame, StaticControlFlowTable
-from core.backtrace.unwind import UnwindFrame, UnwindMetadata, UnwindResult
-from core.backtrace.unwind_types import MAX_FRAMES
-from core.elf import ElfImage
+from tests.fuzz.oracle import OracleCellPolicy, OracleTelemetry, classify_evaluation
+from tests.fuzz.shadow_stack import ShadowFrame, StaticControlFlowTable
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,
@@ -424,7 +424,7 @@ def test_oracle_accepts_stripped_libgcc_riscv_save_restore_gap():
 def test_oracle_classifies_libgcc_asm_leaf_and_uncovered_arm_epilogues():
     import struct
 
-    from ci.fuzz.shadow_stack import ControlFlowSite
+    from tests.fuzz.shadow_stack import ControlFlowSite
 
     base = 0x08000000
     arm_attrs = attributes_blob(b"aeabi", ((5, "7E-M"), (6, 10), (7, "M")))

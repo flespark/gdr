@@ -346,9 +346,9 @@
       - ./ci/.cache/fuzz:copy-on-write
   stages:
     - name: Differential unwind corpus, angr seeds, and smoke check
-      script: /opt/fuzz-venv/bin/python ci/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"
+      script: /opt/fuzz-venv/bin/python tests/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"
     - name: Bounded AFL++ unicornafl campaign
-      script: /opt/fuzz-venv/bin/python ci/fuzz/run.py --mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-300}"
+      script: /opt/fuzz-venv/bin/python tests/fuzz/run.py --mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-300}"
   endStages:
     - name: Archive fuzz telemetry and crash bundles
       script: |
@@ -538,7 +538,7 @@ main: # branch: main
       ifModify:
         - "src/**"
         - "ci/checks/mutation_gate.py"
-        - "ci/checks/coverage_mutation_tiers.json"
+        - "tests/coverage_mutation_tiers.json"
     - <<: *extension
     - <<: *compat-gdb
       ifModify:

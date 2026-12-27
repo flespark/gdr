@@ -21,8 +21,10 @@ for _path in (str(_REPO_ROOT / "src"), str(_REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from ci.fuzz import slice_init, switch_step  # noqa: E402
-from ci.fuzz.corpus.build import (  # noqa: E402
+from core.backtrace.unwind import UnwindMetadata  # noqa: E402
+from core.elf import ElfImage  # noqa: E402
+from tests.fuzz import slice_init, switch_step  # noqa: E402
+from tests.fuzz.corpus.build import (  # noqa: E402
     BuiltArtifact,
     CorpusBuildError,
     CorpusCell,
@@ -30,7 +32,7 @@ from ci.fuzz.corpus.build import (  # noqa: E402
     default_matrix,
     load_manifest,
 )
-from ci.fuzz.harness.runner import (  # noqa: E402
+from tests.fuzz.harness.runner import (  # noqa: E402
     DEFAULT_MAX_INSTRUCTIONS,
     ExecutionSnapshot,
     HarnessConfig,
@@ -39,18 +41,18 @@ from ci.fuzz.harness.runner import (  # noqa: E402
     UnicornHarness,
     evaluate_snapshot,
 )
-from ci.fuzz.oracle import (  # noqa: E402
+from tests.fuzz.oracle import (  # noqa: E402
     OracleCellPolicy,
     OracleTelemetry,
     OracleVerdict,
     classify_evaluation,
 )
-from ci.fuzz.seeds.synthesize import (  # noqa: E402
+from tests.fuzz.seeds.synthesize import (  # noqa: E402
     SynthesisConfig,
     synthesize_seeds,
 )
-from ci.fuzz.shadow_stack import ShadowFrame, StaticControlFlowTable  # noqa: E402
-from ci.fuzz.triage import (  # noqa: E402
+from tests.fuzz.shadow_stack import ShadowFrame, StaticControlFlowTable  # noqa: E402
+from tests.fuzz.triage import (  # noqa: E402
     FindingRecord,
     build_finding_record,
     load_finding,
@@ -59,8 +61,6 @@ from ci.fuzz.triage import (  # noqa: E402
     rebuild_elf_from_finding,
     save_finding,
 )
-from core.backtrace.unwind import UnwindMetadata  # noqa: E402
-from core.elf import ElfImage  # noqa: E402
 
 DEFAULT_CACHE_DIR = _REPO_ROOT / "ci" / ".cache" / "fuzz"
 
@@ -1142,7 +1142,7 @@ def _run_replay_mode(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build CLI argument parser for ``ci/fuzz/run.py``."""
+    """Build CLI argument parser for ``tests/fuzz/run.py``."""
     parser = argparse.ArgumentParser(
         description="GDR differential unwind fuzzing runner"
     )
@@ -1304,7 +1304,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for ``ci/fuzz/run.py``."""
+    """CLI entrypoint for ``tests/fuzz/run.py``."""
     args = build_parser().parse_args(argv)
     try:
         if args.mode == "corpus":

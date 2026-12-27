@@ -10,11 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from ci.fuzz.corpus import build
-from ci.fuzz.corpus.rtos_slices import build as slices
 from core.elf import ElfImage, cpu_of
 from freertos import stack_frame_profile as freertos_profiles
 from rtthread import stack_frame_profile as rtthread_profiles
+from tests.fuzz.corpus import build
+from tests.fuzz.corpus.rtos_slices import build as slices
 from tests.unit.core.oracle_support import (
     SHF_ALLOC,
     SHF_EXECINSTR,

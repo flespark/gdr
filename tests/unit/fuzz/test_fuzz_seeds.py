@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ci.fuzz.corpus import build
-from ci.fuzz.seeds import synthesize
+from tests.fuzz.corpus import build
+from tests.fuzz.seeds import synthesize
 
 
 def _toolchains_available() -> bool:
