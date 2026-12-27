@@ -34,12 +34,15 @@ live in [`architecture.md`](architecture.md),
 
 ```text
 tests/
+  coverage_mutation_tiers.json  authoritative src/ Tier 1 & Tier 2 test/pragma manifest
   unit/                host-only (no QEMU, no live GDB; two-tier branch coverage & Tier 1 mutation gate)
     core/              core modules, decoders/unwinder, static invariants, differential oracles
     rtthread/          RT-Thread adapter, layouts, diagnostics, backtrace/scheduler profiles
     freertos/          FreeRTOS adapter, layouts, objects, heap, backtrace/scheduler profiles
-    ci/                shared integration runner (ci/testing/), coverage/mutation gates, and host tests/fuzz/ tests
+    ci/                unified runner (ci/testing/), coverage/mutation gates, boundary & CI alignment checks
+    fuzz/              host unit tests for tests/fuzz/ differential and Unicorn harnesses
   support/             RTOS-neutral harnesses, session transport, independent profiles/oracles
+  fuzz/                Unicorn differential unwind fuzzing, init-slice, and switch-step suites
   integration/         closed-loop suites against real firmware (driven via ci/test.py)
     conftest.py        session-scoped QEMU/GDB fixtures and lane collection filter
     test_panel_tables.py  shared JSON snapshot, typed-table, and navigation contract
@@ -50,7 +53,8 @@ tests/
 
 ### `tests/unit/` — Host-side coverage, mutation, invariants, and oracles
 
-`uv run pytest tests/unit --cov --cov-report=term-missing --cov-report=json:/tmp/coverage.json`
+`python3 ci/test.py validate --scope unit` (or
+`uv run pytest tests/unit --cov --cov-report=term-missing --cov-report=json:/tmp/coverage.json`)
 measures statement and branch coverage across all non-`__init__.py` production
 modules under `src/`, and `ci/checks/coverage_gate.py` enforces two per-module
 tiers declared in `tests/coverage_mutation_tiers.json` with zero cached
@@ -58,11 +62,11 @@ fixtures:
 
 - **Tier 1 (pure logic)**: `100%` statement and `100%` pure-branch coverage,
   zero `# pragma: no cover` markers, and `>= 95%` `mutmut` mutation kill rate
-  verified via `uv run --group mutation python3 ci/checks/mutation_gate.py`
-  (`--module <path>`, `--changed --base <ref>`, or `--all`). Mutation runs
-  execute in an isolated temporary directory against each module's mapped
-  functional unit tests so `mutants/` artifacts never enter the repository tree
-  and static AST/hygiene suites never run against mutated copies.
+  verified via `python3 ci/test.py mutation` (`--module <path>`,
+  `--changed --base <ref|auto>`, or `--all`). Mutation runs execute in an
+  isolated temporary directory against each module's mapped functional unit
+  tests so `mutants/` artifacts never enter the repository tree and static
+  AST/hygiene suites never run against mutated copies.
 - **Tier 2 (GDB glue, commands, navigation, and presentation)**: `>= 95%`
   statement and `>= 95%` pure-branch coverage; every `# pragma: no cover` line
   must carry a `-- <reason>` suffix and stay within the manifest's per-file
@@ -118,14 +122,12 @@ Locate existing unit tests and place new cases by following four conventions:
   CI always runs deterministic in-memory corpora and scans firmware ELFs
   under `ci/.cache/fixtures` when the cache exists. Add encoding or decoder
   parity regressions here whenever extending binary parsers.
-- **Keep CI unit scope narrow**: `tests/unit/ci/test_ci_testing.py` tests
-  the shared integration framework (`ci/testing/`),
-  `tests/unit/ci/test_coverage_mutation_gates.py` tests
-  `ci/checks/coverage_gate.py` and `ci/checks/mutation_gate.py`, and `tests/unit/ci/test_fuzz_*.py` exercises
-  host `tests/fuzz/` logic in the default dev environment. Tests that execute an
-  initializer or switch in Unicorn use the optional `fuzz-smoke` group. Keep
-  other standalone scripts under `ci/checks/`, `ci/scripts/`, and `ci/release/`
-  outside these suites.
+- **Keep CI and fuzz unit scope clean**: `tests/unit/ci/` tests the unified
+  runner (`ci/testing/`), coverage/mutation gates, `ci/` vs `tests/` runtime
+  decoupling (`test_ci_boundary.py`), and `.cnb.yml` / GitHub Actions alignment
+  (`test_ci_pipeline_alignment.py`). `tests/unit/fuzz/` exercises host
+  `tests/fuzz/` logic in the default dev environment; tests that execute an
+  initializer or switch in Unicorn use the optional `fuzz-smoke` group.
 
 ### `tests/support/` — Harnesses and independent test oracles
 
@@ -135,7 +137,8 @@ assertions:
 
 - **Single session transport and reusable GDB plumbing**: `loader.py` is the
   only reader of `GDR_*` environment variables (`GDR_RTOS`, `GDR_VERSION`,
-  `GDR_QEMU_TARGET`, `GDR_FIXTURE_VARIANT`, and GDB/QEMU overrides) and maps
+  `GDR_QEMU_TARGET`, `GDR_FIXTURE_VARIANT`, `GDR_OPT_LEVEL`,
+  `GDR_TOOLCHAIN_SLUG`, and GDB/QEMU overrides) and maps
   them to fixed paths under `ci/.cache/fixtures/<rtos>/`; pytest never builds
   or downloads artifacts. `gdb_process.py` owns persistent `pexpect` GDB
   lifecycle and output normalization shared by `qemu_harness.py`
@@ -170,12 +173,13 @@ session-scoped `qemu` / `gdb` fixtures and per-test `gdb_session`, and isolates
 
 ### `tests/fuzz/` — Unwind fuzzing and fixture verification
 
-Host-side Unicorn harnesses under `tests/fuzz/` exercise GDR's GDB-independent
+Host-side Unicorn harnesses under `tests/fuzz/` (dispatched via
+`python3 ci/test.py fuzz <mode>`) exercise GDR's GDB-independent
 unwinding, profile-selection, and scheduler-classification layers directly:
 differential unwinder fuzzing with offline concolic seed synthesis in
-`--mode smoke` and `--mode campaign`, multi-optimization initial-stack parity
-in `--mode init-slice`, and per-PC scheduler-switch invariants in
-`--mode switch-step`. Running these sweeps against compiled firmware fixtures
+`smoke` and `campaign`, multi-optimization initial-stack parity
+in `init-slice`, and per-PC scheduler-switch invariants in
+`switch-step`. Running these sweeps against compiled firmware fixtures
 in Unicorn executes deterministically in seconds without the GDB single-step
 overhead or asynchronous timer preemption jitter of live QEMU/GDB sessions,
 while catching real compiler-optimization and ABI interactions that synthetic
@@ -198,7 +202,8 @@ batch GDB process per test:
 
 ```text
 python3 ci/test.py (cache, sources, manifest, firmware build, tool preflight)
-  -> env transport (GDR_RTOS, GDR_VERSION, GDR_QEMU_TARGET, GDR_FIXTURE_VARIANT)
+  -> env transport (GDR_RTOS, GDR_VERSION, GDR_QEMU_TARGET, GDR_FIXTURE_VARIANT,
+                    GDR_OPT_LEVEL, GDR_TOOLCHAIN_SLUG)
   -> tests/integration/conftest.py + tests/support/loader.py
        |-> live lane: QemuSession (dynamic -gdb tcp::<port>, wait ready marker)
        |     -> GdbSession (pexpect, source src/gdr.py once) -> pytest modules
@@ -271,9 +276,12 @@ and cache `ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/rtthread.e
   `mps2-an505` (default and `fpu` single-core Armv8-M Mainline), and `rv32`
   run the shared suite plus compiled-port/saved-frame, initial entry/exit,
   IRQ/SysTick, fault, and scheduler-transition checks.
-- **Optimization lanes (`opt` group)**: `mps2-an385` `-Os`, `mps2-an505`
-  `fpu` `-Os`, and `rv32` `-O2` run the shared suite and DWARF optimization-flag
-  check via `python3 ci/test.py matrix opt` (build mechanics live in the
+- **Optimization lanes (`opt` group & `--opt`)**: any live RT-Thread lane
+  accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast`; the standing `rtthread-opt`
+  group exercises `microbit` (`-Os`), `mps2-an385` (`-Os`, `-Ofast`),
+  `mps2-an505` `fpu` (`-Os`), `cortex-a9` (`-O2`), `rv32` (`-O2`), and `rv64`
+  (`-Os`) with DWARF producer checks via `python3 ci/test.py matrix opt`
+  (build mechanics live in the
   [RT-Thread fixture guide](../../ci/fixture/rtthread/README.md#optimization-lanes)).
 
 Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
@@ -345,10 +353,13 @@ Verification spans four execution arms:
      traps, synchronous `ecall` yield, `xPortStartFirstTask` first-start
      stages, `vTaskSwitchContext` before/after TCB writeback,
      `processed_source` restore stages, and fail-closed non-`ecall` sync faults.
-3. **Optimization lanes (`opt` group)**: `mps2-an385` `full` `-Os`,
-   `mps2-an505` `fpu` `-Os`, and `qemu-virt-rv32` `base` `-Os` run the shared
-   suite and DWARF optimization-flag check via `python3 ci/test.py matrix opt`
-   (build mechanics live in the
+3. **Optimization lanes (`opt` group & `--opt`)**: any live FreeRTOS lane
+   accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast`; the standing `freertos-opt`
+   group exercises `microbit` `full` (`-Os`), `mps2-an385` `full` (`-Os`,
+   `-O2`), `mps2-an386` `fpu` (`-O2`), `mps2-an505` `fpu` (`-Os`),
+   `qemu-virt-rv32` `base` (`-Os`), and `qemu-virt-rv64` `rv64` (`-O2`) with
+   DWARF producer checks via `python3 ci/test.py matrix opt` (build mechanics
+   live in the
    [FreeRTOS fixture guide](../../ci/fixture/freertos/README.md#optimization-lanes)).
 4. **File-only static snapshot for corruption negatives
    (`mps2-an521/11.1.0/snapshot`)**:

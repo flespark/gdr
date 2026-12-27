@@ -10,7 +10,7 @@ Scoped rules for documentation under `ci/`. Load alongside root
 | [`ci/README.md`](README.md) | Hosted pipelines (CNB/GitHub), `ci/test.py` CLI, cache layout, containers, `ci/checks/`, `ci/scripts/`, `ci/release/`, lane layering | Per-RTOS build flags, linker scripts, board quirks |
 | `ci/fixture/<rtos>/README.md` | Measured build facts, toolchains, linker traps, board quirks, patch rules, per-target unwind testcases | Adapter design, test-tier architecture |
 | [`ci/fixture/bare/eh-frame/README.md`](fixture/bare/eh-frame/README.md) | Isolated RV64 `.eh_frame` assembly, linker scripts, expression rules, checkpoints | Unwinder architecture (`docs/dev/architecture.md`) |
-| `ci/<tier>/README.md` (standalone verification tiers) | Tier-specific harness build, input/corpus layout, and failure reproduction commands | Verification-tier summary (`docs/dev/testing.md`), experiment logs (`openspec/changes/`) |
+| `tests/fuzz/README.md` (standalone Unicorn/fuzz tier) | Fuzz/Unicorn harness build, input/corpus layout, and failure reproduction commands | Verification-tier summary (`docs/dev/testing.md`), experiment logs (`openspec/changes/`) |
 
 Never duplicate firmware build flags, linker addresses, patch series, or QEMU
 invocation lines into [`docs/dev/testing.md`](../docs/dev/testing.md). Link from

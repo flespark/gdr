@@ -1,4 +1,4 @@
-"""Podman images, VM state and bind mounts rooted in the integration cache."""
+"""Podman images, VM state, and bind mounts rooted in the integration cache."""
 
 from __future__ import annotations
 
@@ -7,12 +7,66 @@ import platform
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 
 from .cache import CACHE, ROOT, host_id, initialize
 from .runner import command
 
 _MACHINE = "gdr-ci"
 _PODMAN_READY_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class ContainerProfile:
+    """Declarative container profile backed by a Dockerfile or stock image."""
+
+    name: str
+    default_command: tuple[str, ...]
+    dockerfile: str | None = None
+    stock_image: str | None = None
+    amd64_only: bool = False
+
+
+PROFILES: dict[str, ContainerProfile] = {
+    "qemu": ContainerProfile(
+        name="qemu",
+        dockerfile="Dockerfile",
+        default_command=("matrix", "smoke"),
+    ),
+    "gdb12": ContainerProfile(
+        name="gdb12",
+        dockerfile="Dockerfile.gdb12",
+        default_command=("compat-gdb", "gdb12"),
+        amd64_only=True,
+    ),
+    "gdb-latest": ContainerProfile(
+        name="gdb-latest",
+        dockerfile="Dockerfile.gdb-latest",
+        default_command=("compat-gdb", "latest"),
+        amd64_only=True,
+    ),
+    "fuzz": ContainerProfile(
+        name="fuzz",
+        dockerfile="Dockerfile.fuzz",
+        default_command=("fuzz", "smoke"),
+    ),
+    "validate": ContainerProfile(
+        name="validate",
+        stock_image="docker.io/library/python:3.14",
+        default_command=("validate", "--scope", "all"),
+    ),
+    "validate-py310": ContainerProfile(
+        name="validate-py310",
+        stock_image="docker.io/library/python:3.10",
+        default_command=("validate", "--scope", "unit"),
+    ),
+    "extension": ContainerProfile(
+        name="extension",
+        stock_image="docker.io/library/node:24",
+        default_command=("extension", "--package"),
+    ),
+}
+PROFILE_NAMES: tuple[str, ...] = tuple(PROFILES)
 
 
 def container_environment() -> dict[str, str]:
@@ -44,8 +98,13 @@ def container_environment() -> dict[str, str]:
 
 def build_arguments(profile: str, selected_platform: str) -> list[str]:
     """Select the pinned archive hashes matching the image architecture."""
-    if profile in ("gdb12", "gdb-latest") and selected_platform != "linux/amd64":
+    spec = PROFILES.get(profile)
+    if spec is None:
+        raise ValueError(f"unknown container profile: {profile}")
+    if spec.amd64_only and selected_platform != "linux/amd64":
         raise ValueError(f"the {profile} baseline is linux/amd64 only")
+    if spec.stock_image is not None:
+        return []
     if selected_platform == "linux/arm64":
         return [
             "--build-arg",
@@ -58,6 +117,16 @@ def build_arguments(profile: str, selected_platform: str) -> list[str]:
             "XPACK_RISCV_SHA256=4e60e2a54c16385e4e2476d08240f857495d5a61609d97e1ee49f72875a6ec1e",
         ]
     return []
+
+
+def default_platform_for(profile: str) -> str:
+    """Return the default container platform for *profile* on this host."""
+    spec = PROFILES[profile]
+    if spec.amd64_only:
+        return "linux/amd64"
+    return (
+        "linux/arm64" if platform.machine() in ("arm64", "aarch64") else "linux/amd64"
+    )
 
 
 def _is_macos() -> bool:
@@ -171,6 +240,55 @@ def _ensure_machine(env: dict[str, str], *, create: bool) -> None:
         )
 
 
+def _mounts() -> list[str]:
+    mounts = ["--volume", f"{ROOT}:{ROOT}"]
+    if not CACHE.resolve().is_relative_to(ROOT):
+        mounts += ["--volume", f"{CACHE.resolve()}:{CACHE.resolve()}"]
+    return mounts
+
+
+def run_stock_image(
+    image: str,
+    inner_cmd: list[str],
+    *,
+    selected_platform: str | None = None,
+    no_build: bool = False,
+    no_start: bool = False,
+) -> None:
+    """Run *inner_cmd* inside an upstream OCI image using the shared cache mounts."""
+    initialize(prompt=True)
+    env = container_environment()
+    chosen_platform = selected_platform or (
+        "linux/arm64" if platform.machine() in ("arm64", "aarch64") else "linux/amd64"
+    )
+    if _is_macos() and not no_start:
+        _ensure_machine(env, create=False)
+    if no_build:
+        if subprocess.run(
+            ["podman", "image", "exists", image], env=env, check=False
+        ).returncode:
+            raise ValueError(f"image missing: {image}; pull or drop --no-build")
+    elif subprocess.run(
+        ["podman", "image", "exists", image], env=env, check=False
+    ).returncode:
+        command(["podman", "pull", "--platform", chosen_platform, image], env=env)
+    command(
+        [
+            "podman",
+            "run",
+            "--rm",
+            "--platform",
+            chosen_platform,
+            *_mounts(),
+            "--workdir",
+            str(ROOT),
+            image,
+            *inner_cmd,
+        ],
+        env=env,
+    )
+
+
 def container_command(
     action: str,
     profile: str,
@@ -187,6 +305,9 @@ def container_command(
             flush=True,
         )
         return
+    if profile not in PROFILES:
+        raise ValueError(f"unknown container profile: {profile}")
+    spec = PROFILES[profile]
     initialize(prompt=True)
     env = container_environment()
     if action == "stop":
@@ -212,66 +333,57 @@ def container_command(
         else:
             command(["podman", "info"], env=env)
         return
-    selected_platform = selected_platform or (
-        "linux/amd64"
-        if profile in ("gdb12", "gdb-latest")
-        else "linux/arm64"
-        if platform.machine() in ("arm64", "aarch64")
-        else "linux/amd64"
-    )
-    build_args = build_arguments(profile, selected_platform)
+    chosen_platform = selected_platform or default_platform_for(profile)
+    build_args = build_arguments(profile, chosen_platform)
     if _is_macos() and not no_start:
         _ensure_machine(env, create=False)
-    image = f"gdr-ci:{profile}-{selected_platform.rsplit('/', 1)[1]}"
-    if not no_build:
-        dockerfile_name = {
-            "gdb12": "Dockerfile.gdb12",
-            "gdb-latest": "Dockerfile.gdb-latest",
-            "fuzz": "Dockerfile.fuzz",
-        }.get(profile, "Dockerfile")
-        dockerfile = ROOT / "ci/containers" / dockerfile_name
-        command(
-            [
-                "podman",
-                "build",
-                "--platform",
-                selected_platform,
-                "--file",
-                str(dockerfile),
-                *build_args,
-                "--tag",
-                image,
-                str(dockerfile.parent),
-            ],
-            env=env,
-        )
-    elif subprocess.run(
-        ["podman", "image", "exists", image], env=env, check=False
-    ).returncode:
-        raise ValueError(f"image missing: {image}; run container build")
+
+    if spec.stock_image is not None:
+        image = spec.stock_image
+        if not no_build:
+            command(["podman", "pull", "--platform", chosen_platform, image], env=env)
+        elif subprocess.run(
+            ["podman", "image", "exists", image], env=env, check=False
+        ).returncode:
+            raise ValueError(f"image missing: {image}; run container build")
+    else:
+        assert spec.dockerfile is not None
+        image = f"gdr-ci:{profile}-{chosen_platform.rsplit('/', 1)[1]}"
+        if not no_build:
+            dockerfile = ROOT / "ci/containers" / spec.dockerfile
+            command(
+                [
+                    "podman",
+                    "build",
+                    "--platform",
+                    chosen_platform,
+                    "--file",
+                    str(dockerfile),
+                    *build_args,
+                    "--tag",
+                    image,
+                    str(dockerfile.parent),
+                ],
+                env=env,
+            )
+        elif subprocess.run(
+            ["podman", "image", "exists", image], env=env, check=False
+        ).returncode:
+            raise ValueError(f"image missing: {image}; run container build")
+
     if action == "build":
         return
-    if profile == "fuzz":
-        container_cmd = [
-            "/opt/fuzz-venv/bin/python",
-            "tests/fuzz/run.py",
-            *(forwarded or ["--mode", "smoke"]),
-        ]
-    else:
-        default_group = profile if profile in ("gdb12", "gdb-latest") else "smoke"
-        inner = forwarded or ["matrix", default_group]
-        container_cmd = ["python3", "ci/test.py", *inner]
-    mounts = ["--volume", f"{ROOT}:{ROOT}"]
-    if not CACHE.resolve().is_relative_to(ROOT):
-        mounts += ["--volume", f"{CACHE.resolve()}:{CACHE.resolve()}"]
+
+    inner = forwarded or list(spec.default_command)
+    container_cmd = ["python3", "ci/test.py", *inner]
     command(
         [
             "podman",
             "run",
             "--rm",
             "--platform",
-            selected_platform,
-            *mounts,
+            chosen_platform,
+            *_mounts(),
             "--workdir",
             str(ROOT),
             image,

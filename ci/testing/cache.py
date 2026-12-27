@@ -14,6 +14,8 @@ DIRECTORIES = (
     "fixtures",
     "env",
     "logs",
+    "reports",
+    "fuzz",
     "locks",
     "downloads",
     "containers",

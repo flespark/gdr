@@ -422,7 +422,52 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Preserve the temporary scratch workspace after execution.",
     )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Write a structured JSON mutation report to this path.",
+    )
     return parser
+
+
+def _write_json_report(
+    path: Path,
+    *,
+    threshold: float,
+    results: Sequence[ModuleMutationResult],
+    passed: bool,
+    skipped_reason: str | None = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "threshold": threshold,
+        "passed": passed,
+        "skipped_reason": skipped_reason,
+        "total_modules": len(results),
+        "passed_modules": sum(1 for r in results if r.passed),
+        "results": [
+            {
+                "module": r.module,
+                "total": r.total,
+                "killed": r.killed,
+                "survived_keys": list(r.survived_keys),
+                "timeout_count": r.timeout_count,
+                "suspicious_count": r.suspicious_count,
+                "other_non_killed": r.other_non_killed,
+                "score": round(r.score, 4),
+                "threshold": r.threshold,
+                "passed": r.passed,
+                "survivor_diffs": [
+                    {"key": key, "diff": diff} for key, diff in r.survivor_diffs
+                ],
+                "error": r.error,
+            }
+            for r in results
+        ],
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -463,17 +508,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 
-    if not targets:
-        print(
-            f"mutation_gate: PASS (no Tier 1 modules changed relative to {args.base}; skipping)"
-        )
-        return 0
-
     threshold = (
         float(args.threshold)
         if args.threshold is not None
         else manifest.thresholds["tier1_mutation"]
     )
+    if not targets:
+        msg = f"mutation_gate: PASS (no Tier 1 modules changed relative to {args.base}; skipping)"
+        print(msg)
+        if args.json_out is not None:
+            _write_json_report(
+                args.json_out,
+                threshold=threshold,
+                results=(),
+                passed=True,
+                skipped_reason=f"no Tier 1 modules changed relative to {args.base}",
+            )
+        return 0
+
     results: list[ModuleMutationResult] = []
     total_targets = len(targets)
     for idx, mod in enumerate(targets, start=1):
@@ -503,13 +555,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(diff, flush=True)
 
     passed_count = sum(1 for r in results if r.passed)
+    all_passed = passed_count == len(results)
     if len(results) > 1:
         print(
             f"mutation_gate: {passed_count}/{len(results)} Tier 1 modules passed "
             f"(threshold >= {threshold:.2f}%)",
             flush=True,
         )
-    return 0 if passed_count == len(results) else 1
+    if args.json_out is not None:
+        _write_json_report(
+            args.json_out,
+            threshold=threshold,
+            results=results,
+            passed=all_passed,
+        )
+    return 0 if all_passed else 1
 
 
 if __name__ == "__main__":

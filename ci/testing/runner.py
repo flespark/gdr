@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .cache import CACHE, ROOT, host_id, initialize
 from .matrix import Lane, toolchain_slug
+from .reports import write_summary
 
 REPOSITORIES = {
     "freertos": "https://github.com/FreeRTOS/FreeRTOS-Kernel.git",
@@ -58,6 +59,7 @@ def environment() -> dict[str, str]:
         )
     }
     tools = CACHE / "tools" / host_id()
+    cache_root = CACHE.resolve()
     for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
         env.pop(key, None)
     env.update(
@@ -67,15 +69,43 @@ def environment() -> dict[str, str]:
             )
             + os.pathsep
             + os.environ.get("PATH", os.defpath),
-            "UV_PROJECT_ENVIRONMENT": str(CACHE / "env" / host_id() / environment_id()),
-            "UV_CACHE_DIR": str(CACHE / "downloads" / "uv"),
-            "UV_PYTHON_INSTALL_DIR": str(CACHE / "tools" / host_id() / "python"),
-            "TMPDIR": str(CACHE / "tmp"),
+            "UV_PROJECT_ENVIRONMENT": str(
+                cache_root / "env" / host_id() / environment_id()
+            ),
+            "UV_CACHE_DIR": str(cache_root / "downloads" / "uv"),
+            "UV_PYTHON_INSTALL_DIR": str(cache_root / "tools" / host_id() / "python"),
+            "PRE_COMMIT_HOME": str(cache_root / "downloads" / "pre-commit"),
+            "npm_config_cache": str(cache_root / "downloads" / "npm"),
+            "TMPDIR": str(cache_root / "tmp"),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "RUFF_CACHE_DIR": str(CACHE / "tmp" / "ruff"),
+            "RUFF_CACHE_DIR": str(cache_root / "tmp" / "ruff"),
         }
     )
     return env
+
+
+def clear_stale_venv(venv_dir: Path) -> None:
+    """Drop a cached venv whose console-script shebangs reference a missing path."""
+    # NOTE: External caches linked from another worktree can hold console scripts
+    # whose shebang embeds the un-resolved foreign worktree symlink path.
+    bin_dir = venv_dir / "bin"
+    if not bin_dir.is_dir():
+        return
+    expected_prefix = str(venv_dir.resolve())
+    for script_name in ("pytest", "ruff", "pyright"):
+        script = bin_dir / script_name
+        if not script.is_file():
+            continue
+        try:
+            first_line = script.read_bytes().splitlines()[0]
+        except (OSError, IndexError):
+            continue
+        if not first_line.startswith(b"#!"):
+            continue
+        interp = first_line[2:].strip().split(b" ", 1)[0].decode("utf-8", "replace")
+        if not interp.startswith(expected_prefix) and not Path(interp).exists():
+            shutil.rmtree(venv_dir, ignore_errors=True)
+            return
 
 
 def environment_id() -> str:
@@ -87,20 +117,67 @@ def environment_id() -> str:
     return f"{distro.get('ID', sys.platform)}-{distro.get('VERSION_ID', 'host')}-py{sys.version_info.major}.{sys.version_info.minor}"
 
 
+def ensure_uv(env: dict[str, str]) -> str:
+    """Return an executable ``uv`` path, bootstrapping into ``ci/.cache`` if absent."""
+    existing = shutil.which("uv", path=env.get("PATH"))
+    if existing:
+        return existing
+    tools = CACHE / "tools" / host_id()
+    uv_bin = tools / "bin" / "uv"
+    if (
+        uv_bin.is_file()
+        and subprocess.run(
+            [str(uv_bin), "--version"],
+            env=env,
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    ):
+        return str(uv_bin)
+    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    with cache_lock(f"tools/{host_id()}-uv", wait=True):
+        venv_dir = tools / f"uv-{py_tag}-venv"
+        venv_uv = venv_dir / "bin" / "uv"
+        if not venv_uv.is_file():
+            command([sys.executable, "-m", "venv", str(venv_dir)], env=env)
+            command(
+                [
+                    str(venv_dir / "bin" / "pip"),
+                    "install",
+                    "--quiet",
+                    "--cache-dir",
+                    str(CACHE / "downloads" / "pip"),
+                    "uv",
+                ],
+                env=env,
+            )
+        uv_bin.parent.mkdir(parents=True, exist_ok=True)
+        if uv_bin.is_symlink() or uv_bin.exists():
+            uv_bin.unlink()
+        uv_bin.symlink_to(venv_uv)
+    return str(uv_bin)
+
+
 def command(
-    args: list[str], *, env: dict[str, str] | None = None, log: Path | None = None
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    log: Path | None = None,
+    cwd: Path | None = None,
 ) -> None:
     """Run an argv without a shell; tee output when a log is requested."""
+    workdir = ROOT if cwd is None else cwd
     print(f"[gdr-ci] {shlex.join(map(str, args))}", flush=True)
     if log is None:
-        subprocess.run(args, cwd=ROOT, env=env, check=True)
+        subprocess.run(args, cwd=workdir, env=env, check=True)
         return
     log.parent.mkdir(parents=True, exist_ok=True)
     with (
         log.open("w") as output,
         subprocess.Popen(
             args,
-            cwd=ROOT,
+            cwd=workdir,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -592,6 +669,7 @@ def _pytest(lane: Lane, pytest_args: list[str], *, gdb: str | None = None) -> No
             "GDR_GDB": gdb_for(lane, gdb) if gdb else gdb_for(lane),
         }
     )
+    clear_stale_venv(Path(env["UV_PROJECT_ENVIRONMENT"]))
     command(
         ["uv", "sync", "--locked", "--group", "dev", "--python", sys.executable],
         env=env,
@@ -629,17 +707,44 @@ def _pytest(lane: Lane, pytest_args: list[str], *, gdb: str | None = None) -> No
         *pytest_args,
     ]
     print(f"[gdr-ci] results: {output}", flush=True)
-    command(args, env=env, log=output / "pytest.log")
-    if {"--collect-only", "--co", "--help", "--version"}.intersection(pytest_args):
-        return
+    started = time.monotonic()
+    passed = False
+    error_detail = ""
     try:
-        report = ET.parse(output / "results.xml").getroot()
-    except (OSError, ET.ParseError) as exc:
-        raise ValueError(
-            f"missing or invalid pytest report: {output / 'results.xml'}"
-        ) from exc
-    cases = list(report.iter("testcase"))
-    if not any(case.find("skipped") is None for case in cases):
-        raise ValueError(
-            f"no tests executed for {lane.key}; see {output / 'results.xml'}"
+        command(args, env=env, log=output / "pytest.log")
+        if {"--collect-only", "--co", "--help", "--version"}.intersection(pytest_args):
+            passed = True
+            return
+        try:
+            report = ET.parse(output / "results.xml").getroot()
+        except (OSError, ET.ParseError) as exc:
+            raise ValueError(
+                f"missing or invalid pytest report: {output / 'results.xml'}"
+            ) from exc
+        cases = list(report.iter("testcase"))
+        if not any(case.find("skipped") is None for case in cases):
+            raise ValueError(
+                f"no tests executed for {lane.key}; see {output / 'results.xml'}"
+            )
+        passed = True
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        error_detail = str(exc)
+        raise
+    finally:
+        write_summary(
+            "integration",
+            {
+                "passed": passed,
+                "lane": lane.key,
+                "rtos": lane.rtos,
+                "target": lane.target,
+                "version": lane.version,
+                "variant": lane.variant,
+                "opt": lane.opt,
+                "duration_s": round(time.monotonic() - started, 3),
+                "log_dir": str(output),
+                "junit_xml": str(output / "results.xml"),
+                "detail": lane.key if passed else f"{lane.key}: {error_detail}",
+            },
+            run_dir=output,
         )

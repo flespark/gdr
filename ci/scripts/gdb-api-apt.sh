@@ -19,4 +19,4 @@ if ! apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
     dpkg --configure -a
 fi
 
-exec python3 ci/checks/gdb_api.py --gdb gdb-multiarch "$@"
+exec python3 ci/test.py compat-gdb api --gdb gdb-multiarch "$@"

@@ -10,7 +10,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from ci.testing import cache, cli, containers, matrix, runner
+from ci.testing import (
+    cache,
+    checks,
+    cli,
+    containers,
+    matrix,
+    pipelines,
+    reports,
+    runner,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -18,9 +27,9 @@ def isolated_cache(tmp_path, monkeypatch):
     root = tmp_path / "repository"
     root.mkdir()
     location = root / "ci/.cache"
-    for module in (cache, cli, containers, matrix, runner):
+    for module in (cache, checks, cli, containers, matrix, reports, runner):
         monkeypatch.setattr(module, "CACHE", location)
-    for module in (cache, containers, runner):
+    for module in (cache, checks, containers, pipelines, reports, runner):
         monkeypatch.setattr(module, "ROOT", root)
     monkeypatch.setattr(runner, "_PROBED", set())
     return location
@@ -36,7 +45,7 @@ def test_cache_external_link_is_idempotent(isolated_cache, tmp_path):
     destination = tmp_path / "external storage"
     cache.initialize(destination)
     assert isolated_cache.is_symlink()
-    assert isolated_cache == destination
+    assert isolated_cache.resolve() == destination
     cache.initialize(destination)
     with pytest.raises(ValueError, match="already exists"):
         cache.initialize(tmp_path / "different")
@@ -73,7 +82,7 @@ def test_cache_first_run_prompts_only_when_interactive(
     prompt = Mock(return_value=str(destination))
     monkeypatch.setattr("builtins.input", prompt)
     cache.initialize(prompt=True)
-    assert isolated_cache == destination
+    assert isolated_cache.resolve() == destination
     cache.initialize(prompt=True)
     prompt.assert_called_once()
 
@@ -401,9 +410,39 @@ def test_environment_ignores_host_configuration(isolated_cache, monkeypatch):
     env = runner.environment()
     assert "FREERTOS_FIXTURE_CACHE" not in env and "GDR_GDB" not in env
     for key in ("UV_PROJECT_ENVIRONMENT", "UV_CACHE_DIR", "TMPDIR"):
-        assert Path(env[key]).is_relative_to(isolated_cache)
+        assert Path(env[key]).is_relative_to(isolated_cache.resolve())
     assert env["PATH"].startswith(str(isolated_cache / "tools"))
 
+
+def test_environment_resolves_symlinked_cache_and_clears_stale_venv(
+    tmp_path, monkeypatch
+):
+    external = tmp_path / "external-cache"
+    external.mkdir()
+    link = tmp_path / "worktree" / "ci" / ".cache"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(external, target_is_directory=True)
+    monkeypatch.setattr(runner, "CACHE", link)
+    env = runner.environment()
+    assert Path(env["UV_PROJECT_ENVIRONMENT"]).is_relative_to(external.resolve())
+
+    stale_venv = external / "env" / "stale"
+    (stale_venv / "bin").mkdir(parents=True)
+    (stale_venv / "bin" / "pytest").write_text(
+        "#!/nonexistent/foreign-worktree/ci/.cache/env/stale/bin/python\n",
+        encoding="utf-8",
+    )
+    runner.clear_stale_venv(stale_venv)
+    assert not stale_venv.exists()
+
+    valid_venv = external / "env" / "valid"
+    (valid_venv / "bin").mkdir(parents=True)
+    (valid_venv / "bin" / "pytest").write_text(
+        f"#!{valid_venv.resolve()}/bin/python\n",
+        encoding="utf-8",
+    )
+    runner.clear_stale_venv(valid_venv)
+    assert valid_venv.is_dir()
 
 
 def test_register_tools_links_without_copying_or_retargeting(
@@ -1039,9 +1078,9 @@ def test_container_fuzz_profile_supports_both_arches_and_dispatches_runner(monke
     containers.container_command("run", "fuzz", "linux/amd64", True, [])
     default_run_cmd = commands[-1]
     assert default_run_cmd[-4:] == [
-        "/opt/fuzz-venv/bin/python",
-        "tests/fuzz/run.py",
-        "--mode",
+        "python3",
+        "ci/test.py",
+        "fuzz",
         "smoke",
     ]
     assert "gdr-ci:fuzz-amd64" in default_run_cmd
@@ -1051,16 +1090,47 @@ def test_container_fuzz_profile_supports_both_arches_and_dispatches_runner(monke
         "fuzz",
         "linux/arm64",
         True,
-        ["--mode", "campaign", "--duration", "60"],
+        ["fuzz", "campaign", "--duration", "60"],
     )
     custom_run_cmd = commands[-1]
     assert custom_run_cmd[-6:] == [
-        "/opt/fuzz-venv/bin/python",
-        "tests/fuzz/run.py",
-        "--mode",
+        "python3",
+        "ci/test.py",
+        "fuzz",
         "campaign",
         "--duration",
         "60",
+    ]
+
+
+def test_container_stock_profiles_pull_and_dispatch_via_unified_cli(monkeypatch):
+    commands: list[list[str]] = []
+    monkeypatch.setattr(containers, "_is_macos", lambda: False)
+    monkeypatch.setattr(
+        containers, "command", lambda args, **_kw: commands.append(args)
+    )
+    monkeypatch.setattr(
+        containers.subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess([], 0)),
+    )
+
+    containers.container_command("build", "validate", "linux/arm64", False, [])
+    assert commands[-1] == [
+        "podman",
+        "pull",
+        "--platform",
+        "linux/arm64",
+        "docker.io/library/python:3.14",
+    ]
+
+    containers.container_command("run", "extension", "linux/arm64", True, [])
+    assert commands[-1][-5:] == [
+        "docker.io/library/node:24",
+        "python3",
+        "ci/test.py",
+        "extension",
+        "--package",
     ]
 
 

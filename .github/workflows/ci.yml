@@ -15,23 +15,17 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# GitHub Actions covers host-side basic validation (`validate`, `docs`, and
-# `extension`). Closed-loop QEMU/GDB integration suites run on CNB (see
-# `.cnb.yml` and `docs/dev/testing.md`).
+# GitHub Actions delegates host-side validation (`validate`, `docs`, and
+# `extension`) to `python3 ci/test.py` so hosted CI and local runs share one
+# single source of truth. Closed-loop QEMU/GDB suites run on CNB (`.cnb.yml`).
 jobs:
   extension:
     name: Extension (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
-    # Mirrors the CNB `extension` lane: regenerate the bundled runtime, verify
-    # the JSON schema version, then type check and test with Node's native
-    # TypeScript stripping (the sources are not compiled for the tests).
     strategy:
       fail-fast: false
       matrix:
         node: ["24"]
-    defaults:
-      run:
-        working-directory: vscode
     steps:
       # Actions are pinned to commit SHAs (see .github/dependabot.yml).
       # actions/checkout v7.0.1
@@ -44,28 +38,8 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: vscode/package-lock.json
-      - name: Install extension dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Vendor the runtime and verify the schema handshake
-        run: |
-          set -euo pipefail
-          npm run vendor
-          python3 scripts/check-vendored-schema.py .
-          git check-ignore -q resources/gdr/VERSION
-      - name: Type check
-        run: npm run check-types
-      - name: Test
-        run: npm test
-      - name: Package the VSIX
-        # NOTE: a release-grade `.vsix` must be reproducible from a clean
-        # tree (`npm ci` + vendored runtime + `vsce package`); the artifact is
-        # for manual verification and manual publishing, never auto-release --
-        # CI holds no marketplace credentials. `npm test` runs the TypeScript
-        # sources directly, so `dist/extension.js` only exists after an
-        # explicit `npm run build`; without it vsce refuses the entrypoint.
-        run: |
-          npm run build
-          npx vsce package --no-dependencies --out gdb-rtos-views.vsix
+      - name: Vendor, type-check, test, and package VSIX
+        run: python3 ci/test.py extension --package
       - name: Upload the VSIX as a build artifact
         # v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -95,32 +69,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install development dependencies
-        run: uv sync --locked --group dev
-      - name: Run ruff
-        # Same lockfile ruff as CNB validate; keep extra pre-commit hooks below.
-        run: |
-          uv run ruff check .
-          uv run ruff format --check .
-      - name: Run pyright
-        # Same lockfile pyright as CNB validate; skip duplicating it below.
-        run: uv run pyright
-      - name: Run docs gate
-        run: python3 ci/checks/docs_gate.py
-      - name: Run Vale prose check
-        run: |
-          set -euo pipefail
-          uv run vale sync
-          git ls-files -z '*.md' '*.py' '*.ts' '*.c' '*.h' '*.S' | xargs -0 uv run vale
-      - name: Run repository hooks
-        env:
-          SKIP: ruff,ruff-format,pyright,vale,docs-gate
-        run: uv run pre-commit run --all-files
-      - name: Run unit tests with coverage
-        run: |
-          set -euo pipefail
-          uv run pytest tests/unit -v --cov --cov-report=term-missing --cov-report=json:/tmp/coverage.json
-          uv run python3 ci/checks/coverage_gate.py --coverage-json /tmp/coverage.json
+      - name: Run static checks
+        run: python3 ci/test.py validate --scope static
+      - name: Run unit tests and tiered coverage gate
+        run: python3 ci/test.py validate --scope unit
 
   docs:
     name: Docs (Zensical)
@@ -139,11 +91,5 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.14"
-      - name: Install documentation dependencies
-        run: uv sync --locked --group docs
-      - name: Check generated CLI reference docs
-        run: python3 ci/scripts/gen_docs.py --check
-      - name: Build bilingual documentation site
-        run: |
-          uv run --group docs zensical build -f zensical.toml
-          uv run --group docs zensical build -f zensical.zh.toml
+      - name: Check generated CLI docs and build bilingual site
+        run: python3 ci/test.py validate --scope docs

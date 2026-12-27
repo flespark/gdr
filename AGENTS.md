@@ -21,8 +21,8 @@ src/         GDB Python runtime
   freertos/  FreeRTOS adapter (layouts, navigation, objects/heap, views, diagnostics, backtrace)
 vscode/      VS Code extension client of GDR's JSON API
 docs/        documentation hub (see docs/AGENTS.md; dev/ contributor refs and user/ Zensical site)
-ci/          integration runner (ci/test.py), fixture lanes, fuzzing verifier, containers, and checks
-tests/       unit suites (tests/unit/), harnesses/oracles (tests/support/), and QEMU suites (tests/integration/)
+ci/          unified verification CLI (ci/test.py), fixture builders, containers, checks, scripts, and release tools
+tests/       unit suites (tests/unit/), harnesses/oracles (tests/support/), Unicorn/fuzz suites (tests/fuzz/), tier manifest, and QEMU suites (tests/integration/)
 ```
 
 Key design principles (see [`docs/dev/architecture.md`](docs/dev/architecture.md)):
@@ -46,27 +46,24 @@ When `@fission-ai/openspec` is not installed globally, invoke `npx --yes @fissio
 
 ## Commands
 
-All commands run via `uv run` (auto-activates the `.venv`):
+`python3 ci/test.py` is the unified verification entry point (managing `ci/.cache`,
+reports, Podman containers, and hosted CI parity); direct `uv run` shortcuts
+also support fast local loops:
 
 | Command | Purpose |
 | --------- | --------- |
-| `uv run ruff check .` | Lint |
-| `uv run ruff format .` | Format (black-compatible) |
-| `uv run ruff format --check .` | Verify formatting without writing |
-| `uv run pyright` | Type check |
-| `uv run pytest tests/unit --cov` | Run unit tests and measure `src/` branch coverage |
-| `uv run python3 ci/checks/coverage_gate.py --coverage-json <path>` | Enforce per-module Tier 1 (100%/100%) and Tier 2 (>=95%/95%) coverage, manifest completeness, and `# pragma: no cover` ceilings |
-| `uv run --group mutation python3 ci/checks/mutation_gate.py --module <path>` | Run isolated Tier 1 `mutmut` gate (>=95% kill rate; also supports `--changed` and `--all`) |
-| `uv run vale <files>` | Run Vale prose/comment rules on Markdown, C/TypeScript comments, and Python comments/docstrings after `uv run vale sync` (`uv run pre-commit run vale --all-files` for repo-wide check) |
-| `python3 ci/checks/docs_gate.py` | Run doc budgets, Markdown link/anchor, HEAD path, CHANGELOG, generated-doc, adapter, and `docs/dev/` module checks |
+| `python3 ci/test.py plan --changed [--json]` | Compute minimal unit, mutation, static, fuzz, and QEMU commands for changed files |
+| `python3 ci/test.py status [--json]` | Inspect `ci/.cache` readiness and latest structured run reports |
+| `python3 ci/test.py validate [--scope all\|static\|unit\|docs]` | Run `ruff`, `pyright`, `docs_gate.py`, Vale, hooks, `pytest tests/unit --cov` + `coverage_gate.py`, and Zensical build |
+| `python3 ci/test.py mutation --module <path>\|--changed\|--all` | Run isolated Tier 1 `mutmut` gate (`>=95%` kill rate) against `tests/coverage_mutation_tiers.json` |
+| `python3 ci/test.py extension [--package]` | Vendor runtime, verify schema handshake, type-check, test, and package `vscode/` |
+| `python3 ci/test.py compat-gdb api\|gdb12\|latest\|all-distros` | Run GDB Python API checks and GDB 12 / latest closed-loop baselines |
+| `python3 ci/test.py fuzz corpus\|smoke\|campaign\|replay\|init-slice\|switch-step` | Run differential unwind fuzzing and Unicorn initializer/scheduler checks (`tests/fuzz/`) |
+| `python3 ci/test.py run RTOS TARGET VERSION [VARIANT] [--opt LEVEL]` | Prepare and run one integration lane with optional orthogonal GCC optimization (`O0\|Og\|O2\|O3\|Os\|Ofast`) |
+| `python3 ci/test.py ci <pipeline\|all>` | Run any `.cnb.yml` verification pipeline locally via Podman |
+| `uv run ruff check .` / `uv run ruff format --check .` | Fast local lint and format check (no separate `black` tool) |
+| `uv run pyright` / `uv run vale <files>` / `python3 ci/checks/docs_gate.py` | Fast local type, prose/comment, and documentation gate checks |
 | `python3 ci/scripts/gen_docs.py` | Render `docs/user/{en,zh}/reference/generated/*.md` from `HelpTree` definitions (`--check` verifies freshness) |
-| `python3 ci/test.py run RTOS TARGET VERSION [VARIANT]` | Prepare and run one integration lane |
-| `cd vscode && npm run vendor` | Refresh the extension's bundled GDR runtime |
-| `cd vscode && npm run check-types` | Type-check the extension |
-| `cd vscode && npm test` | Extension units + real-session check (skips without fixtures) |
-
-There is **no separate `black` tool**; `ruff format` is the drop-in
-replacement and the only formatter used.
 
 ## Verification and CI
 
@@ -78,10 +75,11 @@ belong to the [FreeRTOS](ci/fixture/freertos/README.md) and
 [RT-Thread](ci/fixture/rtthread/README.md) lane READMEs.
 
 ```bash
+python3 ci/test.py plan --changed
 python3 ci/test.py list smoke
-python3 ci/test.py run freertos mps2-an385 11.1.0 full -- -k backtrace
-python3 ci/test.py matrix rtthread-rv64
-python3 ci/test.py container run -- matrix smoke
+python3 ci/test.py run freertos mps2-an385 11.1.0 full --opt Os -- -k backtrace
+python3 ci/test.py matrix opt
+python3 ci/test.py ci validate
 ```
 
 Any work that consumes a config branch (SMP, heap_N, static allocation,
@@ -92,17 +90,17 @@ BSP/toolchain before sharing a patch.
 
 ### CI pipelines
 
-| Verification axis | CNB pipeline | CLI matrix / command |
+| Verification axis | CNB pipeline | Unified CLI command |
 | --- | --- | --- |
-| Python lint, pyright, hooks, two-tier unit coverage (3.14 & 3.10) | `validate` | `uv run pytest tests/unit --cov`, `ci/checks/coverage_gate.py` |
-| Tier 1 pure-logic mutation gate (PR incremental / weekly full sweep) | `mutation-pr`, `mutation-tier1` | `uv run --group mutation python3 ci/checks/mutation_gate.py` |
-| VS Code build, schema check, tests, VSIX | `extension` | See `vscode/README.md`. |
-| GDB version scope Python API + GDB 12 baseline | `compat-gdb` | `ci/checks/gdb_api.py`, `matrix gdb12` |
-| Latest stable upstream GNU GDB upper-bound closed-loop | `compat-gdb-latest` | `ci/scripts/build_latest_gdb.py`, `matrix gdb-latest` |
-| Bare RISC-V `.eh_frame` CFI suite | `bare-eh-frame` | `matrix bare` |
-| RT-Thread (ARM Cortex-M, Cortex-A9, RISC-V RV32/RV64) | `rtthread` | `matrix rtthread` |
-| FreeRTOS (snapshot, ARM M3/M0/M4/M33/SMP+MPU, RISC-V RV32/RV64) | `freertos` | `matrix freertos` |
-| Pure unwind differential fuzzing (`-O0`–`-Ofast`, `-flto`, `-msave-restore`) | `fuzz-unwind` | `container run --profile fuzz -- --mode smoke` |
+| Python lint, pyright, docs, Vale, hooks, two-tier unit coverage (3.14 & 3.10) | `validate` | `python3 ci/test.py validate` (`ci validate`) |
+| Tier 1 pure-logic mutation gate (PR incremental / weekly full sweep) | `mutation-pr`, `mutation-tier1` | `python3 ci/test.py mutation --changed\|--all` |
+| VS Code build, schema check, tests, VSIX | `extension` | `python3 ci/test.py extension --package` |
+| GDB 12–latest Python API + GDB 12 baseline | `compat-gdb` | `python3 ci/test.py compat-gdb gdb12\|all-distros` |
+| Latest stable upstream GNU GDB upper-bound closed-loop | `compat-gdb-latest` | `python3 ci/test.py compat-gdb latest` |
+| Bare RISC-V `.eh_frame` CFI suite | `bare-eh-frame` | `python3 ci/test.py matrix bare` |
+| RT-Thread (ARM Cortex-M, Cortex-A9, RISC-V RV32/RV64, opt lanes) | `rtthread` | `python3 ci/test.py matrix rtthread` |
+| FreeRTOS (snapshot, ARM M3/M0/M4/M33/SMP+MPU, RISC-V RV32/RV64, opt lanes) | `freertos` | `python3 ci/test.py matrix freertos` |
+| Pure unwind differential fuzzing (`-O0`–`-Ofast`, `-flto`, `-msave-restore`) | `fuzz-unwind` | `python3 ci/test.py container run --profile fuzz -- fuzz smoke` |
 
 Trigger rules, image publishers, and the CNB vs. GitHub Actions split are documented in [ci/README.md](ci/README.md#hosted-ci-pipelines).
 
@@ -126,5 +124,5 @@ Trigger rules, image publishers, and the CNB vs. GitHub Actions split are docume
 
 1. Read this file and [`docs/dev/architecture.md`](docs/dev/architecture.md) before changing architecture; load [`docs/AGENTS.md`](docs/AGENTS.md) or [`ci/AGENTS.md`](ci/AGENTS.md) when editing documentation.
 2. Run `gdr-arch-audit` before finishing multi-module, cross-adapter, or file-layout changes (sibling RTOS/ISA parity, symmetric naming, `src/core/` helper reuse and orphan cleanup, test-to-module alignment, `docs/dev/architecture.md` and manifest sync, and exact behavioral contracts).
-3. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>` (or `uv run pre-commit run vale --all-files`), `python3 ci/checks/docs_gate.py`, and `uv run pre-commit run markdownlint --files <changed-md-files>` before committing; pre-commit and CI enforce all six.
+3. Run `python3 ci/test.py plan --changed` to identify required unit, mutation, fuzz, and QEMU checks, and run `python3 ci/test.py validate --scope static` (or `uv run ruff check .`, `uv run ruff format --check .`, `uv run pyright`, `uv run vale <files>`, `python3 ci/checks/docs_gate.py`, and `markdownlint`) before committing; pre-commit and CI enforce them.
 4. For layout changes, add or adjust a QEMU smoke test so the closed loop catches silent output drift.

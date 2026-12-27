@@ -1,7 +1,13 @@
 # CNB pipeline for GDR.
 #
+# All verification pipelines delegate execution to `python3 ci/test.py` so
+# hosted CI and local macOS Podman runs share a single source of truth
+# (`ci/testing/pipelines.py`). Non-overlapping `docker.volumes` cache reusable
+# inputs (`sources`, `fixtures`, `downloads`, `fuzz`) while leaving `logs` and
+# `reports` clean per run so `endStages` bundles contain only current evidence.
+#
 # Pipelines:
-#  1. validate — ruff, pyright, docs gate, Vale, pre-commit hooks, and two-tier unit coverage on Python 3.14 & 3.10
+#  1. validate — ruff, pyright, docs gate, Vale, pre-commit hooks, two-tier unit coverage (Py 3.14 & 3.10), and Zensical docs build
 #  2. mutation-pr — incremental Tier 1 mutmut gate (>=95% per modified module) on pull requests
 #  3. mutation-tier1 — full Tier 1 mutmut sweep across all pure logic modules (weekly cron via cnb:apply + manual trigger)
 #  4. extension — VSCode client vendor/schema check, type-check, tests, VSIX packaging (+ commit attachment on push)
@@ -9,212 +15,25 @@
 #  6. publish-gdb12-compat-image — re-tag cached GDB 12 image under timestamped & latest tags (push only)
 #  7. publish-gdb-latest-compat-image — re-tag cached latest-GDB image under timestamped & latest tags (push only)
 #  8. publish-fuzz-image — re-tag cached fuzz image under timestamped & latest tags (push only)
-#  9. compat-gdb — GDB 12/13/15/16/latest API surface + GDB 12 / Python 3.10 Cortex-A9 closed-loop (push, or PR touching runtime/gdb_api/Dockerfile.gdb12)
-# 10. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API surface + Cortex-A9 closed-loop (monthly cron via cnb:apply, 1st 03:00 Asia/Shanghai)
+#  9. compat-gdb — GDB 12/13/15/16/latest API checks + GDB 12 / Python 3.10 Cortex-A9 closed-loop
+# 10. compat-gdb-latest — latest stable upstream GNU GDB (built from source on Debian trixie) API check + Cortex-A9 closed-loop (monthly cron)
 # 11. bare-eh-frame — RTOS-independent RISC-V .eh_frame/.eh_frame_hdr CFI decoder suite
-# 12. rtthread — RT-Thread closed-loop suite (ARM Cortex-M ports -> ARM Cortex-A9 -> RISC-V RV32/RV64)
-# 13. freertos — FreeRTOS closed-loop suite (static snapshot -> ARM M3/M0/M4/M33/SMP+MPU -> RISC-V RV32/RV64)
-# 14. fuzz-unwind — differential angr + AFL++ unicornafl unwind fuzzing (auto-scaled parallel workers on push/PR and manual web_trigger with configurable FUZZ_DURATION)
+# 12. rtthread — RT-Thread closed-loop suite (ARM Cortex-M -> ARM Cortex-A9 -> RISC-V -> opt lanes)
+# 13. freertos — FreeRTOS closed-loop suite (snapshot -> config -> version -> ARM/RISC-V ports -> opt lanes)
+# 14. fuzz-unwind — differential angr + AFL++ unicornafl unwind fuzzing (smoke + bounded campaign)
 # 15. release — source archives, release VSIX, and CNB Release on every pushed tag
-#
-# Closed-loop pipelines build their environments with `docker.build` keyed by
-# Dockerfile hash (`by` / `versionBy`), so unchanged Dockerfiles reuse the
-# cached registry image directly. Main-branch image publishers trigger only
-# when their Dockerfile changes and reuse the same `docker:cache` image before
-# tagging `YYYYMMDD-HHMMSS` and `latest`:
-#   docker.cnb.cool/flespark-2026/gdr/qemu-matrix:<tag>
-#   docker.cnb.cool/flespark-2026/gdr/gdb12-compat:<tag>
-#   docker.cnb.cool/flespark-2026/gdr/gdb-latest-compat:<tag>
-#   docker.cnb.cool/flespark-2026/gdr/fuzz-unwind:<tag>
 #
 # Arch: `cnb:arch:amd64` runs ARM and RISC-V QEMU targets under TCG.
 # Ref: https://docs.cnb.cool/zh/build/build-node.html
 
 # ---------------------------------------------------------------------------
-# Host-side validation: lint, types, repository hooks, and Python 3.14 / 3.10
-# boundary coverage in one pipeline with isolated virtual environments.
-# ---------------------------------------------------------------------------
-.validate: &validate
-  name: validate
-  docker:
-    image: python:3.14
-  env:
-    UV_PROJECT_ENVIRONMENT: /tmp/venv-py314
-  stages:
-    - name: install (Python 3.14)
-      script: |
-        set -eu
-        pip install --quiet uv
-        uv sync --locked --group dev
-    - name: ruff check
-      script: uv run ruff check .
-    - name: ruff format check
-      script: uv run ruff format --check .
-    - name: pyright check
-      script: uv run pyright
-    - name: docs gate
-      script: python3 ci/checks/docs_gate.py
-    - name: vale check
-      script: |
-        set -eu
-        uv run vale sync
-        git ls-files -z '*.md' '*.py' '*.ts' '*.c' '*.h' '*.S' | xargs -0 uv run vale
-    - name: repository hooks
-      script: SKIP=ruff,ruff-format,pyright,vale,docs-gate uv run pre-commit run --all-files
-    - name: unit test coverage (Python 3.14)
-      script: |
-        set -eu
-        uv run pytest tests/unit -v --cov --cov-report=term-missing --cov-report=json:/tmp/coverage-py314.json
-        uv run python3 ci/checks/coverage_gate.py --coverage-json /tmp/coverage-py314.json
-    - name: docs build
-      env:
-        UV_PROJECT_ENVIRONMENT: /tmp/venv-docs
-      script: |
-        set -eu
-        uv sync --locked --group docs
-        python3 ci/scripts/gen_docs.py --check
-        uv run --group docs zensical build -f zensical.toml
-        uv run --group docs zensical build -f zensical.zh.toml
-    - name: unit test coverage (Python 3.10)
-      image: python:3.10
-      env:
-        UV_PROJECT_ENVIRONMENT: /tmp/venv-py310
-      script: |
-        set -eu
-        pip install --quiet uv
-        uv sync --locked --group dev
-        uv run pytest tests/unit -v --cov --cov-report=term-missing --cov-report=json:/tmp/coverage-py310.json
-        uv run python3 ci/checks/coverage_gate.py --coverage-json /tmp/coverage-py310.json
-
-# ---------------------------------------------------------------------------
-# Isolated mutmut mutation testing for Tier 1 pure logic modules.
-# ---------------------------------------------------------------------------
-.mutation-pr: &mutation-pr
-  name: mutation-pr
-  docker:
-    image: python:3.14
-  env:
-    UV_PROJECT_ENVIRONMENT: /tmp/venv-mutation
-    PYTHONUNBUFFERED: "1"
-  stages:
-    - name: install (Python 3.14 + mutation)
-      script: |
-        set -eu
-        pip install --quiet uv
-        uv sync --locked --group dev --group mutation
-    - name: incremental Tier 1 mutation gate
-      script: |
-        set -eu
-        BASE_REF="${CNB_PULL_REQUEST_TARGET_SHA:-}"
-        if [ -z "$BASE_REF" ]; then
-          TARGET_BRANCH="${CNB_BRANCH:-main}"
-          git fetch --no-tags --depth=1 origin "$TARGET_BRANCH"
-          BASE_REF="FETCH_HEAD"
-        elif ! git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
-          BASE_REF="FETCH_HEAD"
-        fi
-        uv run --group mutation python3 ci/checks/mutation_gate.py --changed --base "$BASE_REF"
-
-.mutation-tier1: &mutation-tier1
-  name: mutation-tier1
-  docker:
-    image: python:3.14
-  env:
-    UV_PROJECT_ENVIRONMENT: /tmp/venv-mutation
-    PYTHONUNBUFFERED: "1"
-  stages:
-    - name: install (Python 3.14 + mutation)
-      script: |
-        set -eu
-        pip install --quiet uv
-        uv sync --locked --group dev --group mutation
-    - name: full Tier 1 mutation gate
-      script: uv run --group mutation python3 ci/checks/mutation_gate.py --all
-
-# ---------------------------------------------------------------------------
-# Extension lane: the VSCode client under vscode/. Node 24 is required for
-# native TypeScript stripping (`node --test` runs sources directly).
-# ---------------------------------------------------------------------------
-.ext-install: &ext-install
-  name: install
-  script: |
-    cd vscode
-    npm ci --no-audit --no-fund
-
-.ext-vendor: &ext-vendor
-  name: vendor the runtime and verify the schema handshake
-  # NOTE: CNB runs `script:` blocks with the image's POSIX shell (`sh`, dash on
-  # Debian), so only POSIX `set -eu` is used.
-  script: |
-    set -eu
-    cd vscode
-    npm run vendor
-    python3 scripts/check-vendored-schema.py .
-    git check-ignore -q resources/gdr/VERSION || {
-      echo "vendored runtime is not ignored by git" >&2
-      exit 1
-    }
-
-.ext-typecheck: &ext-typecheck
-  name: type check
-  script: cd vscode && npm run check-types
-
-.ext-test: &ext-test
-  name: unit tests
-  script: cd vscode && npm test
-
-.ext-package: &ext-package
-  name: package the VSIX
-  # NOTE: `npm test` executes TypeScript sources directly, so `dist/extension.js`
-  # exists only after `npm run build`; keep the packaged `.vsix` inside the
-  # workspace so `cnbcool/attachments` can upload it by relative path on push.
-  script: |
-    set -eu
-    cd vscode
-    npm run build
-    npx vsce package --no-dependencies --out gdb-rtos-views.vsix
-
-.ext-attach: &ext-attach
-  name: attach VSIX artifact
-  image: cnbcool/attachments:latest
-  settings:
-    attachments:
-      - "vscode/gdb-rtos-views.vsix"
-
-.extension: &extension
-  name: extension
-  docker:
-    image: node:24
-  stages:
-    - *ext-install
-    - *ext-vendor
-    - *ext-typecheck
-    - *ext-test
-    - *ext-package
-
-.extension-push: &extension-push
-  name: extension
-  docker:
-    image: node:24
-  stages:
-    - *ext-install
-    - *ext-vendor
-    - *ext-typecheck
-    - *ext-test
-    - *ext-package
-    - *ext-attach
-
-# ---------------------------------------------------------------------------
-# Shared building blocks for the closed-loop pipelines.
+# Shared runner, Dockerfile cache, volume cache, and evidence anchors.
 # ---------------------------------------------------------------------------
 
 .amd64-runner: &amd64-runner
   tags: cnb:arch:amd64
   cpus: 16
 
-# `by` and `versionBy` scope the build context and cache hash strictly to the
-# Dockerfile so unchanged images are pulled directly from the CNB cache.
 .qemu-matrix-build: &qemu-matrix-build
   dockerfile: ci/containers/Dockerfile
   by:
@@ -243,6 +62,153 @@
   versionBy:
     - ci/containers/Dockerfile.fuzz
 
+# Non-overlapping cache volumes (`copy-on-write` updates main's cache on push;
+# `copy-on-write-read-only` lets PRs warm-read main's cache without mutating it).
+.downloads-volumes-rw: &downloads-volumes-rw
+  - main:./ci/.cache/downloads:copy-on-write
+
+.downloads-volumes-ro: &downloads-volumes-ro
+  - main:./ci/.cache/downloads:copy-on-write-read-only
+
+.qemu-volumes-rw: &qemu-volumes-rw
+  - main:./ci/.cache/sources:copy-on-write
+  - main:./ci/.cache/fixtures:copy-on-write
+  - main:./ci/.cache/downloads:copy-on-write
+
+.qemu-volumes-ro: &qemu-volumes-ro
+  - main:./ci/.cache/sources:copy-on-write-read-only
+  - main:./ci/.cache/fixtures:copy-on-write-read-only
+  - main:./ci/.cache/downloads:copy-on-write-read-only
+
+.fuzz-volumes-rw: &fuzz-volumes-rw
+  - main:./ci/.cache/fuzz:copy-on-write
+
+.fuzz-volumes-ro: &fuzz-volumes-ro
+  - main:./ci/.cache/fuzz:copy-on-write-read-only
+
+# ---------------------------------------------------------------------------
+# Host-side validation: static checks, Python 3.14 & 3.10 two-tier unit
+# coverage, CNB coverage reporting, and Zensical docs build.
+# ---------------------------------------------------------------------------
+.validate: &validate
+  name: validate
+  docker:
+    image: python:3.14
+    volumes: *downloads-volumes-rw
+  stages:
+    - name: static checks (ruff, pyright, docs gate, Vale, hooks)
+      script: python3 ci/test.py validate --scope static
+    - name: unit test coverage (Python 3.14)
+      script: python3 ci/test.py validate --scope unit
+    - name: report unit coverage
+      type: testing:coverage
+      options:
+        pattern: "ci/.cache/reports/validate/coverage.lcov"
+        allowExts: ".py"
+        breakIfNoCoverage: true
+    - name: docs build
+      script: python3 ci/test.py validate --scope docs
+    - name: unit test coverage (Python 3.10)
+      image: python:3.10
+      script: python3 ci/test.py validate --scope unit
+  endStages:
+    - name: archive validate evidence
+      script: python3 ci/test.py bundle validate --output ci/.cache/validate-evidence.tar.gz
+    - name: upload validate evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/validate-evidence.tar.gz"
+
+# ---------------------------------------------------------------------------
+# Isolated mutmut mutation testing for Tier 1 pure logic modules.
+# ---------------------------------------------------------------------------
+.mutation-pr: &mutation-pr
+  name: mutation-pr
+  docker:
+    image: python:3.14
+    volumes: *downloads-volumes-ro
+  env:
+    PYTHONUNBUFFERED: "1"
+  stages:
+    - name: incremental Tier 1 mutation gate
+      script: python3 ci/test.py mutation --changed --base auto
+  endStages:
+    - name: archive mutation evidence
+      script: python3 ci/test.py bundle mutation --output ci/.cache/mutation-pr-evidence.tar.gz
+    - name: upload mutation evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/mutation-pr-evidence.tar.gz"
+
+.mutation-tier1: &mutation-tier1
+  name: mutation-tier1
+  docker:
+    image: python:3.14
+    volumes: *downloads-volumes-rw
+  env:
+    PYTHONUNBUFFERED: "1"
+  stages:
+    - name: full Tier 1 mutation gate
+      script: python3 ci/test.py mutation --all
+  endStages:
+    - name: archive mutation evidence
+      script: python3 ci/test.py bundle mutation --output ci/.cache/mutation-tier1-evidence.tar.gz
+    - name: upload mutation evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/mutation-tier1-evidence.tar.gz"
+
+# ---------------------------------------------------------------------------
+# Extension lane: VSCode client under vscode/ (Node 24 native TS stripping).
+# ---------------------------------------------------------------------------
+.ext-attach: &ext-attach
+  name: attach VSIX artifact
+  image: cnbcool/attachments:latest
+  settings:
+    attachments:
+      - "vscode/gdb-rtos-views.vsix"
+
+.ext-end-stages: &ext-end-stages
+  - name: archive extension evidence
+    script: python3 ci/test.py bundle extension --output ci/.cache/extension-evidence.tar.gz
+  - name: upload extension evidence
+    image: cnbcool/attachments:latest
+    allowFailure: true
+    settings:
+      ttl: 7
+      attachments:
+        - "ci/.cache/extension-evidence.tar.gz"
+
+.extension: &extension
+  name: extension
+  docker:
+    image: node:24
+    volumes: *downloads-volumes-ro
+  stages:
+    - name: vendor, schema check, type-check, test, and package VSIX
+      script: python3 ci/test.py extension --package
+  endStages: *ext-end-stages
+
+.extension-push: &extension-push
+  name: extension
+  docker:
+    image: node:24
+    volumes: *downloads-volumes-rw
+  stages:
+    - name: vendor, schema check, type-check, test, and package VSIX
+      script: python3 ci/test.py extension --package
+    - *ext-attach
+  endStages: *ext-end-stages
+
 # ---------------------------------------------------------------------------
 # Closed-loop pipelines, each defined once and referenced by push & PR.
 # ---------------------------------------------------------------------------
@@ -252,52 +218,79 @@
   runner: *amd64-runner
   docker:
     build: *gdb12-build
+    volumes: *qemu-volumes-rw
   stages:
-    - name: GDB 12 API surface (Ubuntu 22.04 / Py 3.10)
-      script: python3 ci/checks/gdb_api.py --gdb gdb-multiarch --expected-major 12
-    - name: GDB 13 API surface (Debian bookworm / Py 3.11)
+    - name: GDB 12 API check and Cortex-A9 closed-loop (Ubuntu 22.04 / Py 3.10)
+      script: python3 ci/test.py compat-gdb gdb12
+    - name: GDB 13 API check (Debian bookworm / Py 3.11)
       image: debian:bookworm-slim
       script: bash ci/scripts/gdb-api-apt.sh --expected-major 13
-    - name: GDB 15 API surface (Ubuntu 24.04 / Py 3.12)
+    - name: GDB 15 API check (Ubuntu 24.04 / Py 3.12)
       image: ubuntu:24.04
       script: bash ci/scripts/gdb-api-apt.sh --expected-major 15
-    - name: GDB 16 API surface (Debian trixie / Py 3.13)
+    - name: GDB 16 API check (Debian trixie / Py 3.13)
       image: debian:trixie-slim
       script: bash ci/scripts/gdb-api-apt.sh --expected-major 16
-    - name: GDB latest API surface (Debian sid)
+    - name: GDB latest API check (Debian sid)
       image: debian:sid-slim
       script: bash ci/scripts/gdb-api-apt.sh --min-major 16
-    - name: GDB 12 / Python 3.10 Cortex-A9 closed-loop
-      script: python3 ci/test.py matrix gdb12
+  endStages:
+    - name: archive compat-gdb evidence
+      script: python3 ci/test.py bundle compat-gdb --output ci/.cache/compat-gdb-evidence.tar.gz
+    - name: upload compat-gdb evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/compat-gdb-evidence.tar.gz"
 
 .compat-gdb-latest: &compat-gdb-latest
   name: compat-gdb-latest
   runner: *amd64-runner
   docker:
     build: *gdb-latest-build
+    volumes: *qemu-volumes-rw
   stages:
-    - name: Build latest stable upstream GNU GDB and verify API surface
-      script: |
-        set -eu
-        python3 ci/scripts/build_latest_gdb.py --prefix /opt/gdb-latest
-        python3 ci/checks/gdb_api.py --gdb /opt/gdb-latest/bin/gdb-multiarch --min-major 16
-    - name: Latest GNU GDB Cortex-A9 closed-loop
-      script: python3 ci/test.py matrix gdb-latest --gdb /opt/gdb-latest/bin/gdb-multiarch
+    - name: Build latest stable upstream GNU GDB, check API, and run Cortex-A9 closed-loop
+      script: python3 ci/test.py compat-gdb latest --prefix /opt/gdb-latest
+  endStages:
+    - name: archive compat-gdb-latest evidence
+      script: python3 ci/test.py bundle compat-gdb-latest --output ci/.cache/compat-gdb-latest-evidence.tar.gz
+    - name: upload compat-gdb-latest evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/compat-gdb-latest-evidence.tar.gz"
 
 .bare-eh-frame: &bare-eh-frame
   name: bare-eh-frame
   runner: *amd64-runner
   docker:
     build: *qemu-matrix-build
+    volumes: *qemu-volumes-rw
   stages:
     - name: Bare RISC-V eh-frame (qemu-virt-rv64)
       script: python3 ci/test.py matrix bare
+  endStages:
+    - name: archive bare-eh-frame evidence
+      script: python3 ci/test.py bundle bare-eh-frame --output ci/.cache/bare-eh-frame-evidence.tar.gz
+    - name: upload bare-eh-frame evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/bare-eh-frame-evidence.tar.gz"
 
 .rtthread: &rtthread
   name: rtthread
   runner: *amd64-runner
   docker:
     build: *qemu-matrix-build
+    volumes: *qemu-volumes-rw
   stages:
     - name: RT-Thread ARM Cortex-M ports (M0 / M3 / M4 / M33)
       script: python3 ci/test.py matrix rtthread-arm-ports
@@ -305,17 +298,28 @@
       script: python3 ci/test.py matrix rtthread-a9
     - name: RT-Thread RISC-V (RV32 / RV64)
       script: python3 ci/test.py matrix rtthread-riscv
-    - name: RT-Thread -Os/-O2 optimization lanes (M3 / M33 / RV32)
+    - name: RT-Thread optimization lanes (M0 / M3 / M33 / A9 / RV32 / RV64)
       script: python3 ci/test.py matrix rtthread-opt
+  endStages:
+    - name: archive rtthread evidence
+      script: python3 ci/test.py bundle rtthread --output ci/.cache/rtthread-evidence.tar.gz
+    - name: upload rtthread evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/rtthread-evidence.tar.gz"
 
 .freertos: &freertos
   name: freertos
   runner: *amd64-runner
   docker:
     build: *qemu-matrix-build
+    volumes: *qemu-volumes-rw
   stages:
     # Fast file-only negative checks first, then ARM from basic to complex,
-    # followed by RISC-V (32-bit then 64-bit).
+    # followed by RISC-V (32-bit then 64-bit) and optimization lanes.
     - name: FreeRTOS static snapshot (mps2-an521, 11.1.0)
       script: python3 ci/test.py matrix freertos-snapshot
     - name: FreeRTOS ARM Cortex-M3 config matrix (mps2-an385, 10.3.1)
@@ -334,35 +338,33 @@
       script: python3 ci/test.py matrix freertos-rv32
     - name: FreeRTOS RISC-V RV64 (qemu-virt-rv64, 10.4.6–11.3.1)
       script: python3 ci/test.py matrix freertos-rv64
-    - name: FreeRTOS -Os optimization lanes (M3 / M33 / RV32)
+    - name: FreeRTOS optimization lanes (M0 / M3 / M4F / M33 / RV32 / RV64)
       script: python3 ci/test.py matrix freertos-opt
+  endStages:
+    - name: archive freertos evidence
+      script: python3 ci/test.py bundle freertos --output ci/.cache/freertos-evidence.tar.gz
+    - name: upload freertos evidence
+      image: cnbcool/attachments:latest
+      allowFailure: true
+      settings:
+        ttl: 7
+        attachments:
+          - "ci/.cache/freertos-evidence.tar.gz"
 
 .fuzz-unwind: &fuzz-unwind
   name: fuzz-unwind
   runner: *amd64-runner
   docker:
     build: *fuzz-build
-    volumes:
-      - ./ci/.cache/fuzz:copy-on-write
+    volumes: *fuzz-volumes-rw
   stages:
     - name: Differential unwind corpus, angr seeds, and smoke check
-      script: /opt/fuzz-venv/bin/python tests/fuzz/run.py --mode smoke --jobs "${FUZZ_JOBS:-auto}"
+      script: python3 ci/test.py fuzz smoke --jobs "${FUZZ_JOBS:-auto}"
     - name: Bounded AFL++ unicornafl campaign
-      script: /opt/fuzz-venv/bin/python tests/fuzz/run.py --mode campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-300}"
+      script: python3 ci/test.py fuzz campaign --jobs "${FUZZ_JOBS:-auto}" --duration "${FUZZ_DURATION:-300}"
   endStages:
     - name: Archive fuzz telemetry and crash bundles
-      script: |
-        set -eu
-        items=""
-        for path in telemetry.json campaign_report.json corpus/summary.json findings; do
-          if [ -e "ci/.cache/fuzz/$path" ]; then
-            items="$items $path"
-          fi
-        done
-        if [ -n "$items" ]; then
-          tar -czf ci/.cache/fuzz-unwind-bundle.tar.gz -C ci/.cache/fuzz $items
-          ls -lh ci/.cache/fuzz-unwind-bundle.tar.gz
-        fi
+      script: python3 ci/test.py bundle fuzz-unwind --output ci/.cache/fuzz-unwind-bundle.tar.gz
     - name: Upload fuzz bundle attachment
       image: cnbcool/attachments:latest
       allowFailure: true
@@ -534,21 +536,42 @@ main: # branch: main
 
   pull_request:
     - <<: *validate
+      docker:
+        image: python:3.14
+        volumes: *downloads-volumes-ro
     - <<: *mutation-pr
       ifModify:
         - "src/**"
-        - "ci/checks/mutation_gate.py"
         - "tests/coverage_mutation_tiers.json"
+        - "ci/checks/mutation_gate.py"
+        - "ci/checks/coverage_gate.py"
+        - "ci/testing/checks.py"
     - <<: *extension
     - <<: *compat-gdb
+      docker:
+        build: *gdb12-build
+        volumes: *qemu-volumes-ro
       ifModify:
         - "src/**"
         - "ci/checks/gdb_api.py"
         - "ci/containers/Dockerfile.gdb12"
+        - "ci/testing/checks.py"
     - <<: *bare-eh-frame
+      docker:
+        build: *qemu-matrix-build
+        volumes: *qemu-volumes-ro
     - <<: *rtthread
+      docker:
+        build: *qemu-matrix-build
+        volumes: *qemu-volumes-ro
     - <<: *freertos
+      docker:
+        build: *qemu-matrix-build
+        volumes: *qemu-volumes-ro
     - <<: *fuzz-unwind
+      docker:
+        build: *fuzz-build
+        volumes: *fuzz-volumes-ro
 
 "**":
   web_trigger:
