@@ -13,7 +13,6 @@ from typing import cast
 
 import pytest
 
-from ci.testing.matrix import opt_level_for
 from core.backtrace.unwind import SeedFrame
 from core.elf import SHF_EXECINSTR, CodeSymbol, ElfImage, ElfSection, Endian
 from core.insn_thumb import (
@@ -31,7 +30,10 @@ from freertos.backtrace.arm_scheduler_switch import (
 )
 from freertos.backtrace.scheduler_seed import build_stage_seed
 from freertos.backtrace.unwind import ARMV7M_INTEGER
-from tests.support.loader import cached_elfs, fixture_cache_root
+from tests.support.loader import (
+    cached_elfs,
+    parse_cached_fixture_path,
+)
 
 PENDSV = bytes.fromhex(
     "eff30980bff36f8f0d4b1a6820e9f00f106008b54ff0040080f31188fef7ccfb4ff000"
@@ -1446,10 +1448,11 @@ _CACHED_ELFS = tuple(
     path
     for path in cached_elfs()
     if path.name == "freertos.elf"
-    and path.relative_to(fixture_cache_root()).parts[:2] == ("freertos", "mps2-an385")
-    # Optimization-suffixed cells legitimately fail static switch partitioning
+    and (parsed := parse_cached_fixture_path(path)) is not None
+    and parsed[:2] == ("freertos", "mps2-an385")
+    # NOTE: Optimization builds legitimately fail static switch partitioning
     # and verify the runtime stage path on their own closed-loop lane instead.
-    and not opt_level_for(path.parent.name)
+    and not parsed[4]
 )
 
 
@@ -1472,7 +1475,9 @@ def test_cached_arm_cm3_fixtures_prove_one_switch_store(path):
     assert again.fingerprint == profile.fingerprint
 
 
-@pytest.mark.skipif(not _CACHED_ELFS, reason="no cached ARM_CM3 fixtures")
+@pytest.mark.skipif(
+    len(_CACHED_ELFS) < 2, reason="need at least 2 cached ARM_CM3 fixtures"
+)
 def test_cached_fixture_fingerprints_ignore_link_addresses():
     by_fingerprint: dict[str, set[int]] = defaultdict(set)
     for path in _CACHED_ELFS:

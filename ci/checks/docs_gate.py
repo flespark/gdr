@@ -208,7 +208,7 @@ _VSIX_ARTIFACT_RE = re.compile(r"^vscode/[^/]+\.vsix$")
 _CI_LANE_COORD_RE = re.compile(
     r"^(?:freertos|rtthread)/"
     r"(?:microbit|mps2-an\d+|cortex-a9|rv32|rv64|qemu-virt-rv(?:32|64))/"
-    r"(?:\d+\.\d+\.\d+(?:/[a-z0-9_-]+)?|[a-z0-9_-]+)$"
+    r"(?:\d+\.\d+\.\d+(?:/[a-z0-9_-]+)?(?:/opt-(?:O0|Og|O2|O3|Os|Ofast))?|[a-z0-9_-]+)$"
 )
 _CHANGELOG_SECTION_RE = re.compile(r"^##\s+\[([^\]]+)\]")
 

@@ -37,23 +37,33 @@ preparation.
 
 ## Optimization lanes
 
-Appending `-os`/`-o2` to a supported variant compiles the same config,
-port, board and sources with `-Os`/`-O2` instead of the default `-Og`
-(`-g3 -fno-lto -funwind-tables`, `-ffunction-sections -fdata-sections` and
-`-Wl,--gc-sections` unchanged); the cache coordinate keeps the full variant
-name, so every baseline lane stays byte-identical. Test handles stay anchored
-with `GDR_USED` (`__attribute__((used))`) so garbage collection cannot strip
-them. The closed-loop group:
+Passing `--opt <O0|Og|O2|O3|Os|Ofast>` to `python3 ci/test.py build|run|matrix`
+(mapped to `--opt-level` in `build.sh`) compiles the selected config, port,
+board, and sources with that GCC optimization flag instead of the default `-Og`
+(`-g3 -fno-lto -funwind-tables`, `-ffunction-sections -fdata-sections`, and
+`-Wl,--gc-sections` unchanged). Builds with an explicit `--opt` flag publish
+under `ci/.cache/fixtures/freertos/<target>/<version>/<variant>/opt-<level>/`,
+keeping baseline cache cells untouched. Test handles stay anchored with
+`GDR_USED` (`__attribute__((used))`) so garbage collection cannot strip them.
 
 ```bash
 python3 ci/test.py matrix opt
+python3 ci/test.py run freertos mps2-an385 11.1.0 full --opt O2
 ```
 
-| Lane | Config reused |
+| Standing lane | Config and optimization |
 | --- | --- |
-| `freertos` / `mps2-an385` / `11.1.0` / `full-os` | `full` (includes `-Wl,--no-merge-exidx-entries`) |
-| `freertos` / `mps2-an505` / `11.3.1` / `fpu-os` | `fpu` (hardware-float CM33 port flags) |
-| `freertos` / `qemu-virt-rv32` / `11.1.0` / `base-os` | `base` (`ilp32`) |
+| `freertos/microbit/11.1.0/full/opt-Os` | Armv6-M `full`, `-Os` |
+| `freertos/mps2-an385/11.1.0/full/opt-Os` | Armv7-M `full`, `-Os` (includes `-Wl,--no-merge-exidx-entries`) |
+| `freertos/mps2-an385/11.1.0/full/opt-O2` | Armv7-M `full`, `-O2` (includes `-Wl,--no-merge-exidx-entries`) |
+| `freertos/mps2-an386/11.3.1/fpu/opt-O2` | Armv7E-M `fpu` (`fpv4-sp-d16`), `-O2` |
+| `freertos/mps2-an505/11.3.1/fpu/opt-Os` | Armv8-M Mainline `fpu` (`fpv5-sp-d16`), `-Os` |
+| `freertos/qemu-virt-rv32/11.1.0/base/opt-Os` | RV32 `base` (`ilp32`), `-Os` |
+| `freertos/qemu-virt-rv64/11.3.1/rv64/opt-O2` | RV64 `rv64` (`lp64`), `-O2` |
+
+`--opt Ofast` compiles on demand for any FreeRTOS lane but stays outside the
+standing `freertos-opt` matrix because xPack GCC 15 partial-inlining splits
+`vTaskSwitchContext` into `vTaskSwitchContext` plus `vTaskSwitchContext.part.0`.
 
 ## Container tools and cache
 

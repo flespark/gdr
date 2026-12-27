@@ -36,7 +36,7 @@ def test_cache_external_link_is_idempotent(isolated_cache, tmp_path):
     destination = tmp_path / "external storage"
     cache.initialize(destination)
     assert isolated_cache.is_symlink()
-    assert isolated_cache.resolve() == destination
+    assert isolated_cache == destination
     cache.initialize(destination)
     with pytest.raises(ValueError, match="already exists"):
         cache.initialize(tmp_path / "different")
@@ -73,7 +73,7 @@ def test_cache_first_run_prompts_only_when_interactive(
     prompt = Mock(return_value=str(destination))
     monkeypatch.setattr("builtins.input", prompt)
     cache.initialize(prompt=True)
-    assert isolated_cache.resolve() == destination
+    assert isolated_cache == destination
     cache.initialize(prompt=True)
     prompt.assert_called_once()
 
@@ -100,43 +100,109 @@ def test_lane_defaults_and_metadata_are_explicit():
 def test_lane_catalog_preserves_compile_only_policy():
     assert len(matrix.SUPPORTED) == len(set(matrix.SUPPORTED))
     for lane in matrix.SUPPORTED:
-        assert matrix.select(lane.rtos, lane.target, lane.version, lane.variant) == lane
+        assert (
+            matrix.select(
+                lane.rtos, lane.target, lane.version, lane.variant, opt=lane.opt
+            )
+            == lane
+        )
     assert matrix.matrix_build_only(matrix.select("rtthread", "cortex-a9", "3.1.2"))
     assert not matrix.matrix_build_only(matrix.select("rtthread", "rv64", "4.0.5"))
 
 
 @pytest.mark.parametrize(
-    ("variant", "level", "config"),
+    ("raw", "canonical"),
     (
-        ("", "", ""),
-        ("base", "", "base"),
-        ("fpu", "", "fpu"),
-        ("os", "-Os", ""),
-        ("o2", "-O2", ""),
-        ("full-os", "-Os", "full"),
-        ("fpu-os", "-Os", "fpu"),
-        ("base-os", "-Os", "base"),
-        ("heap-5", "", "heap-5"),
+        (None, ""),
+        ("", ""),
+        ("O0", "O0"),
+        ("-Og", "Og"),
+        ("o2", "O2"),
+        ("-O3", "O3"),
+        ("os", "Os"),
+        ("-Os", "Os"),
+        ("Ofast", "Ofast"),
+        ("-ofast", "Ofast"),
     ),
 )
-def test_optimization_suffixes_map_to_levels_and_config_names(variant, level, config):
-    assert matrix.opt_level_for(variant) == level, variant
-    assert matrix.config_name_for(variant) == config, variant
+def test_orthogonal_opt_normalization_and_lane_keys(raw, canonical):
+    assert matrix.normalize_opt(raw) == canonical
+    lane = matrix.select("freertos", "mps2-an385", "11.1.0", "full", opt=raw)
+    assert lane.variant == "full"
+    assert lane.opt == canonical
+    assert lane.opt_flag == (f"-{canonical}" if canonical else "")
+    if canonical:
+        assert lane.key == f"freertos/mps2-an385/11.1.0/full/opt-{canonical}"
+    else:
+        assert lane.key == "freertos/mps2-an385/11.1.0/full"
 
 
-def test_opt_group_registers_six_optimization_lanes():
+def test_orthogonal_opt_rejects_invalid_levels_and_non_optimizable_lanes():
+    with pytest.raises(ValueError, match="unsupported optimization level"):
+        matrix.normalize_opt("-O9")
+    with pytest.raises(ValueError, match="not supported"):
+        matrix.select("freertos", "mps2-an521", "11.1.0", "snapshot", opt="Os")
+    with pytest.raises(ValueError, match="not supported"):
+        matrix.select("bare", "qemu-virt-rv64", "none", "eh-frame", opt="O2")
+    with pytest.raises(ValueError, match="not supported"):
+        matrix.apply_matrix_overrides(matrix.GROUPS["bare"], opt="Os")
+    # Suffixed variant names are rejected in favor of explicit --opt.
+    with pytest.raises(ValueError, match="unsupported lane"):
+        matrix.select("freertos", "mps2-an385", "11.1.0", "full-os")
+
+
+def test_opt_group_registers_expanded_cross_isa_orthogonal_lanes():
     lanes = matrix.GROUPS["opt"]
     assert tuple(lane.key for lane in lanes) == (
-        "freertos/mps2-an385/11.1.0/full-os",
-        "freertos/mps2-an505/11.3.1/fpu-os",
-        "freertos/qemu-virt-rv32/11.1.0/base-os",
-        "rtthread/mps2-an385/4.0.5/os",
-        "rtthread/mps2-an505/4.0.5/fpu-os",
-        "rtthread/rv32/4.0.5/o2",
+        "freertos/microbit/11.1.0/full/opt-Os",
+        "freertos/mps2-an385/11.1.0/full/opt-Os",
+        "freertos/mps2-an385/11.1.0/full/opt-O2",
+        "freertos/mps2-an386/11.3.1/fpu/opt-O2",
+        "freertos/mps2-an505/11.3.1/fpu/opt-Os",
+        "freertos/qemu-virt-rv32/11.1.0/base/opt-Os",
+        "freertos/qemu-virt-rv64/11.3.1/rv64/opt-O2",
+        "rtthread/microbit/4.0.5/opt-Os",
+        "rtthread/mps2-an385/4.0.5/opt-Os",
+        "rtthread/mps2-an385/4.0.5/opt-Ofast",
+        "rtthread/mps2-an505/4.0.5/fpu/opt-Os",
+        "rtthread/cortex-a9/4.0.5/opt-O2",
+        "rtthread/rv32/4.0.5/opt-O2",
+        "rtthread/rv64/4.1.1/opt-Os",
     )
     assert all(lane in matrix.SUPPORTED for lane in lanes)
-    assert all(matrix.opt_level_for(lane.variant) for lane in lanes)
+    assert all(lane.opt and lane.opt_flag for lane in lanes)
     assert matrix.GROUPS["freertos-opt"] + matrix.GROUPS["rtthread-opt"] == lanes
+
+
+def test_orthogonal_toolchain_override_isolates_cache_key_and_compiler(tmp_path):
+    tc_bin = tmp_path / "vendor-gcc" / "bin"
+    tc_bin.mkdir(parents=True)
+    (tc_bin / "arm-none-eabi-gcc").touch()
+    lane = matrix.select(
+        "freertos",
+        "mps2-an385",
+        "11.1.0",
+        "full",
+        opt="O2",
+        toolchain=str(tc_bin.parent),
+    )
+    assert "/opt-O2/tc-vendor-gcc-" in lane.key
+    directory, prefix = runner.compiler(lane)
+    assert directory == tc_bin.resolve()
+    assert prefix == "arm-none-eabi-"
+    with pytest.raises(ValueError, match="missing arm-none-eabi-gcc"):
+        runner.compiler(
+            matrix.select(
+                "freertos", "mps2-an385", "11.1.0", "full", toolchain=str(tmp_path)
+            )
+        )
+
+
+def test_matrix_overrides_apply_opt_only_to_optimizable_lanes():
+    overridden = matrix.apply_matrix_overrides(matrix.GROUPS["smoke"], opt="Os")
+    assert any(lane.variant == "snapshot" and lane.opt == "" for lane in overridden)
+    assert any(lane.variant == "eh-frame" and lane.opt == "" for lane in overridden)
+    assert all(lane.opt == "Os" for lane in overridden if lane.supports_opt)
 
 
 def test_architecture_matrix_groups_partition_rtos_suites():
@@ -337,6 +403,7 @@ def test_environment_ignores_host_configuration(isolated_cache, monkeypatch):
     for key in ("UV_PROJECT_ENVIRONMENT", "UV_CACHE_DIR", "TMPDIR"):
         assert Path(env[key]).is_relative_to(isolated_cache)
     assert env["PATH"].startswith(str(isolated_cache / "tools"))
+
 
 
 def test_register_tools_links_without_copying_or_retargeting(
@@ -995,3 +1062,97 @@ def test_container_fuzz_profile_supports_both_arches_and_dispatches_runner(monke
         "--duration",
         "60",
     ]
+
+
+def test_build_passes_orthogonal_opt_level_flag_to_builders(
+    isolated_cache, monkeypatch
+):
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(runner, "fingerprint", lambda _lane: "sig")
+    monkeypatch.setattr(
+        runner, "compiler", lambda _lane: (isolated_cache / "tc", "cross-")
+    )
+    monkeypatch.setattr(runner, "sources", lambda _lane: isolated_cache / "src")
+    monkeypatch.setattr(runner, "build_tools", Mock())
+
+    def fake_cmd(args, *, env, log=None):
+        assert env is not None
+        recorded.append(list(args))
+        output = (
+            Path(args[args.index("--cache-dir") + 1])
+            if "--cache-dir" in args
+            else log.parent
+        )
+        output.mkdir(parents=True, exist_ok=True)
+        for name in ("freertos.elf", "freertos.bin", "rtthread.elf", "rtthread.bin"):
+            (output / name).write_bytes(b"bin")
+
+    monkeypatch.setattr(runner, "command", fake_cmd)
+
+    frt_lane = matrix.select("freertos", "mps2-an385", "11.1.0", "full", opt="Ofast")
+    runner.build(frt_lane)
+    assert "--variant" in recorded[-1]
+    assert recorded[-1][recorded[-1].index("--variant") + 1] == "full"
+    assert recorded[-1][recorded[-1].index("--opt-level") + 1] == "-Ofast"
+
+    rtt_lane = matrix.select("rtthread", "cortex-a9", "4.0.5", opt="O2")
+    runner.build(rtt_lane)
+    assert recorded[-1][recorded[-1].index("--variant") + 1] == ""
+    assert recorded[-1][recorded[-1].index("--opt-level") + 1] == "-O2"
+
+
+@pytest.mark.parametrize(
+    ("content", "level", "expected_snippets", "absent_snippets"),
+    [
+        (
+            'CFLAGS = DEVICE + " -O0 -g3 -gdwarf-4"\n# CFLAGS = " -O0"\n',
+            "-Ofast",
+            ['CFLAGS = DEVICE + " -Ofast -g3 -gdwarf-4"', '# CFLAGS = " -O0"'],
+            ['" -O0 -g3'],
+        ),
+        (
+            "if BUILD == 'debug':\n"
+            "    CFLAGS += ' -O0 -gdwarf-2'\n"
+            "else:\n"
+            "    CFLAGS += ' -O2'\n",
+            "-Os",
+            ["    CFLAGS += ' -Os -gdwarf-2'", "    CFLAGS += ' -Os'"],
+            ["-O0", "-O2"],
+        ),
+        (
+            "CFLAGS = DEVICE + ' -g3'\n",
+            "-O2",
+            ["CFLAGS = DEVICE + ' -g3'", "CFLAGS += ' -O2'"],
+            [],
+        ),
+    ],
+)
+def test_rtthread_build_script_rewrites_custom_and_upstream_rtconfig_opt(
+    tmp_path, content, level, expected_snippets, absent_snippets
+):
+    build_sh = Path(__file__).resolve().parents[3] / "ci/fixture/rtthread/build.sh"
+    bsp_dir = tmp_path / "bsp/test"
+    bsp_dir.mkdir(parents=True)
+    rtconfig = bsp_dir / "rtconfig.py"
+    rtconfig.write_text(content, encoding="utf-8")
+
+    script = build_sh.read_text(encoding="utf-8")
+    start = script.index("set_optimization_level()")
+    end = script.index("\nbuild_bsp()")
+    helper = script[start:end]
+    cmd = (
+        f'BUILD_DIR="{tmp_path}"\n'
+        f'BSP_DIR="bsp/test"\n'
+        f'die() {{ echo "$*" >&2; exit 1; }}\n'
+        f"{helper}\n"
+        f'set_optimization_level "{level}"\n'
+    )
+    proc = subprocess.run(
+        ["bash", "-c", cmd], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    updated = rtconfig.read_text(encoding="utf-8")
+    for snippet in expected_snippets:
+        assert snippet in updated
+    for snippet in absent_snippets:
+        assert snippet not in updated

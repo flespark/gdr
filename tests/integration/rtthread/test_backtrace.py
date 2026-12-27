@@ -1938,7 +1938,15 @@ print(json.dumps({
         assert boot_bt["task"] == "<current>" and boot_bt["source"] == "current", (
             boot_bt
         )
-        assert "rt_schedule_remove_thread" in boot_syms[0], boot_bt
+        # NOTE: Under aggressive optimization (for example -Ofast), GCC can inline
+        # rt_schedule_remove_thread directly into rt_system_scheduler_start.
+        if SPEC.opt_level in {"-O2", "-O3", "-Ofast"}:
+            assert (
+                "rt_schedule_remove_thread" in boot_syms[0]
+                or "rt_system_scheduler_start" in boot_syms[0]
+            ), boot_bt
+        else:
+            assert "rt_schedule_remove_thread" in boot_syms[0], boot_bt
         assert any("rt_system_scheduler_start" in s for s in boot_syms), boot_bt
         assert any("Reset_Handler" in s for s in boot_syms), boot_bt
         assert boot_bt["complete"] is True or boot_bt["stop_reason"] in {
@@ -2000,7 +2008,13 @@ print(json.dumps({
         assert cur_bt["complete"] is True and cur_bt["source"] == "current", cur_bt
         assert cur_bt["task"] == from_name, (cur_bt, sched_probe)
         cur_syms = [f["symbol"] or "" for f in cur_bt["frames"]]
-        assert "rt_schedule_remove_thread" in cur_syms[0], cur_syms
+        if SPEC.opt_level in {"-O2", "-O3", "-Ofast"}:
+            assert (
+                "rt_schedule_remove_thread" in cur_syms[0]
+                or "rt_schedule" in cur_syms[0]
+            ), cur_syms
+        else:
+            assert "rt_schedule_remove_thread" in cur_syms[0], cur_syms
         assert any("rt_schedule" in s for s in cur_syms), cur_syms
 
         from_bt = _backtrace(gdb, from_name)

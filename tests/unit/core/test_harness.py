@@ -8,7 +8,10 @@ from pathlib import Path
 import pytest
 
 from ci.testing.cache import CACHE
-from tests.support.loader import load_integration_spec
+from tests.support.loader import (
+    load_integration_spec,
+    parse_cached_fixture_path,
+)
 from tests.support.qemu_harness import (
     QemuProfile,
     QemuSession,
@@ -398,3 +401,54 @@ def test_start_registers_an_atexit_net(monkeypatch, tmp_path):
         session.start(0.01)
 
     assert session.stop in registered
+
+
+def test_orthogonal_opt_level_and_toolchain_fixture_dirs():
+    opt_spec = load_integration_spec(
+        {
+            "GDR_RTOS": "freertos",
+            "GDR_QEMU_TARGET": "mps2-an385",
+            "GDR_VERSION": "11.1.0",
+            "GDR_FIXTURE_VARIANT": "full",
+            "GDR_OPT_LEVEL": "Os",
+        }
+    )
+    assert opt_spec.variant == "full"
+    assert opt_spec.config_variant == "full"
+    assert opt_spec.opt_level == "-Os"
+    assert (
+        opt_spec.fixture_dir()
+        == CACHE / "fixtures/freertos/mps2-an385/11.1.0/full/opt-Os"
+    )
+
+    rtt_spec = load_integration_spec(
+        {
+            "GDR_RTOS": "rtthread",
+            "GDR_QEMU_TARGET": "cortex-a9",
+            "GDR_VERSION": "4.0.5",
+            "GDR_OPT_LEVEL": "-O2",
+            "GDR_TOOLCHAIN_SLUG": "vendor-12345678",
+        }
+    )
+    assert (
+        rtt_spec.fixture_dir()
+        == CACHE / "fixtures/rtthread/cortex-a9/4.0.5/opt-O2/tc-vendor-12345678"
+    )
+
+    parsed_base = parse_cached_fixture_path(
+        CACHE / "fixtures/freertos/mps2-an385/11.1.0/full/freertos.elf",
+        root=CACHE / "fixtures",
+    )
+    assert parsed_base == ("freertos", "mps2-an385", "11.1.0", "full", "")
+
+    parsed_opt = parse_cached_fixture_path(
+        CACHE / "fixtures/rtthread/mps2-an505/4.0.5/fpu/opt-Os/rtthread.elf",
+        root=CACHE / "fixtures",
+    )
+    assert parsed_opt == ("rtthread", "mps2-an505", "4.0.5", "fpu", "-Os")
+
+    parsed_rtt_default_opt = parse_cached_fixture_path(
+        CACHE / "fixtures/rtthread/rv64/4.1.1/opt-Os/rtthread.elf",
+        root=CACHE / "fixtures",
+    )
+    assert parsed_rtt_default_opt == ("rtthread", "rv64", "4.1.1", "", "-Os")

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .cache import CACHE, ROOT, host_id, initialize
-from .matrix import Lane, opt_level_for
+from .matrix import Lane, toolchain_slug
 
 REPOSITORIES = {
     "freertos": "https://github.com/FreeRTOS/FreeRTOS-Kernel.git",
@@ -167,8 +167,17 @@ def _register_tools() -> None:
 
 def compiler(lane: Lane) -> tuple[Path, str]:
     family = "arm" if lane.architecture == "arm" else "riscv"
-    directory = CACHE / "tools" / host_id() / family
     prefix = "arm-none-eabi-" if family == "arm" else "riscv-none-elf-"
+    if lane.toolchain:
+        candidate = Path(lane.toolchain).expanduser().resolve()
+        if (candidate / f"{prefix}gcc").is_file():
+            return candidate, prefix
+        if (candidate / "bin" / f"{prefix}gcc").is_file():
+            return candidate / "bin", prefix
+        raise ValueError(
+            f"missing {prefix}gcc under custom toolchain: {lane.toolchain}"
+        )
+    directory = CACHE / "tools" / host_id() / family
     if not (directory / f"{prefix}gcc").is_file():
         raise ValueError(
             f"missing {directory}/{prefix}gcc; install the toolchain and run setup"
@@ -246,7 +255,7 @@ def preflight(
     gdb: str | None = None,
 ) -> None:
     """Verify each distinct tool requirement before a matrix starts building."""
-    seen: set[tuple[str, str | None, str, str, str, bool, str | None]] = set()
+    seen: set[tuple[str, str | None, str, str, str, str, bool, str | None]] = set()
     for lane in lanes:
         key = (
             lane.architecture,
@@ -254,6 +263,7 @@ def preflight(
             lane.rtos,
             lane.version,
             lane.variant,
+            lane.toolchain,
             compatibility,
             gdb,
         )
@@ -469,6 +479,7 @@ def _build(lane: Lane, *, rebuild: bool = False) -> None:
             lane.target,
             "--variant",
             lane.variant,
+            *(["--opt-level", lane.opt_flag] if lane.opt_flag else []),
             "--version",
             lane.version,
             "--build-dir",
@@ -490,6 +501,7 @@ def _build(lane: Lane, *, rebuild: bool = False) -> None:
             lane.target,
             "--variant",
             lane.variant,
+            *(["--opt-level", lane.opt_flag] if lane.opt_flag else []),
             "--build-dir",
             str(work / "source"),
             "--out-elf",
@@ -575,7 +587,8 @@ def _pytest(lane: Lane, pytest_args: list[str], *, gdb: str | None = None) -> No
             "GDR_QEMU_TARGET": lane.target,
             "GDR_VERSION": lane.version,
             "GDR_FIXTURE_VARIANT": lane.variant,
-            "GDR_OPT_LEVEL": opt_level_for(lane.variant),
+            "GDR_OPT_LEVEL": lane.opt_flag,
+            "GDR_TOOLCHAIN_SLUG": toolchain_slug(lane.toolchain),
             "GDR_GDB": gdb_for(lane, gdb) if gdb else gdb_for(lane),
         }
     )

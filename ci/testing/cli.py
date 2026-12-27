@@ -8,7 +8,14 @@ import sys
 from pathlib import Path
 
 from .cache import CACHE, initialize
-from .matrix import GROUPS, SUPPORTED, matrix_build_only, select
+from .matrix import (
+    GROUPS,
+    OPT_LEVELS,
+    SUPPORTED,
+    apply_matrix_overrides,
+    matrix_build_only,
+    select,
+)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -45,6 +52,16 @@ def parser() -> argparse.ArgumentParser:
         cmd.add_argument("version")
         cmd.add_argument("variant", nargs="?")
         cmd.add_argument(
+            "--opt",
+            default=None,
+            help=f"orthogonal GCC optimization level ({', '.join(OPT_LEVELS)})",
+        )
+        cmd.add_argument(
+            "--toolchain",
+            default=None,
+            help="override cross-compiler directory (bin dir or toolchain root)",
+        )
+        cmd.add_argument(
             "--rebuild", action="store_true", help="ignore the firmware manifest"
         )
         cmd.add_argument(
@@ -61,6 +78,16 @@ def parser() -> argparse.ArgumentParser:
         "matrix", help="run a named matrix using the same lane runner"
     )
     matrix.add_argument("group", choices=GROUPS)
+    matrix.add_argument(
+        "--opt",
+        default=None,
+        help=f"override GCC optimization level for live lanes ({', '.join(OPT_LEVELS)})",
+    )
+    matrix.add_argument(
+        "--toolchain",
+        default=None,
+        help="override cross-compiler directory for every lane in the group",
+    )
     matrix.add_argument("--rebuild", action="store_true")
     matrix.add_argument("--gdb12", action="store_true")
     matrix.add_argument(
@@ -130,10 +157,21 @@ def main(argv: list[str] | None = None) -> int:
             register_tools()
             return 0
         lanes = (
-            GROUPS[options.group]
+            apply_matrix_overrides(
+                GROUPS[options.group],
+                opt=options.opt,
+                toolchain=options.toolchain,
+            )
             if options.command == "matrix"
             else (
-                select(options.rtos, options.target, options.version, options.variant),
+                select(
+                    options.rtos,
+                    options.target,
+                    options.version,
+                    options.variant,
+                    opt=options.opt,
+                    toolchain=options.toolchain,
+                ),
             )
         )
         initialize(prompt=True)

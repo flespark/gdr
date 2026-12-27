@@ -42,21 +42,28 @@ remain under the shared cache for inspection.
 
 ## Optimization lanes
 
-Appending `-os`/`-o2` to a supported variant rewrites only the BSP's
-`rtconfig.py` optimization group (`-O0` becomes `-Os`/`-O2`); the patch
-series, overlay selection, `-g3 -gdwarf-4` macro flags and every baseline
-lane stay byte-identical, and the cache coordinate keeps the full variant
-name. The closed-loop group:
+Passing `--opt <O0|Og|O2|O3|Os|Ofast>` to `python3 ci/test.py build|run|matrix`
+(mapped to `--opt-level` in `build.sh`) rewrites the BSP `rtconfig.py`
+optimization flag across both custom `gdr-*` BSPs and upstream `cortex-a9` /
+`rv64` BSPs while keeping patch series, overlay selection, and `-g3 -gdwarf-4`
+macro flags unchanged. Builds with an explicit `--opt` flag publish under
+`ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/opt-<level>/`,
+keeping baseline cache cells untouched.
 
 ```bash
 python3 ci/test.py matrix opt
+python3 ci/test.py run rtthread cortex-a9 4.0.5 --opt O2
 ```
 
-| Lane | Variant overlay reused |
+| Standing lane | Overlay and optimization |
 | --- | --- |
-| `rtthread` / `mps2-an385` / `4.0.5` / `os` | default integer config |
-| `rtthread` / `mps2-an505` / `4.0.5` / `fpu-os` | `fpu` overlay (hardware-float `rt_hw_thread_exit` path) |
-| `rtthread` / `rv32` / `4.0.5` / `o2` | default RV32 config |
+| `rtthread/microbit/4.0.5/opt-Os` | Armv6-M default config, `-Os` |
+| `rtthread/mps2-an385/4.0.5/opt-Os` | Armv7-M default config, `-Os` |
+| `rtthread/mps2-an385/4.0.5/opt-Ofast` | Armv7-M default config, `-Ofast` |
+| `rtthread/mps2-an505/4.0.5/fpu/opt-Os` | Armv8-M Mainline `fpu` overlay, `-Os` |
+| `rtthread/cortex-a9/4.0.5/opt-O2` | Armv7-A default config, `-O2` |
+| `rtthread/rv32/4.0.5/opt-O2` | RV32 default config, `-O2` |
+| `rtthread/rv64/4.1.1/opt-Os` | RV64 default config, `-Os` |
 
 ## `cortex-a9` (Armv7-A)
 

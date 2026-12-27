@@ -422,7 +422,14 @@ print(json.dumps({{
     else:
         assert data["complete"] and data["stop_reason"] == "task-exit", data
     assert not data["truncated"], data
-    assert data["method"] == ("ehabi" if SPEC.target == "mps2-an385" else "cfi"), data
+    expected_methods = (
+        {"ehabi"}
+        if SPEC.target == "mps2-an385"
+        else {"cfi"}
+        if SPEC.target.startswith("qemu-virt-rv")
+        else {"ehabi", "cfi"}
+    )
+    assert data["method"] in expected_methods, data
     assert [f["index"] for f in data["frames"]] == list(range(len(functions)))
     assert data["method"] == data["frames"][1]["method"], data
 

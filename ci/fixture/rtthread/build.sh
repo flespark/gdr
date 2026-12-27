@@ -18,6 +18,7 @@
 #   --out-bin PATH          destination for rtthread.bin (RISC-V)
 #   --toolchain-path DIR    directory containing the compiler binaries
 #   --toolchain-prefix STR  cross-compiler prefix
+#   --opt-level FLAG        GCC optimization flag override (-O0|-Og|-O2|-O3|-Os|-Ofast)
 #   --g3                    build with -g3 and DWARF 4 so the kernel version
 #                           macros land in the macro debug section; fixtures let
 #                           `gdr probe` resolve an exact version.
@@ -238,27 +239,33 @@ else:
 PYMACRO
 }
 
-# Rewrite the BSP's optimization level so -Os/-O2 lanes share one patch series.
+# Rewrite the BSP's optimization level so custom and upstream BSPs share one patch series.
 set_optimization_level() {
     local level="$1"
     local rtconfig="$BUILD_DIR/$BSP_DIR/rtconfig.py"
     [[ -f "$rtconfig" ]] || die "no rtconfig.py at $rtconfig"
     python3 - "$rtconfig" "$level" <<'PYOPT'
 import pathlib
+import re
 import sys
 
 path = pathlib.Path(sys.argv[1])
 level = sys.argv[2]
 lines = path.read_text().splitlines(keepends=True)
+opt_re = re.compile(r"(?<![A-Za-z0-9_])-O(?:[0123gs]|fast)(?![A-Za-z0-9_])")
 count = 0
 for index, line in enumerate(lines):
-    if line.startswith("CFLAGS =") and "-O0" in line:
-        lines[index] = line.replace("-O0", level, 1)
-        count += 1
+    stripped = line.lstrip()
+    if stripped.startswith("#"):
+        continue
+    if re.match(r"^CFLAGS\s*(\+?=)", stripped) and opt_re.search(line):
+        lines[index], replaced = opt_re.subn(level, line)
+        count += replaced
 if count == 0:
-    raise SystemExit(
-        "set_optimization_level: no CFLAGS -O0 group in " + str(path)
-    )
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines.append(f"CFLAGS += ' {level}'\n")
+    count = 1
 path.write_text("".join(lines))
 print("[gdr-ci] optimization: %d CFLAGS group(s) set to %s" % (count, level))
 PYOPT
@@ -342,6 +349,10 @@ parse_args() {
             VARIANT="$2"
             shift 2
             ;;
+        --opt-level)
+            OPT_LEVEL="$2"
+            shift 2
+            ;;
         --build-dir)
             BUILD_DIR="$2"
             shift 2
@@ -381,17 +392,13 @@ parse_args() {
     fi
 }
 
-# Variants may append -os/-o2 to request -Os/-O2; a bare os/o2 names the
-# default config with that level. The suffix selects only the optimization
-# level while patch overlays stay keyed on the base name.
-resolve_variant_parts() {
+validate_opt_level() {
     BASE_VARIANT="$VARIANT"
-    OPT_LEVEL=""
-    case "$VARIANT" in
-    os) BASE_VARIANT=""; OPT_LEVEL="-Os" ;;
-    o2) BASE_VARIANT=""; OPT_LEVEL="-O2" ;;
-    *-os) BASE_VARIANT="${VARIANT%-os}"; OPT_LEVEL="-Os" ;;
-    *-o2) BASE_VARIANT="${VARIANT%-o2}"; OPT_LEVEL="-O2" ;;
+    case "$OPT_LEVEL" in
+    "") ;;
+    -O0 | -Og | -O2 | -O3 | -Os | -Ofast) ;;
+    O0 | Og | O2 | O3 | Os | Ofast) OPT_LEVEL="-$OPT_LEVEL" ;;
+    *) die "unsupported --opt-level: $OPT_LEVEL (expected -O0|-Og|-O2|-O3|-Os|-Ofast)" ;;
     esac
 }
 
@@ -399,6 +406,7 @@ main() {
     TARGET="cortex-a9"
     REF="v4.0.5"
     VARIANT=""
+    OPT_LEVEL=""
     REPO="$DEFAULT_REPO"
     BSP_DIR=""
     PATCH_DIR=""
@@ -413,7 +421,7 @@ main() {
     local -a PATCH_DIRS
 
     parse_args "$@"
-    resolve_variant_parts
+    validate_opt_level
     [[ -n "$BUILD_DIR" ]] || die "--build-dir is required; use python3 ci/test.py build"
     resolve_target_defaults
     OUT_ELF="${OUT_ELF:-$BUILD_DIR/$BSP_DIR/rtthread.elf}"

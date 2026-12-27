@@ -13,7 +13,6 @@ from dataclasses import replace
 
 import pytest
 
-from ci.testing.matrix import config_name_for
 from core.elf import ElfImage, cpu_of
 from rtthread.stack_frame_profile import (
     _armv7em_fpu_verify_context,
@@ -22,7 +21,11 @@ from rtthread.stack_frame_profile import (
     analyze_hardfault_trampoline,
     select_context,
 )
-from tests.support.loader import cached_elfs, fixture_cache_root
+from tests.support.loader import (
+    cached_elfs,
+    fixture_cache_root,
+    parse_cached_fixture_path,
+)
 from tests.unit.core.oracle_support import (
     SectionSpec,
     SymbolSpec,
@@ -476,7 +479,8 @@ def test_soft_abi_armv7em_admits_integer_and_softfp_fpu(monkeypatch):
 def test_cached_firmware_fpu_verifier_matches_only_fpu_lanes(path):
     image = ElfImage.from_path(path)
     assert image is not None
-    variant = config_name_for(path.parts[-2])
+    parsed = parse_cached_fixture_path(path)
+    variant = parsed[3] if parsed is not None else path.parts[-2]
     if variant in {"fpu", "softfp"}:
         isa = cpu_of(image).isa
         verifier = _FPU_VERIFIERS.get(isa or "")

@@ -10,6 +10,7 @@
 #   --kernel-dir DIR        local FreeRTOS-Kernel checkout
 #   --target BOARD          board name (default: mps2-an385)
 #   --variant NAME          fixture config variant (default: base)
+#   --opt-level FLAG        GCC optimization flag (default: -Og)
 #   --version VER           kernel version used as the cache coordinate
 #                           (default: derived from --tag, e.g. V10.5.1 -> 10.5.1)
 #   --build-dir DIR         object and map output directory
@@ -350,6 +351,10 @@ parse_args() {
             VARIANT="$2"
             shift 2
             ;;
+        --opt-level)
+            OPT_FLAG="$2"
+            shift 2
+            ;;
         --version)
             VERSION="$2"
             shift 2
@@ -393,21 +398,12 @@ parse_args() {
     fi
 }
 
-# Variants may append -os/-o2 to request -Os/-O2; the suffix selects only the
-# optimization flag while config, port and cache coordinates keep the full name
-# so existing -O0/-Og lanes stay byte-identical. A bare os/o2 names no known
-# config and fails closed at the config-directory check.
-resolve_variant_parts() {
+validate_opt_flag() {
     CONFIG_VARIANT="$VARIANT"
-    OPT_FLAG="-Og"
-    case "$VARIANT" in
-    os | o2) CONFIG_VARIANT="" ;;
-    *-os) CONFIG_VARIANT="${VARIANT%-os}"; OPT_FLAG="-Os" ;;
-    *-o2) CONFIG_VARIANT="${VARIANT%-o2}"; OPT_FLAG="-O2" ;;
-    esac
-    case "$VARIANT" in
-    os) OPT_FLAG="-Os" ;;
-    o2) OPT_FLAG="-O2" ;;
+    case "$OPT_FLAG" in
+    -O0 | -Og | -O2 | -O3 | -Os | -Ofast) ;;
+    O0 | Og | O2 | O3 | Os | Ofast) OPT_FLAG="-$OPT_FLAG" ;;
+    *) die "unsupported --opt-level: $OPT_FLAG (expected -O0|-Og|-O2|-O3|-Os|-Ofast)" ;;
     esac
 }
 
@@ -417,6 +413,7 @@ main() {
     KERNEL_DIR="$DEFAULT_KERNEL_DIR"
     TARGET="$DEFAULT_TARGET"
     VARIANT="$DEFAULT_VARIANT"
+    OPT_FLAG="-Og"
     VERSION=""
     BUILD_DIR="$DEFAULT_BUILD_DIR"
     OUT_ELF=""
@@ -427,13 +424,18 @@ main() {
     TOOLCHAIN_PATH=""
 
     parse_args "$@"
-    resolve_variant_parts
+    validate_opt_flag
     [[ -n "$BUILD_DIR" ]] || die "--build-dir is required; use python3 ci/test.py build"
     OUT_ELF="${OUT_ELF:-$BUILD_DIR/freertos.elf}"
     OUT_BIN="${OUT_BIN:-$BUILD_DIR/freertos.bin}"
     VERSION="${VERSION:-$(version_from_tag "$TAG")}"
     CACHE_ROOT="$(fixture_cache_root)"
-    CACHE_DIR="${CACHE_DIR:-$CACHE_ROOT/$TARGET/$VERSION/$VARIANT}"
+    if [[ -z "$CACHE_DIR" ]]; then
+        CACHE_DIR="$CACHE_ROOT/$TARGET/$VERSION/$VARIANT"
+        if [[ "$OPT_FLAG" != "-Og" ]]; then
+            CACHE_DIR="$CACHE_DIR/opt-${OPT_FLAG#-}"
+        fi
+    fi
     setup_toolchain "$(toolchain_prefix_for)"
     prepare_kernel
     if [[ "$VARIANT" == "snapshot" ]]; then

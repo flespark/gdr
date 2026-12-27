@@ -2,26 +2,86 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import hashlib
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .cache import CACHE
 
+OPT_LEVELS: tuple[str, ...] = ("O0", "Og", "O2", "O3", "Os", "Ofast")
+_OPT_CANONICAL: dict[str, str] = {level.lower(): level for level in OPT_LEVELS}
+_SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def normalize_opt(raw: str | None) -> str:
+    """Normalize an optimization flag/name to canonical ``O0|Og|O2|O3|Os|Ofast`` or ``""``."""
+    if raw is None:
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    token = cleaned.removeprefix("-")
+    canonical = _OPT_CANONICAL.get(token.lower())
+    if canonical is None:
+        raise ValueError(
+            f"unsupported optimization level: {raw!r}; expected one of {', '.join(OPT_LEVELS)}"
+        )
+    return canonical
+
+
+def toolchain_slug(toolchain: str) -> str:
+    """Return a deterministic cache-safe identifier for an explicit toolchain path."""
+    cleaned = toolchain.strip()
+    if not cleaned:
+        return ""
+    resolved = str(Path(cleaned).expanduser().resolve())
+    path = Path(resolved)
+    label = path.parent.name if path.name == "bin" and path.parent.name else path.name
+    safe = _SAFE_SLUG_RE.sub("-", label).strip("-") or "custom"
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:8]
+    return f"{safe}-{digest}"
+
 
 @dataclass(frozen=True)
 class Lane:
-    """One kernel, board and configuration; never a host path."""
+    """One kernel, board, config variant, and orthogonal build coordinates."""
 
     rtos: str
     target: str
     version: str
     variant: str = ""
+    opt: str = ""
+    toolchain: str = ""
 
     @property
-    def key(self) -> str:
+    def opt_flag(self) -> str:
+        """Return the GCC ``-O*`` flag when explicitly configured, or ``""``."""
+        return f"-{self.opt}" if self.opt else ""
+
+    @property
+    def supports_opt(self) -> bool:
+        """Return whether this lane compiles a live RTOS image supporting ``--opt``."""
+        return self.rtos != "bare" and self.variant != "snapshot"
+
+    @property
+    def base_key(self) -> str:
+        """Return the baseline cache key without orthogonal opt/toolchain segments."""
         return "/".join(
             filter(None, (self.rtos, self.target, self.version, self.variant))
         )
+
+    @property
+    def key(self) -> str:
+        parts = [self.rtos, self.target, self.version]
+        if self.variant:
+            parts.append(self.variant)
+        if self.opt:
+            parts.append(f"opt-{self.opt}")
+        if self.toolchain:
+            parts.append(f"tc-{toolchain_slug(self.toolchain)}")
+        return "/".join(parts)
 
     @property
     def directory(self) -> Path:
@@ -75,6 +135,18 @@ class Lane:
         if self.target in {"rv32", "rv64"}:
             return ("rtthread.elf", "rtthread.bin", ".debug-macros")
         return ("rtthread.elf", ".debug-macros")
+
+    def with_overrides(
+        self, *, opt: str | None = None, toolchain: str | None = None
+    ) -> Lane:
+        """Return a copy with validated orthogonal optimization/toolchain overrides."""
+        resolved_opt = self.opt if opt is None else normalize_opt(opt)
+        if resolved_opt and not self.supports_opt:
+            raise ValueError(
+                f"--opt is not supported for non-optimizable lane: {self.base_key}"
+            )
+        resolved_tc = self.toolchain if toolchain is None else toolchain.strip()
+        return replace(self, opt=resolved_opt, toolchain=resolved_tc)
 
 
 FREERTOS_CONFIG_VARIANTS = (
@@ -189,18 +261,23 @@ FREERTOS_PORTS = (
 )
 BARE = (Lane("bare", "qemu-virt-rv64", "none", "eh-frame"),)
 
-# Optimization lanes reuse an existing config variant and append the requested
-# optimization level to its name; the builders split the suffix so the config,
-# port and patch selection stay byte-identical to the -O0/-Og baselines.
 FREERTOS_OPT = (
-    Lane("freertos", "mps2-an385", "11.1.0", "full-os"),
-    Lane("freertos", "mps2-an505", "11.3.1", "fpu-os"),
-    Lane("freertos", "qemu-virt-rv32", "11.1.0", "base-os"),
+    Lane("freertos", "microbit", "11.1.0", "full", opt="Os"),
+    Lane("freertos", "mps2-an385", "11.1.0", "full", opt="Os"),
+    Lane("freertos", "mps2-an385", "11.1.0", "full", opt="O2"),
+    Lane("freertos", "mps2-an386", "11.3.1", "fpu", opt="O2"),
+    Lane("freertos", "mps2-an505", "11.3.1", "fpu", opt="Os"),
+    Lane("freertos", "qemu-virt-rv32", "11.1.0", "base", opt="Os"),
+    Lane("freertos", "qemu-virt-rv64", "11.3.1", "rv64", opt="O2"),
 )
 RTTHREAD_OPT = (
-    Lane("rtthread", "mps2-an385", "4.0.5", "os"),
-    Lane("rtthread", "mps2-an505", "4.0.5", "fpu-os"),
-    Lane("rtthread", "rv32", "4.0.5", "o2"),
+    Lane("rtthread", "microbit", "4.0.5", opt="Os"),
+    Lane("rtthread", "mps2-an385", "4.0.5", opt="Os"),
+    Lane("rtthread", "mps2-an385", "4.0.5", opt="Ofast"),
+    Lane("rtthread", "mps2-an505", "4.0.5", "fpu", opt="Os"),
+    Lane("rtthread", "cortex-a9", "4.0.5", opt="O2"),
+    Lane("rtthread", "rv32", "4.0.5", opt="O2"),
+    Lane("rtthread", "rv64", "4.1.1", opt="Os"),
 )
 OPT_LANES = FREERTOS_OPT + RTTHREAD_OPT
 
@@ -263,29 +340,9 @@ SUPPORTED = tuple(
         )
     )
 )
-
-_OPT_SUFFIX_LEVELS = (("-os", "-Os"), ("-o2", "-O2"))
-_BARE_OPT_VARIANTS = {"os": ("-Os", ""), "o2": ("-O2", "")}
-
-
-def opt_level_for(variant: str) -> str:
-    """Return the optimization flag a suffixed variant requests, or ``""``."""
-    if variant in _BARE_OPT_VARIANTS:
-        return _BARE_OPT_VARIANTS[variant][0]
-    for suffix, level in _OPT_SUFFIX_LEVELS:
-        if variant.endswith(suffix):
-            return level
-    return ""
-
-
-def config_name_for(variant: str) -> str:
-    """Return the fixture config name; an optimization suffix is not a config."""
-    if variant in _BARE_OPT_VARIANTS:
-        return _BARE_OPT_VARIANTS[variant][1]
-    for suffix, _level in _OPT_SUFFIX_LEVELS:
-        if variant.endswith(suffix):
-            return variant[: -len(suffix)]
-    return variant
+SUPPORTED_BASE = tuple(
+    dict.fromkeys(lane for lane in SUPPORTED if not lane.opt and not lane.toolchain)
+)
 
 
 def matrix_build_only(lane: Lane) -> bool:
@@ -297,12 +354,22 @@ def matrix_build_only(lane: Lane) -> bool:
     )
 
 
-def select(rtos: str, target: str, version: str, variant: str | None = None) -> Lane:
-    """Validate coordinates before creating directories or launching tools."""
+def select(
+    rtos: str,
+    target: str,
+    version: str,
+    variant: str | None = None,
+    *,
+    opt: str | None = None,
+    toolchain: str | None = None,
+) -> Lane:
+    """Validate baseline coordinates and apply optional orthogonal overrides."""
     version = version.lstrip("vV")
+    norm_opt = normalize_opt(opt)
+    norm_tc = (toolchain or "").strip()
     matches = [
         lane
-        for lane in SUPPORTED
+        for lane in SUPPORTED_BASE
         if (lane.rtos, lane.target, lane.version) == (rtos, target, version)
     ]
     if variant is None:
@@ -312,7 +379,31 @@ def select(rtos: str, target: str, version: str, variant: str | None = None) -> 
             variant = matches[0].variant
     for lane in matches:
         if lane.variant == variant:
-            return lane
+            return lane.with_overrides(opt=norm_opt, toolchain=norm_tc)
     raise ValueError(
         f"unsupported lane: {rtos}/{target}/{version}/{variant}; run 'list'"
     )
+
+
+def apply_matrix_overrides(
+    lanes: Iterable[Lane],
+    *,
+    opt: str | None = None,
+    toolchain: str | None = None,
+) -> tuple[Lane, ...]:
+    """Apply optional ``--opt`` and ``--toolchain`` overrides across a matrix group."""
+    items = tuple(lanes)
+    norm_opt = normalize_opt(opt)
+    norm_tc = (toolchain or "").strip()
+    if not norm_opt and not norm_tc:
+        return items
+    if norm_opt and not any(lane.supports_opt for lane in items):
+        raise ValueError(
+            f"--opt {norm_opt} is not supported by any lane in the selected matrix group"
+        )
+    result: list[Lane] = []
+    for lane in items:
+        lane_opt = norm_opt if (norm_opt and lane.supports_opt) else lane.opt
+        lane_tc = norm_tc or lane.toolchain
+        result.append(lane.with_overrides(opt=lane_opt, toolchain=lane_tc))
+    return tuple(dict.fromkeys(result))

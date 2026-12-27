@@ -11,8 +11,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ci.testing.matrix import config_name_for
-
 _SUPPORTED_VARIANTS = (
     "base",
     "full",
@@ -110,12 +108,7 @@ def list_freertos_boards() -> tuple[str, ...]:
 def get_freertos_test_profile(
     variant: str, version: str, target: str = "mps2-an385"
 ) -> FreeRtosTestProfile:
-    """Return expectations independent from GDR's production layout probes.
-
-    An ``-os``/``-o2`` optimization suffix changes only the compiler flags,
-    so expectations are keyed on the config name.
-    """
-    variant = config_name_for(variant)
+    """Return expectations independent from GDR's production layout probes."""
     if variant not in _SUPPORTED_VARIANTS:
         raise ValueError(f"unknown FreeRTOS fixture variant: {variant}")
     if target not in _SUPPORTED_BOARDS:

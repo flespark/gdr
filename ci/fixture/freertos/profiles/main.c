@@ -349,6 +349,7 @@ static void gdr_fpu_task(void *argument)
         for (iteration = 1; iteration < 100; iteration++) {
             accumulator += (float)iteration * 1.5f;
         }
+        (void)accumulator;
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
