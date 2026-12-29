@@ -98,50 +98,63 @@ ARMV8M_MAINLINE_SMP_INTEGER = _armv8m_mainline_non_mpu(
     "freertos/armv8-m.mainline/non-mpu-smp"
 )
 
-# Armv8-M Mainline FPU port (ARM_CM33_NTZ, configENABLE_FPU == 1):
-# pxTopOfStack[0]=PSPLIM, [4]=EXC_RETURN, [8..36]=r4-r11, [40..100]=s16-s31,
-# followed by the 0x68-byte extended hardware frame at +104..+208.
-ARMV8M_MAINLINE_FPU = SavedStackContext(
-    profile_id="freertos/armv8-m.mainline/non-mpu-fpu",
-    validation="live",
-    pointer_size=4,
-    registers=tuple((register, 8 + (register - 4) * 4) for register in range(4, 12))
-    + ((0, 104), (1, 108), (2, 112), (3, 116), (12, 120)),
-    pc_offset=128,
-    lr_offset=124,
-    status_offset=132,
-    sp_offset=208,
-    context_span=(0, 208),
-    fill_word=_ARM_FILL,
-    fpu=True,
-    initial_registers=(
-        0x04040404,
-        0x05050505,
-        0x06060606,
-        0x07070707,
-        0x08080808,
-        0x09090909,
-        0x10101010,
-        0x11111111,
-    ),
+
+# Armv8-M Mainline FPU port (ARM_CM33_NTZ, single-core and SMP,
+# configENABLE_FPU == 1): pxTopOfStack[0]=PSPLIM, [4]=EXC_RETURN, [8..36]=r4-r11,
+# [40..100]=s16-s31, followed by the 0x68-byte extended hardware frame at +104..+208.
+def _armv8m_mainline_non_mpu_fpu(profile_id: str) -> SavedStackContext:
+    return SavedStackContext(
+        profile_id=profile_id,
+        validation="live",
+        pointer_size=4,
+        registers=tuple((register, 8 + (register - 4) * 4) for register in range(4, 12))
+        + ((0, 104), (1, 108), (2, 112), (3, 116), (12, 120)),
+        pc_offset=128,
+        lr_offset=124,
+        status_offset=132,
+        sp_offset=208,
+        context_span=(0, 208),
+        fill_word=_ARM_FILL,
+        fpu=True,
+        initial_registers=(
+            0x04040404,
+            0x05050505,
+            0x06060606,
+            0x07070707,
+            0x08080808,
+            0x09090909,
+            0x10101010,
+            0x11111111,
+        ),
+    )
+
+
+ARMV8M_MAINLINE_FPU = _armv8m_mainline_non_mpu_fpu(
+    "freertos/armv8-m.mainline/non-mpu-fpu"
+)
+ARMV8M_MAINLINE_SMP_FPU = _armv8m_mainline_non_mpu_fpu(
+    "freertos/armv8-m.mainline/non-mpu-smp-fpu"
 )
 
 CM33_PSPLIM_SLOT = 0
 CM33_EXC_RETURN_SLOT = 4
+CM33_MPU_EXC_RETURN_SLOT = -4
 _CM33_MPU_PSPLIM_OFFSET = -12
 _ARMV8M_MAINLINE_PROFILES = frozenset(
     (
         ARMV8M_MAINLINE_INTEGER.profile_id,
         ARMV8M_MAINLINE_SMP_INTEGER.profile_id,
         ARMV8M_MAINLINE_FPU.profile_id,
+        ARMV8M_MAINLINE_SMP_FPU.profile_id,
         "freertos/armv8-m.mainline/mpu-v2",
+        "freertos/armv8-m.mainline/mpu-v2-fpu",
     )
 )
 
 # Armv8-M Mainline MPU wrappers v2: the port's context array ends at
 # pxTopOfStack.  The hardware frame copy is at -48..-21, PC at -24, and the
 # original PSP slot at -16; that PSP names the hardware frame, so the
-# interrupted SP is PSP+32.
+# interrupted SP is PSP+32 (basic) or PSP+104 (FPU extended).
 ARMV8M_MAINLINE_MPU_INTEGER = SavedStackContext(
     profile_id="freertos/armv8-m.mainline/mpu-v2",
     validation="live",
@@ -156,6 +169,34 @@ ARMV8M_MAINLINE_MPU_INTEGER = SavedStackContext(
     sp_slot_offset=-16,
     sp_slot_bias=32,
     fill_word=0x04040404,
+    initial_registers=(
+        0x04040404,
+        0x05050505,
+        0x06060606,
+        0x07070707,
+        0x08080808,
+        0x09090909,
+        0x10101010,
+        0x11111111,
+    ),
+    context_in_tcb=True,
+)
+
+ARMV8M_MAINLINE_MPU_FPU = SavedStackContext(
+    profile_id="freertos/armv8-m.mainline/mpu-v2-fpu",
+    validation="live",
+    pointer_size=4,
+    registers=tuple((register, -80 + (register - 4) * 4) for register in range(4, 12))
+    + ((0, -48), (1, -44), (2, -40), (3, -36), (12, -32)),
+    pc_offset=-24,
+    lr_offset=-28,
+    status_offset=-20,
+    sp_offset=0,
+    context_span=(-212, 0),
+    sp_slot_offset=-16,
+    sp_slot_bias=104,
+    fill_word=0x04040404,
+    fpu=True,
     initial_registers=(
         0x04040404,
         0x05050505,
@@ -305,13 +346,20 @@ def decode_cm33_saved_context(
     entry_pc: int | None = None,
 ) -> tuple[SeedFrame | None, str]:
     """Decode one ARM_CM33_NTZ task, enforcing PSPLIM and EXC_RETURN invariants."""
+    if basic.context_in_tcb and (context_low is None or context_high is None):
+        return None, "context-bounds-unavailable"
+    exc_slot = (
+        CM33_MPU_EXC_RETURN_SLOT if basic.context_in_tcb else CM33_EXC_RETURN_SLOT
+    )
+    exc_low = context_low if basic.context_in_tcb else stack_low
+    exc_high = context_high if basic.context_in_tcb else stack_high
     saved_lr = read_slot(
         read,
-        top + CM33_EXC_RETURN_SLOT,
+        top + exc_slot,
         4,
         endian,
-        stack_low=stack_low,
-        stack_high=stack_high,
+        stack_low=exc_low,
+        stack_high=exc_high,
     )
     if saved_lr is None:
         return None, "saved-context-unreadable"
@@ -344,6 +392,7 @@ def validate_armv8m_live_registers(
     control: int,
     *,
     mpu: bool,
+    fpu: bool = False,
     exception_number: int,
     sp: int,
     process_sp: int | None,
@@ -351,7 +400,7 @@ def validate_armv8m_live_registers(
     stack_high: int | None,
 ) -> str | None:
     """Validate Armv8-M Mainline hardware ``PSPLIM`` and ``CONTROL`` for a live seed."""
-    control_mask = ~0x7 if mpu else ~0x6
+    control_mask = ~((0x7 if mpu else 0x6) | (0x8 if fpu else 0))
     if (psplim & 0x7) != 0 or psplim < 0 or (control & control_mask) != 0:
         return "unsupported-extension-context"
     if not exception_number:

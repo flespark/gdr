@@ -31,6 +31,13 @@ _THUMB_CONDITIONS = (
     "nv",
 )
 
+_VFP_BLOCK_MNEMONICS = {
+    0xED20: "vstmdb",
+    0xECB0: "vldmia",
+    0xECA0: "vstmia",
+    0xED30: "vldmdb",
+}
+
 
 @dataclass(frozen=True)
 class ThumbInstruction:
@@ -431,7 +438,8 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
     block = decode_block_transfer(address, first, second)
     if block is not None:
         return block
-    if first & 0xFFB0 in (0xED20, 0xECB0) and second & 0x0F01 == 0x0B00:
+    vfp_mnemonic = _VFP_BLOCK_MNEMONICS.get(first & 0xFFB0)
+    if vfp_mnemonic is not None and second & 0x0F01 == 0x0B00:
         first_register = (((first >> 6) & 1) << 4) | ((second >> 12) & 0xF)
         count = (second & 0xFF) // 2
         if not 1 <= count <= 16 or first_register + count > 32:
@@ -441,14 +449,14 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
         return ThumbInstruction(
             address,
             4,
-            "vstmdb" if first & 0xFFB0 == 0xED20 else "vldmia",
+            vfp_mnemonic,
             {
                 "rn": first & 0xF,
                 "first": first_register,
                 "count": count,
             },
         )
-    if first & 0xFFB0 in (0xED20, 0xECB0) and second & 0x0F00 == 0x0A00:
+    if vfp_mnemonic is not None and second & 0x0F00 == 0x0A00:
         first_register = (((second >> 12) & 0xF) << 1) | ((first >> 6) & 1)
         count = second & 0xFF
         if count == 0 or first_register + count > 32:
@@ -458,7 +466,7 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
         return ThumbInstruction(
             address,
             4,
-            "vstmdb" if first & 0xFFB0 == 0xED20 else "vldmia",
+            vfp_mnemonic,
             {
                 "rn": first & 0xF,
                 "first": first_register,

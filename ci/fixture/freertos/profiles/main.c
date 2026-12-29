@@ -1038,6 +1038,12 @@ int main(void)
     vTaskCoreAffinitySet(gdr_ready_spin_task, 0x1U);
     vTaskCoreAffinitySet(gdr_waiter_only_eg_handle, 0x1U);
     vTaskCoreAffinitySet(gdr_normal_task, 0x1U);
+#if defined(configENABLE_FPU) && (configENABLE_FPU == 1)
+    /* ARM SSE-200 (mps2-an521) equips only CPU1 with an FPU; pinning gdr_fpu
+     * to core 1 executes real hardware VFP instructions and saves genuine
+     * extended frames into shared RAM without faulting on FPU-less CPU0. */
+    vTaskCoreAffinitySet(gdr_fpu_task_handle, 0x2U);
+#endif
     vTaskCoreAffinitySet(gdr_low_task, 0x1U);
     vTaskCoreAffinitySet(gdr_preempt_task, 0x1U);
 #endif

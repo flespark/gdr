@@ -13,7 +13,11 @@ from typing import Literal
 from core.backtrace.unwind_arm import BASIC_EXC_RETURNS, EXTENDED_EXC_RETURNS
 from core.elf import Reader
 from core.stack_frame_parser import SavedStackContext, StackContextSelection, read_slot
-from freertos.backtrace.unwind import CM4F_EXC_RETURN_SLOT, CM33_EXC_RETURN_SLOT
+from freertos.backtrace.unwind import (
+    CM4F_EXC_RETURN_SLOT,
+    CM33_EXC_RETURN_SLOT,
+    CM33_MPU_EXC_RETURN_SLOT,
+)
 
 
 @dataclass(frozen=True)
@@ -46,7 +50,9 @@ def saved_pc_layout_for_task(
         return None
     if selection.alt_context is not None and selection.alt_context.verified:
         exc_slot = (
-            CM33_EXC_RETURN_SLOT
+            CM33_MPU_EXC_RETURN_SLOT
+            if context.context_in_tcb
+            else CM33_EXC_RETURN_SLOT
             if selection.isa == "armv8-m.mainline"
             else CM4F_EXC_RETURN_SLOT
         )

@@ -82,8 +82,13 @@ void gdr_secondary_core_entry(void)
     }
 
     /* Step 2: per-core interrupt priorities (lowest-priority PendSV/SysTick,
-     * highest SVCall). */
+     * highest SVCall) and FPU enablement matching CPU0's prvSetupFPU(). */
     vPortConfigureInterruptPriorities();
+#if defined(configENABLE_FPU) && (configENABLE_FPU == 1)
+    *(volatile uint32_t *)0xE000ED88U |= 0x00F00000U;
+    *(volatile uint32_t *)0xE000EF34U |= 0xC0000000U;
+    __asm__ volatile("dsb\n\tisb" ::: "memory");
+#endif
 
     /* Step 3: signal the primary core that this secondary is online and
      * ready (pdTRUE == 1).  The inter-core doorbell stays unconfigured

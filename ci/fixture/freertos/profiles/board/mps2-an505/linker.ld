@@ -20,13 +20,34 @@ SECTIONS
         . = ALIGN(32);
     } > FLASH
 
-    .text :
+    /* Privileged entry points (PRIVILEGED_FUNCTION) for MPU variants; empty
+     * on non-MPU lanes. */
+    .privileged_functions : ALIGN(32)
     {
+        __privileged_functions_start__ = .;
+        KEEP(*(privileged_functions*))
+        . = ALIGN(32);
+        __privileged_functions_end__ = . - 1;
+    } > FLASH
+
+    /* SVC system-call trampolines (FREERTOS_SYSTEM_CALL) for MPU variants. */
+    .freertos_system_calls : ALIGN(32)
+    {
+        __syscalls_flash_start__ = .;
+        KEEP(*(freertos_system_calls*))
+        . = ALIGN(32);
+        __syscalls_flash_end__ = . - 1;
+    } > FLASH
+
+    .text : ALIGN(32)
+    {
+        __unprivileged_flash_start__ = .;
         *(.text*)
         *(.rodata*)
-        . = ALIGN(4);
+        . = ALIGN(32);
         _etext = .;
     } > FLASH
+    __unprivileged_flash_end__ = ORIGIN(FLASH) + LENGTH(FLASH) - 1;
 
     .ARM.exidx :
     {
@@ -42,11 +63,19 @@ SECTIONS
         . = ALIGN(4);
     } > FLASH
 
-    _sidata = LOADADDR(.data);
+    .privileged_data : ALIGN(32)
+    {
+        _sdata = .;
+        __privileged_sram_start__ = .;
+        *(privileged_data*)
+        . = ALIGN(32);
+        __privileged_sram_end__ = . - 1;
+    } > RAM AT > FLASH
+
+    _sidata = LOADADDR(.privileged_data);
 
     .data : ALIGN(4)
     {
-        _sdata = .;
         *(.data*)
         . = ALIGN(4);
         _edata = .;

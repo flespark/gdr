@@ -75,13 +75,14 @@ board_flags() {
         echo "-mcpu=cortex-m0 -mthumb"
         ;;
     mps2-an521)
-        # NOTE: the AN521 dual-core SMP/MPU lanes stay integer-only to match
-        # configENABLE_FPU 0.
-        echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=soft"
+        case "$CONFIG_VARIANT" in
+        smp-fpu) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16" ;;
+        *) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=soft" ;;
+        esac
         ;;
     mps2-an505)
         case "$CONFIG_VARIANT" in
-        fpu) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16" ;;
+        fpu | mpu-fpu) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=hard -mfpu=fpv5-sp-d16" ;;
         softfp) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=softfp -mfpu=fpv5-sp-d16" ;;
         *) echo "-mcpu=cortex-m33 -mthumb -mfloat-abi=soft" ;;
         esac
@@ -140,6 +141,12 @@ compile_fixture() {
         ;;
     mps2-an505)
         port_sources+=("$port_dir/portasm.c")
+        if [[ "$CONFIG_VARIANT" == "mpu-fpu" ]]; then
+            port_sources+=(
+                "$KERNEL_DIR/portable/Common/mpu_wrappers_v2.c"
+                "$port_dir/mpu_wrappers_v2_asm.c"
+            )
+        fi
         ;;
     mps2-an521)
         # NOTE: the CM33_NTZ port keeps context switching and the SVC/
@@ -209,7 +216,7 @@ compile_fixture() {
         # fixture; preserve it independently from CFI.
         link_flags+=(-Wl,--no-merge-exidx-entries)
     fi
-    if [[ "$CONFIG_VARIANT" == "mpu" ]]; then
+    if [[ "$CONFIG_VARIANT" == "mpu" || "$CONFIG_VARIANT" == "mpu-fpu" ]]; then
         # NOTE: upstream portable/Common/mpu_wrappers_v2.c and the CM33
         # mpu_wrappers_v2_asm.c are not -Werror-clean (unused parameters in
         # the wrapper thunks that only mirror their FreeRTOS.h prototypes);

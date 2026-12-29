@@ -754,6 +754,7 @@ def _resolve_live_seed(
                 mpu=bool(
                     ctx.selection.context and ctx.selection.context.context_in_tcb
                 ),
+                fpu=ctx.selection.alt_context is not None,
                 exception_number=seed.exception_number or 0,
                 sp=seed.sp,
                 process_sp=seed.process_sp,
@@ -792,21 +793,30 @@ def _resolve_saved_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
     if ctx.selection.alt_context is not None or (
         ctx.architecture == "armv8-m.mainline" and not context.context_in_tcb
     ):
-        decoder = (
-            decode_cm33_saved_context
-            if ctx.architecture == "armv8-m.mainline"
-            else decode_cm4f_saved_context
-        )
-        seed, reason = decoder(
-            ctx.task.top_of_stack,
-            read_bytes,
-            basic=context,
-            fpu=ctx.selection.alt_context,
-            endian=arch_or_default()[1],
-            stack_low=ctx.low,
-            stack_high=ctx.high,
-            exit_pc=exit_pc(),
-        )
+        if ctx.architecture == "armv8-m.mainline":
+            seed, reason = decode_cm33_saved_context(
+                ctx.task.top_of_stack,
+                read_bytes,
+                basic=context,
+                fpu=ctx.selection.alt_context,
+                endian=arch_or_default()[1],
+                stack_low=ctx.low,
+                stack_high=ctx.high,
+                context_low=context_low,
+                context_high=context_high,
+                exit_pc=exit_pc(),
+            )
+        else:
+            seed, reason = decode_cm4f_saved_context(
+                ctx.task.top_of_stack,
+                read_bytes,
+                basic=context,
+                fpu=ctx.selection.alt_context,
+                endian=arch_or_default()[1],
+                stack_low=ctx.low,
+                stack_high=ctx.high,
+                exit_pc=exit_pc(),
+            )
     else:
         seed, reason = decode_backtrace_context(
             context,

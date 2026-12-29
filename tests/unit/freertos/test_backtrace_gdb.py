@@ -31,7 +31,9 @@ from freertos.backtrace.unwind import (
     ARMV7M_INTEGER,
     ARMV8M_MAINLINE_FPU,
     ARMV8M_MAINLINE_INTEGER,
+    ARMV8M_MAINLINE_MPU_FPU,
     ARMV8M_MAINLINE_MPU_INTEGER,
+    ARMV8M_MAINLINE_SMP_FPU,
     ARMV8M_MAINLINE_SMP_INTEGER,
     RISCV32_INTEGER,
 )
@@ -906,6 +908,99 @@ def test_mpu_decode_receives_context_and_task_bounds_without_entry_evidence(
         "function_11ff",
     ]
     assert [frame.source for frame in report.frames] == ["source_1004", "source_11ff"]
+
+
+def test_mpu_fpu_saved_decode_forwards_tcb_bounds(monkeypatch):
+    adapter, task = _session(monkeypatch, isa="armv8-m.mainline", mpu=True)
+    task.top_of_stack = 0x3100
+    adapter._context_selection = lambda: StackContextSelection(
+        "armv8-m.mainline",
+        "arm",
+        ARMV8M_MAINLINE_MPU_INTEGER,
+        "ok",
+        alt_context=ARMV8M_MAINLINE_MPU_FPU,
+    )
+    monkeypatch.setattr(
+        unwind_context, "saved_context_bounds", lambda *_args: (0x3000, 0x3100)
+    )
+    seen = {}
+
+    def decode_cm33(top, read, **kwargs):
+        assert top == 0x3100 and read is bridge.read_bytes
+        seen.update(kwargs)
+        return SeedFrame(0x1004, 0x2100, {13: 0x2100}), "ok"
+
+    monkeypatch.setattr(unwind_context, "decode_cm33_saved_context", decode_cm33)
+    monkeypatch.setattr(
+        bridge,
+        "unwind_chain",
+        lambda seed, _metadata, **_kw: UnwindResult(
+            (UnwindFrame(0, seed.pc, "seed"),),
+            "task-exit",
+            True,
+            False,
+            "saved",
+            "cfi",
+        ),
+    )
+    monkeypatch.setattr(bridge, "lookup_symbol_at", lambda pc: f"fn_{pc:x}")
+    monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
+    report = bridge.backtrace(adapter, "worker", 3)
+    assert report.complete
+    assert seen["basic"] == ARMV8M_MAINLINE_MPU_INTEGER
+    assert seen["fpu"] == ARMV8M_MAINLINE_MPU_FPU
+    assert seen["context_low"] == 0x3000 and seen["context_high"] == 0x3100
+
+
+def test_armv8m_fpu_live_seed_forwards_fpu_flag(monkeypatch):
+    adapter, task = _session(monkeypatch, isa="armv8-m.mainline", smp=True)
+    adapter._context_selection = lambda: StackContextSelection(
+        "armv8-m.mainline",
+        "arm",
+        ARMV8M_MAINLINE_SMP_INTEGER,
+        "ok",
+        alt_context=ARMV8M_MAINLINE_SMP_FPU,
+    )
+    monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(0, task.address)])
+    _patch_gdb_read(
+        monkeypatch,
+        "gdb",
+        SimpleNamespace(selected_thread=lambda: SimpleNamespace(num=1)),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "_live_seed_detail",
+        lambda *_args: (
+            SeedFrame(0x1004, 0x2100, {13: 0x2100}, source="current"),
+            "ok",
+        ),
+    )
+    monkeypatch.setattr(unwind_context, "read_armv8m_regs", lambda _g: (0x2000, 0x0E))
+    seen = {}
+
+    def validate(psplim, control, **kwargs):
+        seen["psplim"] = psplim
+        seen["control"] = control
+        seen.update(kwargs)
+
+    monkeypatch.setattr(unwind_context, "validate_armv8m_live_registers", validate)
+    monkeypatch.setattr(
+        bridge,
+        "unwind_chain",
+        lambda seed, _metadata, **_kw: UnwindResult(
+            (UnwindFrame(0, seed.pc, "seed"),),
+            "task-exit",
+            True,
+            False,
+            "current",
+            "cfi",
+        ),
+    )
+    monkeypatch.setattr(bridge, "lookup_symbol_at", lambda pc: f"fn_{pc:x}")
+    monkeypatch.setattr(bridge, "source_location_at", lambda _pc: None)
+    report = bridge.backtrace(adapter, "worker", 3)
+    assert report.complete
+    assert seen["control"] == 0x0E and seen["fpu"] is True and seen["mpu"] is False
 
 
 def test_other_running_core_never_uses_selected_core_registers(monkeypatch):

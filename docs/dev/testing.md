@@ -337,13 +337,16 @@ Verification spans four execution arms:
      `ARM_CM4F` (`fpu`, `softfp`) and `ARM_CM3` (`soft`) on Cortex-M4;
      integer and extended FPU task/handler frames, synchronous faults, SysTick,
      and CM3/CM4F scheduler stages.
-   - **Single-core Armv8-M Mainline (`mps2-an505` / `11.3.1` / `full`, `fpu`)**:
-     `ARM_CM33_NTZ/non_secure` in single-Secure-state QEMU execution; integer
-     and FPU saved frames, external IRQs, lazy FPU stacking, SysTick,
-     synchronous faults, and CM33 basic/FPU scheduler transitions.
-   - **Dual-core SMP & MPU (`mps2-an521` / `11.3.1` / `smp`, `mpu`)**: Dual
-     Cortex-M33 on SSE-200 (`cpu1_start.c` wakes CPU1 via `INITSVTOR1` then
-     `CPUWAIT`) verifying `pxCurrentTCBs[]`, `CPU`, and `Affinity` without
+   - **Single-core Armv8-M Mainline (`mps2-an505` / `11.3.1` / `full`, `fpu`,
+     `mpu-fpu`)**: `ARM_CM33_NTZ/non_secure` in single-Secure-state QEMU
+     execution; integer and FPU saved frames, active `FPCA`/`SFPA` live tasks,
+     MPU wrappers v2 basic/extended TCB contexts (`mpu-fpu`), external IRQs,
+     lazy FPU stacking, SysTick, synchronous faults, and CM33 basic/FPU
+     scheduler transitions.
+   - **Dual-core SMP & MPU (`mps2-an521` / `11.3.1` / `smp`, `smp-fpu`,
+     `mpu`)**: Dual Cortex-M33 on SSE-200 (`cpu1_start.c` wakes CPU1 via
+     `INITSVTOR1` then `CPUWAIT`) verifying `pxCurrentTCBs[]`, `CPU`,
+     `Affinity`, and CPU1 extended FPU saved frames (`smp-fpu`) without
      `target extended-remote`. The MPU fixture
      (`configUSE_MPU_WRAPPERS_V1 = 0`) verifies `xKernelObjectPool` discovery
      and external-index-to-handle translation.

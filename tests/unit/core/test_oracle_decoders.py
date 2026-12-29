@@ -373,7 +373,7 @@ def _assert_thumb_semantics(blob: bytes, label: str) -> int:
             )
             assert instruction.writeback, (label, hex(instruction.address))
             checked += 1
-        elif mnemonic in {"vstmdb", "vldmia"}:
+        elif mnemonic in {"vstmdb", "vldmia", "vstmia", "vldmdb"}:
             cap_regs = [
                 operand.reg
                 for operand in cap_operands
@@ -427,7 +427,7 @@ def test_thumb_fpu_prologue_decodes_with_proven_operands():
     assert not isinstance(decoded, str) and decoded.mnemonic == "vldmia"
     assert decoded.operands == {"rn": 1, "first": 8, "count": 8}
 
-    single_blob = bytes.fromhex("20ed108ab0ec108aaff30080")
+    single_blob = bytes.fromhex("20ed108ab0ec108aa1ec108a31ed108aaff30080")
     single_elf = _image(single_blob)
     single_end = 0x1000 + len(single_blob)
     decoded = decode_thumb(single_elf, 0x1000, single_end)
@@ -437,6 +437,12 @@ def test_thumb_fpu_prologue_decodes_with_proven_operands():
     assert not isinstance(decoded, str) and decoded.mnemonic == "vldmia"
     assert decoded.operands == {"rn": 0, "first": 16, "count": 16, "single": True}
     decoded = decode_thumb(single_elf, 0x1008, single_end)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "vstmia"
+    assert decoded.operands == {"rn": 1, "first": 16, "count": 16, "single": True}
+    decoded = decode_thumb(single_elf, 0x100C, single_end)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "vldmdb"
+    assert decoded.operands == {"rn": 1, "first": 16, "count": 16, "single": True}
+    decoded = decode_thumb(single_elf, 0x1010, single_end)
     assert not isinstance(decoded, str) and decoded.mnemonic == "nop"
     assert decoded.operands == {}
 

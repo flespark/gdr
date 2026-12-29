@@ -27,11 +27,13 @@ _SUPPORTED_VARIANTS = (
     "pend-callback",
     "streams",
     "mpu",
+    "mpu-fpu",
     "fpu",
     "soft",
     "softfp",
     "rv64",
     "smp",
+    "smp-fpu",
     "snapshot",
     "tick16",
 )
@@ -138,7 +140,7 @@ def get_freertos_test_profile(
         # TCB declare ucStaticallyAllocated even with no static create API,
         # so the mpu variant is probed True while static_allocation stays
         # False (xTaskCreateStatic is macro-rewritten to MPU_xTaskCreateStatic).
-        static_and_dynamic=variant in {"static-dynamic", "streams", "mpu"},
+        static_and_dynamic=variant in {"static-dynamic", "streams", "mpu", "mpu-fpu"},
         notification_array=v10_4,
         # Reason: configUSE_MINI_LIST_ITEM defaults to 1 from V10.5.0; earlier
         # kernels always used MiniListItem_t without the config switch, so the
@@ -146,7 +148,18 @@ def get_freertos_test_profile(
         mini_list_item=True if v10_5 or (major, minor, patch) >= (10, 3, 0) else None,
         high_water_source=(
             "pxEndOfStack"
-            if variant in {"full", "smp", "mpu", "fpu", "soft", "softfp", "rv64"}
+            if variant
+            in {
+                "full",
+                "smp",
+                "smp-fpu",
+                "mpu",
+                "mpu-fpu",
+                "fpu",
+                "soft",
+                "softfp",
+                "rv64",
+            }
             or target == "qemu-virt-rv32"
             else "scan"
         ),
@@ -157,7 +170,7 @@ def get_freertos_test_profile(
         # (never backfilled from freertos.layout's detect_config()); it is the
         # ground truth the live probe is compared against.  The smp variant is
         # only built for the dual-core mps2-an521 board.
-        number_of_cores=2 if variant == "smp" else 1,
+        number_of_cores=2 if variant in {"smp", "smp-fpu"} else 1,
         heap_protector=(variant in {"heap-protector", "heap-5-protector"}) and v11,
         stream_buffers=True,
         batching_buffer=v11_1,

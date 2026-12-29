@@ -42,7 +42,9 @@ from .backtrace.unwind import (
     ARMV7M_INTEGER,
     ARMV8M_MAINLINE_FPU,
     ARMV8M_MAINLINE_INTEGER,
+    ARMV8M_MAINLINE_MPU_FPU,
     ARMV8M_MAINLINE_MPU_INTEGER,
+    ARMV8M_MAINLINE_SMP_FPU,
     ARMV8M_MAINLINE_SMP_INTEGER,
     build_riscv_saved_context,
 )
@@ -1175,16 +1177,20 @@ def _select_arm_context(
         if (
             cpu.isa == "armv8-m.mainline"
             and cpu.abi in ("aapcs32", "aapcs32-vfp")
-            and not smp
-            and not mpu
+            and not (smp and mpu)
             and (macros or {}).get("configENABLE_FPU") == "1"
         ):
-            reason = _arm_configuration_evidence(
-                macros or {}, mpu=False, allow_fpu=True
-            )
+            reason = _arm_configuration_evidence(macros or {}, mpu=mpu, allow_fpu=True)
             if reason is not None:
                 return StackContextSelection.from_cpu(cpu, None, reason)
-            if not (ARMV8M_MAINLINE_INTEGER.verified and ARMV8M_MAINLINE_FPU.verified):
+            basic, fpu_context = (
+                (ARMV8M_MAINLINE_MPU_INTEGER, ARMV8M_MAINLINE_MPU_FPU)
+                if mpu
+                else (ARMV8M_MAINLINE_SMP_INTEGER, ARMV8M_MAINLINE_SMP_FPU)
+                if smp
+                else (ARMV8M_MAINLINE_INTEGER, ARMV8M_MAINLINE_FPU)
+            )
+            if not (basic.verified and fpu_context.verified):
                 return StackContextSelection.from_cpu(cpu, None, "unverified-port")
             if any(
                 elf.symbol_address(name) is None
@@ -1198,14 +1204,14 @@ def _select_arm_context(
                 )
             return StackContextSelection.from_cpu(
                 cpu,
-                ARMV8M_MAINLINE_INTEGER,
+                basic,
                 "ok",
                 (
                     f"{cpu.abi} ABI",
                     "port symbols",
                     "kernel configuration",
                 ),
-                alt_context=ARMV8M_MAINLINE_FPU,
+                alt_context=fpu_context,
             )
         if cpu.abi == "aapcs32-vfp":
             return StackContextSelection.from_cpu(
@@ -1267,7 +1273,7 @@ def _pendsv_thumb_instructions(elf: ElfImage) -> tuple[ThumbInstruction, ...]:
 
 def _pendsv_has_vfp_stacking(elf: ElfImage) -> bool:
     return any(
-        insn.mnemonic in ("vstmdb", "vldmia")
+        insn.mnemonic in ("vstmdb", "vldmia", "vstmia", "vldmdb")
         for insn in _pendsv_thumb_instructions(elf)
     )
 

@@ -10,11 +10,14 @@ from freertos.backtrace.unwind import (
     ARMV7M_INTEGER,
     ARMV8M_MAINLINE_FPU,
     ARMV8M_MAINLINE_INTEGER,
+    ARMV8M_MAINLINE_MPU_FPU,
     ARMV8M_MAINLINE_MPU_INTEGER,
+    ARMV8M_MAINLINE_SMP_FPU,
     ARMV8M_MAINLINE_SMP_INTEGER,
     RISCV32_INTEGER,
     RISCV64_INTEGER,
     _armv8m_mainline_non_mpu,
+    _armv8m_mainline_non_mpu_fpu,
     build_riscv_saved_context,
     decode_cm4f_saved_context,
     decode_cm33_saved_context,
@@ -1391,21 +1394,69 @@ def test_profile_builders_riscv_unstarted_and_boundary_mutants():
     _put_mpu(arm_top - 28, 0x222)
     _put_mpu(arm_top - 16, 0x1080)
     _put_mpu(arm_top - 12, 0x1000)
-    _put_mpu(arm_top + 4, 0xFFFFFFFD)
-    assert (
-        decode_cm33_saved_context(
-            arm_top,
-            cm33_mpu_mem,
-            basic=ARMV8M_MAINLINE_MPU_INTEGER,
-            fpu=None,
-            endian="little",
-            stack_low=0x1000,
-            stack_high=0x3000,
-            context_low=arm_top - 80,
-            context_high=arm_top + 8,
-        )[1]
-        == "ok"
+    _put_mpu(arm_top - 4, 0xFFFFFFFD)
+    basic_mpu_seed, basic_mpu_reason = decode_cm33_saved_context(
+        arm_top,
+        cm33_mpu_mem,
+        basic=ARMV8M_MAINLINE_MPU_INTEGER,
+        fpu=ARMV8M_MAINLINE_MPU_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        context_low=arm_top - 216,
+        context_high=arm_top,
     )
+    assert basic_mpu_reason == "ok" and basic_mpu_seed is not None
+    assert basic_mpu_seed.sp == 0x1080 + 32
+
+    _put_mpu(arm_top - 4, 0xFFFFFFED)
+    fpu_mpu_seed, fpu_mpu_reason = decode_cm33_saved_context(
+        arm_top,
+        cm33_mpu_mem,
+        basic=ARMV8M_MAINLINE_MPU_INTEGER,
+        fpu=ARMV8M_MAINLINE_MPU_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        context_low=arm_top - 216,
+        context_high=arm_top,
+    )
+    assert fpu_mpu_reason == "ok" and fpu_mpu_seed is not None
+    assert fpu_mpu_seed.sp == 0x1080 + 104
+    assert decode_cm33_saved_context(
+        arm_top,
+        cm33_mpu_mem,
+        basic=ARMV8M_MAINLINE_MPU_INTEGER,
+        fpu=None,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        context_low=arm_top - 216,
+        context_high=arm_top,
+    ) == (None, "unsupported-extension-context")
+    assert decode_cm33_saved_context(
+        arm_top,
+        cm33_mpu_mem,
+        basic=ARMV8M_MAINLINE_MPU_INTEGER,
+        fpu=ARMV8M_MAINLINE_MPU_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        context_low=None,
+        context_high=arm_top,
+    ) == (None, "context-bounds-unavailable")
+    assert decode_cm33_saved_context(
+        arm_top,
+        cm33_mpu_mem,
+        basic=ARMV8M_MAINLINE_MPU_INTEGER,
+        fpu=ARMV8M_MAINLINE_MPU_FPU,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        context_low=arm_top - 216,
+        context_high=None,
+    ) == (None, "context-bounds-unavailable")
+    _put_mpu(arm_top - 4, 0xFFFFFFFD)
     assert (
         decode_cm33_saved_context(
             arm_top,
@@ -1416,24 +1467,27 @@ def test_profile_builders_riscv_unstarted_and_boundary_mutants():
             stack_low=0x1000,
             stack_high=0x3000,
             context_low=arm_top - 4,
-            context_high=arm_top + 8,
+            context_high=arm_top,
         )[0]
         is None
     )
-    assert (
-        decode_cm33_saved_context(
-            arm_top,
-            cm33_mpu_mem,
-            basic=ARMV8M_MAINLINE_MPU_INTEGER,
-            fpu=None,
-            endian="little",
-            stack_low=0x1000,
-            stack_high=0x3000,
-            context_low=arm_top - 80,
-            context_high=arm_top - 10,
-        )[0]
-        is None
+    assert decode_cm33_saved_context(
+        arm_top,
+        cm33_mpu_mem,
+        basic=ARMV8M_MAINLINE_MPU_INTEGER,
+        fpu=None,
+        endian="little",
+        stack_low=0x1000,
+        stack_high=0x3000,
+        context_low=arm_top - 80,
+        context_high=arm_top - 10,
+    ) == (None, "saved-context-unreadable")
+    assert _armv8m_mainline_non_mpu_fpu("freertos/armv8-m.mainline/non-mpu-fpu") == (
+        ARMV8M_MAINLINE_FPU
     )
+    assert _armv8m_mainline_non_mpu_fpu(
+        "freertos/armv8-m.mainline/non-mpu-smp-fpu"
+    ) == (ARMV8M_MAINLINE_SMP_FPU)
 
     _cm4f_basic_context(arm_mem, arm_top)
     assert decode_cm4f_saved_context(
@@ -1626,6 +1680,64 @@ def test_profile_builders_riscv_unstarted_and_boundary_mutants():
             exception_number=11,
             sp=0x3000,
             process_sp=0x4000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+
+    # Armv8-M Mainline FPU with active SFPA (bit 3) is admitted only when fpu=True.
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x0E,
+            mpu=False,
+            fpu=False,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x0E,
+            mpu=False,
+            fpu=True,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x0F,
+            mpu=True,
+            fpu=True,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x1E,
+            mpu=True,
+            fpu=True,
+            exception_number=0,
+            sp=0x2000,
+            process_sp=0x2000,
             stack_low=0x1000,
             stack_high=0x3000,
         )
@@ -1910,7 +2022,7 @@ def test_arm_profile_selection_and_pendsv_decode_edges(monkeypatch):
     )
     assert unverified.reason == "unverified-port"
 
-    # The MPU configuration refuses an FPU build because the wrappers replay the save area.
+    # MPU + FPU requires VFP stacking evidence or prvSetupFPU.
     mpu_elf = _arm_elf(
         isa_attr=armv8m_attr,
         text=bx_lr * 4,
@@ -1919,7 +2031,7 @@ def test_arm_profile_selection_and_pendsv_decode_edges(monkeypatch):
             SymbolSpec("pxPortInitialiseStack", 0x1004, 2, 2),
         ),
     )
-    fpu_mpu = select_context(
+    fpu_mpu_missing = select_context(
         mpu_elf,
         mpu=True,
         macros={
@@ -1929,7 +2041,55 @@ def test_arm_profile_selection_and_pendsv_decode_edges(monkeypatch):
             "configUSE_MPU_WRAPPERS_V1": "0",
         },
     )
-    assert fpu_mpu.reason == "unsupported-extension-context"
+    assert fpu_mpu_missing.reason == "unrecognizable-stack-frame-layout"
+
+    mpu_fpu_elf = _arm_elf(
+        isa_attr=fpu_attr,
+        text=struct.pack("<HHHH", 0xECA1, 0x8A10, 0xED31, 0x8A10) + bx_lr,
+        symbols=(
+            SymbolSpec("PendSV_Handler", 0x1000, 10, 2),
+            SymbolSpec("pxPortInitialiseStack", 0x100C, 2, 2),
+        ),
+    )
+    fpu_mpu_ok = select_context(
+        mpu_fpu_elf,
+        mpu=True,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "1",
+            "configUSE_MPU_WRAPPERS_V1": "0",
+        },
+    )
+    assert fpu_mpu_ok.reason == "ok"
+    assert fpu_mpu_ok.context == ARMV8M_MAINLINE_MPU_INTEGER
+    assert fpu_mpu_ok.alt_context == ARMV8M_MAINLINE_MPU_FPU
+
+    smp_fpu_ok = select_context(
+        cm33_fpu,
+        smp=True,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "0",
+        },
+    )
+    assert smp_fpu_ok.reason == "ok"
+    assert smp_fpu_ok.context == ARMV8M_MAINLINE_SMP_INTEGER
+    assert smp_fpu_ok.alt_context == ARMV8M_MAINLINE_SMP_FPU
+
+    smp_mpu_fpu_refused = select_context(
+        mpu_fpu_elf,
+        smp=True,
+        mpu=True,
+        macros={
+            "configENABLE_FPU": "1",
+            "configENABLE_TRUSTZONE": "0",
+            "configENABLE_MPU": "1",
+            "configUSE_MPU_WRAPPERS_V1": "0",
+        },
+    )
+    assert smp_mpu_fpu_refused.reason == "unsupported-extension-context"
 
 
 # --- stack_frame_profile: PendSV decode and Armv8-M configuration evidence ---
@@ -1937,6 +2097,8 @@ def test_arm_profile_selection_and_pendsv_decode_edges(monkeypatch):
 _PENDSV_ADDRESS = 0x1000
 _THUMB_VSTMDB = struct.pack("<HH", 0xED20, 0x8A10)
 _THUMB_VLDMIA = struct.pack("<HH", 0xECB0, 0x8A10)
+_THUMB_VSTMIA = struct.pack("<HH", 0xECA1, 0x8A10)
+_THUMB_VLDMDB = struct.pack("<HH", 0xED31, 0x8A10)
 _THUMB_MRS_PSPLIM = struct.pack("<HH", 0xF3EF, 0x800B)
 _THUMB_MSR_PSPLIM = struct.pack("<HH", 0xF380, 0x880B)
 _THUMB_MRS_PSP = struct.pack("<HH", 0xF3EF, 0x8009)
@@ -1983,6 +2145,8 @@ def test_freertos_pendsv_decode_classifies_psplim_and_vfp_accesses() -> None:
     assert _pendsv_uses_psplim(_pendsv_image(_THUMB_VSTMDB)) is False
     assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_VSTMDB)) is True
     assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_VLDMIA)) is True
+    assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_VSTMIA)) is True
+    assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_VLDMDB)) is True
     assert _pendsv_has_vfp_stacking(_pendsv_image(_THUMB_MRS_PSPLIM)) is False
     mnemonics = [
         insn.mnemonic

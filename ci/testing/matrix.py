@@ -229,9 +229,11 @@ FREERTOS_ARM_M4 = (
 FREERTOS_ARM_M33 = (
     Lane("freertos", "mps2-an505", "11.3.1", "full"),
     Lane("freertos", "mps2-an505", "11.3.1", "fpu"),
+    Lane("freertos", "mps2-an505", "11.3.1", "mpu-fpu"),
 )
 FREERTOS_ARM_SMP_MPU = (
     Lane("freertos", "mps2-an521", "11.3.1", "smp"),
+    Lane("freertos", "mps2-an521", "11.3.1", "smp-fpu"),
     Lane("freertos", "mps2-an521", "11.3.1", "mpu"),
 )
 FREERTOS_RV32 = (

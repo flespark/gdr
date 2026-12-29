@@ -336,7 +336,7 @@ live in `docs/dev/backtrace/<rtos>.md`.
 | Armv6-M | Supported (live, IRQ) | Supported (`4.0.5`: saved/live/unstarted/IRQ/scheduler); fault Excluded (ISA architectural limit: no CFSR/MMFAR/BFAR); M0+/relocated VTOR Excluded (board/fixture limit: no QEMU `cortex-m0plus`) | Supported (`ARM_CM0`: saved/live/first-start+incoming PendSV unstarted/IRQ/scheduler); fault Excluded (ISA architectural limit); saved-only unstarted Excluded (RTOS ABI: no retained TCB entry) | ISA vs. board/fixture separated |
 | Armv7-M | Supported (live, IRQ, precise fault) | Supported (`4.0.5`: saved/live/unstarted/IRQ/precise fault/scheduler) | Supported (`ARM_CM3`: saved/live/first-start+incoming PendSV unstarted/IRQ/precise fault/scheduler) | Bounded external vector capacity |
 | Armv7E-M (integer + FPU) | Supported (live, IRQ, precise fault) | Supported (`soft`/`softfp`/`fpu`: saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler) | Supported (`ARM_CM3` soft, `ARM_CM4F` `softfp`/`fpu`: saved/live/first-start+incoming PendSV unstarted/IRQ+lazy FPU/precise fault/scheduler) | Unavailable FPU state fails closed |
-| Armv8-M Mainline | Supported (live, IRQ, precise fault; single-Secure NTZ) | Supported (`mps2-an505` single-Secure `tz=0` integer/`softfp`/`fpu` saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler); SMP Excluded (upstream `cortex-m33` port lacks `RT_USING_SMP`); dual-world TZ Deferred | Supported (`ARM_CM33_NTZ` integer/`fpu` saved/live/first-start+incoming PendSV unstarted/IRQ+lazy FPU/precise fault/scheduler; `mps2-an521` separate SMP/MPU saved/live on selected core); combined SMP+MPU Excluded (upstream `#error`); other-core SMP Excluded (halted-core limit: `smp-no-context`); SMP/MPU handlers, MPU+FPU & dual-world TZ Deferred | ISA vs. upstream vs. fixture vs. deferred separated |
+| Armv8-M Mainline | Supported (live, IRQ, precise fault; single-Secure NTZ) | Supported (`mps2-an505` single-Secure `tz=0` integer/`softfp`/`fpu` saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler); SMP Excluded (upstream `cortex-m33` port lacks `RT_USING_SMP`); dual-world TZ Deferred | Supported (`ARM_CM33_NTZ` `mps2-an505` integer/`fpu`/`mpu-fpu` saved/live, plus `full`/`fpu` first-start+incoming PendSV unstarted/IRQ+lazy FPU/precise fault/scheduler; `mps2-an521` separate `smp`/`smp-fpu`/`mpu` saved/live on selected core); combined SMP+MPU Excluded (upstream `#error`); other-core SMP Excluded (halted-core limit: `smp-no-context`); SMP/MPU handlers & dual-world TZ Deferred | ISA vs. upstream vs. fixture vs. deferred separated |
 | Armv8-M Baseline | Excluded (ISA/port unverified: `unverified-port`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port + fixture) |
 | Armv7-A | Supported (live, no FP fallback) | Supported (`3.1.0–3.1.5` 64B plain & `4.0.0–4.1.1` 72B LWP saved/live/SMP/signal); `4.0.0` unstarted Excluded (upstream zero-fill); IRQ/fault/scheduler/VFP Deferred | Deferred (no FreeRTOS Cortex-A9 adapter lane) | FP fallback disabled by ABI policy |
 | RV32 / RV64 | Supported (live, M-mode trap) | Supported (`4.0.5` RV32 E310, `4.0.4–4.1.1` RV64 virt64: saved/live/unstarted/M-mode IRQ/precise sync fault/scheduler); E310 nested trap Excluded (port ABI: `nested-trap-epc-unproven`); RV FPU/SMP Deferred | Supported (`10.3.x–11.3.x` RV32/RV64: saved/live/first-start+incoming unstarted/M-mode IRQ+yield/precise sync fault/scheduler); SMP Excluded (upstream port lacks SMP); RV FPU Deferred | ISA/ABI/upstream vs. deferred separated |
@@ -344,20 +344,21 @@ live in `docs/dev/backtrace/<rtos>.md`.
 ### 3. Cross-Hardware-Coupled RTOS Configurations
 
 - **FPU and VFP lazy stacking**: Verified on Armv7E-M (`softfp`/`fpu`) and
-  Armv8-M Mainline (`fpu`) across saved, live, IRQ/lazy-FPU, fault, and
-  scheduler stops. Unreadable or inactive floating-point context fails closed
-  (`exception-fp-state-unavailable` or `unsupported-extension-context`). RISC-V
-  FPU saved contexts remain deferred.
+  Armv8-M Mainline (`fpu`, `softfp`, `smp-fpu`, `mpu-fpu`) across saved, live,
+  IRQ/lazy-FPU, fault, and scheduler stops. Unreadable or inactive
+  floating-point context fails closed (`exception-fp-state-unavailable` or
+  `unsupported-extension-context`). RISC-V FPU saved contexts remain deferred.
 - **SMP**: Halted-core tasks unwind from live registers and other-core actively
   running tasks fail closed with `smp-no-context`. Live multi-core SMP unwinding
-  is verified on FreeRTOS Armv8-M Mainline (`mps2-an521` `smp` saved/live on
-  selected core) and RT-Thread Armv7-A (`cortex-a9` `4.0.5` `smp` `-smp 2`
-  dual-core lane with `_cpus` globals and live cross-core `smp-no-context`
-  refusal).
-- **Armv8-M MPU wrappers v2**: FreeRTOS `mps2-an521` stores task saved contexts
-  in the TCB (`context_in_tcb=True`), recovering the real task SP from the saved
-  SP slot while keeping saved/live unwinding on the selected core; SMP/MPU
-  exception and scheduler handlers remain deferred.
+  is verified on FreeRTOS Armv8-M Mainline (`mps2-an521` `smp` and `smp-fpu`
+  saved/live on selected core) and RT-Thread Armv7-A (`cortex-a9` `4.0.5` `smp`
+  `-smp 2` dual-core lane with `_cpus` globals and live cross-core
+  `smp-no-context` refusal).
+- **Armv8-M MPU wrappers v2**: FreeRTOS (`mps2-an521` `mpu` and `mps2-an505`
+  `mpu-fpu`) stores task saved contexts in the TCB (`context_in_tcb=True`),
+  recovering the real task SP from the saved SP slot for both basic and
+  extended FPU frames while keeping saved/live unwinding on the selected core;
+  SMP/MPU exception and scheduler handlers remain deferred.
 - **TrustZone**: Single-Secure non-TrustZone (`tz=0` / `ARM_CM33_NTZ`) is
   supported on Armv8-M Mainline; dual-world TrustZone, non-Secure returns, and
   `SecureFault` are excluded or deferred.

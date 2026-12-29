@@ -72,7 +72,7 @@ _HAS_FULL_BACKTRACE = SPEC.target in _M_FULL_TARGETS and (
         and SPEC.config_variant == "full"
     )
 )
-_ABI = "aapcs32-vfp" if SPEC.config_variant == "fpu" else "aapcs32"
+_ABI = "aapcs32-vfp" if SPEC.config_variant in {"fpu", "mpu-fpu"} else "aapcs32"
 _TIMER0_EXC = 19 if SPEC.target == "mps2-an505" else 24
 _TIMER1_EXC = 20 if SPEC.target == "mps2-an505" else 25
 _T_BIT = 1 << 24
@@ -144,8 +144,8 @@ def _fault_skip(*, precise: bool = False, mm: bool = False, m0: bool = False):
 
 def _fpu_skip():
     return pytest.mark.skipif(
-        SPEC.config_variant not in {"fpu", "softfp"},
-        reason="requires the live ARM_CM4F FPU fixture",
+        SPEC.config_variant not in {"fpu", "softfp", "mpu-fpu", "smp-fpu"},
+        reason="requires a live FreeRTOS FPU fixture",
     )
 
 
@@ -523,6 +523,8 @@ def test_omitted_target_backtrace_unwinds_current_halted_pc(gdb_session):
 
 @_fpu_skip()
 def test_fpu_context_registers_are_enabled_on_target(gdb_session):
+    if SPEC.target == "mps2-an521":
+        pytest.skip("SSE-200 CPU0 has no FPU hardware; gdr_fpu runs on CPU1")
     fpccr = int(gdb_session.run("p/x *(uint32_t *)0xE000EF34").split("=")[1], 16)
     cpacr = int(gdb_session.run("p/x *(uint32_t *)0xE000ED88").split("=")[1], 16)
     assert fpccr & 0xC0000000 == 0xC0000000, f"FPCCR={fpccr:#x}"
@@ -546,12 +548,18 @@ def test_fpu_task_saved_chain_is_complete(gdb_session):
 @_fpu_skip()
 def test_fpu_saved_slot_names_the_extended_frame(gdb_session):
     top = task_top_of_stack(gdb_session, "gdr_fpu")
-    words = read_u32_words(gdb_session, top, 36)
-    if SPEC.target == "mps2-an505":
+    if SPEC.config_variant == "mpu-fpu":
+        words = read_u32_words(gdb_session, top - 24, 6)
+        assert words[3] & 0x7 == 0, f"PSPLIM={words[3]:#x}"
+        assert words[5] == 0xFFFFFFED, f"EXC_RETURN={words[5]:#x}"
+        assert words[1] & _T_BIT != 0, f"xPSR={words[1]:#x}"
+    elif SPEC.target in {"mps2-an505", "mps2-an521"}:
+        words = read_u32_words(gdb_session, top, 36)
         assert words[0] & 0x7 == 0, f"PSPLIM={words[0]:#x}"
         assert words[1] == 0xFFFFFFED, [f"{w:#x}" for w in words[1:2]]
         assert words[33] & _T_BIT != 0, f"xPSR={words[33]:#x}"
     else:
+        words = read_u32_words(gdb_session, top, 36)
         assert words[8] == 0xFFFFFFED, [f"{w:#x}" for w in words[8:9]]
         assert words[32] & _T_BIT != 0, f"xPSR={words[32]:#x}"
     data = _backtrace(gdb_session, "gdr_fpu")
@@ -571,6 +579,42 @@ def test_fpu_saved_slot_names_the_extended_frame(gdb_session):
     )
     running_row = next(r for r in tasks_data["rows"] if r[state_idx] == "Running")
     assert running_row[pc_idx] != "N/A", running_row
+
+
+@_fpu_skip()
+def test_fpu_live_task_admits_active_fpca_control_state(gdb_session):
+    if _ISA != "armv8-m.mainline" or SPEC.target == "mps2-an521":
+        pytest.skip("requires an Armv8-M Mainline CPU0 FPU fixture")
+    tcb_addr = json_line(
+        gdb_session.run_python(
+            """
+import json
+from core.adapter import active
+from freertos.adapter import find_task
+print(json.dumps({"tcb": int(find_task("gdr_fpu", active().layout).address)}))
+"""
+        )
+    )["tcb"]
+    current_expr = (
+        "pxCurrentTCBs[0]"
+        if PROFILE and PROFILE.number_of_cores > 1
+        else "pxCurrentTCB"
+    )
+    bp_out = gdb_session.run(f"tbreak vTaskDelay if {current_expr} == {tcb_addr:#x}")
+    assert "Temporary breakpoint" in bp_out, bp_out
+    try:
+        out = gdb_session.run("continue", timeout=30)
+        assert "Temporary breakpoint" in out, out
+        control = int(gdb_session.run("p/x $control").split("=")[1].strip(), 16)
+        assert control & 0x4, f"expected FPCA active in CONTROL, got {control:#x}"
+        data = _backtrace(gdb_session, "gdr_fpu")
+        assert data["source"] == "current", data
+        assert data["complete"] is True, data
+        assert data["stop_reason"] == "task-exit", data
+        symbols = [frame["symbol"] or "" for frame in data["frames"]]
+        assert any("gdr_fpu_task" in sym for sym in symbols), symbols
+    finally:
+        _clear_breakpoints(gdb_session)
 
 
 @_irq_skip()
@@ -2296,8 +2340,8 @@ def test_riscv_live_synchronous_faults_unwind_to_faulting_task(gdb_session):
 
 
 @pytest.mark.skipif(
-    SPEC.target != "mps2-an505",
-    reason="requires FreeRTOS Armv8-M Mainline PSPLIM fixture",
+    SPEC.target != "mps2-an505" or SPEC.config_variant == "mpu-fpu",
+    reason="requires FreeRTOS Armv8-M Mainline non-MPU PSPLIM fixture",
 )
 def test_armv8m_nonzero_psplim_admits_valid_and_refuses_invalid_bounds(gdb_session):
     """Valid 8B-aligned PSPLIM passes saved and live unwinds; invalid bounds refuse."""

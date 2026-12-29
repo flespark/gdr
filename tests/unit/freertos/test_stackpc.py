@@ -18,7 +18,9 @@ from freertos.backtrace.unwind import (
     ARMV7M_INTEGER,
     ARMV8M_MAINLINE_FPU,
     ARMV8M_MAINLINE_INTEGER,
+    ARMV8M_MAINLINE_MPU_FPU,
     ARMV8M_MAINLINE_MPU_INTEGER,
+    ARMV8M_MAINLINE_SMP_FPU,
     ARMV8M_MAINLINE_SMP_INTEGER,
     RISCV64_INTEGER,
 )
@@ -221,6 +223,35 @@ def test_fpu_selection_uses_exc_return_for_cm33_and_cm4f():
     cm4f_basic_mem = _Memory({top + 32: struct.pack("<I", 0xFFFFFFFD)})
     assert saved_pc_layout_for_task(top, cm4f_sel, read=cm4f_basic_mem) == pc_layout(
         ARMV7M_CM4F_BASIC
+    )
+
+    mpu_fpu_sel = StackContextSelection(
+        "armv8-m.mainline",
+        "arm",
+        ARMV8M_MAINLINE_MPU_INTEGER,
+        "ok",
+        alt_context=ARMV8M_MAINLINE_MPU_FPU,
+    )
+    mpu_ext_mem = _Memory({top - 4: struct.pack("<I", 0xFFFFFFED)})
+    assert saved_pc_layout_for_task(top, mpu_fpu_sel, read=mpu_ext_mem) == pc_layout(
+        ARMV8M_MAINLINE_MPU_FPU
+    )
+    mpu_basic_mem = _Memory({top - 4: struct.pack("<I", 0xFFFFFFFD)})
+    assert saved_pc_layout_for_task(top, mpu_fpu_sel, read=mpu_basic_mem) == pc_layout(
+        ARMV8M_MAINLINE_MPU_INTEGER
+    )
+    mpu_bad_mem = _Memory({top - 4: struct.pack("<I", 0x1234_5678)})
+    assert saved_pc_layout_for_task(top, mpu_fpu_sel, read=mpu_bad_mem) is None
+
+    smp_fpu_sel = StackContextSelection(
+        "armv8-m.mainline",
+        "arm",
+        ARMV8M_MAINLINE_SMP_INTEGER,
+        "ok",
+        alt_context=ARMV8M_MAINLINE_SMP_FPU,
+    )
+    assert saved_pc_layout_for_task(top, smp_fpu_sel, read=cm33_fpu_mem) == pc_layout(
+        ARMV8M_MAINLINE_SMP_FPU
     )
 
 

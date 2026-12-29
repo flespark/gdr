@@ -26,8 +26,8 @@ preparation.
 | `microbit` | Armv6-M | `11.1.0` | `full` | `portable/GCC/ARM_CM0`, `profiles/board/microbit/` | `sched` (PendSV/SVC stages), `irq` (single, nested, 4B `STKALIGN`), `fault` (`fault-frame-imprecise` on M0 `udf`), saved/live Thumb-1 + EHABI |
 | `mps2-an385` | Armv7-M | `10.3.1`, `10.4.6`, `10.5.1`, `11.1.0` | `10.3.1`: config matrix (`base`, `full`, `tick16`, heap/static/stream); `10.4.6–10.5.1`: `base`; `11.1.0`: `base`, `full`, `tick16`, `streams` | `portable/GCC/ARM_CM3`, `profiles/board/mps2-an385/` | `sched` (cooperative/tick/nested-IRQ PendSV & `vTaskSwitchContext`), `irq` (single, nested, 4B `STKALIGN`, SysTick `xTaskIncrementTick`), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`), EHABI `.ARM.exidx` |
 | `mps2-an386` | Armv7E-M | `11.3.1` | `fpu`, `softfp`, `soft` | `portable/GCC/ARM_CM4F` (`fpu`, `softfp`), `portable/GCC/ARM_CM3` (`soft`), `profiles/board/mps2-an386/` | `sched` (CM3 integer + CM4F basic/FPU stages), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`/`softfp`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`) |
-| `mps2-an505` | Armv8-M Mainline | `11.3.1` | `full`, `fpu` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an505/` | `sched` (single Secure state CM33 integer/FPU stages), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL` via PMSAv8 read-only store); TZ dual-world unsupported |
-| `mps2-an521` | Armv8-M Mainline | `11.3.1`, `11.1.0` | `11.3.1`: `smp`, `mpu`; `11.1.0`: `snapshot` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an521/` | Saved/live task unwind on `smp` (with `smp-no-context` cross-core refusal) and `mpu` (`mpu-pool`); `snapshot` file-only negative ELF; SMP/MPU handler cross-stack unsupported |
+| `mps2-an505` | Armv8-M Mainline | `11.3.1` | `full`, `fpu`, `mpu-fpu` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an505/` | `sched` (single Secure state CM33 integer/FPU stages), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL` via PMSAv8 read-only store), plus `mpu-fpu` (`mpu-pool`, basic/extended TCB context, live `FPCA`/`SFPA`); TZ dual-world unsupported |
+| `mps2-an521` | Armv8-M Mainline | `11.3.1`, `11.1.0` | `11.3.1`: `smp`, `smp-fpu`, `mpu`; `11.1.0`: `snapshot` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an521/` | Saved/live task unwind on `smp`/`smp-fpu` (with `smp-no-context` cross-core refusal and CPU1 extended FPU saved frames) and `mpu` (`mpu-pool`); `snapshot` file-only negative ELF; SMP/MPU handler cross-stack unsupported |
 | — | Armv8-M Baseline | — | — | — | No QEMU Cortex-M23 CPU/machine model; verified in unit tests only |
 | `qemu-virt-rv32` | RV32 | `10.3.1`, `10.4.6`, `11.1.0`, `11.3.1` | `base` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv32/` | Saved/live CFI (`ilp32`), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.3.x–11.3.1` trap layouts (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
 | `qemu-virt-rv64` | RV64 | `10.4.6`, `11.1.0`, `11.3.1` | `rv64` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv64/` | Saved/live CFI (`lp64`, 64-bit tick), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.4.x–11.3.1` trap layouts (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
@@ -175,22 +175,27 @@ GDB uses `arm`.
 ```bash
 python3 ci/test.py run freertos mps2-an505 11.3.1 full
 python3 ci/test.py run freertos mps2-an505 11.3.1 fpu
+python3 ci/test.py run freertos mps2-an505 11.3.1 mpu-fpu
 ```
 
 ### RTOS config
 
 Links `V11.3.1` `portable/GCC/ARM_CM33_NTZ/non_secure` single-core Secure-only
-(`configENABLE_TRUSTZONE=0`, `configENABLE_MPU=0`, `configENABLE_FPU=0` in `full`
-or `1` in `fpu`, `configRUN_FREERTOS_SECURE_ONLY=1`) with
+(`configENABLE_TRUSTZONE=0`, `configENABLE_MPU=0` in `full`/`fpu` or `1` in
+`mpu-fpu`, `configENABLE_FPU=0` in `full` or `1` in `fpu`/`mpu-fpu`,
+`configRUN_FREERTOS_SECURE_ONLY=1`) with
 `profiles/board/mps2-an505/` (`configCPU_CLOCK_HZ=20000000`, `configPRIO_BITS=8`).
 Maps 4 MiB flash at `0x10000000` (Secure SSRAM alias), 2 MiB RAM at
 `0x28000000`, top 16 KiB `.irq_stack`, and Secure APB Timer0 (`0x50000000`,
-IRQ3 / exception 19) and Timer1 (`0x50001000`, IRQ4 / exception 20).
+IRQ3 / exception 19) and Timer1 (`0x50001000`, IRQ4 / exception 20). `mpu-fpu`
+links `mpu_wrappers_v2.c` and `mpu_wrappers_v2_asm.c` with 54-word `ulContext[]`
+extended TCB frames.
 
 ### Build option
 
 Built with `arm-none-eabi-*`, `-mcpu=cortex-m33 -mthumb` plus `-mfloat-abi=soft`
-(`full`), `-mfloat-abi=hard -mfpu=fpv5-sp-d16` (`fpu`), or `-mfloat-abi=softfp -mfpu=fpv5-sp-d16` (`softfp`), and `-Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables -Wall -Wextra -Werror -std=c11`.
+(`full`), `-mfloat-abi=hard -mfpu=fpv5-sp-d16` (`fpu`, `mpu-fpu`), or `-mfloat-abi=softfp -mfpu=fpv5-sp-d16` (`softfp`), and `-Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables -Wall -Wextra -Werror -std=c11`
+(adding `-Wno-unused-parameter` for `mpu-fpu`).
 Links `irq.c`, `sched.c`, and `fault.c` into `full`, `fpu`, and `softfp`.
 
 ### QEMU boot
@@ -203,11 +208,13 @@ GDB uses `arm`.
 - **Scheduled (`gdr_sched_gate`)**: `ARM_CM33` basic (`full`) and `arm-cm33-fpu` (`fpu`/`softfp`) PendSV/SVC transition stages (`s16-s31` / `EXC_RETURN`) and `vTaskSwitchContext` ownership in single Secure state (dual-world TZ switching is unsupported).
 - **IRQ (`gdr_irq_gate`)**: `GDR_IRQ_SCENARIO_SINGLE`, `GDR_IRQ_SCENARIO_NESTED`, `GDR_IRQ_SCENARIO_ALIGN`, `GDR_IRQ_SCENARIO_FP` (`FPCA` lazy stacking across MSP on `fpu`/`softfp`), and SysTick cross-stack unwind using exceptions 19/20.
 - **Fault (`gdr_fault_gate`)**: `GDR_FAULT_SCENARIO_UNDEFINSTR`, `GDR_FAULT_SCENARIO_BUS` (`0xA0000000` precise BusFault), and `GDR_FAULT_SCENARIO_MEMMANAGE` (privileged store to PMSAv8 read-only MPU region at `0x60000000` raising direct MemManage `DACCVIOL` + `MMARVALID`).
+- **MPU + FPU (`mpu-fpu`)**: Saved and live task unwinding for basic (`0xFFFFFFFD`) and extended (`0xFFFFFFED`) TCB contexts, active `FPCA`/`SFPA` live control state, and `mpu-pool` (`xKernelObjectPool`) object discovery.
 
 ## `mps2-an521` (Armv8-M Mainline)
 
 ```bash
 python3 ci/test.py run freertos mps2-an521 11.3.1 smp
+python3 ci/test.py run freertos mps2-an521 11.3.1 smp-fpu
 python3 ci/test.py run freertos mps2-an521 11.3.1 mpu
 python3 ci/test.py run freertos mps2-an521 11.1.0 snapshot
 ```
@@ -218,13 +225,13 @@ Links `portable/GCC/ARM_CM33_NTZ/non_secure` with `profiles/board/mps2-an521/`
 (SSE-200 dual Cortex-M33, 20 MHz `configCPU_CLOCK_HZ`, `configPRIO_BITS=8`,
 4 MiB Secure SSRAM alias at `0x10000000`, 2 MiB RAM at `0x28000000`).
 
-- **`smp` (`V11.3.1`)**: Requires `V11.3.1+` (`portVALIDATED_FOR_SMP == 1`; earlier tags lack `configCORE_ID_REGISTER` / `configWAKE_SECONDARY_CORES`). `config/smp/FreeRTOSConfig.h` sets `configNUMBER_OF_CORES=2`, `configRUN_MULTIPLE_PRIORITIES`, `configUSE_PASSIVE_IDLE_HOOK`, `configUSE_PORT_OPTIMISED_TASK_SELECTION=0`, `configCORE_ID_REGISTER` pointing to `0x5001F000` (reads `0` on CPU0, `1` on CPU1; `SCB->CPUID` reads identically on both cores), and `configWAKE_SECONDARY_CORES` clearing `CPUWAIT` bit 1 after setting `INITSVTOR1`. Because the port's `vInterruptCore` is a weak no-op without an overridden MHU doorbell (`0x40003000`/`0x40004000`), shared waiter tasks pin to core 0 while `gdr_bound` and passive idle keep core 1 active.
-- **`mpu` (`V11.3.1`)**: Single-core (`configNUMBER_OF_CORES=1`, `configENABLE_MPU=1`, `configRUN_FREERTOS_SECURE_ONLY=1`, `configENABLE_TRUSTZONE=0`; SMP + MPU triggers compile `#error`). Links `portable/Common/mpu_wrappers_v2.c` and `mpu_wrappers_v2_asm.c`, registering created objects in `xKernelObjectPool`.
+- **`smp` / `smp-fpu` (`V11.3.1`)**: Requires `V11.3.1+` (`portVALIDATED_FOR_SMP == 1`; earlier tags lack `configCORE_ID_REGISTER` / `configWAKE_SECONDARY_CORES`). `config/smp/FreeRTOSConfig.h` sets `configNUMBER_OF_CORES=2`, `configRUN_MULTIPLE_PRIORITIES`, `configUSE_PASSIVE_IDLE_HOOK`, `configUSE_PORT_OPTIMISED_TASK_SELECTION=0`, `configCORE_ID_REGISTER` pointing to `0x5001F000` (reads `0` on CPU0, `1` on CPU1; `SCB->CPUID` reads identically on both cores), and `configWAKE_SECONDARY_CORES` clearing `CPUWAIT` bit 1 after setting `INITSVTOR1`. `smp-fpu` adds `configENABLE_FPU=1` with `-mfloat-abi=softfp -mfpu=fpv5-sp-d16`: ARM SSE-200 equips only CPU1 with an FPU (`MVFR0` is zero on CPU0), so `cpu1_start.c` enables FPU on CPU1 and `gdr_fpu` pins to core 1 to execute hardware VFP and save extended frames into shared RAM while shared waiter tasks stay pinned to core 0.
+- **`mpu` (`V11.3.1`)**: Single-core (`configNUMBER_OF_CORES=1`, `configENABLE_MPU=1`, `configRUN_FREERTOS_SECURE_ONLY=1`, `configENABLE_TRUSTZONE=0`; SMP + MPU triggers compile `#error`). Links `portable/Common/mpu_wrappers_v2.c` and `mpu_wrappers_v2_asm.c`, registering created objects in `xKernelObjectPool`. Because SSE-200 CPU0 lacks FPU hardware, the single-core `mpu-fpu` lane runs on `mps2-an505`.
 - **`snapshot` (`V11.1.0`)**: Offline Cortex-M33 SMP ELF pair (`snapshot.elf`, `snapshot_heap.elf`); never booted on QEMU.
 
 ### Build option
 
-Built with `arm-none-eabi-*`, `-mcpu=cortex-m33 -mthumb -mfloat-abi=soft -Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables`
+Built with `arm-none-eabi-*`, `-mcpu=cortex-m33 -mthumb` plus `-mfloat-abi=soft` (`smp`/`mpu`) or `-mfloat-abi=softfp -mfpu=fpv5-sp-d16` (`smp-fpu`), `-Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables`
 (adding `-Wno-unused-parameter` for upstream `mpu_wrappers_v2*`). Shared `board/mps2-an521/linker.ld` satisfies two PMSAv8 requirements: it collects un-dotted `*(privileged_functions*)`, `*(freertos_system_calls*)`, and `*(privileged_data*)` sections (non-empty bounds required by `port.c`'s SVC check) and places the three flash windows in disjoint subregions with inclusive `RLAR` end bounds (`__*_end__ = start + size - 1`) to avoid `UFSR.INVPC` in `prvSetupMPU`.
 
 ### QEMU boot
@@ -234,7 +241,7 @@ Built with `arm-none-eabi-*`, `-mcpu=cortex-m33 -mthumb -mfloat-abi=soft -Og -g3
 
 ### Unwind testcase
 
-Verifies dual-core SMP task discovery (`CPU`, `Affinity`, `RunState`, `PreemptionDisable`), `smp-no-context` refusal on running secondary-core contexts without register inferiors, saved/live task backtrace on `smp` and `mpu`, and `mpu-pool` (`xKernelObjectPool`) object discovery. SMP and MPU handler cross-stack unwinding remains unsupported.
+Verifies dual-core SMP task discovery (`CPU`, `Affinity`, `RunState`, `PreemptionDisable`), `smp-no-context` refusal on running secondary-core contexts without register inferiors, saved/live task backtrace on `smp`, `smp-fpu` (CPU1 extended FPU frames), and `mpu`, and `mpu-pool` (`xKernelObjectPool`) object discovery. SMP and MPU handler cross-stack unwinding remains unsupported.
 
 ## `qemu-virt-rv32` (RV32)
 

@@ -327,7 +327,7 @@ def test_freertos_high_water_matches_variant(gdb_session):
     high_water = [line for line in idle.splitlines() if "HighWater" in line]
     assert high_water, idle
     assert "N/A" not in high_water[0] and "unavailable" not in high_water[0], idle
-    if SPEC.config_variant == "mpu":
+    if SPEC.config_variant in {"mpu", "mpu-fpu"}:
         detail = gdb_session.run("freertos task gdr_ready", timeout=20)
         values = {}
         for key in ("StackSize", "Used", "HighWater"):
@@ -396,7 +396,7 @@ if unknown:
 """
     )
     _assert_clean_command_output(probe)
-    if _PROFILE.variant == "mpu":
+    if _PROFILE.variant in {"mpu", "mpu-fpu"}:
         # Reason: on an MPU build every create macro-rewrites to an MPU_*
         # entry, so xKernelObjectPool is a complete object registry -- the
         # waiter-only group's address is pool-known and the probe can never
@@ -543,7 +543,7 @@ def test_timers_table_matches_fixture_ground_truth(gdb_session):
     assert active[1] == "active"
     assert active[2] == "auto"
     assert "active" in active[8]  # Src provenance
-    if _PROFILE.variant == "mpu":
+    if _PROFILE.variant in {"mpu", "mpu-fpu"}:
         # Reason: MPU_xTimerCreate stores the port's privileged callback
         # wrapper as the Timer_t's pxCallbackFunction (mpu_wrappers_v2.c) so
         # the daemon can transition privilege; the app callback lives in the
@@ -579,7 +579,7 @@ def test_timer_detail_reports_list_and_owner(gdb_session):
     assert a["Mode"] == "auto"
     assert a["List"].startswith(("current(", "overflow("))
     assert a["OwnerCheck"] == "ok"
-    if _PROFILE.variant == "mpu":
+    if _PROFILE.variant in {"mpu", "mpu-fpu"}:
         # Reason: see the table test -- MPU_xTimerCreate stores the
         # privileged MPU_TimerCallback wrapper, not the app callback.
         assert "MPU_TimerCallback" in a["Callback"]
@@ -754,7 +754,7 @@ def test_mpu_lane_pool_channel_and_opaque_handles(gdb_session):
     fixture's queue handles are CONVERT_TO_EXTERNAL_INDEX values; the pool's
     xInternalObjectHandle is the ground-truth address.
     """
-    if _PROFILE.variant != "mpu":
+    if _PROFILE.variant not in {"mpu", "mpu-fpu"}:
         pytest.skip("requires the mpu fixture")
     objects = gdb_session.run("freertos objects", timeout=20)
     _assert_clean_command_output(objects)
@@ -1064,7 +1064,7 @@ print(f"addr={hex(anon[0].address)}" if anon else "addr=none")
     eg_line = next(
         line for line in objects.splitlines() if line.lstrip().startswith("eventgroup ")
     )
-    if _PROFILE.variant == "mpu":
+    if _PROFILE.variant in {"mpu", "mpu-fpu"}:
         # Reason: on an MPU build the pool is the complete object registry,
         # so the waiter-only group is pool-known and the waiter channel only
         # corroborates (source of record stays mpu-pool) -- the source counts

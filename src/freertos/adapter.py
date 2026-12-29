@@ -58,7 +58,10 @@ from core.presentation import (
 from core.stack_frame_parser import StackContextSelection
 from freertos import diagnostics
 from freertos import heap as heap_module
-from freertos.backtrace.unwind import decode_saved_context
+from freertos.backtrace.unwind import (
+    decode_cm33_saved_context,
+    decode_saved_context,
+)
 from freertos.diagnostics import system_checks
 from freertos.layout import (
     OBJECT_KIND_ORDER,
@@ -242,19 +245,33 @@ def value_to_task(
     stack_pointer = top
     if collect_stack_metrics and layout.config.mpu_context:
         stack_pointer = 0
-        context = _loaded_context(layout).context
+        selection = _loaded_context(layout)
+        context = selection.context
         if upper is not None and context is not None and context.context_in_tcb:
             context_low, context_high = saved_context_bounds(value, layout)
-            seed, _reason = decode_saved_context(
-                context,
-                top,
-                read_bytes,
-                endian=arch_or_default()[1],
-                stack_low=base,
-                stack_high=upper,
-                context_low=context_low,
-                context_high=context_high,
-            )
+            if selection.alt_context is not None:
+                seed, _reason = decode_cm33_saved_context(
+                    top,
+                    read_bytes,
+                    basic=context,
+                    fpu=selection.alt_context,
+                    endian=arch_or_default()[1],
+                    stack_low=base,
+                    stack_high=upper,
+                    context_low=context_low,
+                    context_high=context_high,
+                )
+            else:
+                seed, _reason = decode_saved_context(
+                    context,
+                    top,
+                    read_bytes,
+                    endian=arch_or_default()[1],
+                    stack_low=base,
+                    stack_high=upper,
+                    context_low=context_low,
+                    context_high=context_high,
+                )
             if seed is not None:
                 stack_pointer = seed.sp
     used = (

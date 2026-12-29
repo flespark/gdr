@@ -7,7 +7,10 @@ import pytest
 import freertos.adapter as adapter_module
 import freertos.navigation as navigation
 from core.stack_frame_parser import StackContextSelection
-from freertos.backtrace.unwind import ARMV8M_MAINLINE_MPU_INTEGER
+from freertos.backtrace.unwind import (
+    ARMV8M_MAINLINE_MPU_FPU,
+    ARMV8M_MAINLINE_MPU_INTEGER,
+)
 from freertos.layout import (
     FreeRtosConfig,
     FreeRtosLayout,
@@ -220,6 +223,65 @@ def test_mpu_stack_usage_decodes_task_sp_separately_from_tcb_context(
     )
     if failure == "bounds":
         assert reads == [(0x1000, 512)]
+
+
+@pytest.mark.parametrize(
+    ("exc_return", "expected_used"),
+    [(0xFFFFFFED, 56), (0xFFFFFFFD, 128)],
+)
+def test_mpu_fpu_stack_usage_selects_extended_or_basic_bias(
+    monkeypatch, exc_return, expected_used
+):
+    from tests.unit.freertos.test_backtrace import _Memory
+
+    layout = build_layout(
+        FreeRtosConfig(mpu_context=True, stack_end_field="pxEndOfStack")
+    )
+    memory = _Memory()
+    context = ARMV8M_MAINLINE_MPU_INTEGER
+    monkeypatch.setattr(
+        adapter_module,
+        "_loaded_context",
+        lambda _layout: StackContextSelection(
+            "armv8-m.mainline",
+            "arm",
+            context,
+            "ok",
+            alt_context=ARMV8M_MAINLINE_MPU_FPU,
+        ),
+    )
+    top = 0x3100
+    for register, offset in context.registers:
+        memory.word(top + offset, 0x100 + register)
+    memory.word(top - 24, 0x1235)
+    memory.word(top - 20, 0x61000000)
+    memory.word(top - 28, 0x222)
+    memory.word(top - 16, 0x1160)
+    memory.word(top - 12, 0x1000)
+    memory.word(top - 4, exc_return)
+    values = {"top_of_stack": top, "stack_base": 0x1000, "stack_end": 0x11FC}
+    monkeypatch.setattr(
+        adapter_module, "read_field", lambda _v, _l, key: values.get(key)
+    )
+    monkeypatch.setattr(adapter_module, "read_int", lambda value: value)
+    monkeypatch.setattr(adapter_module, "read_cstring", lambda _v: "mpu_fpu")
+    monkeypatch.setattr(adapter_module, "value_address", lambda _v: 0x3200)
+    monkeypatch.setattr(adapter_module, "arch_or_default", lambda: (4, "little"))
+    monkeypatch.setattr(
+        adapter_module,
+        "saved_context_bounds",
+        lambda _v, _l: (top - 216, top),
+    )
+    monkeypatch.setattr(adapter_module, "is_idle_task", lambda _v, _l: False)
+
+    def read(address, size):
+        if address == 0x1000:
+            return b"\xa5" * 0x100 + b"\x00" * (size - 0x100)
+        return memory(address, size)
+
+    monkeypatch.setattr(adapter_module, "read_bytes", read)
+    task = adapter_module.value_to_task(object(), "Blocked", None, layout)
+    assert task.stack_used == expected_used
 
 
 def test_high_water_unavailable_when_stack_not_filled(monkeypatch):
