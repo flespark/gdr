@@ -146,6 +146,50 @@ print(json.dumps({
 
 def sched_state(session, prof: SchedulerProfile, r4_off: int, sw_size: int) -> dict:
     """Inspect TCB handles, saved slots, live registers, and fixture gates."""
+    context_in_tcb = bool(getattr(prof, "context_in_tcb", False))
+    saved_expr = (
+        "[u32(top - 80 + 4 * index) for index in range(8)]"
+        if context_in_tcb
+        else f"[u32(top + {r4_off} + 4 * index) for index in range(8)]"
+    )
+    frame_expr = (
+        "[u32(top - 48 + 4 * index) for index in range(8)]"
+        if context_in_tcb
+        else f"[u32(top + {sw_size} + 4 * index) for index in range(8)]"
+    )
+    handle_lookup = (
+        """
+from core.adapter import active
+from core.gdb_bridge import value_address as _value_address
+from freertos.navigation import iter_tasks as _iter_tasks
+
+def _tcb_addresses():
+    layout = active().layout
+    return {
+        value["pcTaskName"].string().rstrip("\\x00"): _value_address(value)
+        for value, _state, _core in _iter_tasks(layout)
+    }
+
+_TCB_BY_NAME = _tcb_addresses()
+_HANDLE_NAMES = {
+    "gdr_sched_task_handle": "gdr_sched",
+    "gdr_sched_tick_handle": "gdr_sched_tick",
+    "gdr_sched_irq_handle": "gdr_sched_irq",
+    "gdr_sched_first_handle": "gdr_sched_first",
+}
+handles = {name: _TCB_BY_NAME[task] for name, task in _HANDLE_NAMES.items()}
+tcbs = {name: tcb(addr) for name, addr in handles.items()}
+"""
+        if context_in_tcb
+        else """
+handles = {
+    name: int(gdb.parse_and_eval(name))
+    for name in ("gdr_sched_task_handle", "gdr_sched_tick_handle",
+                 "gdr_sched_irq_handle", "gdr_sched_first_handle")
+}
+tcbs = {name: tcb(name) for name in handles}
+"""
+    )
     return json_line(
         session.run_python(
             f"""
@@ -157,8 +201,8 @@ def u32(address):
 def symbol(address):
     return gdb.execute(f"info symbol {{address:#x}}", to_string=True).split(" in section ")[0].strip()
 
-def tcb(name):
-    address = int(gdb.parse_and_eval(name))
+def tcb(addr):
+    address = addr if isinstance(addr, int) else int(gdb.parse_and_eval(addr))
     value = gdb.parse_and_eval(f"(struct tskTaskControlBlock*){{address:#x}}")
     top = int(value["pxTopOfStack"])
     return {{
@@ -166,16 +210,11 @@ def tcb(name):
         "top": top,
         "base": int(value["pxStack"]),
         "end": int(value["pxEndOfStack"]) + 4,
-        "saved": [u32(top + {r4_off} + 4 * index) for index in range(8)],
-        "frame": [u32(top + {sw_size} + 4 * index) for index in range(8)],
+        "saved": {saved_expr},
+        "frame": {frame_expr},
     }}
 
-handles = {{
-    name: int(gdb.parse_and_eval(name))
-    for name in ("gdr_sched_task_handle", "gdr_sched_tick_handle",
-                 "gdr_sched_irq_handle", "gdr_sched_first_handle")
-}}
-tcbs = {{name: tcb(name) for name in handles}}
+{handle_lookup}
 current_expr = "pxCurrentTCBs[0]" if {prof.is_smp!r} else "pxCurrentTCB"
 current = int(gdb.parse_and_eval(current_expr))
 psp_val = int(gdb.parse_and_eval("$psp"))

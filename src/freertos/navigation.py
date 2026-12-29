@@ -39,6 +39,7 @@ from core.object_ref import (
     resolve_object_ref,
     symbol_addresses_for,
 )
+from freertos.backtrace.unwind import MpuSyscallContext
 from freertos.layout import (
     KIND_BY_HANDLE_TYPE,
     KIND_BY_STATIC_TYPE,
@@ -101,6 +102,34 @@ def saved_context_bounds(
     if not low or size is None or size <= 0:
         return None, None
     return low, low + size
+
+
+def mpu_syscall_context(value, layout: FreeRtosLayout) -> MpuSyscallContext | None:
+    """Read the MPU v2 system-call stack metadata from a TCB value."""
+    if not layout.config.mpu_context:
+        return None
+    tcb_layout = layout.structs["struct tskTaskControlBlock"]
+    buffer = read_field(value, tcb_layout, "syscall_stack_buffer")
+    if buffer is None:
+        return None
+    low = value_address(buffer)
+    size = type_size(buffer.type)
+    if not low or size is None or size <= 0:
+        return None
+    task_stack = read_int(read_field(value, tcb_layout, "syscall_task_stack"))
+    entry_lr = read_int(read_field(value, tcb_layout, "syscall_entry_lr"))
+    entry_psplim = read_int(read_field(value, tcb_layout, "syscall_entry_psplim"))
+    flags = read_int(read_field(value, tcb_layout, "mpu_task_flags"))
+    if task_stack is None or entry_lr is None or entry_psplim is None or flags is None:
+        return None
+    return MpuSyscallContext(
+        syscall_low=low,
+        syscall_high=low + size,
+        pul_task_stack=task_stack,
+        entry_lr=entry_lr,
+        entry_psplim=entry_psplim,
+        has_padding=bool(flags & 1),
+    )
 
 
 def _iter_list(

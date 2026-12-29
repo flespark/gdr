@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from typing import cast
 
 from core.backtrace.scheduler_seed import frame_in_bounds
 from core.backtrace.unwind import ElfImage, SeedFrame, UnwindMetadata, unwind_chain
 from core.backtrace.unwind_riscv import RiscvSnapshot, u_xlen_mask
 from core.elf import Endian, Reader
-from core.stack_frame_parser import SavedStackContext
+from core.stack_frame_parser import SavedStackContext, read_slot
 
 from .arm_scheduler_switch import SchedulerProfile, SchedulerStage
 from .riscv_scheduler_switch import RiscvSchedulerProfile, RiscvSchedulerStage
@@ -26,7 +27,14 @@ from .scheduler_seed import (
     _saved_slot_extended,
     riscv_interrupted_frame_matches,
 )
-from .unwind import CM4F_EXC_RETURN_SLOT, CM33_EXC_RETURN_SLOT, decode_saved_context
+from .unwind import (
+    CM4F_EXC_RETURN_SLOT,
+    CM33_EXC_RETURN_SLOT,
+    CM33_MPU_EXC_RETURN_SLOT,
+    MpuSyscallContext,
+    decode_saved_context,
+    mpu_syscall_active,
+)
 
 _AMBIGUOUS_SWITCH_REASON = "scheduler-stage-ambiguous:vTaskSwitchContext"
 
@@ -54,6 +62,9 @@ def resolve_arm_switch_runtime_stage(
     irq_high: int,
     exit_pc: int | None,
     is_entry: Callable[[int], bool] | None,
+    context_low: int | None = None,
+    context_high: int | None = None,
+    syscall: MpuSyscallContext | None = None,
 ) -> SchedulerStage | str:
     """Classify an Arm ``vTaskSwitchContext`` stop from MSP linkage and PSP/TCB state."""
     ipsr = xpsr & 0x1FF
@@ -97,6 +108,73 @@ def resolve_arm_switch_runtime_stage(
     if psp <= 0 or (psp & 3) != 0 or task_top <= 0:
         return _AMBIGUOUS_SWITCH_REASON
     is_cm33 = profile.port.startswith("arm-cm33")
+    in_tcb = context.context_in_tcb
+    if in_tcb:
+        if context_low is None or context_high is None:
+            return _AMBIGUOUS_SWITCH_REASON
+        evidenced = _saved_slot_extended(
+            top=task_top,
+            read=read,
+            low=context_low,
+            high=context_high,
+            fpu=context.fpu,
+            slot=CM33_MPU_EXC_RETURN_SLOT,
+            strict=True,
+        )
+        if isinstance(evidenced, str):
+            return _AMBIGUOUS_SWITCH_REASON
+        effective = _resolve_pair_profile(context, evidenced, fpu_context)
+        if isinstance(effective, str) or effective.status_offset is None:
+            return _AMBIGUOUS_SWITCH_REASON
+        sp_slot = cast(int, effective.sp_slot_offset)
+        raw_psp = read_slot(
+            read,
+            task_top + sp_slot,
+            4,
+            "little",
+            stack_low=context_low,
+            stack_high=context_high,
+        )
+        if raw_psp is None:
+            return _AMBIGUOUS_SWITCH_REASON
+        active_low, active_high = task_low, task_high
+        if mpu_syscall_active(syscall, raw_psp):
+            assert syscall is not None
+            active_low, active_high = syscall.syscall_low, syscall.syscall_high
+        if raw_psp == psp:
+            before_seed, _reason = _saved_seed(
+                context=effective,
+                top=task_top,
+                read=read,
+                low=active_low,
+                high=active_high,
+                exit_pc=exit_pc,
+                first_start=False,
+                is_entry=None,
+                stkalign=stkalign,
+                context_low=context_low,
+                context_high=context_high,
+            )
+            if before_seed is not None:
+                return SchedulerStage("switch-before-update", "old", "saved-tcb", pc)
+            return _AMBIGUOUS_SWITCH_REASON
+        after_seed, _reason = _saved_seed(
+            context=effective,
+            top=task_top,
+            read=read,
+            low=active_low,
+            high=active_high,
+            exit_pc=exit_pc,
+            first_start=False,
+            is_entry=is_entry,
+            stkalign=stkalign,
+            allow_unstarted=True,
+            context_low=context_low,
+            context_high=context_high,
+        )
+        if after_seed is not None:
+            return SchedulerStage("switch-after-update", "new", "saved-tcb", pc)
+        return _AMBIGUOUS_SWITCH_REASON
     if not context.fpu and fpu_context is None:
         evidenced: bool | str = False
     else:

@@ -4767,3 +4767,3058 @@ def test_cm33_smp_switch_runtime_stage_and_psplim_bounds():
     assert resolve_arm_switch_runtime_stage(
         profile, profile.switch_entry, psp=TASK_LOW - 0x100, **common
     ) == SchedulerStage("switch-after-update", "new", "saved-tcb", profile.switch_entry)
+
+
+# ---------------------------------------------------------------------------
+# Armv8-M Mainline MPU v2 port profiles and scheduler seeds
+# ---------------------------------------------------------------------------
+
+from freertos.backtrace.arm_scheduler_specs import (  # noqa: E402
+    _MPU_CTRL_ADDRESS,
+    _MPU_MAIR0_ADDRESS,
+    _MPU_RBAR_ADDRESS,
+    _MPU_RNR_ADDRESS,
+    _port_spec,
+)
+from freertos.backtrace.arm_scheduler_switch import SchedulerProfile  # noqa: E402
+from freertos.backtrace.unwind import (  # noqa: E402
+    ARMV8M_MAINLINE_MPU_FPU,
+    ARMV8M_MAINLINE_MPU_INTEGER,
+    MpuSyscallContext,
+)
+
+_MPU_CACHE_LANES = {
+    "arm-cm33-mpu": ("mps2-an521", "mpu"),
+    "arm-cm33-mpu-fpu": ("mps2-an505", "mpu-fpu"),
+}
+_MPU_EXPECTED_STAGES = (
+    ("pendsv_entry", "pendsv-entry", "old", "live-frame"),
+    ("pendsv_save_pending", "pendsv-save-pending", "old", "live-frame"),
+    ("pendsv_save_partial", "pendsv-save-partial", "old", "saved-tcb-partial"),
+    ("pendsv_writeback", "pendsv-writeback", "old", "saved-tcb"),
+    ("pendsv_switch_call", "pendsv-switch-call", "old", "saved-tcb"),
+    ("pendsv_after_switch", "pendsv-after-switch", "new", "saved-tcb"),
+    ("pendsv_program_mpu", "pendsv-program-mpu", "new", "saved-tcb"),
+    ("pendsv_restore_context", "pendsv-restore-context", "new", "saved-tcb"),
+    ("pendsv_select", "pendsv-select", "new", "saved-tcb"),
+    ("pendsv_saved_sp", "pendsv-saved-sp", "new", "saved-tcb"),
+    (
+        "pendsv_restored_pending_psp",
+        "pendsv-restore-general-regs",
+        "new",
+        "saved-tcb",
+    ),
+    (
+        "pendsv_restore_context_done",
+        "pendsv-restore-context-done",
+        "new",
+        "saved-tcb",
+    ),
+    ("pendsv_exception_return", "pendsv-exception-return", "new", "live-frame-new"),
+    ("svc_entry", "svc-entry", "new", "first-start-saved"),
+    ("svc_saved_sp", "svc-saved-sp", "new", "first-start-saved"),
+    (
+        "svc_restored_pending_psp",
+        "svc-restore-general-regs",
+        "new",
+        "first-start-saved",
+    ),
+    (
+        "svc_restore_context_done",
+        "svc-restore-context-done",
+        "new",
+        "first-start-saved",
+    ),
+    ("svc_psp_written", "svc-psp-written", "new", "first-start-live"),
+    ("svc_exception_return", "svc-exception-return", "new", "first-start-live"),
+)
+
+
+def _mpu_cache_elf(port_name: str) -> ElfImage:
+    target, variant = _MPU_CACHE_LANES[port_name]
+    path = (
+        fixture_cache_root() / "freertos" / target / "11.3.1" / variant / "freertos.elf"
+    )
+    if not path.is_file():
+        pytest.skip(f"cached {target}/{variant} fixture not built")
+    image = ElfImage.from_path(path)
+    assert image is not None
+    return image
+
+
+@pytest.mark.parametrize("port_name", tuple(_MPU_CACHE_LANES))
+def test_cached_cm33_mpu_profiles_and_stages(port_name):
+    image = _mpu_cache_elf(port_name)
+    profile, reason = build_profile(image)
+    assert reason == "ok" and profile is not None, reason
+    expected_profile = (
+        "freertos/armv8-m.mainline/arm-cm33-mpu-fpu-pendsv-v1"
+        if port_name == "arm-cm33-mpu-fpu"
+        else "freertos/armv8-m.mainline/arm-cm33-mpu-pendsv-v1"
+    )
+    assert profile.port == port_name
+    assert profile.profile_id == expected_profile
+    assert profile.context_in_tcb is True
+    assert profile.mpu_regions == 8
+    assert profile.is_smp is False
+    assert profile.svc_symbol == "vRestoreContextOfFirstTask"
+    assert profile.start_first_symbol == "vStartFirstTask"
+    assert profile.switch_static_reason == "ok"
+    assert profile.switch_update is not None
+    assert profile.switch_after_update is not None
+    assert profile.switch_after_update == profile.switch_update + 2
+    for attribute, name, owner, seed in _MPU_EXPECTED_STAGES:
+        address = getattr(profile, attribute)
+        assert address is not None, attribute
+        assert classify_stage(profile, address) == SchedulerStage(
+            name, owner, seed, address
+        )
+    assert classify_stage(profile, profile.switch_entry) == SchedulerStage(
+        "switch-entry", "old", "saved-tcb", profile.switch_entry
+    )
+    assert classify_stage(profile, profile.switch_update) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", profile.switch_update
+    )
+    assert classify_stage(profile, profile.switch_after_update) == SchedulerStage(
+        "switch-after-update", "new", "saved-tcb", profile.switch_after_update
+    )
+    assert classify_stage(profile, profile.start_first_svc) == SchedulerStage(
+        "start-first-svc-pending", "pending", "none", profile.start_first_svc
+    )
+    ambiguous = classify_stage(profile, profile.pendsv_entry + 4)
+    assert isinstance(ambiguous, str) and ambiguous.startswith(
+        "scheduler-stage-ambiguous:"
+    )
+    assert profile.pendsv_save_partial is not None
+    partial = classify_stage(profile, profile.pendsv_save_partial + 2)
+    assert partial == SchedulerStage(
+        "pendsv-save-partial",
+        "old",
+        "saved-tcb-partial",
+        profile.pendsv_save_partial + 2,
+    )
+
+
+@pytest.mark.parametrize("port_name", tuple(_MPU_CACHE_LANES))
+def test_cm33_mpu_port_specs_support_sixteen_region_blocks(port_name):
+    spec8 = _port_spec(port_name, 0x10000100, regions=8)
+    spec16 = _port_spec(port_name, 0x10000100, regions=16)
+    assert spec8.pendsv_program_mpu_idx is not None
+    assert spec8.pendsv_restore_context_idx is not None
+    assert spec8.pendsv_restore_context_done_idx is not None
+    assert spec8.pendsv_restore_context_done_idx is not None
+    assert spec8.pendsv_restore_context_done_idx is not None
+    assert spec16.pendsv_program_mpu_idx is not None
+    assert spec16.pendsv_restore_context_idx is not None
+    assert spec16.pendsv_restore_context_done_idx is not None
+    assert spec16.svc_restore_context_done_idx is not None
+    assert spec8.svc_restore_context_done_idx is not None
+    assert spec8.mpu_regions == 8 and spec16.mpu_regions == 16
+    assert len(spec16.pendsv_expected) == len(spec8.pendsv_expected) + 8
+    assert len(spec16.svc_expected) == len(spec8.svc_expected) + 8
+    for spec in (spec8, spec16):
+        for expected in (spec.pendsv_expected, spec.svc_expected):
+            rnr_numbers = [
+                operands["imm"]
+                for mnemonic, operands in expected
+                if mnemonic == "mov_imm" and operands.get("rd") == 3
+            ]
+            assert rnr_numbers == ([4] if spec.mpu_regions == 8 else [4, 8, 12])
+        seen_literals = set(spec.pendsv_extra_literals)
+        assert (min(spec.pendsv_extra_literals)[0], _MPU_CTRL_ADDRESS) in seen_literals
+    assert spec16.pendsv_restore_context_idx == spec8.pendsv_restore_context_idx + 8
+    assert spec16.pendsv_exception_return_idx == spec8.pendsv_exception_return_idx + 8
+    assert spec16.svc_exception_return_idx == spec8.svc_exception_return_idx + 8
+    assert spec8.pendsv_tcb_literals == (
+        0,
+        spec8.pendsv_program_mpu_idx,
+        spec8.pendsv_restore_context_idx,
+    )
+    assert spec16.pendsv_tcb_literals == (
+        0,
+        spec16.pendsv_program_mpu_idx,
+        spec16.pendsv_restore_context_idx,
+    )
+    assert spec8.svc_tcb_literals == (0, 23)
+    assert spec16.svc_tcb_literals == (0, 31)
+    assert spec8.pendsv_extra_literals == (
+        (spec8.pendsv_program_mpu_idx + 3, _MPU_CTRL_ADDRESS),
+        (spec8.pendsv_program_mpu_idx + 9, _MPU_MAIR0_ADDRESS),
+        (spec8.pendsv_program_mpu_idx + 12, _MPU_RNR_ADDRESS),
+        (spec8.pendsv_program_mpu_idx + 13, _MPU_RBAR_ADDRESS),
+        (
+            spec8.pendsv_program_mpu_idx + 18,
+            _MPU_CTRL_ADDRESS,
+        ),
+    )
+    assert spec8.svc_extra_literals == (
+        (3, _MPU_CTRL_ADDRESS),
+        (9, _MPU_MAIR0_ADDRESS),
+        (12, _MPU_RNR_ADDRESS),
+        (13, _MPU_RBAR_ADDRESS),
+        (18, _MPU_CTRL_ADDRESS),
+    )
+    assert spec16.svc_extra_literals[-1] == (26, _MPU_CTRL_ADDRESS)
+    assert spec8.svc_restore_context_done_idx == 33
+    assert spec16.svc_restore_context_done_idx == 41
+
+
+def test_mpu_port_selection_rejects_v1_combined_and_missing_tcb():
+    from freertos.backtrace.arm_scheduler_switch import _select_port
+
+    restore_mpu = bytes.fromhex("004a1068bff35f8f")
+    start_literal = bytes.fromhex("0048")
+    start_address = 0x1000 + len(restore_mpu) + 16
+    base = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=(
+            ElfSection(
+                ".text",
+                0x1000,
+                restore_mpu + b"\x00\xbf" * 8 + start_literal,
+                SHF_EXECINSTR,
+                1,
+            ),
+        ),
+        symbols=(
+            CodeSymbol("vRestoreContextOfFirstTask", 0x1000, len(restore_mpu)),
+            CodeSymbol("vStartFirstTask", start_address, len(start_literal)),
+        ),
+        anchors=(("pxCurrentTCB", 0x28000114),),
+    )
+    assert _select_port(base) == "arm-cm33-mpu-v1"
+    assert build_profile(base) == (None, "scheduler-profile-unsupported-mpu-v1")
+
+    v2 = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=base.sections,
+        symbols=base.symbols,
+        anchors=(
+            ("pxCurrentTCB", 0x28000114),
+            ("vSystemCallEnter", 0x2000),
+            ("vRequestSystemCallExit", 0x2004),
+        ),
+    )
+    assert _select_port(v2) == "arm-cm33-mpu"
+
+    missing_tcb = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=base.sections,
+        symbols=base.symbols,
+        anchors=(("vSystemCallEnter", 0x2000), ("vRequestSystemCallExit", 0x2004)),
+    )
+    assert _select_port(missing_tcb) == "arm-cm33-mpu-missing-tcb"
+    assert build_profile(missing_tcb) == (
+        None,
+        "scheduler-profile-symbol-missing:pxCurrentTCB",
+    )
+
+    combined = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=base.sections,
+        symbols=base.symbols,
+        anchors=(
+            ("pxCurrentTCBs", 0x28000114),
+            ("vSystemCallEnter", 0x2000),
+            ("vRequestSystemCallExit", 0x2004),
+        ),
+    )
+    assert _select_port(combined) == "arm-cm33-mpu-smp"
+    assert build_profile(combined) == (
+        None,
+        "scheduler-profile-symbol-conflict:combined-smp-mpu",
+    )
+
+
+class _MpuMemory:
+    def __init__(self):
+        self.words: dict[int, int] = {}
+
+    def word(self, address: int, value: int) -> None:
+        self.words[address] = value & 0xFFFFFFFF
+
+    def read(self, address: int, size: int) -> bytes | None:
+        if size != 4 or address not in self.words:
+            return None
+        return self.words[address].to_bytes(4, "little")
+
+
+_MPU_CTX_LOW = 0x20001000
+_MPU_CTX_HIGH = _MPU_CTX_LOW + 216
+_MPU_TASK_LOW = 0x28000000
+_MPU_TASK_HIGH = 0x28001000
+_MPU_PSP = _MPU_TASK_HIGH - 0x200
+_MPU_TCB = 0x20002000
+_MPU_ENTRY = 0x10001234
+_MPU_EXIT = 0x10009999
+_MPU_MSP = 0x20004000
+_MPU_INITIAL = (
+    0x04040404,
+    0x05050505,
+    0x06060606,
+    0x07070707,
+    0x08080808,
+    0x09090909,
+    0x10101010,
+    0x11111111,
+)
+
+
+def _mpu_profile(*, fpu: bool = False) -> SchedulerProfile:
+    return SchedulerProfile(
+        profile_id=("test-mpu-fpu" if fpu else "test-mpu"),
+        fingerprint="mpufp",
+        port="arm-cm33-mpu-fpu" if fpu else "arm-cm33-mpu",
+        pendsv_start=0x1000,
+        pendsv_end=0x1100,
+        svc_start=0x2000,
+        svc_end=0x2100,
+        start_first_start=0x3000,
+        start_first_end=0x3100,
+        switch_start=0x4000,
+        switch_end=0x4100,
+        pendsv_entry=0x1000,
+        pendsv_save_pending=0x1010,
+        pendsv_save_written=None,
+        pendsv_writeback=0x1040,
+        pendsv_switch_call=0x1050,
+        pendsv_after_switch=0x1060,
+        pendsv_select=0x1090,
+        pendsv_saved_sp=0x10A0,
+        pendsv_restored_pending_psp=0x10B0,
+        pendsv_psp_written=None,
+        pendsv_exception_return=0x10D0,
+        svc_entry=0x2000,
+        svc_saved_sp=0x2020,
+        svc_restored_pending_psp=0x2030,
+        svc_psp_written=0x2050,
+        svc_exception_return=0x2060,
+        start_first_svc=0x3000,
+        switch_entry=0x4000,
+        switch_update=0x4020,
+        switch_after_update=0x4024,
+        switch_return=0x1060,
+        px_current_tcb=0x28000114,
+        context_in_tcb=True,
+        mpu_regions=8,
+        pendsv_save_partial=0x1020,
+        pendsv_program_mpu=0x1070,
+        pendsv_restore_context=0x1080,
+        pendsv_restore_context_done=0x10C0,
+        svc_restore_context_done=0x2040,
+        switch_spans=((0x4000, 0x4100),),
+    )
+
+
+def _write_mpu_context(
+    memory: _MpuMemory,
+    top: int,
+    *,
+    r4vals: tuple[int, ...] = tuple(0x40 + index for index in range(8)),
+    psp: int = _MPU_PSP,
+    psplim: int = _MPU_TASK_LOW,
+    exc: int = 0xFFFFFFFD,
+    pc: int = _MPU_ENTRY,
+    lr: int = _MPU_EXIT,
+    xpsr: int = 0x01000000,
+) -> None:
+    for index, value in enumerate(r4vals):
+        memory.word(top - 80 + index * 4, value)
+    for index in range(5):
+        memory.word(top - 48 + index * 4, 0x100 + index)
+    memory.word(top - 28, lr)
+    memory.word(top - 24, pc)
+    memory.word(top - 20, xpsr)
+    memory.word(top - 16, psp)
+    memory.word(top - 12, psplim)
+    memory.word(top - 4, exc)
+
+
+def _write_mpu_hw_frame(
+    memory: _MpuMemory,
+    base: int = _MPU_PSP,
+    *,
+    pc: int = _MPU_ENTRY,
+    lr: int = _MPU_EXIT,
+    xpsr: int = 0x01000000,
+) -> None:
+    for index, value in enumerate((0x200, 0x201, 0x202, 0x203, 0x212)):
+        memory.word(base + index * 4, value)
+    memory.word(base + 20, lr)
+    memory.word(base + 24, pc)
+    memory.word(base + 28, xpsr)
+
+
+def _mpu_registers(
+    r4vals: tuple[int, ...] = tuple(0x40 + index for index in range(8)),
+    *,
+    lr: int = 0xFFFFFFFD,
+    overrides: dict[int, int] | None = None,
+) -> dict[int, int]:
+    registers = {register: r4vals[register - 4] for register in range(4, 12)}
+    registers.update(
+        {0: 0, 1: 0, 2: _MPU_PSP, 3: 0, 12: 0, 13: _MPU_MSP, 14: lr, 15: _MPU_ENTRY}
+    )
+    if overrides:
+        registers.update(overrides)
+    return registers
+
+
+def _mpu_build(
+    profile,
+    stage: SchedulerStage,
+    memory: _MpuMemory,
+    registers: dict[int, int],
+    *,
+    context=ARMV8M_MAINLINE_MPU_INTEGER,
+    fpu_context=None,
+    task_top: int | None = None,
+    task_low: int = _MPU_TASK_LOW,
+    task_high: int = _MPU_TASK_HIGH,
+    psp: int = _MPU_PSP,
+    msp: int = _MPU_MSP,
+    xpsr: int = 0x0100000E,
+    context_low: int | None = _MPU_CTX_LOW,
+    context_high: int | None = _MPU_CTX_HIGH,
+    live_psplim: int | None = _MPU_TASK_LOW,
+    syscall: MpuSyscallContext | None = None,
+    current_tcb: int = _MPU_TCB,
+):
+    return build_stage_seed(
+        profile,
+        stage,
+        read=memory.read,
+        context=context,
+        task_tcb=_MPU_TCB,
+        task_top=_MPU_CTX_LOW + 80 if task_top is None else task_top,
+        task_low=task_low,
+        task_high=task_high,
+        psp=psp,
+        msp=msp,
+        registers=registers,
+        xpsr=xpsr,
+        stkalign=True,
+        current_tcb=current_tcb,
+        exit_pc=_MPU_EXIT,
+        is_entry=lambda address: address == _MPU_ENTRY,
+        fpu_context=fpu_context,
+        live_psplim=live_psplim,
+        context_low=context_low,
+        context_high=context_high,
+        syscall=syscall,
+    )
+
+
+def test_cm33_mpu_saved_tcb_and_live_stage_seeds():
+    profile = _mpu_profile()
+    memory = _MpuMemory()
+    _write_mpu_context(memory, _MPU_CTX_LOW + 80)
+    _write_mpu_hw_frame(memory)
+    registers = _mpu_registers()
+
+    saved_stages = (
+        SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+        SchedulerStage("pendsv-switch-call", "old", "saved-tcb", 0x1050),
+        SchedulerStage("pendsv-program-mpu", "new", "saved-tcb", 0x1070),
+        SchedulerStage("pendsv-restore-context", "new", "saved-tcb", 0x1080),
+        SchedulerStage("pendsv-select", "new", "saved-tcb", 0x1090),
+        SchedulerStage("pendsv-saved-sp", "new", "saved-tcb", 0x10A0),
+        SchedulerStage("pendsv-restore-general-regs", "new", "saved-tcb", 0x10B0),
+        SchedulerStage("pendsv-restore-context-done", "new", "saved-tcb", 0x10C0),
+    )
+    for stage in saved_stages:
+        overrides: dict[int, int] = {}
+        if stage.name == "pendsv-select":
+            overrides[0] = _MPU_TCB
+        if stage.name == "pendsv-saved-sp":
+            overrides[1] = _MPU_CTX_LOW + 80
+        seed = _mpu_build(profile, stage, memory, _mpu_registers(overrides=overrides))
+        assert not isinstance(seed, str), (stage.name, seed)
+        assert seed.seed.source == "saved"
+        assert seed.seed.pc == _MPU_ENTRY
+        assert seed.seed.sp == _MPU_PSP + 32
+        assert [seed.seed.regs[register] for register in range(4, 12)] == [
+            0x40 + index for index in range(8)
+        ]
+
+    for stage in (
+        SchedulerStage("switch-entry", "old", "saved-tcb", 0x4000),
+        SchedulerStage("switch-before-update", "old", "saved-tcb", 0x4020),
+        SchedulerStage("switch-after-update", "new", "saved-tcb", 0x4024),
+    ):
+        registers_for_switch = _mpu_registers(overrides={14: profile.switch_return | 1})
+        seed = _mpu_build(profile, stage, memory, registers_for_switch)
+        assert not isinstance(seed, str), (stage.name, seed)
+        assert seed.seed.pc == _MPU_ENTRY
+
+    for stage in (
+        SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000),
+        SchedulerStage("pendsv-save-pending", "old", "live-frame", 0x1010),
+    ):
+        seed = _mpu_build(profile, stage, memory, registers)
+        assert not isinstance(seed, str), (stage.name, seed)
+        assert seed.seed.source == "current"
+        assert seed.seed.sp == _MPU_PSP + 32
+        assert seed.seed.regs[4] == 0x40
+
+    partial_memory = _MpuMemory()
+    for index, value in enumerate(_MPU_INITIAL):
+        partial_memory.word(_MPU_CTX_LOW + index * 4, value)
+    _write_mpu_hw_frame(partial_memory)
+    clobbered = _mpu_registers(tuple(0xDEAD0000 + index for index in range(8)))
+    partial = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-save-partial", "old", "saved-tcb-partial", 0x1024),
+        partial_memory,
+        clobbered,
+        task_top=_MPU_CTX_LOW,
+    )
+    assert not isinstance(partial, str), partial
+    assert partial.seed.source == "current"
+    assert [partial.seed.regs[register] for register in range(4, 12)] == list(
+        _MPU_INITIAL
+    )
+    assert partial.seed.sp == _MPU_PSP + 32
+
+    live_new = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-exception-return", "new", "live-frame-new", 0x10D0),
+        partial_memory,
+        registers,
+    )
+    assert not isinstance(live_new, str), live_new
+    assert live_new.seed.source == "current"
+    assert live_new.seed.pc == _MPU_ENTRY
+
+
+def test_cm33_mpu_first_start_and_incoming_unstarted_proofs():
+    profile = _mpu_profile()
+    saved_memory = _MpuMemory()
+    _write_mpu_context(
+        saved_memory,
+        _MPU_CTX_LOW + 80,
+        r4vals=_MPU_INITIAL,
+        pc=_MPU_ENTRY | 1,
+        lr=_MPU_EXIT | 1,
+    )
+    _write_mpu_hw_frame(saved_memory, pc=_MPU_ENTRY | 1, lr=_MPU_EXIT | 1)
+
+    for name, seed_kind, pc in (
+        ("svc-entry", "first-start-saved", 0x2000),
+        ("svc-saved-sp", "first-start-saved", 0x2020),
+        ("svc-restore-general-regs", "first-start-saved", 0x2030),
+        ("svc-restore-context-done", "first-start-saved", 0x2040),
+        ("svc-psp-written", "first-start-live", 0x2050),
+        ("svc-exception-return", "first-start-live", 0x2060),
+    ):
+        stage = SchedulerStage(name, "new", seed_kind, pc)
+        registers = _mpu_registers(
+            _MPU_INITIAL if seed_kind == "first-start-live" else tuple(range(8)),
+            lr=0xFFFFFFFD,
+            overrides={13: _MPU_MSP},
+        )
+        seed = _mpu_build(
+            profile,
+            stage,
+            saved_memory,
+            registers,
+            xpsr=0x0100000B,
+        )
+        assert not isinstance(seed, str), (name, seed)
+        assert seed.seed.source == "unstarted"
+        assert seed.seed.pc == _MPU_ENTRY
+        assert seed.seed.root_pc == _MPU_ENTRY
+        assert seed.seed.root_reason == "task-entry"
+
+    incoming = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-exception-return", "new", "live-frame-new", 0x10D0),
+        saved_memory,
+        _mpu_registers(_MPU_INITIAL, overrides={13: _MPU_MSP}),
+    )
+    assert not isinstance(incoming, str), incoming
+    assert incoming.seed.source == "unstarted"
+    assert incoming.seed.root_reason == "task-entry"
+
+    saved_incoming = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-after-switch", "new", "saved-tcb", 0x1060),
+        saved_memory,
+        _mpu_registers(tuple(range(8))),
+    )
+    assert not isinstance(saved_incoming, str), saved_incoming
+    assert saved_incoming.seed.source == "unstarted"
+
+
+def test_cm33_mpu_seed_fail_closed_negatives():
+    profile = _mpu_profile()
+    memory = _MpuMemory()
+    _write_mpu_context(memory, _MPU_CTX_LOW + 80)
+    _write_mpu_hw_frame(memory)
+
+    # Missing TCB context bounds.
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            memory,
+            _mpu_registers(),
+            context_low=None,
+            context_high=None,
+        )
+        == "context-bounds-unavailable"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("svc-entry", "new", "first-start-saved", 0x2000),
+            memory,
+            _mpu_registers(lr=0x10001235),
+            context_low=None,
+            context_high=None,
+            xpsr=0x0100000B,
+        )
+        == "context-bounds-unavailable"
+    )
+
+    # Invalid saved EXC_RETURN slot and missing context frame slots.
+    bad_exc = _MpuMemory()
+    _write_mpu_context(bad_exc, _MPU_CTX_LOW + 80, exc=0xFFFFFFF0)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            bad_exc,
+            _mpu_registers(),
+        )
+        == "scheduler-context-exc-return-unproven"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            _MpuMemory(),
+            _mpu_registers(),
+        )
+        == "scheduler-context-exc-return-unproven"
+    )
+    empty_frame = _MpuMemory()
+    empty_frame.word(_MPU_CTX_LOW + 80 - 4, 0xFFFFFFFD)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            empty_frame,
+            _mpu_registers(),
+        )
+        == "scheduler-context-unreadable"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            memory,
+            _mpu_registers(),
+            context_low=_MPU_CTX_LOW + 40,
+            context_high=_MPU_CTX_LOW + 100,
+        )
+        == "scheduler-context-outside-bounds"
+    )
+
+    # Old-owner saved PSP must match the live PSP; new-owner stage registers.
+    bad_psp = _MpuMemory()
+    _write_mpu_context(bad_psp, _MPU_CTX_LOW + 80, psp=_MPU_PSP + 0x40)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            bad_psp,
+            _mpu_registers(),
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-select", "new", "saved-tcb", 0x1090),
+            memory,
+            _mpu_registers(),
+        )
+        == "scheduler-new-tcb-inconsistent"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-saved-sp", "new", "saved-tcb", 0x10A0),
+            memory,
+            _mpu_registers(),
+        )
+        == "scheduler-new-tcb-inconsistent"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            memory,
+            _mpu_registers(),
+            current_tcb=_MPU_TCB + 4,
+        )
+        == "scheduler-current-tcb-mismatch"
+    )
+
+    # Live-frame failures.
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000),
+            memory,
+            _mpu_registers(lr=0x10001235),
+        )
+        == "exception-return-illegal"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000),
+            memory,
+            _mpu_registers(),
+            psp=_MPU_TASK_HIGH - 4,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    bad_frame = _MpuMemory()
+    _write_mpu_context(bad_frame, _MPU_CTX_LOW + 80)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000),
+            bad_frame,
+            _mpu_registers(),
+        )
+        == "scheduler-context-unreadable"
+    )
+
+    # Partial-save failures.
+    partial_memory = _MpuMemory()
+    for index, value in enumerate(_MPU_INITIAL):
+        partial_memory.word(_MPU_CTX_LOW + index * 4, value)
+    _write_mpu_hw_frame(partial_memory)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-save-partial", "old", "saved-tcb-partial", 0x1024),
+            partial_memory,
+            _mpu_registers(),
+            task_top=_MPU_CTX_HIGH,
+        )
+        == "scheduler-saved-context-unavailable"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-save-partial", "old", "saved-tcb-partial", 0x1024),
+            _MpuMemory(),
+            _mpu_registers(),
+            task_top=_MPU_CTX_LOW,
+        )
+        == "scheduler-context-unreadable"
+    )
+
+    # First-start proof failures.
+    initial = _MpuMemory()
+    _write_mpu_context(
+        initial,
+        _MPU_CTX_LOW + 80,
+        r4vals=_MPU_INITIAL,
+        pc=_MPU_ENTRY | 1,
+        lr=_MPU_EXIT | 1,
+    )
+    _write_mpu_hw_frame(initial, pc=_MPU_ENTRY | 1, lr=_MPU_EXIT | 1)
+    initial_seed = _mpu_build(
+        profile,
+        SchedulerStage("svc-entry", "new", "first-start-saved", 0x2000),
+        initial,
+        _mpu_registers(lr=0x10001235),
+        xpsr=0x0100000B,
+    )
+    assert not isinstance(initial_seed, str), initial_seed
+    assert initial_seed.seed.source == "unstarted"
+    wrong_entry_memory = _MpuMemory()
+    _write_mpu_context(
+        wrong_entry_memory,
+        _MPU_CTX_LOW + 80,
+        r4vals=_MPU_INITIAL,
+        pc=_MPU_ENTRY + 2,
+        lr=_MPU_EXIT,
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("svc-entry", "new", "first-start-saved", 0x2000),
+            wrong_entry_memory,
+            _mpu_registers(lr=0x10001235),
+            xpsr=0x0100000B,
+        )
+        == "scheduler-first-start-entry-unproven"
+    )
+    wrong_context = _MpuMemory()
+    _write_mpu_context(
+        wrong_context,
+        _MPU_CTX_LOW + 80,
+        r4vals=tuple(range(8)),
+        pc=_MPU_ENTRY,
+        lr=_MPU_EXIT,
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("svc-entry", "new", "first-start-saved", 0x2000),
+            wrong_context,
+            _mpu_registers(lr=0x10001235),
+            xpsr=0x0100000B,
+        )
+        == "scheduler-first-start-context-unproven"
+    )
+    first_start_live = _mpu_build(
+        profile,
+        SchedulerStage("svc-psp-written", "new", "first-start-live", 0x2050),
+        initial,
+        _mpu_registers(_MPU_INITIAL, lr=0xFFFFFFFD),
+        xpsr=0x0100000B,
+    )
+    assert not isinstance(first_start_live, str)
+    assert first_start_live.seed.source == "unstarted"
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("svc-psp-written", "new", "first-start-live", 0x2050),
+            initial,
+            _mpu_registers(tuple(range(8)), lr=0xFFFFFFFD),
+            xpsr=0x0100000B,
+        )
+        == "scheduler-first-start-context-unproven"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("svc-exception-return", "new", "first-start-live", 0x2060),
+            initial,
+            _mpu_registers(_MPU_INITIAL, lr=0xFFFFFFED),
+            context=ARMV8M_MAINLINE_MPU_FPU,
+            xpsr=0x0100000B,
+        )
+        == "scheduler-exception-return-unproven"
+    )
+
+
+def test_cm33_mpu_syscall_scheduler_seed_validation():
+    profile = _mpu_profile()
+    syscall = MpuSyscallContext(
+        syscall_low=0x20005000,
+        syscall_high=0x20005200,
+        pul_task_stack=0x28000C00,
+        entry_lr=0x10001235,
+        entry_psplim=_MPU_TASK_LOW + 0x20,
+        has_padding=False,
+    )
+    memory = _MpuMemory()
+    syscall_frame = 0x20005080
+    _write_mpu_context(
+        memory,
+        _MPU_CTX_LOW + 80,
+        psp=syscall_frame,
+        psplim=0x20005000,
+    )
+    _write_mpu_hw_frame(memory, base=syscall_frame)
+    seed = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+        memory,
+        _mpu_registers(),
+        psp=syscall_frame,
+        live_psplim=0x20005000,
+        syscall=syscall,
+    )
+    assert not isinstance(seed, str), seed
+    assert seed.seed.sp == syscall_frame + 32
+
+    live_memory = _MpuMemory()
+    _write_mpu_hw_frame(live_memory, base=syscall_frame)
+    live = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000),
+        live_memory,
+        _mpu_registers(),
+        psp=syscall_frame,
+        live_psplim=0x20005000,
+        syscall=syscall,
+    )
+    assert not isinstance(live, str), live
+    assert live.seed.sp == syscall_frame + 32
+
+    padded = MpuSyscallContext(
+        syscall_low=syscall.syscall_low,
+        syscall_high=syscall.syscall_high,
+        pul_task_stack=syscall.pul_task_stack,
+        entry_lr=syscall.entry_lr,
+        entry_psplim=syscall.entry_psplim,
+        has_padding=True,
+    )
+    for bad_syscall, live_psplim in (
+        (
+            MpuSyscallContext(**{**syscall.__dict__, "pul_task_stack": 0x30000000}),
+            0x20005000,
+        ),
+        (
+            MpuSyscallContext(
+                **{**syscall.__dict__, "entry_psplim": _MPU_TASK_LOW - 0x100}
+            ),
+            0x20005000,
+        ),
+        (syscall, 0x20004F00),
+    ):
+        refusal = _mpu_build(
+            profile,
+            SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000),
+            live_memory,
+            _mpu_registers(),
+            psp=syscall_frame,
+            live_psplim=live_psplim,
+            syscall=bad_syscall,
+        )
+        assert refusal == "unsupported-extension-context", refusal
+    ok_padded = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-entry", "old", "live-frame", 0x1000),
+        live_memory,
+        _mpu_registers(),
+        psp=syscall_frame,
+        live_psplim=0x20005000,
+        syscall=padded,
+    )
+    assert not isinstance(ok_padded, str), ok_padded
+
+    partial_memory = _MpuMemory()
+    for index, value in enumerate(_MPU_INITIAL):
+        partial_memory.word(_MPU_CTX_LOW + index * 4, value)
+    _write_mpu_hw_frame(partial_memory, base=syscall_frame)
+    partial = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-save-partial", "old", "saved-tcb-partial", 0x1024),
+        partial_memory,
+        _mpu_registers(),
+        task_top=_MPU_CTX_LOW,
+        psp=syscall_frame,
+        live_psplim=0x20005000,
+        syscall=syscall,
+    )
+    assert not isinstance(partial, str), partial
+    assert partial.seed.sp == syscall_frame + 32
+
+
+def test_cm33_mpu_switch_runtime_stage_and_bounds():
+    profile = _mpu_profile()
+    top = _MPU_CTX_LOW + 80
+    memory = _MpuMemory()
+    _write_mpu_context(memory, top)
+    common: dict[str, Any] = {
+        "elf": object(),
+        "metadata": None,
+        "read": memory.read,
+        "context": ARMV8M_MAINLINE_MPU_INTEGER,
+        "fpu_context": None,
+        "task_tcb": _MPU_TCB,
+        "task_top": top,
+        "task_low": _MPU_TASK_LOW,
+        "task_high": _MPU_TASK_HIGH,
+        "msp": _MPU_MSP,
+        "registers": {13: _MPU_MSP, 14: profile.pendsv_after_switch | 1},
+        "xpsr": 0x0100000E,
+        "stkalign": True,
+        "current_tcb": _MPU_TCB,
+        "irq_low": _MPU_MSP - 0x100,
+        "irq_high": _MPU_MSP + 0x100,
+        "exit_pc": _MPU_EXIT,
+        "is_entry": lambda address: address == _MPU_ENTRY,
+        "context_low": _MPU_CTX_LOW,
+        "context_high": _MPU_CTX_HIGH,
+    }
+    assert resolve_arm_switch_runtime_stage(
+        profile,
+        profile.switch_entry,
+        psp=_MPU_PSP,
+        **common,
+    ) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", profile.switch_entry
+    )
+    after_memory = _MpuMemory()
+    _write_mpu_context(after_memory, top, psp=_MPU_PSP + 0x40)
+    after_common = {**common, "read": after_memory.read}
+    assert resolve_arm_switch_runtime_stage(
+        profile,
+        profile.switch_entry,
+        psp=_MPU_PSP,
+        **after_common,
+    ) == SchedulerStage("switch-after-update", "new", "saved-tcb", profile.switch_entry)
+    assert (
+        resolve_arm_switch_runtime_stage(
+            profile,
+            profile.switch_entry,
+            psp=_MPU_PSP,
+            **{**common, "context_low": None},
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    bad_memory = _MpuMemory()
+    _write_mpu_context(bad_memory, top, exc=0xFFFFFFF0)
+    assert (
+        resolve_arm_switch_runtime_stage(
+            profile,
+            profile.switch_entry,
+            psp=_MPU_PSP,
+            **{**common, "read": bad_memory.read},
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    extended_memory = _MpuMemory()
+    _write_mpu_context(extended_memory, top, exc=0xFFFFFFED)
+    assert (
+        resolve_arm_switch_runtime_stage(
+            profile,
+            profile.switch_entry,
+            psp=_MPU_PSP,
+            **{**common, "read": extended_memory.read},
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    missing_psp = _MpuMemory()
+    missing_psp.word(top - 4, 0xFFFFFFFD)
+    assert (
+        resolve_arm_switch_runtime_stage(
+            profile,
+            profile.switch_entry,
+            psp=_MPU_PSP,
+            **{**common, "read": missing_psp.read},
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    syscall = MpuSyscallContext(
+        syscall_low=0x20005000,
+        syscall_high=0x20005200,
+        pul_task_stack=0x28000C00,
+        entry_lr=0x10001235,
+        entry_psplim=_MPU_TASK_LOW,
+        has_padding=False,
+    )
+    syscall_memory = _MpuMemory()
+    _write_mpu_context(
+        syscall_memory,
+        top,
+        psp=0x20005080,
+        psplim=0x20005000,
+    )
+    assert resolve_arm_switch_runtime_stage(
+        profile,
+        profile.switch_entry,
+        psp=0x20005080,
+        **{**common, "read": syscall_memory.read, "syscall": syscall},
+    ) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", profile.switch_entry
+    )
+    incomplete_before = _MpuMemory()
+    incomplete_before.word(top - 4, 0xFFFFFFFD)
+    incomplete_before.word(top - 16, _MPU_PSP)
+    assert (
+        resolve_arm_switch_runtime_stage(
+            profile,
+            profile.switch_entry,
+            psp=_MPU_PSP,
+            **{**common, "read": incomplete_before.read},
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    incomplete_after = _MpuMemory()
+    incomplete_after.word(top - 4, 0xFFFFFFFD)
+    incomplete_after.word(top - 16, _MPU_PSP + 0x40)
+    assert (
+        resolve_arm_switch_runtime_stage(
+            profile,
+            profile.switch_entry,
+            psp=_MPU_PSP,
+            **{**common, "read": incomplete_after.read},
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+
+
+def test_cm33_mpu_frame_restored_sp_and_hardware_seed_guards():
+    from dataclasses import replace as dc_replace
+
+    from freertos.backtrace.scheduler_seed import (
+        _frame_restored_sp,
+        _mpu_hardware_seed,
+        _saved_seed,
+    )
+
+    context = ARMV8M_MAINLINE_MPU_INTEGER
+    top = _MPU_CTX_LOW + 80
+    memory = _MpuMemory()
+    _write_mpu_context(memory, top)
+    base_kwargs = {
+        "top": top,
+        "context": context,
+        "frame_xpsr": 0x01000000,
+        "stkalign": True,
+        "hardware_frame": True,
+        "low": _MPU_TASK_LOW,
+        "high": _MPU_TASK_HIGH,
+        "read": memory.read,
+        "context_low": _MPU_CTX_LOW,
+        "context_high": _MPU_CTX_HIGH,
+    }
+    assert _frame_restored_sp(
+        **{**base_kwargs, "context": replace_status_none(context)}
+    ) == (None, "scheduler-frame-layout-unproven")
+    assert _frame_restored_sp(
+        **{
+            **base_kwargs,
+            "context": dc_replace(context, sp_slot_bias=36),
+        }
+    ) == (None, "scheduler-frame-layout-unproven")
+    assert _frame_restored_sp(**{**base_kwargs, "context_low": None}) == (
+        None,
+        "scheduler-frame-layout-unproven",
+    )
+    assert _frame_restored_sp(**{**base_kwargs, "read": None}) == (
+        None,
+        "scheduler-frame-layout-unproven",
+    )
+    assert _frame_restored_sp(**{**base_kwargs, "read": _MpuMemory().read}) == (
+        None,
+        "scheduler-context-unreadable",
+    )
+
+    # hardware_frame=False alignment and bounds failures.
+    assert _frame_restored_sp(
+        **{
+            **base_kwargs,
+            "context": ARMV8M_MAINLINE_MPU_FPU,
+            "frame_xpsr": 0x01000200,
+            "hardware_frame": False,
+        }
+    ) == (None, "exception-frame-alignment-invalid")
+    outside_psp = _MpuMemory()
+    _write_mpu_context(outside_psp, top, psp=_MPU_TASK_HIGH - 8)
+    assert _frame_restored_sp(
+        **{
+            **base_kwargs,
+            "read": outside_psp.read,
+            "hardware_frame": False,
+        }
+    ) == (None, "scheduler-frame-outside-task-stack")
+
+    # hardware_frame=True failures: PSP bounds, alignment, alignment bit, SP.
+    outside_frame = _MpuMemory()
+    _write_mpu_context(outside_frame, top, psp=_MPU_TASK_HIGH - 8)
+    assert _frame_restored_sp(**{**base_kwargs, "read": outside_frame.read}) == (
+        None,
+        "scheduler-frame-outside-task-stack",
+    )
+    misaligned = _MpuMemory()
+    _write_mpu_context(misaligned, top, psp=_MPU_PSP + 4)
+    assert _frame_restored_sp(**{**base_kwargs, "read": misaligned.read}) == (
+        None,
+        "exception-frame-alignment-invalid",
+    )
+    assert _frame_restored_sp(
+        **{
+            **base_kwargs,
+            "read": misaligned.read,
+            "stkalign": False,
+        }
+    ) == (_MPU_PSP + 4 + 32, "ok")
+    misaligned2 = _MpuMemory()
+    _write_mpu_context(misaligned2, top, psp=_MPU_PSP + 2)
+    assert _frame_restored_sp(
+        **{
+            **base_kwargs,
+            "read": misaligned2.read,
+            "stkalign": False,
+            "context": context,
+        }
+    ) == (None, "exception-frame-alignment-invalid")
+    assert _frame_restored_sp(
+        **{
+            **base_kwargs,
+            "read": misaligned.read,
+            "stkalign": False,
+            "frame_xpsr": 0x01000200,
+            "context": context,
+        }
+    ) == (None, "exception-frame-alignment-invalid")
+    near_top = _MpuMemory()
+    _write_mpu_context(near_top, top, psp=_MPU_TASK_HIGH - 32)
+    assert _frame_restored_sp(
+        **{
+            **base_kwargs,
+            "read": near_top.read,
+            "frame_xpsr": 0x01000200,
+        }
+    ) == (None, "scheduler-frame-outside-task-stack")
+
+    def _hw(lr=0xFFFFFFFD, psp=_MPU_PSP, mem=None, **kwargs):
+        return _mpu_hardware_seed(
+            lr=lr,
+            core={register: 0x40 + register - 4 for register in range(4, 12)},
+            context=context,
+            psp=psp,
+            read=(mem or memory).read,
+            stkalign=True,
+            low=_MPU_TASK_LOW,
+            high=_MPU_TASK_HIGH,
+            source="current",
+            **kwargs,
+        )
+
+    assert _hw(lr=0x10001235) == (None, None, "scheduler-fpu-context-unproven")
+    assert _hw(psp=_MPU_TASK_HIGH - 4) == (
+        None,
+        None,
+        "scheduler-frame-outside-task-stack",
+    )
+    slow_mem = _MpuMemory()
+    _write_mpu_hw_frame(slow_mem, xpsr=0x01000000)
+    assert _mpu_hardware_seed(
+        lr=0xFFFFFFFD,
+        core={register: 0x40 + register - 4 for register in range(4, 12)},
+        context=context,
+        psp=_MPU_PSP + 2,
+        read=slow_mem.read,
+        stkalign=False,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        source="current",
+    ) == (None, None, "exception-frame-alignment-invalid")
+    for xpsr, expected in (
+        (0x00000000, "scheduler-frame-not-thumb"),
+        (0x01000001, "scheduler-frame-ipsr-invalid"),
+    ):
+        mem = _MpuMemory()
+        _write_mpu_hw_frame(mem, xpsr=xpsr)
+        assert _hw(mem=mem) == (None, xpsr, expected)
+    align_mem = _MpuMemory()
+    _write_mpu_hw_frame(align_mem, xpsr=0x01000200)
+    assert _mpu_hardware_seed(
+        lr=0xFFFFFFFD,
+        core={register: 0x40 + register - 4 for register in range(4, 12)},
+        context=context,
+        psp=_MPU_PSP,
+        read=align_mem.read,
+        stkalign=False,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        source="current",
+    ) == (None, 0x01000200, "exception-frame-alignment-invalid")
+    zero_pc_mem = _MpuMemory()
+    _write_mpu_hw_frame(zero_pc_mem, pc=0)
+    assert _hw(mem=zero_pc_mem) == (None, 0x01000000, "scheduler-frame-pc-invalid")
+    sp_over = _MpuMemory()
+    _write_mpu_hw_frame(sp_over, base=_MPU_TASK_HIGH - 32, xpsr=0x01000200)
+    assert _hw(mem=sp_over, psp=_MPU_TASK_HIGH - 32) == (
+        None,
+        0x01000200,
+        "scheduler-frame-outside-task-stack",
+    )
+    assert _hw(mem=align_mem, first_start=True, is_entry=None) == (
+        None,
+        0x01000200,
+        "scheduler-first-start-entry-unproven",
+    )
+    assert _hw(mem=align_mem, first_start=True, is_entry=lambda _pc: False) == (
+        None,
+        0x01000200,
+        "scheduler-first-start-entry-unproven",
+    )
+    assert _hw(
+        mem=align_mem,
+        first_start=True,
+        is_entry=lambda _pc: True,
+    ) == (None, 0x01000200, "scheduler-first-start-context-unproven")
+    initial_mem = _MpuMemory()
+    _write_mpu_hw_frame(initial_mem, pc=_MPU_ENTRY | 1, lr=_MPU_EXIT | 1)
+    assert _mpu_hardware_seed(
+        lr=0xFFFFFFFD,
+        core=dict(enumerate(_MPU_INITIAL, start=4)),
+        context=context,
+        psp=_MPU_PSP,
+        read=initial_mem.read,
+        stkalign=True,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        source="current",
+        check_initial=True,
+        allow_unstarted=False,
+        exit_pc=_MPU_EXIT,
+        is_entry=lambda _pc: True,
+    ) == (None, 0x01000000, "scheduler-unstarted-selection-unproven")
+    odd_pc_mem = _MpuMemory()
+    _write_mpu_hw_frame(odd_pc_mem, pc=_MPU_ENTRY | 1, lr=_MPU_EXIT)
+    assert _hw(mem=odd_pc_mem) == (None, 0x01000000, "scheduler-frame-pc-invalid")
+
+    # Direct _saved_seed guard branches.
+    missing_exc = _MpuMemory()
+    missing_exc.word(top - 20, 0x01000000)
+    assert _saved_seed(
+        context=context,
+        top=top,
+        read=missing_exc.read,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        exit_pc=_MPU_EXIT,
+        first_start=False,
+        is_entry=None,
+        stkalign=True,
+        context_low=_MPU_CTX_LOW,
+        context_high=_MPU_CTX_HIGH,
+    ) == (None, "scheduler-context-unreadable")
+    ext_mismatch = _MpuMemory()
+    _write_mpu_context(ext_mismatch, top, exc=0xFFFFFFED)
+    assert _saved_seed(
+        context=context,
+        top=top,
+        read=ext_mismatch.read,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        exit_pc=_MPU_EXIT,
+        first_start=False,
+        is_entry=None,
+        stkalign=True,
+        context_low=_MPU_CTX_LOW,
+        context_high=_MPU_CTX_HIGH,
+    ) == (None, "scheduler-fpu-context-unproven")
+    assert _saved_seed(
+        context=context,
+        top=top,
+        read=memory.read,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        exit_pc=_MPU_EXIT,
+        first_start=False,
+        is_entry=None,
+        stkalign=True,
+        context_low=None,
+        context_high=_MPU_CTX_HIGH,
+    ) == (None, "context-bounds-unavailable")
+    bad_exc_memory = _MpuMemory()
+    _write_mpu_context(bad_exc_memory, top, exc=0x10000000)
+    assert _saved_seed(
+        context=context,
+        top=top,
+        read=bad_exc_memory.read,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        exit_pc=_MPU_EXIT,
+        first_start=False,
+        is_entry=None,
+        stkalign=True,
+        context_low=_MPU_CTX_LOW,
+        context_high=_MPU_CTX_HIGH,
+    ) == (None, "scheduler-context-exc-return-unproven")
+
+
+def replace_status_none(context):
+    from dataclasses import replace
+
+    return replace(context, status_offset=None)
+
+
+def test_cm33_mpu_build_stage_seed_remaining_fail_closed_branches():
+    profile = _mpu_profile()
+    memory = _MpuMemory()
+    _write_mpu_context(memory, _MPU_CTX_LOW + 80)
+    _write_mpu_hw_frame(memory)
+
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-entry", "old", "saved-buffer", 0x1000),
+            memory,
+            _mpu_registers(),
+        )
+        == "scheduler-stage-ambiguous"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-after-switch", "new", "live-frame-new", 0x1060),
+            memory,
+            _mpu_registers(lr=0x10001235),
+        )
+        == "scheduler-fpu-context-unproven"
+    )
+    partial_memory = _MpuMemory()
+    for index, value in enumerate(_MPU_INITIAL):
+        partial_memory.word(_MPU_CTX_LOW + index * 4, value)
+    _write_mpu_hw_frame(partial_memory)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-save-partial", "old", "saved-tcb-partial", 0x1024),
+            partial_memory,
+            _mpu_registers(),
+            task_top=_MPU_CTX_LOW,
+            context_low=None,
+            context_high=None,
+        )
+        == "context-bounds-unavailable"
+    )
+    no_frame_memory = _MpuMemory()
+    for index, value in enumerate(_MPU_INITIAL):
+        no_frame_memory.word(_MPU_CTX_LOW + index * 4, value)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-save-partial", "old", "saved-tcb-partial", 0x1024),
+            no_frame_memory,
+            _mpu_registers(),
+            task_top=_MPU_CTX_LOW,
+        )
+        == "scheduler-context-unreadable"
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-writeback", "old", "saved-tcb", 0x1040),
+            memory,
+            _mpu_registers(),
+            task_top=0,
+        )
+        == "scheduler-saved-context-unavailable"
+    )
+    missing_psp = _MpuMemory()
+    for index, value in enumerate(_MPU_INITIAL):
+        missing_psp.word(_MPU_CTX_LOW + index * 4, value)
+    missing_psp.word(_MPU_CTX_LOW + 80 - 20, 0x01000000)
+    missing_psp.word(_MPU_CTX_LOW + 80 - 4, 0xFFFFFFFD)
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("svc-entry", "new", "first-start-saved", 0x2000),
+            missing_psp,
+            _mpu_registers(lr=0x10001235),
+            xpsr=0x0100000B,
+        )
+        == "scheduler-context-unreadable"
+    )
+    outside_psp = _MpuMemory()
+    _write_mpu_context(
+        outside_psp,
+        _MPU_CTX_LOW + 80,
+        r4vals=_MPU_INITIAL,
+        psp=0x1000,
+        exc=0xFFFFFFFD,
+        pc=_MPU_ENTRY | 1,
+        lr=_MPU_EXIT | 1,
+    )
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("svc-entry", "new", "first-start-saved", 0x2000),
+            outside_psp,
+            _mpu_registers(lr=0x10001235),
+            xpsr=0x0100000B,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    empty = _MpuMemory()
+    assert (
+        _mpu_build(
+            profile,
+            SchedulerStage("pendsv-exception-return", "new", "live-frame-new", 0x10D0),
+            empty,
+            _mpu_registers(),
+        )
+        == "scheduler-context-unreadable"
+    )
+    saved_sp_seed = _mpu_build(
+        profile,
+        SchedulerStage("pendsv-saved-sp", "new", "saved-tcb", 0x10A0),
+        memory,
+        _mpu_registers(overrides={1: _MPU_CTX_LOW + 80}),
+    )
+    assert not isinstance(saved_sp_seed, str)
+    assert saved_sp_seed.seed.pc == _MPU_ENTRY
+
+
+def _patch_elf_bytes(elf: ElfImage, address: int, data: bytes) -> ElfImage:
+    from dataclasses import replace
+
+    sections = []
+    patched = False
+    for section in elf.sections:
+        if section.address <= address and address + len(data) <= (
+            section.address + len(section.data)
+        ):
+            blob = bytearray(section.data)
+            offset = address - section.address
+            blob[offset : offset + len(data)] = data
+            sections.append(
+                ElfSection(
+                    section.name,
+                    section.address,
+                    bytes(blob),
+                    section.flags,
+                    section.section_type,
+                )
+            )
+            patched = True
+        else:
+            sections.append(section)
+    assert patched
+    return replace(elf, sections=tuple(sections))
+
+
+def test_cm33_mpu_port_sequence_and_candidate_edge_refusals():
+    from dataclasses import replace
+
+    from core.insn_thumb import decode_thumb
+    from freertos.backtrace.arm_scheduler_switch import (
+        _decode_mpu_candidate,
+        _decode_mpu_svc_handler,
+        _is_mpu_sequence,
+        _select_port,
+        _symbol_span,
+    )
+    from freertos.backtrace.arm_switch_static import code_stream_end
+
+    start_literal = bytes.fromhex("0048")
+
+    def _scan_elf(restore_body: bytes, *, restore_size: int | None = None) -> ElfImage:
+        restore_size = len(restore_body) if restore_size is None else restore_size
+        start_address = 0x1000 + len(restore_body)
+        return ElfImage(
+            pointer_size=4,
+            endian="little",
+            machine=40,
+            sections=(
+                ElfSection(
+                    ".text",
+                    0x1000,
+                    restore_body + start_literal,
+                    SHF_EXECINSTR,
+                    1,
+                ),
+            ),
+            symbols=(
+                CodeSymbol("vRestoreContextOfFirstTask", 0x1000, restore_size),
+                CodeSymbol("vStartFirstTask", start_address, len(start_literal)),
+            ),
+            anchors=(("pxCurrentTCB", 0x28000114),),
+        )
+
+    no_restore = ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=(ElfSection(".text", 0x1000, start_literal, SHF_EXECINSTR, 1),),
+        symbols=(CodeSymbol("vStartFirstTask", 0x1000, 2),),
+        anchors=(("pxCurrentTCB", 0x28000114),),
+    )
+    assert _is_mpu_sequence(no_restore) is False
+    assert _select_port(no_restore) == "arm-cm33"
+
+    short_restore = _scan_elf(bytes.fromhex("0048"))
+    assert _is_mpu_sequence(short_restore) is False
+    assert _select_port(short_restore) == "arm-cm33"
+
+    elf = _cm33_mpu_image("arm-cm33-mpu")
+    placeholder = _port_spec("arm-cm33-mpu", 0)
+    names = tuple(
+        name
+        for name in (
+            placeholder.pendsv_symbol,
+            placeholder.svc_symbol,
+            placeholder.start_first_symbol,
+            placeholder.switch_symbol,
+            placeholder.svc_handler_symbol,
+        )
+        if name is not None
+    )
+    spans: dict[str, tuple[int, int]] = {}
+    for name in names:
+        span = _symbol_span(elf, name)
+        assert isinstance(span, tuple), span
+        spans[name] = span
+    switch_start = spans[placeholder.switch_symbol][0]
+    spec = _port_spec("arm-cm33-mpu", switch_start)
+    code_ends = {
+        name: code_stream_end(elf, spans[name][0], spans[name][1]) for name in names
+    }
+    tcb_pointer = elf.symbol_address("pxCurrentTCB")
+    assert tcb_pointer is not None
+    decoded, reason = _decode_mpu_candidate(elf, spec, spans, code_ends, tcb_pointer)
+    assert reason == "ok" and decoded is not None
+    assert len(decoded[3]) == 15
+
+    svc_start = spans["SVC_Handler"][0]
+    svc_code_end = code_ends["SVC_Handler"]
+    assert _decode_mpu_svc_handler(elf, _port_spec("arm-cm33", 0), 0, 0) == ((), "ok")
+    assert _decode_mpu_svc_handler(elf, spec, svc_start, svc_start) == (
+        None,
+        "scheduler-profile-mismatch:SVC_Handler:0:truncated",
+    )
+    empty_elf = ElfImage(4, "little", 40, sections=())
+    assert _decode_mpu_svc_handler(empty_elf, spec, svc_start, svc_code_end) == (
+        None,
+        "scheduler-profile-mismatch:SVC_Handler:0:instruction-unreadable",
+    )
+    mismatch = _patch_elf_bytes(elf, svc_start, b"\x00\xbf")
+    assert _decode_mpu_svc_handler(mismatch, spec, svc_start, svc_code_end) == (
+        None,
+        "scheduler-profile-mismatch:SVC_Handler:0",
+    )
+    assert _decode_mpu_svc_handler(elf, spec, svc_start, svc_code_end + 2) == (
+        None,
+        "scheduler-profile-mismatch:SVC_Handler:length",
+    )
+    assert _decode_mpu_svc_handler(
+        elf,
+        replace(spec, svc_handler_targets=((99, "syscall_enter"),)),
+        svc_start,
+        svc_code_end,
+    ) == (None, "scheduler-profile-mismatch:SVC_Handler:99")
+    assert _decode_mpu_svc_handler(
+        elf,
+        replace(spec, svc_handler_targets=((10, "NoSuchSymbol"),)),
+        svc_start,
+        svc_code_end,
+    ) == (None, "scheduler-profile-symbol-missing:NoSuchSymbol")
+    shifted = replace(
+        elf,
+        anchors=tuple(
+            (name, address + 4 if name == "vSystemCallEnter" else address)
+            for name, address in elf.anchors
+        ),
+    )
+    assert _decode_mpu_svc_handler(shifted, spec, svc_start, svc_code_end) == (
+        None,
+        "scheduler-profile-mismatch:SVC_Handler:target:vSystemCallEnter",
+    )
+
+    candidate_cases = (
+        (
+            replace(spec, pendsv_expected=spec.pendsv_expected[:1]),
+            elf,
+            "scheduler-profile-mismatch:PendSV_Handler:length",
+        ),
+        (
+            replace(spec, svc_expected=spec.svc_expected[:1]),
+            elf,
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:length",
+        ),
+        (
+            replace(spec, start_expected=spec.start_expected[:1]),
+            elf,
+            "scheduler-profile-mismatch:vStartFirstTask:length",
+        ),
+        (
+            replace(spec, pendsv_expected=spec.pendsv_expected[:-1]),
+            elf,
+            "scheduler-profile-mismatch:PendSV_Handler:length",
+        ),
+        (
+            replace(spec, pendsv_tcb_literals=(1,)),
+            elf,
+            "scheduler-profile-mismatch:PendSV_Handler:tcb-literal",
+        ),
+        (
+            replace(spec, pendsv_extra_literals=((3, 0x1234),)),
+            elf,
+            "scheduler-profile-mismatch:PendSV_Handler:literal",
+        ),
+        (
+            replace(spec, svc_expected=(("nop", {}),)),
+            elf,
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:0",
+        ),
+        (
+            replace(spec, svc_expected=spec.svc_expected[:-1]),
+            elf,
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:length",
+        ),
+        (
+            replace(spec, svc_tcb_literals=(1,)),
+            elf,
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:tcb-literal",
+        ),
+        (
+            replace(spec, svc_extra_literals=((3, 0x1234),)),
+            elf,
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:literal",
+        ),
+        (
+            replace(spec, start_expected=(("nop", {}),)),
+            elf,
+            "scheduler-profile-mismatch:vStartFirstTask:0",
+        ),
+        (
+            replace(spec, start_expected=spec.start_expected[:-1]),
+            elf,
+            "scheduler-profile-mismatch:vStartFirstTask:length",
+        ),
+        (
+            replace(spec, svc_handler_targets=((10, "NoSuchSymbol"),)),
+            elf,
+            "scheduler-profile-symbol-missing:NoSuchSymbol",
+        ),
+    )
+    for candidate_spec, candidate_elf, expected in candidate_cases:
+        assert _decode_mpu_candidate(
+            candidate_elf, candidate_spec, spans, code_ends, tcb_pointer
+        ) == (None, expected)
+
+    start_start, start_end = spans["vStartFirstTask"]
+    vtor_insn = decode_thumb(elf, start_start, start_end)
+    assert not isinstance(vtor_insn, str)
+    vtor_literal = vtor_insn.operands["literal"]
+    assert isinstance(vtor_literal, int)
+    patched_vtor = _patch_elf_bytes(
+        elf, vtor_literal, (0xE000ED00).to_bytes(4, "little")
+    )
+    assert _decode_mpu_candidate(patched_vtor, spec, spans, code_ends, tcb_pointer) == (
+        None,
+        "scheduler-profile-mismatch:vStartFirstTask:vtor",
+    )
+
+    no_handler_spec = replace(spec, svc_handler_symbol=None)
+    decoded_no_handler, reason = _decode_mpu_candidate(
+        elf, no_handler_spec, spans, code_ends, tcb_pointer
+    )
+    assert reason == "ok" and decoded_no_handler is not None
+    assert decoded_no_handler[3] == ()
+
+    pendsv_start = spans["PendSV_Handler"][0]
+    broken = _patch_elf_bytes(elf, pendsv_start, b"\x00\xbf")
+    profile, reason = build_profile(broken)
+    assert profile is None and reason.startswith(
+        "scheduler-profile-mismatch:PendSV_Handler:"
+    )
+
+
+_MPU_SYNTHETIC = {
+    "arm-cm33-mpu": {
+        "base": 0x10000000,
+        "chunks": (
+            (
+                0x10001A50,
+                "1e4b1b681bb11e4b01221a60704710b51b4b00221a601b4b1c68b4fa84f4"
+                "c4f11f0404eb8402184b53f82230cbb1164904eb840301eb83035a685268"
+                "5a6004eb84039b0008330b449a420fd004eb84040d4b03eb84035b68da68"
+                "0c4b1a601b6810bd41f2994004f06dfce0e704eb840201eb8203da685a60"
+                "e8e700bf0000002814000028200000289c00002814010028",
+            ),
+            (
+                0x10004468,
+                "5f4a1068bff35f8f5e490a6822f001020a60043001685c4a116004305b49"
+                "5c4a04230b60b0e8f00f82e8f00f55490a6842f001020a60bff34f8f514a"
+                "1068016831e91c4082f3098883f30b8884f3148831e9f00fa2e8f00f31e9"
+                "f00f01604ff0000080f311887047eff3148020f0010080f3148870474748"
+                "0068006880f3088862b661b6bff34f8fbff36f8f66df00bfeff311804ff0"
+                "040181f31188bff34f8fbff36f8f704780f31188bff34f8fbff36f8f7047"
+                "324a10680168eff30982a1e8f00f92e8f00fa1e8f00feff30b83eff31484"
+                "a1e81c4001604ff0040080f31188bff34f8fbff36f8ffdf77efa4ff00000"
+                "80f31188224a1068bff35f8f21490a6822f001020a60043001681f4a1160"
+                "04301e491f4a04230b60b0e8f00f82e8f00f18490a6842f001020a60bff3"
+                "4f8f144a1068016831e91c4082f3098883f30b8884f3148831e9f00fa2e8"
+                "f00f31e9f00f016070471ef0040f0cbfeff30880eff30980816911f8022c"
+                "462a03db682a04d0fff7e3bd7146fff7fdbd7146fff75cbe1401002894ed"
+                "00e0c0ed00e098ed00e09ced00e008ed00e0",
+            ),
+        ),
+        "symbols": (
+            ("PendSV_Handler", 0x1000451C, 160),
+            ("SVC_Handler", 0x100045BC, 44),
+            ("vRestoreContextOfFirstTask", 0x10004468, 104),
+            ("vStartFirstTask", 0x100044DE, 26),
+            ("vTaskSwitchContext", 0x10001A50, 144),
+            ("vPortSVCHandler_C", 0x100041A2, 58),
+            ("vSystemCallEnter", 0x100041DC, 196),
+            ("vSystemCallExit", 0x100042A0, 144),
+            ("vRequestSystemCallExit", 0x10003E98, 2),
+        ),
+    },
+    "arm-cm33-mpu-fpu": {
+        "base": 0x10000000,
+        "chunks": (
+            (
+                0x10001A8C,
+                "1e4b1b681bb11e4b01221a60704710b51b4b00221a601b4b1c68b4fa84f4"
+                "c4f11f0404eb8402184b53f82230cbb1164904eb840301eb83035a685268"
+                "5a6004eb84039b0008330b449a420fd004eb84040d4b03eb84035b68da68"
+                "0c4b1a601b6810bd41f2994004f0bbfce0e704eb840201eb8203da685a60"
+                "e8e700bf0000002814000028200000289c00002814010028",
+            ),
+            (
+                0x100044F0,
+                "6a4a1068bff35f8f69490a6822f001020a6004300168674a116004306649"
+                "674a04230b60b0e8f00f82e8f00f60490a6842f001020a60bff34f8f5c4a"
+                "1068016831e91c4082f3098883f30b8884f3148831e9f00fa2e8f00f31e9"
+                "f00f01604ff0000080f311887047eff3148020f0010080f3148870475248"
+                "0068006880f3088862b661b6bff34f8fbff36f8f66df00bfeff311804ff0"
+                "040181f31188bff34f8fbff36f8f704780f31188bff34f8fbff36f8f7047"
+                "3d4a10680168eff3098202f120021ef0100f02bfa1ec108a92ec110aa1ec"
+                "110aa2f12002a1e8f00f92e8f00fa1e8f00feff30b83eff31484a1e81c40"
+                "01604ff0040080f31188bff34f8fbff36f8ffdf74bfa4ff0000080f31188"
+                "274a1068bff35f8f26490a6822f001020a6004300168234a116004302349"
+                "234a04230b60b0e8f00f82e8f00f1d490a6842f001020a60bff34f8f184a"
+                "1068016831e91c4082f3098883f30b8884f3148831e9f00fa2e8f00f31e9"
+                "f00f1ef0100f02bf31ed110aa2ec110a31ed108a016070471ef0040f0cbf"
+                "eff30880eff30980816911f8022c462a03db682a04d0fff7b9bd7146fff7"
+                "d5bd7146fff740be1401002894ed00e0c0ed00e098ed00e09ced00e008ed"
+                "00e0",
+            ),
+        ),
+        "symbols": (
+            ("PendSV_Handler", 0x100045A4, 204),
+            ("SVC_Handler", 0x10004670, 44),
+            ("vRestoreContextOfFirstTask", 0x100044F0, 104),
+            ("vStartFirstTask", 0x10004566, 26),
+            ("vTaskSwitchContext", 0x10001A8C, 144),
+            ("vPortSVCHandler_C", 0x10004202, 62),
+            ("vSystemCallEnter", 0x10004240, 220),
+            ("vSystemCallExit", 0x1000431C, 156),
+            ("vRequestSystemCallExit", 0x10003EF2, 2),
+        ),
+    },
+}
+
+
+def _cm33_mpu_image(
+    port_name: str, *, patches: dict[int, bytes] | None = None
+) -> ElfImage:
+    spec = _MPU_SYNTHETIC[port_name]
+    base = spec["base"]
+    data = bytearray(0x4800)
+    for address, body in spec["chunks"]:
+        offset = address - base
+        text = bytes.fromhex(body)
+        data[offset : offset + len(text)] = text
+    for address, patch in (patches or {}).items():
+        offset = address - base
+        data[offset : offset + len(patch)] = patch
+    return ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=(ElfSection(".text", base, bytes(data), SHF_EXECINSTR, 1),),
+        symbols=tuple(
+            CodeSymbol(name, address, size) for name, address, size in spec["symbols"]
+        ),
+        anchors=(
+            ("pxCurrentTCB", 0x28000114),
+            *(
+                (name, address)
+                for name, address, _size in spec["symbols"]
+                if name
+                in {
+                    "vPortSVCHandler_C",
+                    "vSystemCallEnter",
+                    "vSystemCallExit",
+                    "vRequestSystemCallExit",
+                }
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("port_name", tuple(_MPU_SYNTHETIC))
+def test_synthetic_cm33_mpu_profiles_certify_every_stage_and_boundary(port_name):
+    image = _cm33_mpu_image(port_name)
+    profile, reason = build_profile(image)
+    assert reason == "ok" and profile is not None, reason
+    assert profile.port == port_name
+    assert profile.profile_id == (
+        "freertos/armv8-m.mainline/arm-cm33-mpu-fpu-pendsv-v1"
+        if port_name == "arm-cm33-mpu-fpu"
+        else "freertos/armv8-m.mainline/arm-cm33-mpu-pendsv-v1"
+    )
+    assert profile.context_in_tcb is True
+    assert profile.mpu_regions == 8
+    assert profile.is_smp is False
+    assert profile.svc_symbol == "vRestoreContextOfFirstTask"
+    assert profile.start_first_symbol == "vStartFirstTask"
+    assert profile.switch_static_reason == "ok"
+    assert profile.switch_update is not None
+    assert profile.switch_after_update == profile.switch_update + 2
+    assert profile.px_current_tcb == 0x28000114
+    if port_name == "arm-cm33-mpu-fpu":
+        assert profile.svc_start == 0x100044F0
+    else:
+        assert profile.svc_start == 0x10004468
+    assert all(
+        address is not None
+        for address in (
+            profile.pendsv_entry,
+            profile.pendsv_save_pending,
+            profile.pendsv_save_partial,
+            profile.pendsv_writeback,
+            profile.pendsv_switch_call,
+            profile.pendsv_after_switch,
+            profile.pendsv_program_mpu,
+            profile.pendsv_restore_context,
+            profile.pendsv_select,
+            profile.pendsv_saved_sp,
+            profile.pendsv_restored_pending_psp,
+            profile.pendsv_restore_context_done,
+            profile.pendsv_exception_return,
+        )
+    )
+    for attribute, name, owner, seed in _MPU_EXPECTED_STAGES:
+        address = getattr(profile, attribute)
+        assert address is not None, attribute
+        assert classify_stage(profile, address) == SchedulerStage(
+            name, owner, seed, address
+        )
+    assert profile.pendsv_save_partial is not None
+    assert profile.switch_update is not None
+    assert profile.switch_after_update is not None
+    assert classify_stage(profile, profile.pendsv_save_partial) == SchedulerStage(
+        "pendsv-save-partial",
+        "old",
+        "saved-tcb-partial",
+        profile.pendsv_save_partial,
+    )
+    assert classify_stage(profile, profile.pendsv_save_partial + 2) == SchedulerStage(
+        "pendsv-save-partial",
+        "old",
+        "saved-tcb-partial",
+        profile.pendsv_save_partial + 2,
+    )
+    assert classify_stage(profile, profile.pendsv_writeback - 2) == SchedulerStage(
+        "pendsv-save-partial",
+        "old",
+        "saved-tcb-partial",
+        profile.pendsv_writeback - 2,
+    )
+    assert classify_stage(profile, profile.switch_entry) == SchedulerStage(
+        "switch-entry", "old", "saved-tcb", profile.switch_entry
+    )
+    assert classify_stage(profile, profile.switch_update) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", profile.switch_update
+    )
+    assert classify_stage(profile, profile.switch_after_update) == SchedulerStage(
+        "switch-after-update", "new", "saved-tcb", profile.switch_after_update
+    )
+    assert classify_stage(profile, profile.start_first_svc) == SchedulerStage(
+        "start-first-svc-pending", "pending", "none", profile.start_first_svc
+    )
+    ambiguous = classify_stage(profile, profile.pendsv_entry + 4)
+    assert isinstance(ambiguous, str) and ambiguous.startswith(
+        "scheduler-stage-ambiguous:"
+    )
+    # Legacy non-MPU fields must remain unset for an MPU profile.
+    assert profile.pendsv_save_written is None
+    assert profile.pendsv_psp_written is None
+
+
+def test_synthetic_cm33_mpu_profile_16_region_extra_blocks():
+    block8 = (
+        ("mov_imm", {"rd": 3, "imm": 8}),
+        ("str_imm", {"rt": 3, "rn": 1, "imm": 0}),
+        (
+            "ldmia",
+            {
+                "rn": 0,
+                "wback": True,
+                "load": True,
+                "direction": "ia",
+                "reglist": 0xFF0,
+            },
+        ),
+        (
+            "stmia",
+            {
+                "rn": 2,
+                "wback": False,
+                "load": False,
+                "direction": "ia",
+                "reglist": 0xFF0,
+            },
+        ),
+    )
+    block12 = (
+        ("mov_imm", {"rd": 3, "imm": 12}),
+        *block8[1:],
+    )
+    for port_name in _MPU_SYNTHETIC:
+        spec8 = _port_spec(port_name, 0x10000100, regions=8)
+        spec16 = _port_spec(port_name, 0x10000100, regions=16)
+        assert spec16.mpu_regions == 16
+        assert len(spec16.pendsv_expected) == len(spec8.pendsv_expected) + 8
+        assert len(spec16.svc_expected) == len(spec8.svc_expected) + 8
+        pendsv_program = spec8.pendsv_program_mpu_idx
+        assert pendsv_program is not None
+        assert spec16.pendsv_expected[pendsv_program + 18 : pendsv_program + 26] == (
+            *block8,
+            *block12,
+        )
+        assert spec16.svc_expected[18:26] == (*block8, *block12)
+        assert (
+            spec16.pendsv_expected[: pendsv_program + 18]
+            == spec8.pendsv_expected[: pendsv_program + 18]
+        )
+        assert spec16.svc_expected[:18] == spec8.svc_expected[:18]
+        rnr16 = [
+            operands["imm"]
+            for mnemonic, operands in spec16.pendsv_expected
+            if mnemonic == "mov_imm" and operands.get("rd") == 3
+        ]
+        assert rnr16 == [4, 8, 12]
+        assert spec8.pendsv_restore_context_idx is not None
+        assert spec8.pendsv_restore_context_done_idx is not None
+        assert spec8.svc_restore_context_done_idx is not None
+        assert spec16.pendsv_restore_context_idx is not None
+        assert spec16.pendsv_restore_context_done_idx is not None
+        assert spec16.svc_restore_context_done_idx is not None
+        assert spec16.pendsv_restore_context_idx == spec8.pendsv_restore_context_idx + 8
+        assert (
+            spec16.pendsv_restore_context_done_idx
+            == spec8.pendsv_restore_context_done_idx + 8
+        )
+        assert (
+            spec16.svc_restore_context_done_idx
+            == spec8.svc_restore_context_done_idx + 8
+        )
+        assert spec16.svc_extra_literals[-1] == (
+            spec8.svc_extra_literals[-1][0] + 8,
+            0xE000ED94,
+        )
+
+
+def _scan_elf(body: bytes, name: str = "PendSV_Handler") -> ElfImage:
+    return ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=(ElfSection(".text", 0x1000, body, SHF_EXECINSTR, 1),),
+        symbols=(CodeSymbol(name, 0x1000, len(body)),),
+        anchors=(),
+    )
+
+
+def test_arm_scheduler_switch_direct_helper_and_select_port_boundaries():
+    from dataclasses import replace
+
+    from core.insn_thumb import ThumbInstruction
+    from freertos.backtrace.arm_scheduler_switch import (
+        _check_smp_pools,
+        _decode_expected,
+        _select_port,
+        _stream_has_fpu_stacking,
+        _symbol_span,
+    )
+
+    one = ElfImage(
+        4,
+        "little",
+        40,
+        (ElfSection(".text", 0x1000, b"\x00\xbf", SHF_EXECINSTR, 1),),
+        (CodeSymbol("f", 0x1000, 1),),
+    )
+    assert _symbol_span(one, "f") == (0x1000, 0x1001)
+    zero = replace(one, symbols=(CodeSymbol("f", 0x1000, 0),))
+    assert _symbol_span(zero, "f") == "scheduler-profile-symbol-missing:f"
+    ambiguous = replace(
+        one,
+        symbols=(CodeSymbol("f", 0x1000, 2), CodeSymbol("f", 0x1000, 4)),
+    )
+    assert _symbol_span(ambiguous, "f") == "scheduler-profile-symbol-ambiguous:f"
+
+    cm4f = _cm4f_image()
+    cm4f_spec = _port_spec("arm-cm4f", 0x1228)
+    decoded, reason = _decode_expected(
+        cm4f,
+        "PendSV_Handler",
+        0x2B24,
+        0x2B24 + len(CM4F_PENDSV),
+        cm4f_spec.pendsv_expected,
+        mask_index=cm4f_spec.basepri_mask_index,
+    )
+    assert reason == "ok" and decoded is not None
+    nops = b"\x00\xbf" * 97
+    long_image = ElfImage(
+        4,
+        "little",
+        40,
+        (ElfSection(".text", 0x1000, nops, SHF_EXECINSTR, 1),),
+        (CodeSymbol("f", 0x1000, len(nops)),),
+    )
+    assert _decode_expected(
+        long_image,
+        "f",
+        0x1000,
+        0x1000 + len(nops),
+        tuple(("nop", {}) for _ in range(97)),
+    ) == (None, "scheduler-profile-mismatch:f:96:truncated")
+
+    pool_image = ElfImage(
+        4,
+        "little",
+        40,
+        (
+            ElfSection(
+                ".text",
+                0,
+                bytes([0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x34, 0x12]),
+                SHF_EXECINSTR,
+                1,
+            ),
+        ),
+        (),
+    )
+    pool_insn = ThumbInstruction(
+        address=0, size=2, mnemonic="ldr_literal", operands={"literal": 4}
+    )
+    assert (
+        _check_smp_pools(pool_image, (pool_insn,), (0,), 0x12340000, "PendSV_Handler")
+        == "scheduler-profile-mismatch:PendSV_Handler:smp-literal"
+    )
+    missing_literal = ThumbInstruction(
+        address=0, size=2, mnemonic="ldr_literal", operands={}
+    )
+    assert (
+        _check_smp_pools(
+            pool_image, (missing_literal,), (0,), 0x12340000, "PendSV_Handler"
+        )
+        == "scheduler-profile-mismatch:PendSV_Handler:smp-literal"
+    )
+
+    # Single missing v2 syscall symbol classifies as v1.
+    for dropped in ("vSystemCallEnter", "vRequestSystemCallExit"):
+        base = _cm33_mpu_image("arm-cm33-mpu")
+        missing = replace(
+            base,
+            anchors=tuple((n, a) for n, a in base.anchors if n != dropped),
+        )
+        assert _select_port(missing) == "arm-cm33-mpu-v1"
+    assert _select_port(_cm33_smp_image(scalar_tcb=True)) == "arm-cm33"
+
+    # CM4F detection scans PendSV alone and both VFP/reglist forms.
+    assert _select_port(_scan_elf(b"\x00\xbf\x2d\xed\x10\x0a")) == "arm-cm4f"
+    assert _select_port(_scan_elf(b"\x00\xbf\xb0\xec\x10\x8a")) == "arm-cm4f"
+    assert _select_port(_scan_elf(b"\x00\xbf\x20\xe9\xf0\x4f")) == "arm-cm4f"
+    assert _select_port(_scan_elf(b"\x00\xbf\xb0\xe8\xf0\x4f")) == "arm-cm4f"
+    assert _select_port(_scan_elf(b"\x00\xbf\x2d\xed\x10\x0a", "Other")) == "arm-cm3"
+
+    for count in (95, 96, 97):
+        body = b"\x00\xbf" * count + b"\x2d\xed\x10\x0a"
+        expected = "arm-cm4f" if count == 95 else "arm-cm3"
+        assert _select_port(_scan_elf(body)) == expected
+        assert _stream_has_fpu_stacking(_scan_elf(body), "PendSV_Handler") is (
+            count == 95
+        )
+    trailing_pool = b"\x00\x48\x00\xbf\x2d\xed\x10\x0a"
+    assert _select_port(_scan_elf(trailing_pool)) == "arm-cm3"
+    assert _stream_has_fpu_stacking(_scan_elf(trailing_pool), "PendSV_Handler") is False
+    assert (
+        _stream_has_fpu_stacking(_scan_elf(b"\x00\xbf\x80\xf3"), "PendSV_Handler")
+        is False
+    )
+    assert (
+        _stream_has_fpu_stacking(
+            _scan_elf(b"\x00\xbf\x2d\xed\x10\x0a"), "PendSV_Handler"
+        )
+        is True
+    )
+    assert (
+        _stream_has_fpu_stacking(
+            _scan_elf(b"\x00\xbf\xb0\xec\x10\x8a"), "PendSV_Handler"
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("port_name", tuple(_MPU_SYNTHETIC))
+def test_synthetic_cm33_mpu_malformed_images_report_exact_refusals(port_name):
+    from dataclasses import replace
+
+    base = _cm33_mpu_image(port_name)
+    literal_slot = 0x100045EC if port_name == "arm-cm33-mpu" else 0x100046A0
+    bad_ctrl = _cm33_mpu_image(
+        port_name,
+        patches={literal_slot: (0xE000ED90).to_bytes(4, "little")},
+    )
+    assert build_profile(bad_ctrl) == (
+        None,
+        "scheduler-profile-mismatch:PendSV_Handler:literal",
+    )
+    for symbol_name in (
+        "PendSV_Handler",
+        "vRestoreContextOfFirstTask",
+        "vStartFirstTask",
+        "vTaskSwitchContext",
+    ):
+        broken_symbols = tuple(
+            CodeSymbol(s.name, -0x10, 4) if s.name == symbol_name else s
+            for s in base.symbols
+        )
+        assert build_profile(replace(base, symbols=broken_symbols)) == (
+            None,
+            "scheduler-profile-symbol-unbounded",
+        )
+    # Endpoint exactly 1 is not considered unbounded by the positive-end check.
+    end_one = tuple(
+        CodeSymbol(s.name, -3, 4) if s.name == "vStartFirstTask" else s
+        for s in base.symbols
+    )
+    _, endpoint_reason = build_profile(replace(base, symbols=end_one))
+    assert endpoint_reason != "scheduler-profile-symbol-unbounded"
+
+
+def test_arm_scheduler_switch_fingerprint_probe_and_stage_edges(monkeypatch):
+    from dataclasses import replace
+
+    import freertos.backtrace.arm_scheduler_switch as switch
+    from freertos.backtrace.arm_scheduler_switch import (
+        SchedulerStage,
+        build_profile,
+        classify_stage,
+    )
+
+    seen: list[tuple[str, int, int]] = []
+    real_port_spec = switch._port_spec
+
+    def spy(port: str, switch_start: int, *, regions: int = 8):
+        seen.append((port, switch_start, regions))
+        return real_port_spec(port, switch_start, regions=regions)
+
+    monkeypatch.setattr(switch, "_port_spec", spy)
+    profile, reason = build_profile(_cm33_mpu_image("arm-cm33-mpu"))
+    assert reason == "ok" and profile is not None
+    assert profile.fingerprint == "9278a016fa9d6917"
+    assert seen[0] == ("arm-cm33-mpu", 0, 8)
+    assert seen[1:] == [
+        ("arm-cm33-mpu", 0x10001A50, 8),
+        ("arm-cm33-mpu", 0x10001A50, 16),
+    ]
+    fpu_profile, fpu_reason = build_profile(_cm33_mpu_image("arm-cm33-mpu-fpu"))
+    assert fpu_reason == "ok" and fpu_profile is not None
+    assert fpu_profile.fingerprint == "116145e2b457a0a4"
+
+    dynamic, dynamic_reason = build_profile(
+        _cm33_smp_image(switch=_smp_inlined_switch("merge_order"), select_symbol=True)
+    )
+    assert dynamic_reason == "ok" and dynamic is not None
+    assert dynamic.fingerprint == "012c11a5d288fe95"
+    assert dynamic.switch_signature == "vTaskSwitchContext:runtime:20"
+
+    no_after = replace(_mpu_profile(), switch_update=None, switch_after_update=None)
+    assert classify_stage(no_after, 0x9000) is None
+    pre = replace(
+        _mpu_profile(),
+        switch_update=0x4020,
+        switch_after_update=0x4024,
+        switch_pre_pcs=frozenset({0x4050}),
+    )
+    assert classify_stage(pre, 0x4050) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", 0x4050
+    )
+
+
+def test_arm_switch_runtime_stage_evidence_forwarding_contracts(monkeypatch):
+    from types import SimpleNamespace
+
+    import freertos.backtrace.switch_runtime as runtime
+    from freertos.backtrace.unwind import (
+        ARMV6M_INTEGER,
+        ARMV7M_CM4F_FPU,
+        ARMV8M_MAINLINE_MPU_INTEGER,
+        CM4F_EXC_RETURN_SLOT,
+        CM33_MPU_EXC_RETURN_SLOT,
+        MpuSyscallContext,
+    )
+
+    slot_calls: list[dict[str, Any]] = []
+    seed_calls: list[dict[str, Any]] = []
+    pair_calls: list[tuple[Any, ...]] = []
+    unwind_calls: list[dict[str, Any]] = []
+    bounds_calls: list[tuple[Any, ...]] = []
+    stub_seed: list[bool] = [False]
+    stub_slot: list[Any] = [None]
+    stub_pair: list[Any] = [None]
+    stub_chain: list[Any] = [None]
+
+    real_slot = runtime._saved_slot_extended
+    real_seed = runtime._saved_seed
+    real_pair = runtime._resolve_pair_profile
+    real_chain = runtime.unwind_chain
+    real_bounds = runtime.frame_in_bounds
+
+    def slot_spy(*args, **kwargs):
+        slot_calls.append(kwargs)
+        if stub_slot[0] is not None:
+            return stub_slot[0]
+        return real_slot(*args, **kwargs)
+
+    def seed_spy(*args, **kwargs):
+        seed_calls.append(kwargs)
+        if stub_seed[0]:
+            return SimpleNamespace(), "ok"
+        return real_seed(*args, **kwargs)
+
+    def pair_spy(*args, **kwargs):
+        pair_calls.append(args)
+        if stub_pair[0] is not None:
+            return stub_pair[0]
+        return real_pair(*args, **kwargs)
+
+    def chain_spy(*args, **kwargs):
+        unwind_calls.append(kwargs)
+        if stub_chain[0] is not None:
+            return stub_chain[0]
+        return real_chain(*args, **kwargs)
+
+    def bounds_spy(*args, **kwargs):
+        bounds_calls.append(args)
+        return real_bounds(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_saved_slot_extended", slot_spy)
+    monkeypatch.setattr(runtime, "_saved_seed", seed_spy)
+    monkeypatch.setattr(runtime, "_resolve_pair_profile", pair_spy)
+    monkeypatch.setattr(runtime, "unwind_chain", chain_spy)
+    monkeypatch.setattr(runtime, "frame_in_bounds", bounds_spy)
+
+    profile = _mpu_profile()
+    top = _MPU_CTX_LOW + 80
+    memory = _MpuMemory()
+    _write_mpu_context(memory, top)
+    is_entry = lambda address: address == _MPU_ENTRY  # noqa: E731
+    common: dict[str, Any] = {
+        "elf": object(),
+        "metadata": None,
+        "read": memory.read,
+        "context": ARMV8M_MAINLINE_MPU_INTEGER,
+        "fpu_context": None,
+        "task_tcb": _MPU_TCB,
+        "task_top": top,
+        "task_low": _MPU_TASK_LOW,
+        "task_high": _MPU_TASK_HIGH,
+        "msp": _MPU_MSP,
+        "registers": {13: _MPU_MSP, 14: profile.pendsv_after_switch | 1},
+        "xpsr": 0x0100000E,
+        "stkalign": True,
+        "current_tcb": _MPU_TCB,
+        "irq_low": _MPU_MSP - 0x100,
+        "irq_high": _MPU_MSP + 0x100,
+        "exit_pc": _MPU_EXIT,
+        "is_entry": is_entry,
+        "context_low": _MPU_CTX_LOW,
+        "context_high": _MPU_CTX_HIGH,
+    }
+    assert runtime.resolve_arm_switch_runtime_stage(
+        profile, profile.switch_entry, psp=_MPU_PSP, **common
+    ) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", profile.switch_entry
+    )
+    assert slot_calls[-1] == {
+        "top": top,
+        "read": memory.read,
+        "low": _MPU_CTX_LOW,
+        "high": _MPU_CTX_HIGH,
+        "fpu": False,
+        "slot": CM33_MPU_EXC_RETURN_SLOT,
+        "strict": True,
+    }
+    assert seed_calls[-1]["low"] == _MPU_TASK_LOW
+    assert seed_calls[-1]["high"] == _MPU_TASK_HIGH
+    assert seed_calls[-1]["exit_pc"] == _MPU_EXIT
+    assert seed_calls[-1]["first_start"] is False
+    assert seed_calls[-1]["is_entry"] is None
+    assert seed_calls[-1]["stkalign"] is True
+    assert seed_calls[-1]["context_low"] == _MPU_CTX_LOW
+    assert seed_calls[-1]["context_high"] == _MPU_CTX_HIGH
+
+    after_memory = _MpuMemory()
+    _write_mpu_context(after_memory, top, psp=_MPU_PSP + 0x40)
+    assert runtime.resolve_arm_switch_runtime_stage(
+        profile,
+        profile.switch_entry,
+        psp=_MPU_PSP,
+        **{**common, "read": after_memory.read},
+    ) == SchedulerStage("switch-after-update", "new", "saved-tcb", profile.switch_entry)
+    assert seed_calls[-1]["exit_pc"] == _MPU_EXIT
+    assert seed_calls[-1]["first_start"] is False
+    assert seed_calls[-1]["is_entry"] is is_entry
+    assert seed_calls[-1]["stkalign"] is True
+    assert seed_calls[-1]["allow_unstarted"] is True
+    assert seed_calls[-1]["context_low"] == _MPU_CTX_LOW
+    assert seed_calls[-1]["context_high"] == _MPU_CTX_HIGH
+
+    slot_calls.clear()
+    assert (
+        runtime.resolve_arm_switch_runtime_stage(
+            profile,
+            profile.switch_entry,
+            psp=_MPU_PSP,
+            **{**common, "context_low": None},
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+    assert slot_calls == []
+
+    syscall = MpuSyscallContext(
+        syscall_low=0x20005000,
+        syscall_high=0x20005200,
+        pul_task_stack=0x28000C00,
+        entry_lr=0x10001235,
+        entry_psplim=_MPU_TASK_LOW,
+        has_padding=False,
+    )
+    syscall_memory = _MpuMemory()
+    _write_mpu_context(syscall_memory, top, psp=0x20005080, psplim=0x20005000)
+    assert runtime.resolve_arm_switch_runtime_stage(
+        profile,
+        profile.switch_entry,
+        psp=0x20005080,
+        **{**common, "read": syscall_memory.read, "syscall": syscall},
+    ) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", profile.switch_entry
+    )
+    assert seed_calls[-1]["low"] == syscall.syscall_low
+    assert seed_calls[-1]["high"] == syscall.syscall_high
+
+    # Legacy CM0 before/after branches forward seed arguments and linkage guards.
+    cm0_elf = _cm0_image()
+    cm0_profile, reason = build_profile(cm0_elf)
+    assert reason == "ok" and cm0_profile is not None
+    cm0_msp = 0x20004100
+    cm0_low = TASK_LOW
+    cm0_high = TASK_HIGH
+    cm0_top = cm0_low + 0x104
+    cm0_memory = _Memory({cm0_msp: 0x4444})
+    _write_basic_frame(
+        cm0_memory,
+        cm0_top,
+        core=tuple(range(4, 12)),
+        pc=ENTRY_PC + 4,
+        lr=EXIT_PC | 1,
+        exc=0xFFFFFFFD,
+    )
+    cm0_entry = lambda address: address == ENTRY_PC  # noqa: E731
+    cm0_kwargs: dict[str, Any] = {
+        "elf": cm0_elf,
+        "metadata": object(),
+        "read": cm0_memory.read,
+        "context": ARMV6M_INTEGER,
+        "fpu_context": None,
+        "task_tcb": TASK_TCB,
+        "task_top": cm0_top,
+        "task_low": cm0_low,
+        "task_high": cm0_high,
+        "psp": cm0_top + 36,
+        "msp": cm0_msp,
+        "registers": {13: cm0_msp, 14: cm0_profile.pendsv_after_switch | 1},
+        "xpsr": 0x0100000E,
+        "stkalign": True,
+        "current_tcb": TASK_TCB,
+        "irq_low": cm0_msp - 0x100,
+        "irq_high": cm0_msp + 0x100,
+        "exit_pc": EXIT_PC,
+        "is_entry": cm0_entry,
+    }
+    assert runtime.resolve_arm_switch_runtime_stage(
+        cm0_profile, cm0_profile.switch_entry, **cm0_kwargs
+    ) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", cm0_profile.switch_entry
+    )
+    assert seed_calls[-1]["exit_pc"] == EXIT_PC
+    assert seed_calls[-1]["first_start"] is False
+    assert seed_calls[-1]["is_entry"] is None
+    assert seed_calls[-1]["stkalign"] is True
+    assert seed_calls[-1]["low"] == cm0_low
+    assert seed_calls[-1]["high"] == cm0_high
+
+    stub_seed[0] = True
+    assert runtime.resolve_arm_switch_runtime_stage(
+        cm0_profile,
+        cm0_profile.switch_entry,
+        **{**cm0_kwargs, "psp": cm0_high + 0x10},
+    ) == SchedulerStage(
+        "switch-after-update", "new", "saved-tcb", cm0_profile.switch_entry
+    )
+    assert seed_calls[-1]["exit_pc"] == EXIT_PC
+    assert seed_calls[-1]["first_start"] is False
+    assert seed_calls[-1]["is_entry"] is cm0_entry
+    assert seed_calls[-1]["stkalign"] is True
+    assert seed_calls[-1]["allow_unstarted"] is True
+    assert seed_calls[-1]["low"] == cm0_low
+    assert seed_calls[-1]["high"] == cm0_high
+
+    # Legacy FPU slot forwarding, pair-profile fpu_context forwarding, and hw_size.
+    slot_calls.clear()
+    pair_calls.clear()
+    bounds_calls.clear()
+    stop_slot_forward = [False]
+
+    def slot_legacy_spy(*_args, **kwargs):
+        slot_calls.append(kwargs)
+        if stop_slot_forward[0]:
+            assert kwargs["strict"] is None or "strict" not in kwargs
+        return False
+
+    monkeypatch.setattr(runtime, "_saved_slot_extended", slot_legacy_spy)
+    effective = SimpleNamespace(
+        fpu=True, status_offset=runtime._HARDWARE_XPSR_OFFSET + 40
+    )
+    stub_pair[0] = effective
+    fpu_context = ARMV7M_CM4F_FPU
+    assert runtime.resolve_arm_switch_runtime_stage(
+        cm0_profile,
+        cm0_profile.switch_entry,
+        **{
+            **cm0_kwargs,
+            "context": ARMV7M_CM4F_FPU,
+            "fpu_context": fpu_context,
+            "psp": cm0_top + 40,
+            "metadata": None,
+            "is_entry": None,
+        },
+    ) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", cm0_profile.switch_entry
+    )
+    assert slot_calls[-1] == {
+        "top": cm0_top,
+        "read": cm0_memory.read,
+        "low": cm0_low,
+        "high": cm0_high,
+        "fpu": True,
+        "slot": CM4F_EXC_RETURN_SLOT,
+    }
+    assert pair_calls[-1][2] is fpu_context
+    assert any(call[3] == 104 for call in bounds_calls)
+
+    # Linkage guards: incomplete chain, empty frames, and thumb-bit final PC.
+    expected_return = cm0_profile.pendsv_after_switch & ~1
+    linkage_kwargs = {
+        **cm0_kwargs,
+        "metadata": None,
+        "elf": cm0_elf,
+        "registers": {13: cm0_msp, 14: expected_return | 1},
+    }
+    epilogue = 0x11F8
+    stub_seed[0] = True
+    stub_pair[0] = None
+    monkeypatch.setattr(runtime, "_saved_slot_extended", slot_spy)
+    slot_calls.clear()
+    pair_calls.clear()
+    for chain_result, expected in (
+        (
+            SimpleNamespace(
+                complete=False,
+                frames=[SimpleNamespace(pc=expected_return | 1)],
+            ),
+            "scheduler-stage-ambiguous:vTaskSwitchContext",
+        ),
+        (
+            SimpleNamespace(complete=True, frames=[]),
+            "scheduler-stage-ambiguous:vTaskSwitchContext",
+        ),
+        (
+            SimpleNamespace(
+                complete=True,
+                frames=[SimpleNamespace(pc=expected_return | 1)],
+            ),
+            SchedulerStage("switch-before-update", "old", "saved-tcb", epilogue),
+        ),
+    ):
+        stub_chain[0] = chain_result
+        assert (
+            runtime.resolve_arm_switch_runtime_stage(
+                cm0_profile, epilogue, **linkage_kwargs
+            )
+            == expected
+        )
+    assert unwind_calls[-1]["allow_frame_pointer"] is False
+    assert unwind_calls[-1]["stack_low"] == cm0_msp - 0x100
+    assert unwind_calls[-1]["stack_high"] == cm0_msp + 0x100
+    assert seed_calls[-1]["first_start"] is False
+    assert seed_calls[-1]["stkalign"] is True
+    # Missing LR defaults to zero and cannot satisfy a non-zero return proof.
+    assert (
+        runtime.resolve_arm_switch_runtime_stage(
+            cm0_profile,
+            cm0_profile.switch_entry,
+            **{
+                **cm0_kwargs,
+                "registers": {13: cm0_msp},
+            },
+        )
+        == "scheduler-switch-call-unproven"
+    )
+
+
+def test_scheduler_seed_direct_helpers_spies_reasons_and_bounds(monkeypatch):
+    from dataclasses import replace
+
+    import freertos.backtrace.scheduler_seed as seed_mod
+    from freertos.backtrace.scheduler_seed import (
+        _check_pendsv_exc_return,
+        _check_svc_exc_return,
+        _decode_frame,
+        _frame_restored_sp,
+        _live_core_mapping,
+        _mpu_hardware_seed,
+        _saved_seed,
+    )
+    from freertos.backtrace.unwind import (
+        ARMV7M_INTEGER,
+        ARMV8M_MAINLINE_MPU_INTEGER,
+    )
+
+    read_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    real_read_slot = seed_mod.read_slot
+
+    def read_slot_spy(*args, **kwargs):
+        read_calls.append((args, kwargs))
+        return real_read_slot(*args, **kwargs)
+
+    restored_calls: list[dict[str, Any]] = []
+    real_restored = seed_mod._frame_restored_sp
+
+    def restored_spy(**kwargs):
+        restored_calls.append(kwargs)
+        return real_restored(**kwargs)
+
+    decode_calls: list[dict[str, Any]] = []
+    real_decode_saved = seed_mod.decode_saved_context
+
+    def decode_saved_spy(*args, **kwargs):
+        decode_calls.append(kwargs)
+        return real_decode_saved(*args, **kwargs)
+
+    monkeypatch.setattr(seed_mod, "read_slot", read_slot_spy)
+    monkeypatch.setattr(seed_mod, "_frame_restored_sp", restored_spy)
+    monkeypatch.setattr(seed_mod, "decode_saved_context", decode_saved_spy)
+
+    # _frame_restored_sp: ok reasons, bound endpoints, alignment, and bound forwarding.
+    context = ARMV8M_MAINLINE_MPU_INTEGER
+    top = _MPU_CTX_LOW + 80
+    memory = _MpuMemory()
+    _write_mpu_context(memory, top)
+    _write_mpu_hw_frame(memory)
+    params: dict[str, Any] = {
+        "top": top,
+        "context": context,
+        "frame_xpsr": 0x01000000,
+        "stkalign": True,
+        "hardware_frame": False,
+        "low": _MPU_TASK_LOW,
+        "high": _MPU_TASK_HIGH,
+        "read": memory.read,
+        "context_low": _MPU_CTX_LOW,
+        "context_high": _MPU_CTX_HIGH,
+    }
+    read_calls.clear()
+    assert _frame_restored_sp(**params) == (_MPU_PSP + 32, "ok")
+    assert read_calls and all(
+        call[1]["stack_low"] == _MPU_CTX_LOW and call[1]["stack_high"] == _MPU_CTX_HIGH
+        for call in read_calls
+    )
+    for saved_psp, expected in (
+        (_MPU_TASK_LOW - context.sp_slot_bias, _MPU_TASK_LOW),
+        (_MPU_TASK_HIGH - context.sp_slot_bias, _MPU_TASK_HIGH),
+    ):
+        edge_memory = _MpuMemory()
+        _write_mpu_context(edge_memory, top, psp=saved_psp)
+        assert _frame_restored_sp(**{**params, "read": edge_memory.read}) == (
+            expected,
+            "ok",
+        )
+    assert _frame_restored_sp(
+        **{**params, "hardware_frame": True, "frame_xpsr": 0x01000200}
+    ) == (_MPU_PSP + 36, "ok")
+    non_tcb_top = _MPU_TASK_HIGH - ARMV7M_INTEGER.sp_offset
+    assert _frame_restored_sp(
+        top=non_tcb_top,
+        context=ARMV7M_INTEGER,
+        frame_xpsr=0x01000000,
+        stkalign=True,
+        hardware_frame=True,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+    ) == (_MPU_TASK_HIGH, "ok")
+
+    # _decode_frame: bound forwarding plus initial-pattern default and root markers.
+    frame = _Memory()
+    frame_top = _MPU_TASK_LOW + 0x100
+    for _register, offset in ARMV7M_INTEGER.registers:
+        frame[frame_top + offset] = ARMV7M_INTEGER.fill_word
+    frame[frame_top + ARMV7M_INTEGER.lr_offset] = EXIT_PC | 1
+    frame[frame_top + ARMV7M_INTEGER.pc_offset] = ENTRY_PC | 1
+    assert ARMV7M_INTEGER.status_offset is not None
+    frame[frame_top + ARMV7M_INTEGER.status_offset] = 0x01000000
+    frame_kwargs: dict[str, Any] = {
+        "top": frame_top,
+        "core": {},
+        "context": ARMV7M_INTEGER,
+        "read": frame.read,
+        "low": _MPU_TASK_LOW,
+        "high": _MPU_TASK_HIGH,
+        "source": "current",
+        "stkalign": True,
+        "hardware_frame": True,
+        "check_initial": True,
+        "exit_pc": EXIT_PC,
+        "is_entry": lambda address: address == ENTRY_PC,
+    }
+    read_calls.clear()
+    seed, _xpsr, reason = _decode_frame(**frame_kwargs)
+    assert seed is None and reason == "scheduler-unstarted-selection-unproven"
+    seed, _xpsr, reason = _decode_frame(**{**frame_kwargs, "allow_unstarted": True})
+    assert reason == "ok" and seed is not None
+    assert seed.source == "unstarted"
+    assert seed.root_pc == ENTRY_PC
+    assert seed.root_reason == "task-entry"
+    assert read_calls and all(
+        call[1]["stack_low"] == _MPU_TASK_LOW
+        and call[1]["stack_high"] == _MPU_TASK_HIGH
+        for call in read_calls
+    )
+
+    # _mpu_hardware_seed: exact register mapping, reasons, roots, boundaries, and guards.
+    hw_context = ARMV8M_MAINLINE_MPU_INTEGER
+    hw_memory = _MpuMemory()
+    _write_mpu_hw_frame(hw_memory)
+    core = {register: 0x500 + register for register in range(4, 12)}
+    read_calls.clear()
+    seed, xpsr, reason = _mpu_hardware_seed(
+        lr=0xFFFFFFFD,
+        core=core,
+        context=hw_context,
+        psp=_MPU_PSP,
+        read=hw_memory.read,
+        stkalign=True,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        source="current",
+    )
+    assert reason == "ok" and seed is not None and xpsr == 0x01000000
+    assert seed.pc == _MPU_ENTRY
+    assert seed.sp == _MPU_PSP + 32
+    assert seed.regs[0] == 0x200
+    assert seed.regs[1] == 0x201
+    assert seed.regs[2] == 0x202
+    assert seed.regs[3] == 0x203
+    assert seed.regs[12] == 0x212
+    assert {register: seed.regs[register] for register in range(4, 12)} == core
+    assert seed.regs[13] == _MPU_PSP + 32
+    assert seed.regs[14] == _MPU_EXIT
+    assert seed.regs[15] == _MPU_ENTRY
+    assert read_calls and all(
+        call[1]["stack_low"] == _MPU_TASK_LOW
+        and call[1]["stack_high"] == _MPU_TASK_HIGH
+        for call in read_calls
+    )
+    boundary_psp = _MPU_TASK_HIGH - 32
+    boundary_mem = _MpuMemory()
+    _write_mpu_hw_frame(boundary_mem, base=boundary_psp)
+    seed, _xpsr, reason = _mpu_hardware_seed(
+        lr=0xFFFFFFFD,
+        core=core,
+        context=hw_context,
+        psp=boundary_psp,
+        read=boundary_mem.read,
+        stkalign=True,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        source="current",
+    )
+    assert reason == "ok" and seed is not None and seed.sp == _MPU_TASK_HIGH
+    even_pc_mem = _MpuMemory()
+    _write_mpu_hw_frame(even_pc_mem, pc=2)
+    seed, _xpsr, reason = _mpu_hardware_seed(
+        lr=0xFFFFFFFD,
+        core=core,
+        context=hw_context,
+        psp=_MPU_PSP,
+        read=even_pc_mem.read,
+        stkalign=True,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        source="current",
+    )
+    assert reason == "ok" and seed is not None and seed.pc == 2
+    misaligned_mem = _MpuMemory()
+    _write_mpu_hw_frame(misaligned_mem, base=_MPU_PSP + 4)
+    assert _mpu_hardware_seed(
+        lr=0xFFFFFFED,
+        core=core,
+        context=hw_context,
+        psp=_MPU_PSP + 4,
+        read=misaligned_mem.read,
+        stkalign=False,
+        low=_MPU_TASK_LOW,
+        high=_MPU_TASK_HIGH,
+        source="current",
+    ) == (None, None, "exception-frame-alignment-invalid")
+
+    initial_mem = _MpuMemory()
+    _write_mpu_hw_frame(initial_mem, pc=_MPU_ENTRY | 1, lr=_MPU_EXIT | 1)
+    initial_core = dict(enumerate(_MPU_INITIAL, start=4))
+    initial_kwargs: dict[str, Any] = {
+        "lr": 0xFFFFFFFD,
+        "core": initial_core,
+        "context": hw_context,
+        "psp": _MPU_PSP,
+        "read": initial_mem.read,
+        "stkalign": True,
+        "low": _MPU_TASK_LOW,
+        "high": _MPU_TASK_HIGH,
+        "source": "current",
+        "exit_pc": _MPU_EXIT,
+        "is_entry": lambda address: address == _MPU_ENTRY,
+    }
+    assert _mpu_hardware_seed(**initial_kwargs, check_initial=True) == (
+        None,
+        0x01000000,
+        "scheduler-unstarted-selection-unproven",
+    )
+    for kwargs in (
+        {**initial_kwargs, "check_initial": True, "allow_unstarted": True},
+        {**initial_kwargs, "first_start": True},
+    ):
+        seed, xpsr, reason = _mpu_hardware_seed(**kwargs)
+        assert reason == "ok" and seed is not None and xpsr == 0x01000000
+        assert seed.source == "unstarted"
+        assert seed.root_pc == _MPU_ENTRY
+        assert seed.root_reason == "task-entry"
+        assert seed.regs[4] == _MPU_INITIAL[0]
+    fill_context = replace(hw_context, initial_registers=None)
+    fill_core = dict.fromkeys(range(4, 12), hw_context.fill_word)
+    seed, _xpsr, reason = _mpu_hardware_seed(
+        **{**initial_kwargs, "context": fill_context, "core": fill_core},
+        check_initial=True,
+        allow_unstarted=True,
+    )
+    assert reason == "ok" and seed is not None and seed.source == "unstarted"
+
+    # _saved_seed: bound forwarding, entry_pc, ok reasons, and root markers.
+    saved_memory = _MpuMemory()
+    _write_mpu_context(saved_memory, top)
+    _write_mpu_hw_frame(saved_memory)
+    saved_kwargs: dict[str, Any] = {
+        "context": context,
+        "top": top,
+        "read": saved_memory.read,
+        "low": _MPU_TASK_LOW,
+        "high": _MPU_TASK_HIGH,
+        "exit_pc": _MPU_EXIT,
+        "first_start": False,
+        "is_entry": None,
+        "stkalign": True,
+        "context_low": _MPU_CTX_LOW,
+        "context_high": _MPU_CTX_HIGH,
+    }
+    read_calls.clear()
+    restored_calls.clear()
+    decode_calls.clear()
+    seed, reason = _saved_seed(**saved_kwargs)
+    assert reason == "ok" and seed is not None
+    assert restored_calls[-1]["low"] == _MPU_TASK_LOW
+    assert restored_calls[-1]["high"] == _MPU_TASK_HIGH
+    assert restored_calls[-1]["context_low"] == _MPU_CTX_LOW
+    assert restored_calls[-1]["context_high"] == _MPU_CTX_HIGH
+    assert decode_calls[-1]["entry_pc"] is None
+    assert read_calls and all(
+        call[1]["stack_low"] == _MPU_CTX_LOW and call[1]["stack_high"] == _MPU_CTX_HIGH
+        for call in read_calls
+    )
+    unstarted_memory = _MpuMemory()
+    _write_mpu_context(
+        unstarted_memory,
+        top,
+        r4vals=_MPU_INITIAL,
+        pc=_MPU_ENTRY | 1,
+        lr=_MPU_EXIT | 1,
+    )
+    _write_mpu_hw_frame(unstarted_memory, pc=_MPU_ENTRY | 1, lr=_MPU_EXIT | 1)
+    entry = lambda address: address == _MPU_ENTRY  # noqa: E731
+    seed, reason = _saved_seed(
+        **{
+            **saved_kwargs,
+            "read": unstarted_memory.read,
+            "is_entry": entry,
+            "allow_unstarted": True,
+        }
+    )
+    assert reason == "ok" and seed is not None
+    assert seed.source == "unstarted"
+    assert seed.root_reason == "task-entry"
+    seed, reason = _saved_seed(
+        **{
+            **saved_kwargs,
+            "read": unstarted_memory.read,
+            "is_entry": entry,
+            "first_start": True,
+            "allow_unstarted": True,
+        }
+    )
+    assert reason == "ok" and seed is not None
+    assert seed.source == "unstarted"
+    assert seed.root_reason == "task-entry"
+
+    # EXC_RETURN checks: every guarded stage rejects thread/main EXC_RETURN.
+    wrong_stack = 0xFFFFFFF9
+    regs = {14: wrong_stack, 3: wrong_stack, 2: wrong_stack, 0: 0}
+
+    def slot_reader(_address, size):
+        return wrong_stack.to_bytes(4, "little") if size == 4 else None
+
+    read_task_kwargs = {
+        "read": slot_reader,
+        "task_top": _MPU_TASK_LOW + 0x100,
+        "task_low": _MPU_TASK_LOW,
+        "task_high": _MPU_TASK_HIGH,
+    }
+    for port, stages in (
+        (
+            "arm-cm33-mpu",
+            (
+                "pendsv-entry",
+                "pendsv-save-pending",
+                "pendsv-save-partial",
+                "pendsv-writeback",
+                "pendsv-switch-call",
+                "pendsv-exception-return",
+            ),
+        ),
+        (
+            "arm-cm3",
+            (
+                "pendsv-entry",
+                "pendsv-save-pending",
+                "pendsv-save-written",
+                "pendsv-writeback",
+                "pendsv-switch-call",
+                "pendsv-select",
+                "pendsv-saved-sp",
+                "pendsv-restored-pending-psp",
+                "pendsv-psp-written",
+                "pendsv-exception-return",
+            ),
+        ),
+        (
+            "arm-cm4f",
+            (
+                "pendsv-entry",
+                "pendsv-save-pending",
+                "pendsv-save-written",
+                "pendsv-writeback",
+                "pendsv-switch-call",
+                "pendsv-restored-pending-psp",
+                "pendsv-psp-written",
+                "pendsv-exception-return",
+            ),
+        ),
+        (
+            "arm-cm33-fpu",
+            (
+                "pendsv-entry",
+                "pendsv-save-pending",
+                "pendsv-save-written",
+                "pendsv-writeback",
+                "pendsv-switch-call",
+                "pendsv-restored-pending-psp",
+                "pendsv-psp-written",
+                "pendsv-exception-return",
+            ),
+        ),
+        (
+            "arm-cm0",
+            (
+                "pendsv-entry",
+                "pendsv-save-pending",
+                "pendsv-save-written",
+                "pendsv-writeback",
+                "pendsv-switch-call",
+                "pendsv-restored-pending-psp",
+                "pendsv-psp-written",
+                "pendsv-exception-return",
+            ),
+        ),
+    ):
+        for stage in stages:
+            assert (
+                _check_pendsv_exc_return(port, stage, regs, **read_task_kwargs)
+                is not None
+            ), (port, stage)
+    for port, stages in (
+        (
+            "arm-cm33-mpu",
+            (
+                "svc-restore-general-regs",
+                "svc-restore-context-done",
+                "svc-psp-written",
+                "svc-exception-return",
+            ),
+        ),
+        (
+            "arm-cm33",
+            (
+                "svc-restored-pending-psp",
+                "svc-psp-written",
+                "svc-exception-return",
+            ),
+        ),
+        (
+            "arm-cm0",
+            (
+                "svc-restored-pending-psp",
+                "svc-psp-written",
+                "svc-exception-return",
+            ),
+        ),
+        (
+            "arm-cm4f",
+            (
+                "svc-restored-pending-psp",
+                "svc-psp-written",
+                "svc-exception-return",
+            ),
+        ),
+    ):
+        for stage in stages:
+            assert _check_svc_exc_return(port, stage, regs) is not None, (
+                port,
+                stage,
+            )
+
+    # Live core register mapping contracts.
+    mapped = {register: 0x700 + register for register in range(13)}
+    assert _live_core_mapping(
+        "arm-cm0", "pendsv-exception-return", "restore-buffer", mapped
+    ) == {register: mapped[register] for register in range(4, 12)}
+    assert _live_core_mapping(
+        "arm-cm0", "pendsv-writeback", "restore-buffer", mapped
+    ) == {register: mapped[register] for register in (8, 9, 10, 11)}
+    assert _live_core_mapping(
+        "arm-cm3", "pendsv-exception-return", "live-frame-new", mapped
+    ) == {register: mapped[register] for register in range(4, 12)}
+    assert (
+        _live_core_mapping("arm-cm0", "svc-entry", "first-start-buffer", mapped) == {}
+    )
+    assert _live_core_mapping("arm-cm33", "svc-entry", "first-start-live", mapped) == {}
+    assert _live_core_mapping("arm-cm4f", "svc-entry", "first-start-live", mapped) == {
+        register: mapped[register] for register in range(4, 12)
+    }
+    assert _live_core_mapping("arm-cm3", "pendsv-entry", "live-frame", mapped) == {
+        register: mapped[register] for register in range(4, 12)
+    }

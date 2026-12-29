@@ -10,9 +10,16 @@ decodes; the unwind itself lives in :mod:`core.backtrace.unwind`.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from core.backtrace.unwind import SeedFrame
 from core.backtrace.unwind_arm import BASIC_EXC_RETURNS, EXTENDED_EXC_RETURNS
+from core.backtrace.unwind_segments import (
+    ExceptionDetector,
+    ExceptionHook,
+    ExceptionTransitionResult,
+    StackSegment,
+)
 from core.elf import Endian, Isa, Reader
 from core.stack_frame_parser import (
     SavedStackContext,
@@ -23,6 +30,53 @@ from core.stack_frame_parser import (
 )
 
 _ARM_FILL = 0xA5A5A5A5
+
+
+@dataclass(frozen=True)
+class MpuSyscallContext:
+    """MPU wrappers v2 system-call stack state read from one TCB."""
+
+    syscall_low: int
+    syscall_high: int
+    pul_task_stack: int
+    entry_lr: int
+    entry_psplim: int
+    has_padding: bool
+
+
+def mpu_syscall_active(syscall: MpuSyscallContext | None, sp: int) -> bool:
+    """Whether *sp* falls inside a task's active MPU system-call stack."""
+    return (
+        syscall is not None
+        and syscall.pul_task_stack != 0
+        and syscall.syscall_low <= sp <= syscall.syscall_high
+    )
+
+
+def mpu_syscall_restored_sp(syscall: MpuSyscallContext) -> int:
+    """Return the task SP restored when its system call exits."""
+    return syscall.pul_task_stack + (4 if syscall.has_padding else 0)
+
+
+def validate_mpu_syscall_seed(
+    syscall: MpuSyscallContext | None,
+    *,
+    task_low: int,
+    task_high: int,
+    seed_sp: int,
+    psplim: int | None,
+) -> str | None:
+    """Validate active PSPLIM and syscall-entry metadata for one active seed."""
+    if syscall is None or not mpu_syscall_active(syscall, seed_sp):
+        return None
+    if not armv8m_psplim_valid(psplim, stack_low=syscall.syscall_low, sp=seed_sp):
+        return "unsupported-extension-context"
+    restored = mpu_syscall_restored_sp(syscall)
+    if not task_low <= restored <= task_high:
+        return "unsupported-extension-context"
+    if not armv8m_psplim_valid(syscall.entry_psplim, stack_low=task_low, sp=restored):
+        return "unsupported-extension-context"
+    return None
 
 
 # Armv7-M / Armv6-M: pxTopOfStack points at r4; the hardware frame is above it.
@@ -387,6 +441,39 @@ def decode_cm33_saved_context(
     )
 
 
+def validate_saved_mpu_syscall_seed(
+    syscall: MpuSyscallContext | None,
+    *,
+    top: int,
+    read: Reader,
+    context_low: int | None,
+    context_high: int | None,
+    task_low: int,
+    task_high: int,
+    seed_sp: int,
+) -> str | None:
+    """Validate saved PSPLIM and entry metadata when a task is in a syscall."""
+    if syscall is None or not mpu_syscall_active(syscall, seed_sp):
+        return None
+    saved_psplim = read_slot(
+        read,
+        top - 12,
+        4,
+        "little",
+        stack_low=context_low,
+        stack_high=context_high,
+    )
+    if saved_psplim is None:
+        return "saved-context-unreadable"
+    return validate_mpu_syscall_seed(
+        syscall,
+        task_low=task_low,
+        task_high=task_high,
+        seed_sp=seed_sp,
+        psplim=saved_psplim,
+    )
+
+
 def validate_armv8m_live_registers(
     psplim: int,
     control: int,
@@ -398,17 +485,47 @@ def validate_armv8m_live_registers(
     process_sp: int | None,
     stack_low: int | None,
     stack_high: int | None,
+    syscall: MpuSyscallContext | None = None,
 ) -> str | None:
     """Validate Armv8-M Mainline hardware ``PSPLIM`` and ``CONTROL`` for a live seed."""
     control_mask = ~((0x7 if mpu else 0x6) | (0x8 if fpu else 0))
     if (psplim & 0x7) != 0 or psplim < 0 or (control & control_mask) != 0:
         return "unsupported-extension-context"
     if not exception_number:
-        if (control & 0x2) != 0x2 or not armv8m_psplim_valid(
-            psplim, stack_low=stack_low, sp=sp
+        if (control & 0x2) != 0x2:
+            return "unsupported-extension-context"
+        if (
+            mpu
+            and syscall is not None
+            and stack_low is not None
+            and stack_high is not None
+            and mpu_syscall_active(syscall, sp)
         ):
+            return validate_mpu_syscall_seed(
+                syscall,
+                task_low=stack_low,
+                task_high=stack_high,
+                seed_sp=sp,
+                psplim=psplim,
+            )
+        if not armv8m_psplim_valid(psplim, stack_low=stack_low, sp=sp):
             return "unsupported-extension-context"
         return None
+    if (
+        mpu
+        and syscall is not None
+        and process_sp is not None
+        and stack_low is not None
+        and stack_high is not None
+        and mpu_syscall_active(syscall, process_sp)
+    ):
+        return validate_mpu_syscall_seed(
+            syscall,
+            task_low=stack_low,
+            task_high=stack_high,
+            seed_sp=process_sp,
+            psplim=psplim,
+        )
     if (
         stack_low is None
         or stack_high is None
@@ -431,12 +548,74 @@ def validate_cm33_stage_psplim(
     task_high: int,
     seed_sp: int,
     live_psplim: int | None,
+    context_in_tcb: bool = False,
+    context_low: int | None = None,
+    context_high: int | None = None,
+    syscall: MpuSyscallContext | None = None,
 ) -> str | None:
     """Enforce CM33 hardware and saved PSPLIM invariants across switch stages."""
     if not port.startswith("arm-cm33"):
         return None
     if live_psplim is not None and (live_psplim < 0 or (live_psplim & 0x7) != 0):
         return "unsupported-extension-context"
+    active_syscall = mpu_syscall_active(syscall, seed_sp)
+    if context_in_tcb:
+        if seed_kind in (
+            "live-frame",
+            "live-frame-new",
+            "saved-tcb-partial",
+            "first-start-live",
+        ):
+            if active_syscall:
+                return validate_mpu_syscall_seed(
+                    syscall,
+                    task_low=task_low,
+                    task_high=task_high,
+                    seed_sp=seed_sp,
+                    psplim=live_psplim,
+                )
+            if live_psplim is not None and not armv8m_psplim_valid(
+                live_psplim, stack_low=task_low, sp=seed_sp
+            ):
+                return "unsupported-extension-context"
+            return None
+        if seed_kind == "saved-tcb" and stage_owner == "old":
+            if active_syscall:
+                return validate_mpu_syscall_seed(
+                    syscall,
+                    task_low=task_low,
+                    task_high=task_high,
+                    seed_sp=seed_sp,
+                    psplim=live_psplim,
+                )
+            if live_psplim is not None and not armv8m_psplim_valid(
+                live_psplim, stack_low=task_low, sp=seed_sp
+            ):
+                return "unsupported-extension-context"
+            return None
+        if seed_kind in ("saved-tcb", "first-start-saved"):
+            if active_syscall:
+                saved_psplim = read_slot(
+                    read,
+                    task_top - 12,
+                    4,
+                    "little",
+                    stack_low=context_low,
+                    stack_high=context_high,
+                )
+                if saved_psplim is None:
+                    return "scheduler-context-unreadable"
+                return validate_mpu_syscall_seed(
+                    syscall,
+                    task_low=task_low,
+                    task_high=task_high,
+                    seed_sp=seed_sp,
+                    psplim=saved_psplim,
+                )
+            return None
+        if seed_kind in ("saved-buffer", "restore-buffer", "first-start-buffer"):
+            return "scheduler-frame-layout-unproven"
+        return None
     if seed_kind == "live-frame":
         if live_psplim is not None and not armv8m_psplim_valid(
             live_psplim, stack_low=task_low, sp=seed_sp
@@ -610,3 +789,66 @@ def raw_context_words(
         stack_low=stack_low,
         stack_high=stack_high,
     )
+
+
+def compose_mpu_syscall_bridge(
+    *,
+    syscall: MpuSyscallContext | None,
+    task_segment: StackSegment,
+    task_low: int,
+    task_high: int,
+    exit_symbol: int | None,
+    elf: object | None,
+    base_detector: ExceptionDetector | None = None,
+    base_hook: ExceptionHook | None = None,
+) -> tuple[ExceptionDetector, ExceptionHook]:
+    """Compose the adapter-owned MPU v2 syscall-exit transition onto Arm hooks."""
+    exit_code = None if exit_symbol is None else exit_symbol & ~1
+
+    def detector(raw_pc: int) -> bool:
+        if base_detector is not None and base_detector(raw_pc):
+            return True
+        return exit_code is not None and (raw_pc & ~1) == exit_code
+
+    def hook(context):
+        if exit_code is not None and (context.value & ~1) == exit_code:
+            if context.current_segment.ident != "task-syscall":
+                return "syscall-bridge-context-unproven"
+            if syscall is None:
+                return "syscall-bridge-context-unproven"
+            restored = mpu_syscall_restored_sp(syscall)
+            if not task_low <= restored <= task_high:
+                return "syscall-bridge-stack-outside-bounds"
+            if not armv8m_psplim_valid(
+                syscall.entry_psplim, stack_low=task_low, sp=restored
+            ):
+                return "syscall-bridge-psplim-invalid"
+            entry_pc = syscall.entry_lr & ~1
+            is_code = getattr(elf, "is_code", None)
+            if not callable(is_code) or entry_pc <= 0 or not is_code(entry_pc):
+                return "syscall-bridge-entry-not-code"
+            registers = {
+                **context.registers,
+                13: restored,
+                14: syscall.entry_lr,
+                15: entry_pc,
+            }
+            return ExceptionTransitionResult(
+                segment=task_segment,
+                pc=entry_pc,
+                sp=restored,
+                registers=registers,
+                method="exception",
+                source="syscall-exit",
+                value=context.value,
+                bytes_read=0,
+                evidence=(
+                    f"syscall-exit pc={entry_pc:#x} sp={restored:#x} "
+                    f"lr={syscall.entry_lr:#x} psplim={syscall.entry_psplim:#x}"
+                ),
+            )
+        if base_hook is None:
+            return None
+        return base_hook(context)
+
+    return detector, hook

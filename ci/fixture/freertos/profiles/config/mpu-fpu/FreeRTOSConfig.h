@@ -8,6 +8,9 @@
 #define FREERTOS_CONFIG_H
 
 #define configENABLE_MPU 1
+#define GDR_FIXTURE_IRQ_TESTS 1
+#define GDR_FIXTURE_SCHED_TESTS 1
+#define GDR_FIXTURE_FAULT_TESTS 1
 #define configENABLE_FPU 1
 #define configENABLE_TRUSTZONE 0
 #define configRUN_FREERTOS_SECURE_ONLY 1
@@ -16,8 +19,13 @@
 
 #define configRECORD_STACK_HIGH_ADDRESS 1
 #define configUSE_MPU_WRAPPERS_V1 0
-#define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 48
+#define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 64
 #define configSYSTEM_CALL_STACK_SIZE 128
+
+#define configTOTAL_HEAP_SIZE ((size_t)(64 * 1024))
+/* MPU v2 system-call window hook: deterministic IRQ-in-syscall gate. */
+void gdr_mpu_syscall_trace_delay(void);
+#define traceTASK_DELAY() gdr_mpu_syscall_trace_delay()
 
 #include "gdr_fixture_common.h"
 

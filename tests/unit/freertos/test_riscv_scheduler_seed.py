@@ -2847,3 +2847,29 @@ def test_riscv_scheduler_seed_edge_guards_and_all_branches() -> None:
         )
         is False
     )
+
+
+def test_riscv_decode_task_frame_returns_ok_reason() -> None:
+    from freertos.backtrace.scheduler_seed import _riscv_decode_task_frame
+
+    mem = _Mem(4)
+    mem.write_frame(
+        _OLD_TOP,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        fill=RISCV32_INTEGER.fill_word,
+    )
+    seed, reason = _riscv_decode_task_frame(
+        RISCV32_INTEGER,
+        top=_OLD_TOP,
+        read=mem.read,
+        endian="little",
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda address: address == _TASK_ENTRY_PC,
+        allow_unstarted=False,
+    )
+    assert reason == "ok"
+    assert seed is not None
+    assert seed.pc == _TASK_LEAF_PC

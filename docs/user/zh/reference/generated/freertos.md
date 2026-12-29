@@ -999,6 +999,7 @@ Walks the saved or live context of one task (or the selected core's current runn
 
 - The last line reports the port, evidence, completeness and exact stop reason.
 - A task running on another core without a saved context reports smp-no-context.
+- MPU v2 tasks with an active system-call stack join task and task-syscall segments at vRequestSystemCallExit.
 
 ### Configuration
 
@@ -1008,7 +1009,7 @@ Walks the saved or live context of one task (or the selected core's current runn
 
 ### Limitations
 
-- Dual-world TrustZone, MVE/PACBTI, combined SMP+MPU, and SMP/MPU exception or scheduler handlers are not verified.
+- Dual-world TrustZone, MVE/PACBTI, combined SMP+MPU, MPU v1 handler/scheduler sequences, and corrupt or unproven MPU v2 system-call bridges are not verified.
 - Initial registers alone do not prove an unstarted task; repeated PC/SP pairs remain partial loops.
 - A frame-pointer record is used only when alignment, stack bounds, progress and the return PC validate.
 - The target stays halted and GDR never calls inferior code or writes target memory.

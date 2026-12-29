@@ -815,6 +815,9 @@ def test_thumb_full_decoder_and_token_contracts():
         (0xF8C1, 0x2014, "str_imm", {"rn": 1, "rt": 2, "imm": 20}),
         (0xF8D1, 0x2014, "ldr_imm", {"rn": 1, "rt": 2, "imm": 20}),
         (0xF853, 0x1C08, "ldr_imm", {"rn": 3, "rt": 1, "imm": -8}),
+        (0xF811, 0x2C02, "ldrb_imm", {"rn": 1, "rt": 2, "imm": -2}),
+        (0xF81F, 0x2C02, "other", {"first": 0xF81F, "second": 0x2C02}),
+        (0xF811, 0x2D02, "other", {"first": 0xF811, "second": 0x2D02}),
         (0xF85F, 0x1C04, "other", {"first": 0xF85F, "second": 0x1C04}),
         (0xF84F, 0x1022, "other", {"first": 0xF84F, "second": 0x1022}),
         (

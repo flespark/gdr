@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from core.adapter import active
@@ -86,6 +86,7 @@ from core.gdb_bridge import (
     value_address,
 )
 from core.presentation import BacktraceReport
+from core.stack_frame_parser import read_slot
 from freertos.adapter import FreeRtosTask
 from freertos.backtrace.arm_scheduler_switch import (
     ARM_SCHEDULER_SYMBOLS,
@@ -110,9 +111,13 @@ from freertos.backtrace.switch_runtime import (
     resolve_riscv_switch_runtime_stage,
 )
 from freertos.backtrace.unwind import (
+    MpuSyscallContext,
+    compose_mpu_syscall_bridge,
     decode_cm4f_saved_context,
     decode_cm33_saved_context,
+    mpu_syscall_active,
     validate_armv8m_live_registers,
+    validate_saved_mpu_syscall_seed,
 )
 from freertos.backtrace.unwind import (
     decode_saved_context as decode_backtrace_context,
@@ -472,6 +477,9 @@ def _scheduler_live_decision(
     isa: str | None = "armv7-m",
     metadata: UnwindMetadata | None = None,
     core_id: int | None = None,
+    context_low: int | None = None,
+    context_high: int | None = None,
+    syscall: MpuSyscallContext | None = None,
 ) -> _SchedulerDecision | None:
     """Classify a live Arm stop without assuming every stop is an IRQ.
 
@@ -607,6 +615,9 @@ def _scheduler_live_decision(
             irq_high=irq_high,
             exit_pc=resolved_exit,
             is_entry=_is_entry,
+            context_low=context_low,
+            context_high=context_high,
+            syscall=syscall,
         )
         if isinstance(resolved_stage, str):
             return _SchedulerDecision(
@@ -637,6 +648,9 @@ def _scheduler_live_decision(
         is_entry=_is_entry,
         fpu_context=fpu_context,
         live_psplim=live_psplim,
+        context_low=context_low,
+        context_high=context_high,
+        syscall=syscall,
     )
     if isinstance(outcome, str):
         return _SchedulerDecision(
@@ -672,6 +686,7 @@ class TargetContext(TaskUnwindContext[FreeRtosTask]):
         Callable[[_RiscvSnapshot, Any, int | None, int | None], tuple[int, int] | str]
         | None
     ) = None
+    syscall: MpuSyscallContext | None = None
 
     @property
     def stop_source(self) -> str:
@@ -684,6 +699,24 @@ class TargetContext(TaskUnwindContext[FreeRtosTask]):
             owner=owner
             if owner is not None
             else (self.task.name or f"task@{self.task.address:#x}")
+        )
+
+    def process_segments(self) -> tuple[StackSegment, ...]:
+        """Return the task segment plus the MPU v2 syscall segment when active."""
+        primary = self.task_segment()
+        if self.syscall is None or self.syscall.pul_task_stack == 0:
+            return (primary,)
+        return (
+            primary,
+            StackSegment(
+                ident="task-syscall",
+                owner=f"{primary.owner}:syscall",
+                low=self.syscall.syscall_low,
+                high=self.syscall.syscall_high,
+                source="mpu-syscall-buffer",
+                stack="process",
+                kind="task",
+            ),
         )
 
 
@@ -714,6 +747,11 @@ def _resolve_live_seed(
     scheduler_note: str | None = None
     fault: FaultPrecision | None = None
     decision = None
+    context_low, context_high = (
+        saved_context_bounds(ctx.value, ctx.adapter.layout)
+        if ctx.selection.context is not None and ctx.selection.context.context_in_tcb
+        else (None, None)
+    )
     if (
         ctx.selection.family == "arm"
         and ctx.architecture in ("armv6-m", "armv7-m", "armv7e-m", "armv8-m.mainline")
@@ -729,6 +767,9 @@ def _resolve_live_seed(
             isa=ctx.architecture,
             metadata=ctx.metadata,
             core_id=ctx.current_core,
+            context_low=context_low,
+            context_high=context_high,
+            syscall=ctx.syscall,
         )
     elif (
         ctx.selection.family == "riscv"
@@ -778,6 +819,7 @@ def _resolve_live_seed(
                 process_sp=seed.process_sp,
                 stack_low=ctx.low,
                 stack_high=ctx.high,
+                syscall=ctx.syscall,
             )
             if ext_err is not None:
                 return ctx.stop(
@@ -808,6 +850,30 @@ def _resolve_saved_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
         if context.context_in_tcb
         else (None, None)
     )
+    active_low, active_high = ctx.low, ctx.high
+    syscall_active = bool(
+        context.context_in_tcb
+        and ctx.syscall is not None
+        and ctx.syscall.pul_task_stack != 0
+        and context_low is not None
+        and context_high is not None
+        and context.sp_slot_offset is not None
+    )
+    if syscall_active:
+        assert ctx.syscall is not None
+        raw_psp = read_slot(
+            read_bytes,
+            ctx.task.top_of_stack + (context.sp_slot_offset or 0),
+            4,
+            "little",
+            stack_low=context_low,
+            stack_high=context_high,
+        )
+        if raw_psp is not None and mpu_syscall_active(ctx.syscall, raw_psp):
+            active_low, active_high = (
+                ctx.syscall.syscall_low,
+                ctx.syscall.syscall_high,
+            )
     if ctx.selection.alt_context is not None or (
         ctx.architecture == "armv8-m.mainline" and not context.context_in_tcb
     ):
@@ -818,8 +884,8 @@ def _resolve_saved_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
                 basic=context,
                 fpu=ctx.selection.alt_context,
                 endian=arch_or_default()[1],
-                stack_low=ctx.low,
-                stack_high=ctx.high,
+                stack_low=active_low,
+                stack_high=active_high,
                 context_low=context_low,
                 context_high=context_high,
                 exit_pc=exit_pc(),
@@ -831,8 +897,8 @@ def _resolve_saved_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
                 basic=context,
                 fpu=ctx.selection.alt_context,
                 endian=arch_or_default()[1],
-                stack_low=ctx.low,
-                stack_high=ctx.high,
+                stack_low=active_low,
+                stack_high=active_high,
                 exit_pc=exit_pc(),
             )
     else:
@@ -841,8 +907,8 @@ def _resolve_saved_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
             ctx.task.top_of_stack,
             read_bytes,
             endian=arch_or_default()[1],
-            stack_low=ctx.low,
-            stack_high=ctx.high,
+            stack_low=active_low,
+            stack_high=active_high,
             context_low=context_low,
             context_high=context_high,
             exit_pc=target_exit_pc(ctx.metadata.elf if ctx.metadata else None),
@@ -853,6 +919,24 @@ def _resolve_saved_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
             "the saved context is not readable or not proven",
             source="saved",
         )
+    if syscall_active:
+        syscall_error = validate_saved_mpu_syscall_seed(
+            ctx.syscall,
+            top=ctx.task.top_of_stack,
+            read=read_bytes,
+            context_low=context_low,
+            context_high=context_high,
+            task_low=ctx.low,
+            task_high=ctx.high,
+            seed_sp=seed.sp,
+        )
+        if syscall_error is not None:
+            return ctx.stop(
+                syscall_error,
+                "the saved Armv8-M Mainline PSPLIM or MPU syscall metadata "
+                "does not match the task",
+                source="saved",
+            )
     return seed
 
 
@@ -870,16 +954,70 @@ def resolve_target_seed(
     return saved, None, None, None
 
 
+def _bridge_hooks(
+    ctx: TargetContext,
+    seed: SeedFrame,
+    process_segments: tuple[StackSegment, ...],
+    base_detector=None,
+    base_hook=None,
+):
+    """Build the adapter-owned syscall-exit transition hooks for one unwind."""
+    syscall = ctx.syscall
+    if syscall is None or syscall.pul_task_stack == 0:
+        return base_detector, base_hook
+    active_sp = seed.process_sp if seed.process_sp is not None else seed.sp
+    if not mpu_syscall_active(syscall, active_sp):
+        return base_detector, base_hook
+    elf = ctx.metadata.elf if ctx.metadata is not None else None
+    exit_symbol = (
+        elf.symbol_address("vRequestSystemCallExit") if elf is not None else None
+    )
+    if exit_symbol is None:
+        return ctx.stop(
+            "syscall-bridge-symbol-missing",
+            "vRequestSystemCallExit is missing from the ELF; the MPU v2 "
+            "system-call exit cannot be bridged",
+        )
+    detector, hook = compose_mpu_syscall_bridge(
+        syscall=syscall,
+        task_segment=process_segments[0],
+        task_low=ctx.low,
+        task_high=ctx.high,
+        exit_symbol=exit_symbol,
+        elf=elf,
+        base_detector=base_detector,
+        base_hook=base_hook,
+    )
+    return detector, hook
+
+
 def _prepare_arm_handler(
     ctx: TargetContext,
     seed: SeedFrame,
     fault: FaultPrecision | None,
     scheduler_handler: SchedulerHandlerContext | None = None,
 ) -> HandlerSetup | BacktraceReport:
-    task_segment = ctx.task_segment()
+    process_segments = ctx.process_segments()
+    task_segment = process_segments[0]
     if not seed.exception_number:
-        return HandlerSetup.process_stack(
-            seed, fault, task_segment, ctx.metadata, scheduler_handler
+        current_segment = (
+            "task-syscall"
+            if len(process_segments) > 1 and mpu_syscall_active(ctx.syscall, seed.sp)
+            else task_segment.ident
+        )
+        hooks = _bridge_hooks(ctx, seed, process_segments)
+        if isinstance(hooks, BacktraceReport):
+            return hooks
+        detector, hook = hooks
+        return HandlerSetup(
+            seed=seed,
+            fault=fault,
+            segments=process_segments,
+            current_segment=current_segment,
+            detector=detector,
+            hook=hook,
+            metadata=ctx.metadata,
+            scheduler_handler=scheduler_handler,
         )
     elf_image = ctx.metadata.elf if ctx.metadata is not None else None
     bounds_reader = (
@@ -932,8 +1070,24 @@ def _prepare_arm_handler(
     )
     if isinstance(setup, tuple):
         return ctx.stop(setup[0], setup[1])
-    return HandlerSetup.exception_stack(
+    handler = HandlerSetup.exception_stack(
         setup, task_segment, ctx.metadata, stkalign=setup.stkalign
+    )
+    hooks = _bridge_hooks(
+        ctx,
+        seed,
+        process_segments,
+        setup.exception_detector,
+        setup.exception_hook,
+    )
+    if isinstance(hooks, BacktraceReport):
+        return hooks
+    detector, hook = hooks
+    return replace(
+        handler,
+        segments=(*process_segments, handler.segments[-1]),
+        detector=detector,
+        hook=hook,
     )
 
 

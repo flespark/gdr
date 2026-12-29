@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
 
 from freertos.backtrace.unwind import (
     ARMV7M_CM4F_BASIC,
@@ -2293,3 +2294,1018 @@ def test_freertos_armv6m_mpu_selection_is_unverified() -> None:
         ),
     )
     assert select_context(elf, mpu=True).reason == "unverified-port"
+
+
+# ---------------------------------------------------------------------------
+# MPU v2 syscall metadata, PSPLIM validation, and syscall-exit bridge hooks
+# ---------------------------------------------------------------------------
+
+from core.backtrace.unwind_segments import (  # noqa: E402
+    ExceptionTransitionContext,
+    StackSegment,
+)
+from freertos.backtrace.unwind import (  # noqa: E402
+    MpuSyscallContext,
+    compose_mpu_syscall_bridge,
+    mpu_syscall_active,
+    mpu_syscall_restored_sp,
+    validate_mpu_syscall_seed,
+    validate_saved_mpu_syscall_seed,
+)
+
+_SYSCALL = MpuSyscallContext(
+    syscall_low=0x20005000,
+    syscall_high=0x20005200,
+    pul_task_stack=0x28000C00,
+    entry_lr=0x10001235,
+    entry_psplim=0x28000000,
+    has_padding=False,
+)
+
+
+def _syscall_task_segment() -> StackSegment:
+    return StackSegment(
+        "task:0x2000",
+        "worker",
+        0x28000000,
+        0x28001000,
+        "task-recorded",
+        "process",
+        "task",
+    )
+
+
+def _syscall_context(
+    *,
+    value: int = 0x10001235,
+    segment: StackSegment,
+    _syscall: MpuSyscallContext | None = _SYSCALL,
+):
+    return ExceptionTransitionContext(
+        value=value,
+        registers={4: 0x44, 13: 0x20005080},
+        frame_sp=0x20005080,
+        current_segment=segment,
+        segments={segment.ident: segment},
+        process_sp=0x20005080,
+        read=lambda _address, _size: None,
+        stkalign=True,
+        remaining_exception_bytes=64,
+    )
+
+
+def test_mpu_syscall_metadata_helpers_and_seed_validation():
+    assert mpu_syscall_active(None, 0x20005080) is False
+    inactive = replace(_SYSCALL, pul_task_stack=0)
+    assert mpu_syscall_active(inactive, 0x20005080) is False
+    assert mpu_syscall_active(_SYSCALL, 0x20005080) is True
+    assert mpu_syscall_restored_sp(_SYSCALL) == 0x28000C00
+    padded = replace(_SYSCALL, has_padding=True)
+    assert mpu_syscall_restored_sp(padded) == 0x28000C04
+
+    assert (
+        validate_mpu_syscall_seed(
+            None,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+            psplim=0x20005000,
+        )
+        is None
+    )
+    assert (
+        validate_mpu_syscall_seed(
+            _SYSCALL,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+            psplim=0x20005000,
+        )
+        is None
+    )
+    assert (
+        validate_mpu_syscall_seed(
+            _SYSCALL,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+            psplim=0x20004F00,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_mpu_syscall_seed(
+            replace(_SYSCALL, pul_task_stack=0x30000000),
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+            psplim=0x20005000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_mpu_syscall_seed(
+            replace(_SYSCALL, entry_psplim=0x28000004),
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+            psplim=0x20005000,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_saved_mpu_syscall_seed(
+            None,
+            top=0x3000,
+            read=lambda _a, _s: None,
+            context_low=0x1000,
+            context_high=0x4000,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+        )
+        is None
+    )
+    memory = _Memory()
+    memory.word(0x3000 - 12, 0x20005000)
+    assert (
+        validate_saved_mpu_syscall_seed(
+            _SYSCALL,
+            top=0x3000,
+            read=memory,
+            context_low=0x1000,
+            context_high=0x4000,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+        )
+        is None
+    )
+    assert (
+        validate_saved_mpu_syscall_seed(
+            _SYSCALL,
+            top=0x3000,
+            read=lambda _a, _s: None,
+            context_low=0x1000,
+            context_high=0x4000,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+        )
+        == "saved-context-unreadable"
+    )
+
+
+def test_armv8m_live_registers_validate_active_syscall_psplim():
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x2,
+            mpu=True,
+            exception_number=0,
+            sp=0x20005080,
+            process_sp=None,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20004F00,
+            0x2,
+            mpu=True,
+            exception_number=0,
+            sp=0x20005080,
+            process_sp=None,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x2,
+            mpu=True,
+            exception_number=16,
+            sp=0x20004000,
+            process_sp=0x20005080,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20004F00,
+            0x2,
+            mpu=True,
+            exception_number=16,
+            sp=0x20004000,
+            process_sp=0x20005080,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+        )
+        == "unsupported-extension-context"
+    )
+
+
+def test_validate_cm33_stage_psplim_mpu_syscall_and_legacy_guards():
+    reader = _Memory()
+    reader.word(0x4000, 0)
+    reader.word(0x2000 - 12, 0x20005000)
+    # Non-syscall in-TCB live and old-owner PSPLIM checks.
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "live-frame",
+            "old",
+            read=reader,
+            task_top=0x4000,
+            psp=0x28000E00,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x28000E20,
+            live_psplim=0x28000E28,
+            context_in_tcb=True,
+            context_low=0x2000,
+            context_high=0x2200,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "saved-tcb",
+            "old",
+            read=reader,
+            task_top=0x4000,
+            psp=0x28000E00,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x28000E20,
+            live_psplim=0x28000E28,
+            context_in_tcb=True,
+            context_low=0x2000,
+            context_high=0x2200,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "saved-buffer",
+            "new",
+            read=reader,
+            task_top=0x4000,
+            psp=0x28000E00,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x28000E20,
+            live_psplim=0x28000000,
+            context_in_tcb=True,
+            context_low=0x2000,
+            context_high=0x2200,
+        )
+        == "scheduler-frame-layout-unproven"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "unknown-seed",
+            "new",
+            read=reader,
+            task_top=0x4000,
+            psp=0x28000E00,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x28000E20,
+            live_psplim=0x28000000,
+            context_in_tcb=True,
+            context_low=0x2000,
+            context_high=0x2200,
+        )
+        is None
+    )
+    # Active syscall saved-tcb and first-start-saved paths.
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "saved-tcb",
+            "old",
+            read=reader,
+            task_top=0x2000,
+            psp=0x20005080,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x200050A0,
+            live_psplim=0x20005000,
+            context_in_tcb=True,
+            context_low=0x1F00,
+            context_high=0x2200,
+            syscall=_SYSCALL,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "saved-tcb",
+            "new",
+            read=reader,
+            task_top=0x2000,
+            psp=0x20005080,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x200050A0,
+            live_psplim=0x28000000,
+            context_in_tcb=True,
+            context_low=0x1F00,
+            context_high=0x2200,
+            syscall=_SYSCALL,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "first-start-saved",
+            "new",
+            read=lambda _a, _s: None,
+            task_top=0x2000,
+            psp=0x20005080,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x200050A0,
+            live_psplim=0x28000000,
+            context_in_tcb=True,
+            context_low=0x1F00,
+            context_high=0x2200,
+            syscall=_SYSCALL,
+        )
+        == "scheduler-context-unreadable"
+    )
+
+
+def test_compose_mpu_syscall_bridge_detector_and_all_hook_gates():
+    task_seg = _syscall_task_segment()
+    syscall_seg = StackSegment(
+        "task-syscall",
+        "worker:syscall",
+        0x20005000,
+        0x20005200,
+        "mpu-syscall-buffer",
+        "process",
+        "task",
+    )
+    elf = type(
+        "Elf", (), {"is_code": staticmethod(lambda pc: pc == _SYSCALL.entry_lr & ~1)}
+    )()
+    detector, hook = compose_mpu_syscall_bridge(
+        syscall=_SYSCALL,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+    )
+    assert detector(0x10002000) is True
+    assert detector(0x10002002) is False
+    assert hook(_syscall_context(segment=syscall_seg)) is None
+    transition = hook(_syscall_context(value=0x10002001, segment=syscall_seg))
+    assert transition is not None and not isinstance(transition, str)
+    assert transition.segment == task_seg
+    assert transition.pc == _SYSCALL.entry_lr & ~1
+    assert transition.sp == 0x28000C00
+    assert transition.registers[13] == 0x28000C00
+    assert transition.registers[14] == _SYSCALL.entry_lr
+    assert transition.registers[15] == _SYSCALL.entry_lr & ~1
+    assert transition.method == "exception"
+    assert transition.source == "syscall-exit"
+    assert transition.value == 0x10002001
+    assert "syscall-exit" in transition.evidence
+
+    base_detector = lambda _pc: True  # noqa: E731
+    base_hook = lambda _ctx: "base-hook"  # noqa: E731
+    detector_with_base, hook_with_base = compose_mpu_syscall_bridge(
+        syscall=_SYSCALL,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+        base_detector=base_detector,
+        base_hook=base_hook,
+    )
+    assert detector_with_base(0) is True
+    assert hook_with_base(_syscall_context(value=0, segment=syscall_seg)) == "base-hook"
+    assert hook_with_base(_syscall_context(segment=task_seg)) == "base-hook"
+    _, hook_no_exit = compose_mpu_syscall_bridge(
+        syscall=_SYSCALL,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=None,
+        elf=elf,
+        base_hook=base_hook,
+    )
+    assert (
+        hook_no_exit(_syscall_context(value=0x10002000, segment=syscall_seg))
+        == "base-hook"
+    )
+
+    assert (
+        hook(_syscall_context(value=0x10002001, segment=task_seg))
+        == "syscall-bridge-context-unproven"
+    )
+    _, hook_no_syscall = compose_mpu_syscall_bridge(
+        syscall=None,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+    )
+    assert (
+        hook_no_syscall(_syscall_context(value=0x10002001, segment=syscall_seg))
+        == "syscall-bridge-context-unproven"
+    )
+    bad_stack = replace(_SYSCALL, pul_task_stack=0x30000000)
+    _, hook_bad_stack = compose_mpu_syscall_bridge(
+        syscall=bad_stack,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+    )
+    assert (
+        hook_bad_stack(_syscall_context(value=0x10002001, segment=syscall_seg))
+        == "syscall-bridge-stack-outside-bounds"
+    )
+    bad_psplim = replace(_SYSCALL, entry_psplim=0x28000004)
+    _, hook_bad_psplim = compose_mpu_syscall_bridge(
+        syscall=bad_psplim,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+    )
+    assert (
+        hook_bad_psplim(_syscall_context(value=0x10002001, segment=syscall_seg))
+        == "syscall-bridge-psplim-invalid"
+    )
+    bad_lr = replace(_SYSCALL, entry_lr=0x10009999)
+    _, hook_bad_lr = compose_mpu_syscall_bridge(
+        syscall=bad_lr,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+    )
+    assert (
+        hook_bad_lr(_syscall_context(value=0x10002001, segment=syscall_seg))
+        == "syscall-bridge-entry-not-code"
+    )
+    _, hook_no_elf = compose_mpu_syscall_bridge(
+        syscall=_SYSCALL,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=None,
+    )
+    assert (
+        hook_no_elf(_syscall_context(value=0x10002001, segment=syscall_seg))
+        == "syscall-bridge-entry-not-code"
+    )
+
+
+def test_validate_mpu_syscall_boundaries_and_arming_forwarding(monkeypatch):
+    import freertos.backtrace.unwind as unwind_mod
+
+    # Syscall stack membership is inclusive at both endpoints.
+    assert mpu_syscall_active(_SYSCALL, 0x20005000) is True
+    assert mpu_syscall_active(_SYSCALL, 0x20005200) is True
+    assert mpu_syscall_active(_SYSCALL, 0x20004FFC) is False
+    assert mpu_syscall_active(_SYSCALL, 0x20005204) is False
+
+    # A syscall metadata argument with a seed outside the syscall stack is inactive.
+    assert (
+        validate_mpu_syscall_seed(
+            _SYSCALL,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20004F00,
+            psplim=0x20005000,
+        )
+        is None
+    )
+    for pul_task_stack in (0x28000000, 0x28001000):
+        syscall = replace(_SYSCALL, pul_task_stack=pul_task_stack)
+        assert (
+            validate_mpu_syscall_seed(
+                syscall,
+                task_low=0x28000000,
+                task_high=0x28001000,
+                seed_sp=0x20005080,
+                psplim=0x20005000,
+            )
+            is None
+        )
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    real_slot = unwind_mod.read_slot
+
+    def slot_spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_slot(*args, **kwargs)
+
+    monkeypatch.setattr(unwind_mod, "read_slot", slot_spy)
+    memory = _Memory()
+    memory.word(0x3000 - 12, 0x20005000)
+    assert (
+        validate_saved_mpu_syscall_seed(
+            _SYSCALL,
+            top=0x3000,
+            read=memory,
+            context_low=0x1000,
+            context_high=0x4000,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x20005080,
+        )
+        is None
+    )
+    assert calls and calls[-1][1]["stack_low"] == 0x1000
+    assert calls[-1][1]["stack_high"] == 0x4000
+
+
+def test_validate_cm33_stage_psplim_all_mpu_syscall_branches(monkeypatch):
+    import freertos.backtrace.unwind as unwind_mod
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    real_slot = unwind_mod.read_slot
+
+    def slot_spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_slot(*args, **kwargs)
+
+    monkeypatch.setattr(unwind_mod, "read_slot", slot_spy)
+    invalid_reader = _Memory()
+    invalid_reader.word(0x2000 - 12, 0x20004F00)
+
+    # Each in-TCB live seed kind validates the live PSPLIM against task bounds.
+    for seed_kind in (
+        "live-frame",
+        "live-frame-new",
+        "saved-tcb-partial",
+        "first-start-live",
+    ):
+        assert (
+            validate_cm33_stage_psplim(
+                "arm-cm33-mpu",
+                seed_kind,
+                "old",
+                read=invalid_reader,
+                task_top=0x4000,
+                psp=0x28000E00,
+                sw_size=0,
+                task_low=0x28000000,
+                task_high=0x28001000,
+                seed_sp=0x28000E20,
+                live_psplim=0x28000E28,
+                context_in_tcb=True,
+                context_low=0x2000,
+                context_high=0x2200,
+            )
+            == "unsupported-extension-context"
+        ), seed_kind
+
+    # Active-syscall live paths validate through the MPU syscall metadata.
+    syscall = _SYSCALL
+    for seed_kind in (
+        "live-frame",
+        "live-frame-new",
+        "saved-tcb-partial",
+        "first-start-live",
+    ):
+        assert (
+            validate_cm33_stage_psplim(
+                "arm-cm33-mpu",
+                seed_kind,
+                "old",
+                read=invalid_reader,
+                task_top=0x4000,
+                psp=0x20005080,
+                sw_size=0,
+                task_low=0x28000000,
+                task_high=0x28001000,
+                seed_sp=0x200050A0,
+                live_psplim=0x20004F00,
+                context_in_tcb=True,
+                context_low=0x2000,
+                context_high=0x2200,
+                syscall=syscall,
+            )
+            == "unsupported-extension-context"
+        ), seed_kind
+        assert (
+            validate_cm33_stage_psplim(
+                "arm-cm33-mpu",
+                seed_kind,
+                "old",
+                read=invalid_reader,
+                task_top=0x4000,
+                psp=0x20005080,
+                sw_size=0,
+                task_low=0x28000000,
+                task_high=0x28001000,
+                seed_sp=0x200050A0,
+                live_psplim=0x20004F00,
+                context_in_tcb=True,
+                context_low=0x2000,
+                context_high=0x2200,
+                syscall=None,
+            )
+            == "unsupported-extension-context"
+        ), seed_kind
+
+    # Old-owner saved-tcb active syscall path validates live PSPLIM metadata and
+    # the new-owner path reads the saved PSPLIM slot with context bounds.
+    for owner in ("old", "new"):
+        assert (
+            validate_cm33_stage_psplim(
+                "arm-cm33-mpu",
+                "saved-tcb",
+                owner,
+                read=invalid_reader,
+                task_top=0x2000,
+                psp=0x20005080,
+                sw_size=0,
+                task_low=0x28000000,
+                task_high=0x28001000,
+                seed_sp=0x200050A0,
+                live_psplim=0x20004F00,
+                context_in_tcb=True,
+                context_low=0x1F00,
+                context_high=0x2200,
+                syscall=syscall,
+            )
+            == "unsupported-extension-context"
+        ), owner
+    calls.clear()
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "saved-tcb",
+            "old",
+            read=invalid_reader,
+            task_top=0x2000,
+            psp=0x20005080,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x200050A0,
+            live_psplim=0x20004F00,
+            context_in_tcb=True,
+            context_low=0x1F00,
+            context_high=0x2200,
+            syscall=syscall,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "saved-tcb",
+            "old",
+            read=invalid_reader,
+            task_top=0x2000,
+            psp=0x20005080,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x200050A0,
+            live_psplim=0,
+            context_in_tcb=True,
+            context_low=0x1F00,
+            context_high=0x2200,
+            syscall=None,
+        )
+        is None
+    )
+    assert (
+        validate_cm33_stage_psplim(
+            "arm-cm33-mpu",
+            "first-start-saved",
+            "new",
+            read=invalid_reader,
+            task_top=0x2000,
+            psp=0x20005080,
+            sw_size=0,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            seed_sp=0x200050A0,
+            live_psplim=0x20005000,
+            context_in_tcb=True,
+            context_low=0x1F00,
+            context_high=0x2200,
+            syscall=syscall,
+        )
+        == "unsupported-extension-context"
+    )
+    assert calls and calls[-1][0][1] == 0x2000 - 12
+    assert calls[-1][0][2] == 4
+    assert calls[-1][1]["stack_low"] == 0x1F00
+    assert calls[-1][1]["stack_high"] == 0x2200
+
+    for seed_kind in ("saved-buffer", "restore-buffer", "first-start-buffer"):
+        assert (
+            validate_cm33_stage_psplim(
+                "arm-cm33-mpu",
+                seed_kind,
+                "new",
+                read=invalid_reader,
+                task_top=0x4000,
+                psp=0x28000E00,
+                sw_size=40,
+                task_low=0x28000000,
+                task_high=0x28001000,
+                seed_sp=0x28000E20,
+                live_psplim=0x28000000,
+                context_in_tcb=True,
+                context_low=0x2000,
+                context_high=0x2200,
+            )
+            == "scheduler-frame-layout-unproven"
+        ), seed_kind
+
+
+def test_validate_armv8m_live_register_masks_and_syscall_boolean_gates():
+    common = {
+        "exception_number": 0,
+        "sp": 0x20005080,
+        "process_sp": None,
+        "stack_low": 0x28000000,
+        "stack_high": 0x28001000,
+    }
+
+    # Default fpu=False rejects SFPA bit 3 in CONTROL.
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x0A,
+            mpu=False,
+            **common,
+        )
+        == "unsupported-extension-context"
+    )
+    # fpu=True rejects nPRIV bit 0 for a non-MPU thread task.
+    assert (
+        validate_armv8m_live_registers(
+            0x1000,
+            0x0F,
+            mpu=False,
+            fpu=True,
+            **common,
+        )
+        == "unsupported-extension-context"
+    )
+
+    # Thread-mode syscall gate: every operand must be present for the syscall
+    # PSPLIM check; disabling any guard falls back to ordinary stack checks.
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=False,
+            sp=0x20005080,
+            process_sp=None,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            exception_number=0,
+            syscall=_SYSCALL,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=True,
+            sp=0x20005080,
+            process_sp=None,
+            stack_low=None,
+            stack_high=0x28001000,
+            exception_number=0,
+            syscall=_SYSCALL,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=True,
+            sp=0x20005080,
+            process_sp=None,
+            stack_low=0x28000000,
+            stack_high=None,
+            exception_number=0,
+            syscall=_SYSCALL,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x3000,
+            0x02,
+            mpu=True,
+            sp=0x2000,
+            process_sp=None,
+            stack_low=0x1000,
+            stack_high=0x2000,
+            exception_number=0,
+            syscall=None,
+        )
+        == "unsupported-extension-context"
+    )
+
+    # Handler-mode syscall gate mirrors the same conjunction.
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=False,
+            process_sp=0x20005080,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+            sp=0x3000,
+            exception_number=16,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20004F00,
+            0x02,
+            mpu=False,
+            process_sp=0x20005080,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+            sp=0x3000,
+            exception_number=16,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x0800,
+            0x02,
+            mpu=True,
+            process_sp=0x2000,
+            stack_low=0x1000,
+            stack_high=0x3000,
+            syscall=None,
+            sp=0x3000,
+            exception_number=16,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=True,
+            process_sp=0x20005080,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=None,
+            sp=0x3000,
+            exception_number=16,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=True,
+            process_sp=None,
+            stack_low=0x28000000,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+            sp=0x3000,
+            exception_number=16,
+        )
+        is None
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=True,
+            process_sp=0x20005080,
+            stack_low=None,
+            stack_high=0x28001000,
+            syscall=_SYSCALL,
+            sp=0x3000,
+            exception_number=16,
+        )
+        == "unsupported-extension-context"
+    )
+    assert (
+        validate_armv8m_live_registers(
+            0x20005000,
+            0x02,
+            mpu=True,
+            process_sp=0x20005080,
+            stack_low=0x28000000,
+            stack_high=None,
+            syscall=_SYSCALL,
+            sp=0x3000,
+            exception_number=16,
+        )
+        == "unsupported-extension-context"
+    )
+
+
+def test_compose_mpu_syscall_bridge_boundaries_and_base_hook_context():
+    task_seg = _syscall_task_segment()
+    syscall_seg = StackSegment(
+        "task-syscall",
+        "worker:syscall",
+        0x20005000,
+        0x20005200,
+        "mpu-syscall-buffer",
+        "process",
+        "task",
+    )
+    elf = type(
+        "Elf",
+        (),
+        {"is_code": staticmethod(lambda pc: pc in {_SYSCALL.entry_lr & ~1, 0})},
+    )()
+    for restored in (0x28000000, 0x28001000):
+        syscall = replace(_SYSCALL, pul_task_stack=restored)
+        _, hook = compose_mpu_syscall_bridge(
+            syscall=syscall,
+            task_segment=task_seg,
+            task_low=0x28000000,
+            task_high=0x28001000,
+            exit_symbol=0x10002001,
+            elf=elf,
+        )
+        transition = hook(_syscall_context(value=0x10002001, segment=syscall_seg))
+        assert not isinstance(transition, str)
+        assert transition.sp == restored
+        assert transition.bytes_read == 0
+
+    marker = _syscall_context(segment=syscall_seg)
+    seen = []
+
+    def base_hook(ctx):
+        seen.append(ctx)
+        return "fallback"
+
+    _, hook = compose_mpu_syscall_bridge(
+        syscall=_SYSCALL,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+        base_hook=base_hook,
+    )
+    assert hook(marker) == "fallback"
+    assert seen == [marker]
+    zero_entry = replace(_SYSCALL, entry_lr=1)
+    _, zero_hook = compose_mpu_syscall_bridge(
+        syscall=zero_entry,
+        task_segment=task_seg,
+        task_low=0x28000000,
+        task_high=0x28001000,
+        exit_symbol=0x10002001,
+        elf=elf,
+    )
+    assert (
+        zero_hook(_syscall_context(value=0x10002001, segment=syscall_seg))
+        == "syscall-bridge-entry-not-code"
+    )

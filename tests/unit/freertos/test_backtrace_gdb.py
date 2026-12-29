@@ -4113,3 +4113,244 @@ def test_live_core_one_uses_its_own_scheduler_context(monkeypatch):
     assert report.stop_reason == "scheduler-stage-ambiguous:vTaskSwitchContext"
     assert seen["core_id"] == 1
     assert report.source == "current"
+
+
+# ---------------------------------------------------------------------------
+# MPU v2 dual-segment and syscall-exit bridge orchestration
+# ---------------------------------------------------------------------------
+
+from freertos.backtrace.unwind import MpuSyscallContext  # noqa: E402
+
+_MPU_SYSCALL = MpuSyscallContext(
+    syscall_low=0x30004000,
+    syscall_high=0x30004200,
+    pul_task_stack=0x2100,
+    entry_lr=0x10001235,
+    entry_psplim=0x2000,
+    has_padding=False,
+)
+
+
+def _mpu_target_context(monkeypatch, *, syscall=_MPU_SYSCALL):
+    adapter, task = _session(monkeypatch, isa="armv8-m.mainline", mpu=True)
+    selection = adapter._context_selection()
+    ctx = unwind_context.TargetContext(
+        adapter=adapter,
+        value=object(),
+        task=task,
+        target="worker",
+        selection=selection,
+        low=0x2000,
+        high=0x2200,
+        bounds="recorded",
+        current_core=None,
+        metadata=None,
+        max_depth=8,
+        syscall=syscall,
+    )
+    return ctx, adapter, task
+
+
+def test_mpu_process_segments_and_bridge_hooks(monkeypatch):
+    ctx, _adapter, _task = _mpu_target_context(monkeypatch)
+    assert [seg.ident for seg in ctx.process_segments()] == [
+        "task:0x4000",
+        "task-syscall",
+    ]
+    no_syscall = replace(ctx, syscall=replace(_MPU_SYSCALL, pul_task_stack=0))
+    assert [seg.ident for seg in no_syscall.process_segments()] == ["task:0x4000"]
+    none_syscall = replace(ctx, syscall=None)
+    assert [seg.ident for seg in none_syscall.process_segments()] == ["task:0x4000"]
+
+    base_detector = lambda pc: pc == 0x1234  # noqa: E731
+    base_hook = lambda _ctx: None  # noqa: E731
+    assert unwind_context._bridge_hooks(
+        none_syscall,
+        SeedFrame(0x1004, 0x2000, {}),
+        ctx.process_segments(),
+        base_detector,
+        base_hook,
+    ) == (base_detector, base_hook)
+    assert unwind_context._bridge_hooks(
+        no_syscall,
+        SeedFrame(0x1004, 0x2000, {}),
+        ctx.process_segments(),
+        base_detector,
+        base_hook,
+    ) == (base_detector, base_hook)
+    inactive_seed = SeedFrame(0x1004, 0x1000, {})
+    assert unwind_context._bridge_hooks(
+        ctx,
+        inactive_seed,
+        ctx.process_segments(),
+        base_detector,
+        base_hook,
+    ) == (base_detector, base_hook)
+
+    missing = unwind_context._bridge_hooks(
+        ctx,
+        SeedFrame(0x1004, 0x300040A0, {13: 0x300040A0}),
+        ctx.process_segments(),
+    )
+    assert isinstance(missing, BacktraceReport)
+    assert missing.stop_reason == "syscall-bridge-symbol-missing"
+
+    class _Elf:
+        def symbol_address(self, name):
+            return 0x10002001 if name == "vRequestSystemCallExit" else None
+
+        def is_code(self, address):
+            return address == 0x10001234
+
+    elf = _Elf()
+    ctx_with_metadata = replace(ctx, metadata=SimpleNamespace(elf=elf, arch="arm"))
+    bridged = unwind_context._bridge_hooks(
+        ctx_with_metadata,
+        SeedFrame(0x1004, 0x300040A0, {13: 0x300040A0}),
+        ctx.process_segments(),
+        base_detector,
+        base_hook,
+    )
+    assert isinstance(bridged, tuple)
+    detector, hook = bridged
+    detector_fn: Any = detector
+    assert detector_fn(0x1234) is True
+    assert detector_fn(0x10002001) is True
+    assert hook is not None and callable(hook)
+
+
+def test_mpu_prepare_arm_handler_process_and_handler_syscall_paths(monkeypatch):
+    ctx, _adapter, _task = _mpu_target_context(monkeypatch)
+    seed = SeedFrame(
+        0x1004,
+        0x300040A0,
+        {13: 0x300040A0},
+        source="current",
+    )
+    # Process-mode setup with active syscall and no metadata (missing symbol).
+    report = unwind_context._prepare_arm_handler(
+        replace(ctx, metadata=None), seed, None
+    )
+    assert isinstance(report, BacktraceReport)
+    assert report.stop_reason == "syscall-bridge-symbol-missing"
+
+    class _Elf:
+        def __init__(self, exit_symbol):
+            self.exit_symbol = exit_symbol
+
+        def symbol_address(self, name):
+            return self.exit_symbol if name == "vRequestSystemCallExit" else None
+
+        def is_code(self, address):
+            return address == 0x10001234
+
+    metadata = SimpleNamespace(elf=_Elf(0x10002001), arch="arm")
+    setup = unwind_context._prepare_arm_handler(
+        replace(ctx, metadata=metadata), seed, None
+    )
+    assert isinstance(setup, HandlerSetup)
+    assert [segment.ident for segment in setup.segments or ()] == [
+        "task:0x4000",
+        "task-syscall",
+    ]
+    assert setup.current_segment == "task-syscall"
+    assert callable(setup.detector) and callable(setup.hook)
+    assert setup.detector(0x10002001) is True
+
+    # Handler-mode setup with active syscall and missing exit symbol.
+    handler_seed = SeedFrame(
+        0x1004,
+        0x203FFFD0,
+        {13: 0x203FFFD0, 14: 0xFFFFFFFD},
+        source="current",
+        process_sp=0x30004080,
+        exception_number=24,
+    )
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    monkeypatch.setattr(
+        unwind_context, "_irq_stack_bounds", lambda: (0x203FC000, 0x20400000)
+    )
+    monkeypatch.setattr(unwind_context, "_external_exception_limit", lambda: 47)
+    monkeypatch.setattr(unwind_context, "_ccr_stkalign", lambda: True)
+    monkeypatch.setattr(unwind_context, "_vector_entry", lambda _n: None)
+    missing_handler = unwind_context._prepare_arm_handler(
+        replace(ctx, metadata=None), handler_seed, None
+    )
+    assert isinstance(missing_handler, BacktraceReport)
+    assert missing_handler.stop_reason == "syscall-bridge-symbol-missing"
+
+    no_exit = replace(ctx, metadata=SimpleNamespace(elf=_Elf(None), arch="arm"))
+    missing_handler2 = unwind_context._prepare_arm_handler(no_exit, handler_seed, None)
+    assert isinstance(missing_handler2, BacktraceReport)
+    assert missing_handler2.stop_reason == "syscall-bridge-symbol-missing"
+
+    handler_setup = unwind_context._prepare_arm_handler(
+        replace(ctx, metadata=metadata), handler_seed, None
+    )
+    assert isinstance(handler_setup, HandlerSetup)
+    assert [segment.ident for segment in handler_setup.segments or ()] == [
+        "task:0x4000",
+        "task-syscall",
+        "exception:24",
+    ]
+    assert handler_setup.current_segment == "exception:24"
+    assert callable(handler_setup.hook)
+
+
+def test_mpu_resolve_saved_seed_uses_syscall_bounds_and_validates_metadata(
+    monkeypatch,
+):
+    syscall = MpuSyscallContext(
+        syscall_low=0x30004000,
+        syscall_high=0x30004200,
+        pul_task_stack=0x2100,
+        entry_lr=0x10001235,
+        entry_psplim=0x2000,
+        has_padding=False,
+    )
+    ctx, _adapter, task = _mpu_target_context(monkeypatch, syscall=syscall)
+    task.top_of_stack = 0x2080
+    monkeypatch.setattr(
+        unwind_context, "saved_context_bounds", lambda *_args: (0x1F00, 0x2100)
+    )
+    memory = _WordMemory()
+    memory[0x2070] = 0x30004080
+    memory[0x2074] = 0x30004000
+    monkeypatch.setattr(unwind_context, "read_bytes", memory.read)
+    seen: dict[str, Any] = {}
+
+    def _decode(_context, _top, _read, **kwargs):
+        seen.update(kwargs)
+        return SeedFrame(
+            0x1004,
+            kwargs["stack_low"] + 0xA0,
+            {13: kwargs["stack_low"] + 0xA0},
+        ), "ok"
+
+    monkeypatch.setattr(unwind_context, "decode_backtrace_context", _decode)
+    seed = unwind_context._resolve_saved_seed(ctx)
+    assert isinstance(seed, SeedFrame)
+    assert seen["stack_low"] == 0x30004000
+    assert seen["stack_high"] == 0x30004200
+
+    # Invalid syscall entry PSPLIM stops with the metadata validation reason.
+    memory[0x2074] = 0x30003F00
+    report = unwind_context._resolve_saved_seed(ctx)
+    assert isinstance(report, BacktraceReport)
+    assert report.stop_reason == "unsupported-extension-context"
+
+    # Raw PSP outside the syscall buffer falls back to the task stack bounds.
+    memory[0x2070] = 0x2100
+    memory[0x2074] = 0x2000
+    seen.clear()
+    seed2 = unwind_context._resolve_saved_seed(ctx)
+    assert isinstance(seed2, SeedFrame)
+    assert seen["stack_low"] == 0x2000
+    assert seen["stack_high"] == 0x2200
+
+    # Unreadable raw PSP read still keeps task bounds and decodes.
+    monkeypatch.setattr(unwind_context, "read_bytes", lambda *_a: None)
+    seen.clear()
+    seed3 = unwind_context._resolve_saved_seed(ctx)
+    assert isinstance(seed3, SeedFrame)
+    assert seen["stack_low"] == 0x2000

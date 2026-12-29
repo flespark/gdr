@@ -561,6 +561,17 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
                 "imm": -(second & 0xFF),
             },
         )
+    if first & 0xFFF0 == 0xF810 and first & 0xF != 15 and second & 0x0F00 == 0x0C00:
+        return ThumbInstruction(
+            address,
+            4,
+            "ldrb_imm",
+            {
+                "rn": first & 0xF,
+                "rt": (second >> 12) & 0xF,
+                "imm": -(second & 0xFF),
+            },
+        )
     if first & 0xFFF0 == 0xFB00 and second & 0x00F0 == 0 and second & 0xF000 != 0xF000:
         return ThumbInstruction(
             address,

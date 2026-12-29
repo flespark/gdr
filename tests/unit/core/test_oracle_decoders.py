@@ -733,6 +733,29 @@ def test_thumb_wide_conditional_branch_and_indexed_store_match_capstone():
             )
 
 
+def test_thumb_negative_ldrb_imm_matches_capstone_and_literal_stays_other():
+    blob = struct.pack("<HH", 0xF810, 0x0C00)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == "ldrb"
+    rt, memory = reference.operands
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "ldrb_imm"
+    assert decoded.size == reference.size == 4
+    assert decoded.operands == {
+        "rt": _cap_reg(rt.reg),
+        "rn": _cap_reg(memory.mem.base),
+        "imm": memory.mem.disp,
+    }
+
+    literal_blob = struct.pack("<HH", 0xF81F, 0x1C04)
+    (literal_reference,) = _thumb_engine().disasm(literal_blob, 0x1000)
+    assert literal_reference.mnemonic == "ldrb.w"
+    literal_decoded = decode_thumb(_image(literal_blob), 0x1000, 0x1004)
+    assert not isinstance(literal_decoded, str)
+    assert literal_decoded.mnemonic == "other"
+    assert literal_decoded.size == literal_reference.size == 4
+
+
 def test_thumb_negative_ldr_literal_and_pc_base_store_stay_undecoded():
     literal_blob = struct.pack("<HH", 0xF85F, 0x1C04)
     (reference,) = _thumb_engine().disasm(literal_blob, 0x1000)

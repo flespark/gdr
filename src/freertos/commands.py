@@ -364,6 +364,7 @@ def _backtrace_help() -> CommandHelp:
         tips=(
             "The last line reports the port, evidence, completeness and exact stop reason.",
             "A task running on another core without a saved context reports smp-no-context.",
+            "MPU v2 tasks with an active system-call stack join task and task-syscall segments at vRequestSystemCallExit.",
         ),
         configuration=(
             "The firmware must retain an ELF symbol table and applicable unwind data (ARM EHABI or DWARF CFI), or compile frame-pointer records.",
@@ -371,7 +372,7 @@ def _backtrace_help() -> CommandHelp:
             "Handler-mode IRQ unwinding resolves interrupt stack bounds from standard linker symbols (__StackLimit..__StackTop, _sstack.._estack), ELF stack sections (.irq_stack, .isr_stack, .stack), or the vector-table initial MSP paired with the halted MSP (with __gdr_irq_stack_low/__gdr_irq_stack_top as optional overrides); Armv6-M vector capacity resolves from .isr_vector, __Vectors_End, or the first code symbol after 0x0 (with __gdr_vector_table_end/__gdr_armv6m_irq_count as optional overrides).",
         ),
         limitations=(
-            "Dual-world TrustZone, MVE/PACBTI, combined SMP+MPU, and SMP/MPU exception or scheduler handlers are not verified.",
+            "Dual-world TrustZone, MVE/PACBTI, combined SMP+MPU, MPU v1 handler/scheduler sequences, and corrupt or unproven MPU v2 system-call bridges are not verified.",
             "Initial registers alone do not prove an unstarted task; repeated PC/SP pairs remain partial loops.",
             "A frame-pointer record is used only when alignment, stack bounds, progress and the return PC validate.",
             "The target stays halted and GDR never calls inferior code or writes target memory.",

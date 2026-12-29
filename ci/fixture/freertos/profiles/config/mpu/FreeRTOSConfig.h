@@ -14,13 +14,16 @@
 #include "gdr_board.h"
 
 #define configENABLE_MPU 1
+#define GDR_FIXTURE_IRQ_TESTS 1
+#define GDR_FIXTURE_SCHED_TESTS 1
+#define GDR_FIXTURE_FAULT_TESTS 1
 #define configRECORD_STACK_HIGH_ADDRESS 1
 #define configUSE_MPU_WRAPPERS_V1 0
 /* Reason: every MPU_* create records its handle in xKernelObjectPool; the
  * fixture creates 18 kernel objects + 16 tasks + daemon/idle tasks at
  * scheduler start (~37), so the pool must exceed that to leave empty slots
  * (the discovery channel's empty-slot skip is part of the assertions). */
-#define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 48
+#define configPROTECTED_KERNEL_OBJECT_POOL_SIZE 64
 /* Reason: the wrappers v2 SVC gate swaps onto a dedicated system-call
  * stack; the port requires the size in words (portmacrocommon.h errors
  * when it is missing). */
@@ -36,6 +39,11 @@
  * varies with the MPU region setup) -- the non-secure-only variant of the
  * port setup is what a Secure-only machine cannot run. */
 #define configRUN_FREERTOS_SECURE_ONLY 1
+
+#define configTOTAL_HEAP_SIZE ((size_t)(64 * 1024))
+/* MPU v2 system-call window hook: deterministic IRQ-in-syscall gate. */
+void gdr_mpu_syscall_trace_delay(void);
+#define traceTASK_DELAY() gdr_mpu_syscall_trace_delay()
 
 #include "gdr_fixture_common.h"
 

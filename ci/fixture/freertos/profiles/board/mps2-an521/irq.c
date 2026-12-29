@@ -43,6 +43,12 @@ static volatile uint32_t gdr_irq_done;
 static volatile uint32_t gdr_irq_nested_seen;
 volatile uint32_t gdr_irq_gate;
 
+#if defined(configENABLE_MPU) && (configENABLE_MPU == 1)
+extern volatile uint32_t gdr_mpu_syscall_irq_gate;
+extern volatile uint32_t gdr_mpu_syscall_irq_hit;
+extern void gdr_mpu_syscall_irq_stop(void);
+#endif
+
 #if defined(GDR_FIXTURE_SCHED_TESTS) && (GDR_FIXTURE_SCHED_TESTS == 1)
 extern volatile uint32_t gdr_sched_gate;
 extern volatile uint32_t gdr_sched_timer1_done;
@@ -81,6 +87,27 @@ static void gdr_irq_hw_init(void)
     GDR_NVIC_IPR[GDR_IRQ_TIMER1] = 0x40U;
     GDR_NVIC_ISER = (1U << GDR_IRQ_TIMER0) | (1U << GDR_IRQ_TIMER1);
 }
+
+#if defined(configENABLE_MPU) && (configENABLE_MPU == 1)
+void gdr_mpu_syscall_arm_timer0(uint32_t reload)
+{
+    gdr_irq_hw_init();
+    gdr_irq_timer_arm(gdr_timer0, reload);
+}
+
+void gdr_mpu_syscall_stop_timer0(void)
+{
+    gdr_irq_timer_stop(gdr_timer0);
+}
+
+__attribute__((noinline, used)) void gdr_mpu_syscall_irq_stop(void)
+{
+    __asm__ volatile(
+        ".global gdr_mpu_syscall_irq_stop\n"
+        "gdr_mpu_syscall_irq_stop:\n"
+        "nop\n" ::: "memory");
+}
+#endif
 
 __attribute__((noinline, used)) void gdr_irq_single_leaf(void)
 {
@@ -156,6 +183,14 @@ void Timer0_Handler(void)
             }
             gdr_sched_timer0_end();
         }
+        return;
+    }
+#endif
+#if defined(configENABLE_MPU) && (configENABLE_MPU == 1)
+    if (gdr_mpu_syscall_irq_gate != 0U) {
+        gdr_irq_timer_stop(gdr_timer0);
+        gdr_mpu_syscall_irq_hit = 1U;
+        gdr_mpu_syscall_irq_stop();
         return;
     }
 #endif
@@ -235,8 +270,13 @@ static void gdr_irq_task(void *argument)
 void gdr_irq_fixture_start(void)
 {
     TaskHandle_t handle = NULL;
+#if (configENABLE_MPU == 1)
+    configASSERT(xTaskCreate(gdr_irq_task, "gdr_irq", 192, NULL,
+                             2 | portPRIVILEGE_BIT, &handle) == pdPASS);
+#else
     configASSERT(xTaskCreate(gdr_irq_task, "gdr_irq", 192, NULL, 2, &handle) ==
                  pdPASS);
+#endif
 #if (configNUMBER_OF_CORES > 1)
     vTaskCoreAffinitySet(handle, 0x1U);
 #endif

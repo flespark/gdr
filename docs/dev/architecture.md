@@ -134,13 +134,15 @@ pure abstractions without duplicating implementations (enforced by
 | `symbol_channel.py` | DWARF `info variables` declaration scan and symbol-channel resolution, including bounded array-element iteration for handle and static-buffer pools. |
 | `stackpc.py` | Last PC projection from the selected saved-context profile. |
 | `stack_frame_profile.py` | Saved-context ISA/ABI, symbol, configuration, and assembly/naked save-layout and trap-frame evidence (proving VFP stacking from `PendSV_Handler` without requiring static `prvSetupFPU`, plus RISC-V linker relaxation) for verified ARM M-profile (`aapcs32`/`aapcs32-vfp`) and RISC-V (`10.3.x–11.3.1`) profile selection. |
-| `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts, task selection, and backtrace entry. See [FreeRTOS backtrace reference](backtrace/freertos.md#freertos-backtrace-matrix). |
+| `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts, task selection, dual-segment MPU v2 syscall-stack bridge hooks, and backtrace entry. See [FreeRTOS backtrace reference](backtrace/freertos.md#freertos-backtrace-matrix). |
 | `backtrace/unwind_context.py` | Bounded live and saved seeds, port scheduler evidence, Arm/RISC-V handler setup, and runtime switch-stage dispatch. |
-| `backtrace/arm_scheduler_switch.py` | Pure compiled ARM M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ`, including SMP literal-pool profiles) assembly transition profiles and stage classification, enriched with optional static `vTaskSwitchContext` offsets. |
+| `backtrace/arm_scheduler_switch.py` | Pure compiled ARM M-profile (`ARM_CM0`, `ARM_CM3`, `ARM_CM4F`, `ARM_CM33_NTZ` basic/FPU, SMP literal-pool, and MPU v2 8/16-region profiles) assembly transition verification and stage classification, enriched with optional static `vTaskSwitchContext` offsets. |
+| `backtrace/arm_scheduler_specs.py` | Pure compiled ARM M-profile port sequence specifications consumed by `arm_scheduler_switch.py`, including SMP two-word literal pools and MPU v2 8/16-region `program_mpu` blocks. |
 | `backtrace/arm_switch_static.py` | Optional bounded static Thumb analysis extracting unique `vTaskSwitchContext` `pxCurrentTCB`/`pxCurrentTCBs` update or select-call offsets when statically provable. |
 | `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V assembly transition profiles (`xPortStartFirstTask`, `freertos_risc_v_trap_handler`) and optional static `vTaskSwitchContext` store partitioning across `10.3.x–11.3.1` port variants. |
-| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified ARM M-profile (basic/FPU) and RISC-V scheduler/trap stages. |
-| `backtrace/switch_runtime.py` | Runtime stage classification inside compiled FreeRTOS `vTaskSwitchContext` from Arm handler stack/TCB alignment (single-core and SMP) or RISC-V Machine-mode trap state and interrupted frames. |
+| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified ARM M-profile stages (basic/FPU, TCB contexts, save-copy partial saves, restore/first-start unstarted proofs); re-exports RISC-V seed helpers from its sibling. |
+| `backtrace/scheduler_seed_riscv.py` | RISC-V owner-consistent scheduler/trap stage seed decoding split from `scheduler_seed.py`. |
+| `backtrace/switch_runtime.py` | Runtime stage classification inside compiled FreeRTOS `vTaskSwitchContext` from Arm handler stack/TCB alignment (single-core, SMP, MPU v2 TCB/syscall contexts) or RISC-V Machine-mode trap state and interrupted frames. |
 | `objects.py` | Per-kind decode: software timers, event groups, stream/message buffers. |
 | `heap.py` | Heap-1..5 snapshot, canary decode, free-list/linear walks with cross-check verdicts. |
 | `adapter.py` | Task/object models, conversion, tables, summaries, `RtosAdapter` implementation. |

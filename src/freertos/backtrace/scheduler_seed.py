@@ -10,7 +10,7 @@ task's recorded stack span.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from typing import cast
 
 from core.backtrace.scheduler_seed import (
     SchedulerSeed,
@@ -24,26 +24,29 @@ from core.backtrace.unwind_arm import (
     ExceptionReturn,
     decode_armv7m_exception_return,
 )
-from core.backtrace.unwind_riscv import (
-    MCAUSE_EXC_ECALL_M,
-    MSTATUS_MPP_MACHINE,
-    MSTATUS_MPP_MASK,
-    RiscvSnapshot,
-    decode_riscv_mcause,
-    riscv_exception_guard,
-    riscv_fault_precision,
-    riscv_mtvec_targets_entry,
-    u_xlen_mask,
-)
-from core.elf import RISCV_CONVENTION, ElfImage, Endian, Reader
+from core.elf import Reader
 from core.stack_frame_parser import SavedStackContext, read_slot
 
 from .arm_scheduler_switch import SchedulerProfile, SchedulerStage
-from .riscv_scheduler_switch import RiscvSchedulerProfile, RiscvSchedulerStage
+from .scheduler_seed_riscv import (
+    _riscv_decode_task_frame as _riscv_decode_task_frame,
+)
+from .scheduler_seed_riscv import (
+    _riscv_entry_candidate as _riscv_entry_candidate,
+)
+from .scheduler_seed_riscv import _riscv_resume_pc as _riscv_resume_pc
+from .scheduler_seed_riscv import _riscv_trap_csrs_ok as _riscv_trap_csrs_ok
+from .scheduler_seed_riscv import build_riscv_stage_seed as build_riscv_stage_seed
+from .scheduler_seed_riscv import (
+    riscv_interrupted_frame_matches as riscv_interrupted_frame_matches,
+)
 from .unwind import (
     CM4F_EXC_RETURN_SLOT,
     CM33_EXC_RETURN_SLOT,
+    CM33_MPU_EXC_RETURN_SLOT,
+    MpuSyscallContext,
     decode_saved_context,
+    mpu_syscall_active,
     validate_cm33_stage_psplim,
 )
 
@@ -52,11 +55,6 @@ XPSR_T_BIT = 1 << 24
 XPSR_ALIGN_BIT = 1 << 9
 
 _CORE_REGS = tuple(range(4, 12))
-_REQUIRED_RISCV_LIVE_REGS = frozenset(
-    reg for reg, _name in RISCV_CONVENTION.live_registers
-)
-
-
 _HARDWARE_XPSR_OFFSET = 0x1C
 _HARDWARE_FRAME_SIZE = 0x20
 
@@ -72,6 +70,9 @@ def _frame_restored_sp(
     hardware_frame: bool,
     low: int,
     high: int,
+    read: Reader | None = None,
+    context_low: int | None = None,
+    context_high: int | None = None,
 ) -> tuple[int | None, str]:
     """Validate one frame's geometry and return the caller SP it restores.
 
@@ -86,12 +87,56 @@ def _frame_restored_sp(
     if context.status_offset is None:
         return None, "scheduler-frame-layout-unproven"
     hw_size = _EXTENDED_HARDWARE_FRAME_SIZE if context.fpu else _HARDWARE_FRAME_SIZE
+    alignment = bool(frame_xpsr & XPSR_ALIGN_BIT)
+    if context.context_in_tcb:
+        if (
+            context.sp_slot_offset is None
+            or context.sp_slot_bias != hw_size
+            or context_low is None
+            or context_high is None
+            or read is None
+        ):
+            return None, "scheduler-frame-layout-unproven"
+        frame_base = top + context.status_offset - _HARDWARE_XPSR_OFFSET
+        if not frame_in_bounds(
+            context_low, context_high, frame_base, _HARDWARE_FRAME_SIZE
+        ):
+            return None, "scheduler-context-outside-bounds"
+        saved_psp = read_slot(
+            read,
+            top + context.sp_slot_offset,
+            context.pointer_size,
+            "little",
+            stack_low=context_low,
+            stack_high=context_high,
+        )
+        if saved_psp is None:
+            return None, "scheduler-context-unreadable"
+        if not hardware_frame:
+            if alignment:
+                return None, "exception-frame-alignment-invalid"
+            restored = saved_psp + context.sp_slot_bias
+            if not low <= restored <= high:
+                return None, "scheduler-frame-outside-task-stack"
+            return restored, "ok"
+        if not frame_in_bounds(low, high, saved_psp, hw_size):
+            return None, "scheduler-frame-outside-task-stack"
+        if context.fpu or stkalign:
+            if saved_psp & 7:
+                return None, "exception-frame-alignment-invalid"
+        elif saved_psp & 3:
+            return None, "exception-frame-alignment-invalid"
+        if alignment and not (context.fpu or stkalign):
+            return None, "exception-frame-alignment-invalid"
+        sp = saved_psp + context.sp_slot_bias + (4 if alignment else 0)
+        if not low <= sp <= high:
+            return None, "scheduler-frame-outside-task-stack"
+        return sp, "ok"
     if context.sp_offset != context.status_offset + (hw_size - _HARDWARE_XPSR_OFFSET):
         return None, "scheduler-frame-layout-unproven"
     frame_base = top + context.status_offset - _HARDWARE_XPSR_OFFSET
     if not frame_in_bounds(low, high, frame_base, hw_size):
         return None, "scheduler-frame-outside-task-stack"
-    alignment = bool(frame_xpsr & XPSR_ALIGN_BIT)
     restored = top + context.sp_offset
     if not hardware_frame:
         if alignment or frame_base & 3:
@@ -219,6 +264,131 @@ def _decode_frame(
     return candidate, xpsr, "ok"
 
 
+def _active_bounds(
+    address: int,
+    task_low: int,
+    task_high: int,
+    syscall: MpuSyscallContext | None,
+) -> tuple[int, int]:
+    """Select task or syscall stack bounds for an active process-stack pointer."""
+    if mpu_syscall_active(syscall, address):
+        assert syscall is not None
+        return syscall.syscall_low, syscall.syscall_high
+    return task_low, task_high
+
+
+def _mpu_hardware_seed(
+    *,
+    lr: int,
+    core: Mapping[int, int],
+    context: SavedStackContext,
+    psp: int,
+    read: Reader,
+    stkalign: bool,
+    low: int,
+    high: int,
+    source: str,
+    check_initial: bool = False,
+    allow_unstarted: bool = False,
+    first_start: bool = False,
+    exit_pc: int | None = None,
+    is_entry: Callable[[int], bool] | None = None,
+) -> tuple[SeedFrame | None, int | None, str]:
+    """Decode an MPU v2 live hardware frame plus CPU callee-saved registers."""
+    extended = _live_extended(lr)
+    if extended is None:
+        return None, None, "scheduler-fpu-context-unproven"
+    hw_size = _EXTENDED_HARDWARE_FRAME_SIZE if extended else _HARDWARE_FRAME_SIZE
+    if not frame_in_bounds(low, high, psp, hw_size):
+        return None, None, "scheduler-frame-outside-task-stack"
+    if extended or stkalign:
+        if psp & 7:
+            return None, None, "exception-frame-alignment-invalid"
+    elif psp & 3:
+        return None, None, "exception-frame-alignment-invalid"
+    words: list[int] = []
+    for index in range(8):
+        value = read_slot(
+            read,
+            psp + index * 4,
+            4,
+            "little",
+            stack_low=low,
+            stack_high=high,
+        )
+        if value is None:
+            return None, None, "scheduler-context-unreadable"
+        words.append(value)
+    xpsr = words[7]
+    if not xpsr & XPSR_T_BIT:
+        return None, xpsr, "scheduler-frame-not-thumb"
+    if xpsr & 0x1FF:
+        return None, xpsr, "scheduler-frame-ipsr-invalid"
+    alignment = bool(xpsr & XPSR_ALIGN_BIT)
+    if not stkalign and alignment:
+        return None, xpsr, "exception-frame-alignment-invalid"
+    pc = words[6]
+    if (pc & ~1) == 0:
+        return None, xpsr, "scheduler-frame-pc-invalid"
+    sp = psp + hw_size + (4 if alignment else 0)
+    if not frame_in_bounds(low, high, sp, 0):
+        return None, xpsr, "scheduler-frame-outside-task-stack"
+    registers: dict[int, int] = {
+        0: words[0],
+        1: words[1],
+        2: words[2],
+        3: words[3],
+        12: words[4],
+        **{register: core[register] for register in _CORE_REGS},
+        13: sp,
+        14: words[5],
+        15: pc & ~1,
+    }
+    candidate = SeedFrame(pc=pc & ~1, sp=sp, regs=registers, source=source)
+    unstarted = _initial_pattern(
+        candidate,
+        frame_xpsr=xpsr,
+        exit_pc=exit_pc,
+        fill_word=context.fill_word,
+        initial_registers=context.initial_registers,
+    )
+    if first_start:
+        if not (unstarted and is_entry is not None and is_entry(candidate.pc)):
+            if is_entry is None or not is_entry(candidate.pc):
+                return None, xpsr, "scheduler-first-start-entry-unproven"
+            return None, xpsr, "scheduler-first-start-context-unproven"
+        return (
+            SeedFrame(
+                pc=candidate.pc,
+                sp=sp,
+                regs=registers,
+                source="unstarted",
+                root_pc=candidate.pc,
+                root_reason="task-entry",
+            ),
+            xpsr,
+            "ok",
+        )
+    if check_initial and unstarted:
+        if allow_unstarted and is_entry is not None and is_entry(candidate.pc):
+            return (
+                SeedFrame(
+                    pc=candidate.pc,
+                    sp=sp,
+                    regs=registers,
+                    source="unstarted",
+                    root_pc=candidate.pc,
+                    root_reason="task-entry",
+                ),
+                xpsr,
+                "ok",
+            )
+        return None, xpsr, "scheduler-unstarted-selection-unproven"
+    if pc & 1:
+        return None, xpsr, "scheduler-frame-pc-invalid"
+    return candidate, xpsr, "ok"
+
+
 def _saved_seed(
     *,
     context: SavedStackContext,
@@ -231,19 +401,45 @@ def _saved_seed(
     is_entry: Callable[[int], bool] | None,
     stkalign: bool,
     allow_unstarted: bool = False,
+    context_low: int | None = None,
+    context_high: int | None = None,
 ) -> tuple[SeedFrame | None, str]:
     if context.status_offset is None:
         return None, "scheduler-frame-layout-unproven"
+    in_tcb = context.context_in_tcb
+    if in_tcb and (context_low is None or context_high is None):
+        return None, "context-bounds-unavailable"
+    read_low = context_low if in_tcb else low
+    read_high = context_high if in_tcb else high
     frame_xpsr = read_slot(
         read,
         top + context.status_offset,
         4,
         "little",
-        stack_low=low,
-        stack_high=high,
+        stack_low=read_low,
+        stack_high=read_high,
     )
     if frame_xpsr is None:
         return None, "scheduler-context-unreadable"
+    if in_tcb:
+        saved_exc = read_slot(
+            read,
+            top + CM33_MPU_EXC_RETURN_SLOT,
+            4,
+            "little",
+            stack_low=read_low,
+            stack_high=read_high,
+        )
+        if saved_exc is None:
+            return None, "scheduler-context-unreadable"
+        if saved_exc in EXTENDED_EXC_RETURNS:
+            extended = True
+        elif saved_exc in BASIC_EXC_RETURNS:
+            extended = False
+        else:
+            return None, "scheduler-context-exc-return-unproven"
+        if extended != context.fpu:
+            return None, "scheduler-fpu-context-unproven"
     expected_sp, reason = _frame_restored_sp(
         top=top,
         context=context,
@@ -252,12 +448,22 @@ def _saved_seed(
         hardware_frame=not first_start,
         low=low,
         high=high,
+        read=read,
+        context_low=context_low,
+        context_high=context_high,
     )
     if expected_sp is None:
         return None, reason
     entry_pc = None
     if first_start:
-        pc = read_slot(read, top + context.pc_offset, context.pointer_size, "little")
+        pc = read_slot(
+            read,
+            top + context.pc_offset,
+            context.pointer_size,
+            "little",
+            stack_low=read_low,
+            stack_high=read_high,
+        )
         if pc is None or is_entry is None or not is_entry(pc & ~1):
             return None, "scheduler-first-start-entry-unproven"
         entry_pc = pc & ~1
@@ -268,6 +474,8 @@ def _saved_seed(
         endian="little",
         stack_low=low,
         stack_high=high,
+        context_low=context_low,
+        context_high=context_high,
         exit_pc=exit_pc,
         entry_pc=entry_pc,
     )
@@ -395,6 +603,7 @@ def _saved_slot_extended(
     high: int,
     fpu: bool,
     slot: int = CM4F_EXC_RETURN_SLOT,
+    strict: bool = False,
 ) -> bool | str:
     """Extended-ness of a saved task from its EXC_RETURN slot.
 
@@ -415,6 +624,8 @@ def _saved_slot_extended(
         return True
     if word in BASIC_EXC_RETURNS:
         return False
+    if strict:
+        return "scheduler-context-exc-return-unproven"
     if fpu:
         return "scheduler-fpu-context-unproven"
     return False
@@ -451,6 +662,17 @@ def _check_pendsv_exc_return(
 ) -> str | None:
     """Validate EXC_RETURN for the active PendSV stage and port."""
     lr = registers.get(14, 0) & 0xFFFFFFFF
+    if port.startswith("arm-cm33-mpu"):
+        if stage_name in (
+            "pendsv-entry",
+            "pendsv-save-pending",
+            "pendsv-save-partial",
+            "pendsv-writeback",
+            "pendsv-switch-call",
+            "pendsv-exception-return",
+        ):
+            return _require_exception_return(lr, "thread", "process")
+        return None
     if stage_name in (
         "pendsv-entry",
         "pendsv-save-pending",
@@ -493,6 +715,15 @@ def _check_svc_exc_return(
 ) -> str | None:
     """Validate EXC_RETURN for the active first-start restore stage and port."""
     lr = registers.get(14, 0) & 0xFFFFFFFF
+    if port.startswith("arm-cm33-mpu"):
+        if stage_name in (
+            "svc-restore-general-regs",
+            "svc-restore-context-done",
+            "svc-psp-written",
+            "svc-exception-return",
+        ):
+            return _require_exception_return(lr, "thread", "process")
+        return None
     if port == "arm-cm0" or port.startswith("arm-cm33"):
         if stage_name in (
             "svc-restored-pending-psp",
@@ -564,6 +795,9 @@ def build_stage_seed(
     is_entry: Callable[[int], bool] | None,
     fpu_context: SavedStackContext | None = None,
     live_psplim: int | None = None,
+    context_low: int | None = None,
+    context_high: int | None = None,
+    syscall: MpuSyscallContext | None = None,
 ) -> SchedulerSeed | str:
     """Build one owner-consistent seed from the stage's proven context.
 
@@ -611,10 +845,41 @@ def build_stage_seed(
     if current_tcb != task_tcb:
         return "scheduler-current-tcb-mismatch"
     is_cm33 = port.startswith("arm-cm33")
-    if stage.seed in ("live-frame", "saved-buffer"):
+    in_tcb = context.context_in_tcb
+    mpu_live_seeds = (
+        "live-frame",
+        "live-frame-new",
+        "saved-tcb-partial",
+        "first-start-live",
+    )
+    mpu_saved_seeds = ("saved-tcb", "first-start-saved")
+    if in_tcb:
+        if stage.seed not in (*mpu_live_seeds, *mpu_saved_seeds):
+            return "scheduler-stage-ambiguous"
+        if stage.seed in mpu_live_seeds:
+            if live_extended is None:
+                return "scheduler-fpu-context-unproven"
+            evidenced: bool | str = live_extended
+        else:
+            if context_low is None or context_high is None:
+                return "context-bounds-unavailable"
+            if task_top <= 0:
+                return "scheduler-saved-context-unavailable"
+            evidenced = _saved_slot_extended(
+                top=task_top,
+                read=read,
+                low=context_low,
+                high=context_high,
+                fpu=context.fpu,
+                slot=CM33_MPU_EXC_RETURN_SLOT,
+                strict=True,
+            )
+            if isinstance(evidenced, str):
+                return evidenced
+    elif stage.seed in ("live-frame", "saved-buffer"):
         if live_extended is None:
             return "scheduler-fpu-context-unproven"
-        evidenced: bool | str = live_extended
+        evidenced = live_extended
     elif port != "arm-cm4f" and not context.fpu and fpu_context is None:
         evidenced = False
     else:
@@ -634,7 +899,7 @@ def build_stage_seed(
         return effective
     if effective.status_offset is None:
         return "scheduler-frame-layout-unproven"
-    sw_size = effective.status_offset - _HARDWARE_XPSR_OFFSET
+    sw_size = 0 if in_tcb else effective.status_offset - _HARDWARE_XPSR_OFFSET
     hw_size = _EXTENDED_HARDWARE_FRAME_SIZE if effective.fpu else _HARDWARE_FRAME_SIZE
 
     evidence = (
@@ -664,10 +929,183 @@ def build_stage_seed(
             task_high=task_high,
             seed_sp=resolved.sp,
             live_psplim=live_psplim,
+            context_in_tcb=in_tcb,
+            context_low=context_low,
+            context_high=context_high,
+            syscall=syscall,
         )
         if psplim_error is not None:
             return psplim_error
         return SchedulerSeed(resolved, stage.name, stage.owner, evidence)
+
+    if in_tcb and stage.seed == "live-frame":
+        active_low, active_high = _active_bounds(psp, task_low, task_high, syscall)
+        seed, _frame_xpsr, reason = _mpu_hardware_seed(
+            lr=lr,
+            core=core,
+            context=effective,
+            psp=psp,
+            read=read,
+            stkalign=stkalign,
+            low=active_low,
+            high=active_high,
+            source="current",
+            exit_pc=exit_pc,
+            is_entry=is_entry,
+        )
+        if seed is None:
+            return reason
+        return _admit(seed)
+
+    if in_tcb and stage.seed == "saved-tcb-partial":
+        if context_low is None or context_high is None:
+            return "context-bounds-unavailable"
+        r4_offset = dict(effective.registers)[4] - effective.context_span[0]
+        saved_base = task_top + r4_offset
+        if not frame_in_bounds(context_low, context_high, saved_base, 32):
+            return "scheduler-saved-context-unavailable"
+        saved_core: dict[int, int] = {}
+        for register in _CORE_REGS:
+            value = read_slot(
+                read,
+                saved_base + (register - 4) * 4,
+                4,
+                "little",
+                stack_low=context_low,
+                stack_high=context_high,
+            )
+            if value is None:
+                return "scheduler-context-unreadable"
+            saved_core[register] = value
+        active_low, active_high = _active_bounds(psp, task_low, task_high, syscall)
+        seed, _frame_xpsr, reason = _mpu_hardware_seed(
+            lr=lr,
+            core=saved_core,
+            context=effective,
+            psp=psp,
+            read=read,
+            stkalign=stkalign,
+            low=active_low,
+            high=active_high,
+            source="current",
+            exit_pc=exit_pc,
+            is_entry=is_entry,
+        )
+        if seed is None:
+            return reason
+        return _admit(seed)
+
+    if in_tcb and stage.seed == "saved-tcb":
+        assert context_low is not None and context_high is not None
+        sp_slot = cast(int, effective.sp_slot_offset)
+        raw_psp = read_slot(
+            read,
+            task_top + sp_slot,
+            4,
+            "little",
+            stack_low=context_low,
+            stack_high=context_high,
+        )
+        if raw_psp is None:
+            return "scheduler-context-unreadable"
+        if stage.name == "pendsv-select" and registers.get(0) != task_tcb:
+            return "scheduler-new-tcb-inconsistent"
+        if stage.name == "pendsv-saved-sp" and registers.get(1) != task_top:
+            return "scheduler-new-tcb-inconsistent"
+        if stage.owner == "old" and raw_psp != psp:
+            return "scheduler-saved-sp-inconsistent"
+        active_low, active_high = _active_bounds(raw_psp, task_low, task_high, syscall)
+        seed, reason = _saved_seed(
+            context=effective,
+            top=task_top,
+            read=read,
+            low=active_low,
+            high=active_high,
+            exit_pc=exit_pc,
+            first_start=False,
+            is_entry=is_entry,
+            stkalign=stkalign,
+            allow_unstarted=stage.owner == "new",
+            context_low=context_low,
+            context_high=context_high,
+        )
+        if seed is None:
+            return reason
+        return _admit(seed)
+
+    if in_tcb and stage.seed == "first-start-saved":
+        assert context_low is not None and context_high is not None
+        sp_slot = cast(int, effective.sp_slot_offset)
+        raw_psp = read_slot(
+            read,
+            task_top + sp_slot,
+            4,
+            "little",
+            stack_low=context_low,
+            stack_high=context_high,
+        )
+        if raw_psp is None:
+            return "scheduler-context-unreadable"
+        if not frame_in_bounds(task_low, task_high, raw_psp, hw_size):
+            return "scheduler-frame-outside-task-stack"
+        seed, reason = _saved_seed(
+            context=effective,
+            top=task_top,
+            read=read,
+            low=task_low,
+            high=task_high,
+            exit_pc=exit_pc,
+            first_start=True,
+            is_entry=is_entry,
+            stkalign=stkalign,
+            context_low=context_low,
+            context_high=context_high,
+        )
+        if seed is None:
+            return reason
+        return _admit(seed)
+
+    if in_tcb and stage.seed == "live-frame-new":
+        active_low, active_high = _active_bounds(psp, task_low, task_high, syscall)
+        seed, _frame_xpsr, reason = _mpu_hardware_seed(
+            lr=lr,
+            core=core,
+            context=effective,
+            psp=psp,
+            read=read,
+            stkalign=stkalign,
+            low=active_low,
+            high=active_high,
+            source="current",
+            check_initial=True,
+            allow_unstarted=stage.owner == "new",
+            exit_pc=exit_pc,
+            is_entry=is_entry,
+        )
+        if seed is None:
+            return reason
+        return _admit(seed)
+
+    if in_tcb and stage.seed == "first-start-live":
+        if stage.name == "svc-exception-return" and lr != EXC_RETURN_THREAD_PROCESS:
+            return "scheduler-exception-return-unproven"
+        seed, _frame_xpsr, reason = _mpu_hardware_seed(
+            lr=lr,
+            core=core,
+            context=effective,
+            psp=psp,
+            read=read,
+            stkalign=stkalign,
+            low=task_low,
+            high=task_high,
+            source="current",
+            first_start=True,
+            exit_pc=exit_pc,
+            is_entry=is_entry,
+        )
+        if seed is None:
+            return reason
+        return _admit(seed)
 
     if stage.seed == "live-frame":
         if not frame_in_bounds(task_low, task_high, psp, hw_size):
@@ -934,503 +1372,3 @@ def build_stage_seed(
         )
 
     return "scheduler-stage-ambiguous"
-
-
-def _riscv_entry_candidate(
-    read: Reader,
-    *,
-    top: int,
-    word: int,
-    endian: Endian,
-    low: int,
-    high: int,
-    is_entry: Callable[[int], bool] | None,
-) -> int | None:
-    entry = read_slot(read, top, word, endian, stack_low=low, stack_high=high)
-    if entry is None or is_entry is None:
-        return None
-    code_pc = entry & ~1
-    return code_pc if code_pc > 0 and is_entry(code_pc) else None
-
-
-def _riscv_decode_task_frame(
-    context: SavedStackContext,
-    *,
-    top: int,
-    read: Reader,
-    endian: Endian,
-    low: int,
-    high: int,
-    exit_pc: int | None,
-    is_entry: Callable[[int], bool] | None,
-    allow_unstarted: bool,
-) -> tuple[SeedFrame | None, str]:
-    entry_pc = (
-        _riscv_entry_candidate(
-            read,
-            top=top,
-            word=context.pointer_size,
-            endian=endian,
-            low=low,
-            high=high,
-            is_entry=is_entry,
-        )
-        if allow_unstarted
-        else None
-    )
-    seed, reason = decode_saved_context(
-        context,
-        top,
-        read,
-        endian=endian,
-        stack_low=low,
-        stack_high=high,
-        exit_pc=exit_pc,
-        entry_pc=entry_pc,
-    )
-    if seed is None:
-        return None, reason
-    return seed, "ok"
-
-
-def _riscv_trap_csrs_ok(
-    profile: RiscvSchedulerProfile,
-    stage: RiscvSchedulerStage,
-    snapshot: RiscvSnapshot,
-    *,
-    elf: ElfImage | None = None,
-    read: Reader | None = None,
-) -> tuple[bool, int] | str:
-    if not riscv_mtvec_targets_entry(
-        snapshot.mtvec,
-        snapshot.mcause,
-        snapshot.xlen,
-        profile.trap_start,
-        elf=elf,
-        read=read,
-    ):
-        return "exception-vector-unproven"
-    if (snapshot.mstatus & MSTATUS_MPP_MASK) != MSTATUS_MPP_MACHINE:
-        return "unsupported-exception-model"
-    guard_reason = riscv_exception_guard(
-        snapshot.mcause,
-        stage.pc,
-        xlen=snapshot.xlen,
-        allow_sync=True,
-        allow_ecall=True,
-    )
-    if guard_reason is not None:
-        return guard_reason
-    is_interrupt, cause_code = decode_riscv_mcause(snapshot.mcause, snapshot.xlen)
-    if (
-        stage.name
-        in (
-            "switch-before-update",
-            "switch-after-update",
-            "restore-sp-loaded",
-            "restore-sp-popped",
-        )
-        and not is_interrupt
-        and cause_code != MCAUSE_EXC_ECALL_M
-    ):
-        return "exception-frame-type-unproven"
-    if stage.name == "trap-sync-unhandled" and (
-        is_interrupt or cause_code == MCAUSE_EXC_ECALL_M
-    ):
-        return "exception-context-unproven"
-    if stage.name == "trap-dispatch" and not is_interrupt:
-        return "exception-context-unproven"
-    if stage.name == "trap-sync-dispatch" and is_interrupt:
-        return "exception-context-unproven"
-    if stage.name in ("trap-prologue-tcb-written", "trap-prologue-epc-saved"):
-        if stage.function == "synchronous_exception" and is_interrupt:
-            return "exception-context-unproven"
-        if (
-            stage.function == "asynchronous_interrupt"
-            and stage.pc >= profile.async_epc_store_pc
-            and not is_interrupt
-        ):
-            return "exception-context-unproven"
-    return is_interrupt, cause_code
-
-
-def _riscv_resume_pc(
-    snapshot: RiscvSnapshot, *, is_interrupt: bool, cause_code: int, mask: int
-) -> int | None:
-    if snapshot.mepc <= 0 or (snapshot.mepc & 1):
-        return None
-    if not is_interrupt and cause_code == MCAUSE_EXC_ECALL_M:
-        return (snapshot.mepc + 4) & mask & ~1
-    return snapshot.mepc & mask & ~1
-
-
-def build_riscv_stage_seed(
-    profile: RiscvSchedulerProfile,
-    stage: RiscvSchedulerStage,
-    *,
-    snapshot: RiscvSnapshot,
-    read: Reader,
-    context: SavedStackContext,
-    endian: Endian,
-    task_tcb: int,
-    task_top: int,
-    task_low: int,
-    task_high: int,
-    current_tcb: int,
-    exit_pc: int | None,
-    is_entry: Callable[[int], bool] | None,
-    irq_bounds: tuple[int, int] | None = None,
-    elf: ElfImage | None = None,
-) -> SchedulerSeed | str:
-    """Build one owner-consistent RISC-V seed from a classified scheduler/trap stage."""
-    if snapshot.xlen != profile.xlen or context.pointer_size != profile.word_size:
-        return "scheduler-profile-unsupported-image"
-    if current_tcb != task_tcb:
-        return "scheduler-current-tcb-mismatch"
-    if task_top <= 0:
-        return "scheduler-saved-context-unavailable"
-
-    word = profile.word_size
-    mask = u_xlen_mask(profile.xlen)
-    evidence = (
-        f"stage={stage.name} seed={stage.seed} pc={stage.pc:#x}"
-        f" profile={profile.profile_id}@{profile.fingerprint}"
-        f" owner={stage.owner} current={current_tcb:#x} tcb={task_tcb:#x}"
-        f" sp={snapshot.sp:#x} mcause={snapshot.mcause:#x} mepc={snapshot.mepc:#x}"
-    )
-
-    if stage.name.startswith("start-first-"):
-        entry_pc = _riscv_entry_candidate(
-            read,
-            top=task_top,
-            word=word,
-            endian=endian,
-            low=task_low,
-            high=task_high,
-            is_entry=is_entry,
-        )
-        if entry_pc is None:
-            return "scheduler-first-start-entry-unproven"
-        seed, reason = decode_saved_context(
-            context,
-            task_top,
-            read,
-            endian=endian,
-            stack_low=task_low,
-            stack_high=task_high,
-            exit_pc=exit_pc,
-            entry_pc=entry_pc,
-        )
-        if seed is None:
-            return reason
-        if seed.source != "unstarted":
-            return "scheduler-first-start-context-unproven"
-        if stage.name == "start-first-sp-loaded" and snapshot.sp != task_top:
-            return "scheduler-saved-sp-inconsistent"
-        if stage.name == "start-first-sp-popped":
-            expected_sp = (task_top + profile.frame_bytes) & mask
-            if snapshot.sp != expected_sp:
-                return "scheduler-psp-inconsistent"
-            if (snapshot.registers.get(1, 0) & ~1) != seed.pc:
-                return "scheduler-restore-window-inconsistent"
-        return SchedulerSeed(
-            SeedFrame(
-                pc=seed.pc,
-                sp=seed.sp,
-                regs=seed.regs,
-                source="unstarted",
-                root_pc=seed.pc,
-                root_reason="task-entry",
-            ),
-            stage.name,
-            stage.owner,
-            evidence,
-        )
-
-    csr_state = _riscv_trap_csrs_ok(profile, stage, snapshot, elf=elf, read=read)
-    if isinstance(csr_state, str):
-        return csr_state
-    is_interrupt, cause_code = csr_state
-    fault = riscv_fault_precision(
-        snapshot.mcause,
-        snapshot.xlen,
-        mepc=snapshot.mepc,
-        mtval=snapshot.mtval,
-    )
-    resume_pc = _riscv_resume_pc(
-        snapshot, is_interrupt=is_interrupt, cause_code=cause_code, mask=mask
-    )
-    if resume_pc is None or resume_pc <= 0:
-        return "exception-context-unproven"
-
-    if stage.name == "trap-entry":
-        if not frame_in_bounds(task_low, task_high, snapshot.sp, 0):
-            return "scheduler-psp-outside-task-stack"
-        regs = {reg: val & mask for reg, val in snapshot.registers.items()}
-        regs[2] = snapshot.sp & mask
-        return SchedulerSeed(
-            SeedFrame(pc=resume_pc, sp=regs[2], regs=regs, source="current"),
-            stage.name,
-            stage.owner,
-            evidence,
-            fault=fault,
-        )
-
-    if stage.name == "trap-prologue-saving":
-        live_sp = snapshot.sp & mask
-        if not frame_in_bounds(task_low, task_high, live_sp, profile.frame_bytes):
-            return "scheduler-frame-outside-task-stack"
-        restored_sp = (live_sp + profile.frame_bytes) & mask
-        regs: dict[int, int] = {}
-        for reg, offset, done_pc in profile.trap_saved_slots:
-            if stage.pc >= done_pc:
-                val = read_slot(
-                    read,
-                    live_sp + offset,
-                    word,
-                    endian,
-                    stack_low=task_low,
-                    stack_high=task_high,
-                )
-                if val is None:
-                    return "scheduler-context-unreadable"
-                regs[reg] = val
-            elif reg in snapshot.registers:
-                regs[reg] = snapshot.registers[reg] & mask
-            elif reg in _REQUIRED_RISCV_LIVE_REGS:
-                return "live-registers-unavailable"
-        regs[2] = restored_sp
-        return SchedulerSeed(
-            SeedFrame(pc=resume_pc, sp=restored_sp, regs=regs, source="current"),
-            stage.name,
-            stage.owner,
-            evidence,
-            fault=fault,
-        )
-
-    if stage.name == "trap-prologue-tcb-written":
-        if snapshot.sp != task_top:
-            return "scheduler-saved-sp-inconsistent"
-        if not frame_in_bounds(task_low, task_high, task_top, profile.frame_bytes):
-            return "scheduler-frame-outside-task-stack"
-        regs = {}
-        for reg, offset, _done_pc in profile.trap_saved_slots:
-            val = read_slot(
-                read,
-                task_top + offset,
-                word,
-                endian,
-                stack_low=task_low,
-                stack_high=task_high,
-            )
-            if val is None:
-                return "scheduler-context-unreadable"
-            regs[reg] = val
-        restored_sp = (task_top + profile.frame_bytes) & mask
-        regs[2] = restored_sp
-        return SchedulerSeed(
-            SeedFrame(pc=resume_pc, sp=restored_sp, regs=regs, source="current"),
-            stage.name,
-            stage.owner,
-            evidence,
-            fault=fault,
-        )
-
-    expected_stacked_pc = (
-        (resume_pc + 4) & mask & ~1
-        if not is_interrupt and cause_code != MCAUSE_EXC_ECALL_M
-        else resume_pc
-    )
-
-    if stage.name == "trap-prologue-epc-saved" or (
-        stage.name == "trap-sync-unhandled" and stage.seed == "saved-tcb"
-    ):
-        if stage.name == "trap-sync-unhandled" and snapshot.sp != task_top:
-            return "scheduler-saved-sp-inconsistent"
-        seed, reason = _riscv_decode_task_frame(
-            context,
-            top=task_top,
-            read=read,
-            endian=endian,
-            low=task_low,
-            high=task_high,
-            exit_pc=exit_pc,
-            is_entry=is_entry,
-            allow_unstarted=False,
-        )
-        if seed is None:
-            return reason
-        if (seed.pc & ~1) != expected_stacked_pc:
-            return "exception-context-unproven"
-        if seed.pc != resume_pc:
-            seed = replace(seed, pc=resume_pc)
-        return SchedulerSeed(seed, stage.name, stage.owner, evidence, fault=fault)
-
-    if stage.name in (
-        "trap-sync-dispatch",
-        "trap-sync-unhandled",
-        "switch-before-update",
-    ):
-        if irq_bounds is None:
-            return "exception-stack-bounds-unavailable"
-        if not irq_bounds[0] <= snapshot.sp <= irq_bounds[1]:
-            return "exception-stack-outside-bounds"
-        seed, reason = _riscv_decode_task_frame(
-            context,
-            top=task_top,
-            read=read,
-            endian=endian,
-            low=task_low,
-            high=task_high,
-            exit_pc=exit_pc,
-            is_entry=is_entry,
-            allow_unstarted=False,
-        )
-        if seed is None:
-            return reason
-        if (seed.pc & ~1) != expected_stacked_pc:
-            return "exception-context-unproven"
-        if seed.pc != resume_pc:
-            seed = replace(seed, pc=resume_pc)
-        return SchedulerSeed(seed, stage.name, stage.owner, evidence, fault=fault)
-
-    if stage.name == "switch-after-update":
-        if irq_bounds is None:
-            return "exception-stack-bounds-unavailable"
-        if not irq_bounds[0] <= snapshot.sp <= irq_bounds[1]:
-            return "exception-stack-outside-bounds"
-        seed, reason = _riscv_decode_task_frame(
-            context,
-            top=task_top,
-            read=read,
-            endian=endian,
-            low=task_low,
-            high=task_high,
-            exit_pc=exit_pc,
-            is_entry=is_entry,
-            allow_unstarted=True,
-        )
-        if seed is None:
-            return reason
-        return SchedulerSeed(seed, stage.name, stage.owner, evidence)
-
-    if stage.name == "restore-sp-loaded":
-        if snapshot.sp != task_top:
-            return "scheduler-saved-sp-inconsistent"
-        seed, reason = _riscv_decode_task_frame(
-            context,
-            top=task_top,
-            read=read,
-            endian=endian,
-            low=task_low,
-            high=task_high,
-            exit_pc=exit_pc,
-            is_entry=is_entry,
-            allow_unstarted=True,
-        )
-        if seed is None:
-            return reason
-        if seed.source == "unstarted":
-            return SchedulerSeed(seed, stage.name, stage.owner, evidence)
-        return SchedulerSeed(
-            SeedFrame(pc=seed.pc, sp=seed.sp, regs=seed.regs, source="current"),
-            stage.name,
-            stage.owner,
-            evidence,
-        )
-
-    if stage.name == "restore-sp-popped":
-        expected_sp = (task_top + profile.frame_bytes) & mask
-        if snapshot.sp != expected_sp:
-            return "scheduler-psp-inconsistent"
-        seed, reason = _riscv_decode_task_frame(
-            context,
-            top=task_top,
-            read=read,
-            endian=endian,
-            low=task_low,
-            high=task_high,
-            exit_pc=exit_pc,
-            is_entry=is_entry,
-            allow_unstarted=True,
-        )
-        if seed is None:
-            return reason
-        if (snapshot.mepc & 1) or (snapshot.mepc & mask & ~1) != (seed.pc & ~1):
-            return "scheduler-restore-window-inconsistent"
-        live_regs = {reg: val & mask for reg, val in snapshot.registers.items()}
-        live_regs[2] = expected_sp
-        if seed.source == "unstarted":
-            return SchedulerSeed(
-                SeedFrame(
-                    pc=seed.pc,
-                    sp=expected_sp,
-                    regs=live_regs,
-                    source="unstarted",
-                    root_pc=seed.pc,
-                    root_reason="task-entry",
-                ),
-                stage.name,
-                stage.owner,
-                evidence,
-            )
-        return SchedulerSeed(
-            SeedFrame(pc=seed.pc, sp=expected_sp, regs=live_regs, source="current"),
-            stage.name,
-            stage.owner,
-            evidence,
-        )
-
-    return "scheduler-stage-ambiguous"
-
-
-def riscv_interrupted_frame_matches(
-    top_of_stack: int,
-    low: int | None,
-    high: int | None,
-    snap: RiscvSnapshot,
-    context: SavedStackContext,
-    *,
-    read: Reader,
-    endian: Endian,
-    expected_epc: int,
-    mstatus_offset: int | None = None,
-    exit_pc: int | None = None,
-) -> bool:
-    """Return whether one saved RISC-V task frame matches the interrupted CSR state."""
-    word = snap.xlen // 8
-    frame_size = context.sp_offset
-    status_off = frame_size - word if mstatus_offset is None else mstatus_offset
-    if (
-        low is None
-        or high is None
-        or top_of_stack <= 0
-        or top_of_stack % word != 0
-        or not low <= top_of_stack <= high - frame_size
-        or not 0 <= status_off <= frame_size - word
-    ):
-        return False
-    mask = u_xlen_mask(snap.xlen)
-    byteorder = "little" if endian == "little" else "big"
-    raw = read(top_of_stack, frame_size)
-    if raw is None or len(raw) != frame_size:
-        return False
-    stored_epc = int.from_bytes(raw[0:word], byteorder) & mask
-    if (stored_epc & ~1) != expected_epc:
-        return False
-    stored_mstatus = (
-        int.from_bytes(raw[status_off : status_off + word], byteorder) & mask
-    )
-    if (stored_mstatus & MSTATUS_MPP_MASK) != MSTATUS_MPP_MACHINE:
-        return False
-    seed, _reason = decode_saved_context(
-        context,
-        top_of_stack,
-        read,
-        endian=endian,
-        stack_low=low,
-        stack_high=high,
-        entry_pc=stored_epc,
-        exit_pc=exit_pc,
-    )
-    return seed is not None and seed.source != "unstarted"

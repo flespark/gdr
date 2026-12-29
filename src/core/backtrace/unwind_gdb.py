@@ -181,6 +181,12 @@ def unwind_scheduler_stage(
     allow_frame_pointer: bool = True,
     evidence: str = "",
     unwinder: Callable[..., UnwindResult] = unwind_chain,
+    task_segments: tuple[StackSegment, ...] | None = None,
+    task_current_segment: str | None = None,
+    exception_detector: ExceptionDetector | None = None,
+    exception_hook: ExceptionHook | None = None,
+    exception_guard: TransitionGuard | None = None,
+    stkalign: bool = True,
 ) -> UnwindResult:
     """Unwind active scheduler handler frame(s) and bridge into the task stack."""
     exception_segment = StackSegment(
@@ -192,7 +198,11 @@ def unwind_scheduler_stage(
         stack="main",
         kind="exception",
     )
-    segments: tuple[StackSegment, ...] = (task_segment, exception_segment)
+    seed_segments = task_segments if task_segments is not None else (task_segment,)
+    seed_segment_id = (
+        task_current_segment if task_current_segment is not None else task_segment.ident
+    )
+    segments: tuple[StackSegment, ...] = (*seed_segments, exception_segment)
     if max_depth <= 0:
         return UnwindResult(
             (),
@@ -283,8 +293,12 @@ def unwind_scheduler_stage(
         stack_low=task_segment.low,
         stack_high=task_segment.high,
         allow_frame_pointer=allow_frame_pointer,
-        segments=(task_segment,),
-        current_segment=task_segment.ident,
+        segments=seed_segments,
+        current_segment=seed_segment_id,
+        exception_detector=exception_detector,
+        exception_hook=exception_hook,
+        exception_guard=exception_guard,
+        stkalign=stkalign,
     )
     if not task_result.frames:
         return UnwindResult(
@@ -303,7 +317,7 @@ def unwind_scheduler_stage(
         pc=first_task.pc,
         method="exception",
         lookup_pc=first_task.pc,
-        segment=first_task.segment or task_segment.ident,
+        segment=first_task.segment or seed_segment_id,
         evidence=first_task.evidence,
     )
     tail_frames = tuple(
@@ -311,7 +325,7 @@ def unwind_scheduler_stage(
     )
     transition = SegmentTransition(
         from_segment=exception_segment.ident,
-        to_segment=task_segment.ident,
+        to_segment=seed_segment_id,
         method="exception",
         source=f"scheduler-{handler.stage_name}",
         pc=first_task.pc,
@@ -363,6 +377,12 @@ def unwind_task_or_scheduler_stage(
             allow_frame_pointer=allow_frame_pointer,
             evidence=evidence,
             unwinder=unwinder,
+            task_segments=segments,
+            task_current_segment=current_segment,
+            exception_detector=exception_detector,
+            exception_hook=exception_hook,
+            exception_guard=exception_guard,
+            stkalign=stkalign,
         )
     return unwinder(
         seed,

@@ -71,13 +71,17 @@ _HAS_FULL_BACKTRACE = (
             SPEC.target == "mps2-an386"
             and SPEC.config_variant in {"fpu", "soft", "softfp"}
         )
-        or (SPEC.target == "mps2-an505" and SPEC.config_variant in {"full", "fpu"})
+        or (
+            SPEC.target == "mps2-an505"
+            and SPEC.config_variant in {"full", "fpu", "mpu-fpu"}
+        )
         or (
             SPEC.target not in {"mps2-an386", "mps2-an505"}
             and SPEC.config_variant == "full"
         )
     )
-) or (SPEC.target == "mps2-an521" and SPEC.config_variant in {"smp", "smp-fpu"})
+) or (SPEC.target == "mps2-an521" and SPEC.config_variant in {"smp", "smp-fpu", "mpu"})
+_IS_MPU = SPEC.config_variant in {"mpu", "mpu-fpu"}
 _ABI = "aapcs32-vfp" if SPEC.config_variant in {"fpu", "mpu-fpu"} else "aapcs32"
 _TIMER0_EXC = 19 if SPEC.target in {"mps2-an505", "mps2-an521"} else 24
 _TIMER1_EXC = 20 if SPEC.target in {"mps2-an505", "mps2-an521"} else 25
@@ -98,12 +102,16 @@ _PORT_SPECS = {
     ),
     "microbit": ("arm-cm0", 0x24, 0x04, True),
     "mps2-an505": (
-        ("arm-cm33-fpu", 0x28, 0x08, True)
+        ("arm-cm33-mpu-fpu", 0x28, 0x08, True)
+        if SPEC.config_variant == "mpu-fpu"
+        else ("arm-cm33-fpu", 0x28, 0x08, True)
         if SPEC.config_variant in {"fpu", "softfp"}
         else ("arm-cm33", 0x28, 0x08, True)
     ),
     "mps2-an521": (
-        ("arm-cm33-smp-fpu", 0x28, 0x08, True)
+        ("arm-cm33-mpu", 0x28, 0x08, True)
+        if SPEC.config_variant == "mpu"
+        else ("arm-cm33-smp-fpu", 0x28, 0x08, True)
         if SPEC.config_variant == "smp-fpu"
         else ("arm-cm33-smp", 0x28, 0x08, True)
     ),
@@ -127,15 +135,15 @@ def _recorded_bounds() -> bool:
 def _irq_skip(*, fpu_only: bool = False):
     return pytest.mark.skipif(
         not _HAS_FULL_BACKTRACE
-        or (fpu_only and SPEC.config_variant not in {"fpu", "softfp"}),
+        or (fpu_only and SPEC.config_variant not in {"fpu", "softfp", "mpu-fpu"}),
         reason="requires a FreeRTOS ARM M-profile full/fpu IRQ fixture lane",
     )
 
 
 def _sched_skip():
     return pytest.mark.skipif(
-        not _HAS_FULL_BACKTRACE,
-        reason="requires a FreeRTOS ARM M-profile full/fpu scheduler fixture lane",
+        not _HAS_FULL_BACKTRACE or _IS_MPU,
+        reason="requires a FreeRTOS ARM M-profile non-MPU full/fpu scheduler fixture lane",
     )
 
 
@@ -197,6 +205,97 @@ address = int(gdb.parse_and_eval("&{name}"))
 gdb.selected_inferior().write_memory(address, ({value}).to_bytes(4, "little"))
 """
     )
+
+
+def _tcb_address(session, task: str) -> int:
+    return json_line(
+        session.run_python(
+            f"""
+import gdb, json
+from core.adapter import active
+from freertos.adapter import find_task
+print(json.dumps({{"tcb": int(find_task({task!r}, active().layout).address)}}))
+"""
+        )
+    )["tcb"]
+
+
+def _tcb_metadata(session, task: str) -> dict:
+    return json_line(
+        session.run_python(
+            f"""
+import gdb, json
+from core.adapter import active
+from freertos.adapter import find_task
+
+task = find_task({task!r}, active().layout)
+value = gdb.parse_and_eval(f"(struct tskTaskControlBlock*){{int(task.address):#x}}")
+settings = value["xMPUSettings"]
+info = settings["xSystemCallStackInfo"]
+frame = gdb.newest_frame()
+psp = int(frame.read_register("psp"))
+buffer = info["ulSystemCallStackBuffer"].address
+size = info["ulSystemCallStackBuffer"].type.sizeof
+print(json.dumps({{
+    "tcb": int(task.address),
+    "top": int(value["pxTopOfStack"]),
+    "flags": int(settings["ulTaskFlags"]),
+    "pul_task_stack": int(info["pulTaskStack"]),
+    "entry_lr": int(info["ulLinkRegisterAtSystemCallEntry"]),
+    "entry_psplim": int(info["ulStackLimitRegisterAtSystemCallEntry"]),
+    "syscall_low": int(buffer),
+    "syscall_high": int(buffer) + int(size),
+    "stack_low": int(value["pxStack"]),
+    "stack_high": int(value["pxEndOfStack"]) + 4,
+    "psp": psp,
+    "saved_psp": int.from_bytes(
+        bytes(gdb.selected_inferior().read_memory(int(value["pxTopOfStack"]) - 16, 4)),
+        "little",
+    ),
+    "saved_psplim": int.from_bytes(
+        bytes(gdb.selected_inferior().read_memory(int(value["pxTopOfStack"]) - 12, 4)),
+        "little",
+    ),
+    "psplim": int(frame.read_register("psplim")),
+    "control": int(frame.read_register("control")),
+}}))
+"""
+        )
+    )
+
+
+def _stop_at_mpu_unpriv_syscall(
+    session,
+    symbol: str,
+    *,
+    mode: int | None = None,
+    padding: bool | None = None,
+    attempts: int = 40,
+) -> dict:
+    """Halt at *symbol* while the unprivileged MPU task owns the CPU."""
+    _halt(session)
+    if mode is not None:
+        _write_u32(session, "gdr_mpu_mode", mode)
+    _write_u32(session, "gdr_fault_gate", 0)
+    _write_u32(session, "gdr_mpu_syscall_irq_gate", 0)
+    tcb = _tcb_address(session, "gdr_mpu_unpriv")
+    last: object = None
+    for _ in range(attempts):
+        bp = session.run(f"tbreak {symbol} if (unsigned long)pxCurrentTCB == {tcb:#x}")
+        assert "Temporary breakpoint" in bp, bp
+        out = session.run("continue", timeout=30)
+        assert "breakpoint" in out.lower(), out
+        name = current_task_name(session)
+        meta = _tcb_metadata(session, "gdr_mpu_unpriv")
+        last = (name, meta["pul_task_stack"], meta["flags"], meta["psp"])
+        if name != "gdr_mpu_unpriv":
+            continue
+        if meta["pul_task_stack"] == 0:
+            continue
+        if padding is not None and bool(meta["flags"] & 1) is not padding:
+            continue
+        return meta
+    raise AssertionError(f"did not halt {symbol} in gdr_mpu_unpriv syscall: {last!r}")
 
 
 @contextlib.contextmanager
@@ -368,6 +467,10 @@ def _assert_psp_frame(state: dict, tcb_name: str) -> None:
     assert frame[6] & 1 == 0, state
 
 
+_FAULT_TASK = "gdr_mpu_unpriv" if _IS_MPU else "gdr_fault"
+_FAULT_FUNC = "gdr_mpu_unpriv_task" if _IS_MPU else "gdr_fault_task"
+
+
 def _stop_at_fault(session, leaf: str) -> None:
     _stop_at(session, leaf)
     _stop_at(session, "HardFault_Handler")
@@ -380,7 +483,7 @@ def _seed_secondary_ready(session) -> None:
     the primary core would wait forever in xPortStartScheduler before any
     first-start breakpoint is reached.
     """
-    if SPEC.target != "mps2-an521":
+    if SPEC.target != "mps2-an521" or SPEC.config_variant not in {"smp", "smp-fpu"}:
         return
     session.run_python(
         """
@@ -1446,6 +1549,147 @@ def test_nested_irq_requesting_scheduling_keeps_the_interrupted_task_owner(
         _finish_cycle(gdb_session)
 
 
+@pytest.mark.skipif(not _IS_MPU, reason="requires a FreeRTOS Armv8-M MPU v2 fixture")
+def test_mpu_scheduler_save_partial_switch_and_restore_stages(gdb_session):
+    """Walk MPU v2 PendSV stages across save-copy, switch, and restore."""
+    prof = _profile()
+    sched_handle = "gdr_sched_task_handle"
+    with _with_sched_gate(gdb_session, 1):
+        state = _wait_stage(
+            gdb_session,
+            prof.pendsv_entry,
+            lambda item: (
+                item["current"] == item["handles"][sched_handle]
+                and item["phase"] == 1
+                and item["yield_count"] >= 1
+            ),
+        )
+        assert state["pc"] == prof.pendsv_entry, state
+        data = _backtrace(gdb_session, "gdr_sched")
+        assert data["source"] == "current" and data["complete"], data
+        assert data["stop_reason"] == "task-exit", data
+        assert "stage=pendsv-entry" in " ".join(data["messages"]), data
+
+        state = _wait_stage(
+            gdb_session,
+            prof.pendsv_save_pending,
+            lambda item: item["current"] == item["handles"][sched_handle],
+        )
+        data = _backtrace(gdb_session, "gdr_sched")
+        assert data["complete"] and data["stop_reason"] == "task-exit", data
+        assert "stage=pendsv-save-pending" in " ".join(data["messages"]), data
+
+        assert prof.pendsv_save_partial is not None
+        state = _wait_stage(
+            gdb_session,
+            prof.pendsv_save_partial,
+            lambda item: item["current"] == item["handles"][sched_handle],
+        )
+        assert state["pc"] == prof.pendsv_save_partial, state
+        gdb_session.run("stepi", timeout=10)
+        clobbered = _state(gdb_session)
+        assert clobbered["pc"] != prof.pendsv_save_partial, clobbered
+        probe = json_line(
+            gdb_session.run_python(
+                """
+import gdb, json
+from core.adapter import active
+from freertos.adapter import find_task
+task = find_task("gdr_sched", active().layout)
+value = gdb.parse_and_eval(f"(struct tskTaskControlBlock*){int(task.address):#x}")
+context = value["xMPUSettings"]["ulContext"]
+print(json.dumps({
+    "saved": [int(context[index]) for index in range(8)],
+    "live": [int(gdb.parse_and_eval(f"$r{index}")) & 0xFFFFFFFF for index in range(4, 12)],
+}))
+"""
+            )
+        )
+        assert probe["live"] != probe["saved"], probe
+        data = _backtrace(gdb_session, "gdr_sched")
+        assert data["complete"] and data["stop_reason"] == "task-exit", data
+        assert "stage=pendsv-save-partial" in " ".join(data["messages"]), data
+        symbols = [frame["symbol"] or "" for frame in data["frames"]]
+        assert any("gdr_sched_task" in name for name in symbols), symbols
+
+        for attribute, name in (
+            ("pendsv_writeback", "pendsv-writeback"),
+            ("pendsv_switch_call", "pendsv-switch-call"),
+        ):
+            state = _wait_stage(
+                gdb_session,
+                getattr(prof, attribute),
+                lambda item: item["current"] == item["handles"][sched_handle],
+            )
+            data = _backtrace(gdb_session, "gdr_sched")
+            assert data["complete"] and data["stop_reason"] == "task-exit", data
+            assert "stage=" + name in " ".join(data["messages"]), data
+            _assert_no_cross_task(data["frames"], "gdr_sched_task", "gdr_sched_tick_hi")
+
+        state = _wait_stage(
+            gdb_session,
+            prof.switch_entry,
+            lambda item: item["current"] == item["handles"][sched_handle],
+        )
+        data = _backtrace(gdb_session, "gdr_sched")
+        assert data["source"] == "saved" and data["complete"], data
+        assert "stage=switch-entry" in " ".join(data["messages"]), data
+        if prof.switch_update is not None:
+            state = _wait_stage(
+                gdb_session,
+                prof.switch_update,
+                lambda item: item["current"] == item["handles"][sched_handle],
+            )
+            data = _backtrace(gdb_session, "gdr_sched")
+            assert data["source"] == "saved" and data["complete"], data
+            assert "stage=switch-before-update" in " ".join(data["messages"]), data
+            _cross_switch_update(gdb_session, prof)
+        else:
+            _wait_stage(
+                gdb_session,
+                prof.switch_entry,
+                lambda item: item["current"] == item["handles"][sched_handle],
+            )
+            _step_until_current(gdb_session, "gdr_sched_first_handle")
+        after = _state(gdb_session)
+        incoming_name = current_task_name(gdb_session)
+        incoming_handle = after["current"]
+        data = _backtrace(gdb_session, incoming_name)
+        assert data["source"] in {"saved", "unstarted", "current"}, data
+        assert data["complete"], data
+        assert data["stop_reason"] in {"task-exit", "task-entry"}, data
+        assert "stage=switch-after-update" in " ".join(data["messages"]), data
+
+        for attribute, name in (
+            ("pendsv_program_mpu", "pendsv-program-mpu"),
+            ("pendsv_restore_context", "pendsv-restore-context"),
+            ("pendsv_select", "pendsv-select"),
+            ("pendsv_saved_sp", "pendsv-saved-sp"),
+            ("pendsv_restored_pending_psp", "pendsv-restore-general-regs"),
+            ("pendsv_restore_context_done", "pendsv-restore-context-done"),
+        ):
+            state = _wait_stage(
+                gdb_session,
+                getattr(prof, attribute),
+                lambda item: item["current"] == incoming_handle,
+            )
+            data = _backtrace(gdb_session, incoming_name)
+            assert data["complete"], (name, data)
+            assert data["stop_reason"] in {"task-exit", "task-entry"}, (name, data)
+            assert "stage=" + name in " ".join(data["messages"]), (name, data)
+
+        state = _wait_stage(
+            gdb_session,
+            prof.pendsv_exception_return,
+            lambda item: item["current"] == incoming_handle,
+        )
+        data = _backtrace(gdb_session, incoming_name)
+        assert data["complete"], data
+        assert data["stop_reason"] in {"task-exit", "task-entry"}, data
+        assert "stage=pendsv-exception-return" in " ".join(data["messages"]), data
+        _finish_cycle(gdb_session)
+
+
 @_sched_skip()
 def test_unsupported_and_mismatched_scheduler_stops_are_refused(gdb_session):
     """Verify live ambiguous-PC refusal plus synthetic profile-mismatch refusal."""
@@ -1494,6 +1738,102 @@ def test_irq_saved_paths_still_complete_while_stopped_in_a_scheduler_stage(
         symbols = [frame["symbol"] or "" for frame in data["frames"]]
         assert any("gdr_ready_task" in name for name in symbols), symbols
         _finish_cycle(gdb_session)
+
+
+@pytest.mark.skipif(not _IS_MPU, reason="requires a FreeRTOS Armv8-M MPU v2 fixture")
+def test_mpu_first_start_restore_and_incoming_unstarted(first_start_session):
+    """Verify MPU v2 first-start restore and incoming unstarted stages."""
+    session = first_start_session
+    prof = _profile()
+
+    def _stop_at_addr(addr: int) -> str:
+        out = session.run(f"tbreak *{addr:#x}")
+        assert "Temporary breakpoint" in out, out
+        return session.run("continue", timeout=30)
+
+    output = _stop_at_addr(prof.svc_entry)
+    assert "breakpoint" in output.lower(), output
+    state = _state(session)
+    assert state["pc"] == prof.svc_entry, state
+    assert state["xpsr"] & 0x1FF == 11, state
+    assert state["xpsr"] & _T_BIT, state
+    first_name = current_task_name(session)
+    assert first_name == "gdr_sched_first", first_name
+    first_tcb = state["tcbs"]["gdr_sched_first_handle"]
+    initial_pc = first_tcb["frame"][6] & ~1
+    data = _backtrace(session, first_name)
+    assert data["source"] == "unstarted", data
+    assert data["complete"] and data["stop_reason"] == "task-entry", data
+    assert data["frames"][0]["pc"] == prof.svc_entry, data
+    assert data["frames"][1]["pc"] == initial_pc, data
+    assert data["frames"][1]["method"] == "exception", data
+    assert "stage=svc-entry" in " ".join(data["messages"]), data
+
+    for attribute, name in (
+        ("svc_saved_sp", "svc-saved-sp"),
+        ("svc_restored_pending_psp", "svc-restore-general-regs"),
+        ("svc_restore_context_done", "svc-restore-context-done"),
+        ("svc_psp_written", "svc-psp-written"),
+        ("svc_exception_return", "svc-exception-return"),
+    ):
+        address = getattr(prof, attribute)
+        assert address is not None, attribute
+        output = _stop_at_addr(address)
+        assert "breakpoint" in output.lower(), output
+        cur = _state(session)
+        assert cur["pc"] == address, (name, cur)
+        data = _backtrace(session, first_name)
+        assert data["complete"] and data["source"] == "unstarted", (
+            name,
+            data["stop_reason"],
+            data["source"],
+            data["messages"],
+            [(f["pc"], f["symbol"]) for f in data["frames"]],
+            cur.get("regs"),
+        )
+        assert data["stop_reason"] == "task-entry", (name, data)
+        assert data["frames"][0]["pc"] == address, (name, data)
+        assert data["frames"][1]["pc"] == initial_pc, (name, data)
+        assert data["frames"][1]["method"] == "exception", (name, data)
+        assert "stage=" + name in " ".join(data["messages"]), (name, data)
+
+    session.run("stepi", timeout=10)
+    returned = _state(session)
+    assert returned["pc"] != prof.svc_exception_return, returned
+    assert current_task_name(session) == first_name, returned
+
+    output = _stop_at_addr(prof.pendsv_after_switch)
+    assert "breakpoint" in output.lower(), output
+    incoming_name = current_task_name(session)
+    assert incoming_name and incoming_name != first_name, incoming_name
+    data = _backtrace(session, incoming_name)
+    assert data["source"] == "unstarted", (incoming_name, data)
+    assert data["complete"] and data["stop_reason"] == "task-entry", data
+    assert data["frames"][0]["pc"] == prof.pendsv_after_switch, data
+    assert data["frames"][1]["method"] == "exception", data
+    entry_pc = data["frames"][1]["pc"]
+    assert "stage=pendsv-after-switch" in " ".join(data["messages"]), data
+
+    for attribute, name in (
+        ("pendsv_program_mpu", "pendsv-program-mpu"),
+        ("pendsv_restore_context", "pendsv-restore-context"),
+        ("pendsv_select", "pendsv-select"),
+        ("pendsv_saved_sp", "pendsv-saved-sp"),
+        ("pendsv_restored_pending_psp", "pendsv-restore-general-regs"),
+        ("pendsv_restore_context_done", "pendsv-restore-context-done"),
+        ("pendsv_exception_return", "pendsv-exception-return"),
+    ):
+        address = getattr(prof, attribute)
+        assert address is not None, attribute
+        output = _stop_at_addr(address)
+        assert "breakpoint" in output.lower(), output
+        data = _backtrace(session, incoming_name)
+        assert data["source"] == "unstarted", (name, data)
+        assert data["complete"] and data["stop_reason"] == "task-entry", (name, data)
+        assert data["frames"][0]["pc"] == address, (name, data)
+        assert data["frames"][1]["pc"] == entry_pc, (name, data)
+        assert data["frames"][1]["method"] == "exception", (name, data)
+        assert "stage=" + name in " ".join(data["messages"]), (name, data)
 
 
 @_sched_skip()
@@ -1670,7 +2010,7 @@ def test_precise_usagefault_escalation_is_synchronous(gdb_session):
         assert raw["stack_base"] <= raw["psp"] < raw["stack_high"], raw
         assert raw["cfsr"] & 0x00010000 and raw["hfsr"] & 0x40000000, raw
 
-        data = _trace_active(gdb_session, "gdr_fault")
+        data = _trace_active(gdb_session, _FAULT_TASK)
         assert data["complete"] and data["stop_reason"] == "synchronous-fault", data
         evidence = " ".join(data["messages"])
         assert "synchronous fault" in evidence and "UNDEFINSTR" in evidence, data
@@ -1693,13 +2033,23 @@ def test_precise_memmanage_fault_reports_the_blocked_region(gdb_session):
         assert raw["xpsr"] & 0x1FF == 4, raw
         assert "gdr_fault_memmanage_leaf" in raw["frame_pc_symbol"], raw
         assert raw["cfsr"] & 0x00000002 and raw["cfsr"] & 0x00000080, raw
-        assert mmfar == 0x60000000, hex(mmfar)
 
-        data = _trace_active(gdb_session, "gdr_fault")
+        data = _trace_active(gdb_session, _FAULT_TASK)
         assert data["complete"] and data["stop_reason"] == "synchronous-fault", data
         evidence = " ".join(data["messages"])
         assert "MemManage" in evidence and "DACCVIOL" in evidence, data
-        assert "MMFAR=0x60000000" in evidence, data
+        if _IS_MPU:
+            expected_mmfar = int(
+                gdb_session.run("p/x (unsigned int)&gdr_mpu_ro_region")
+                .split("=")[1]
+                .strip(),
+                16,
+            )
+            assert mmfar == expected_mmfar, (hex(mmfar), hex(expected_mmfar))
+            assert f"MMFAR={expected_mmfar:#x}" in evidence, data
+        else:
+            assert mmfar == 0x60000000, hex(mmfar)
+            assert "MMFAR=0x60000000" in evidence, data
         transitions = _exception_frames(data)
         assert len(transitions) == 1 and transitions[0]["pc"] == raw["frame_pc"], data
 
@@ -1719,7 +2069,7 @@ def test_precise_bus_fault_reports_the_faulting_data_address(gdb_session):
         assert raw["cfsr"] & 0x00000200 and raw["cfsr"] & 0x00008000, raw
         assert bfar == _BUS_FAULT_ADDR, hex(bfar)
 
-        data = _trace_active(gdb_session, "gdr_fault")
+        data = _trace_active(gdb_session, _FAULT_TASK)
         assert data["complete"] and data["stop_reason"] == "synchronous-fault", data
         evidence = " ".join(data["messages"])
         assert "PRECISERR" in evidence and f"BFAR={_BUS_FAULT_ADDR:#x}" in evidence, (
@@ -1733,8 +2083,8 @@ def test_precise_bus_fault_reports_the_faulting_data_address(gdb_session):
 def test_m0_hardfault_without_cfsr_is_imprecise(gdb_session):
     with _with_gate(gdb_session, "gdr_fault_gate"):
         _stop_at(gdb_session, "HardFault_Handler")
-        data = _backtrace(gdb_session, "gdr_fault")
-        assert data["task"] == "gdr_fault" and data["architecture"] == _ISA, data
+        data = _backtrace(gdb_session, _FAULT_TASK)
+        assert data["task"] == _FAULT_TASK and data["architecture"] == _ISA, data
         assert not data["complete"], data
         assert data["stop_reason"] == "fault-frame-imprecise", data
         assert data["frames"] == [], data
@@ -1744,7 +2094,7 @@ def test_m0_hardfault_without_cfsr_is_imprecise(gdb_session):
 def test_fault_backtrace_preserves_target_registers_and_stack_memory(gdb_session):
     with _with_gate(gdb_session, "gdr_fault_gate"):
         _stop_at_fault(gdb_session, "gdr_fault_ud_stop")
-        result = verify_readonly_backtrace(gdb_session, "gdr_fault", include_tick=False)
+        result = verify_readonly_backtrace(gdb_session, _FAULT_TASK, include_tick=False)
         assert result["unchanged"] is True, result
         assert result["stop"] == "synchronous-fault", result
         assert result["events"] == [], result
@@ -1755,7 +2105,7 @@ def test_fault_backtrace_inside_handler_callee_unwinds_msp_and_psp_frames(gdb_se
     with _with_gate(gdb_session, "gdr_fault_gate"):
         _stop_at(gdb_session, "gdr_fault_ud_stop")
         _stop_at(gdb_session, "gdr_fault_frame")
-        hf_data = _trace_active(gdb_session, "gdr_fault")
+        hf_data = _trace_active(gdb_session, _FAULT_TASK)
         assert hf_data["complete"] and hf_data["stop_reason"] == "synchronous-fault", (
             hf_data
         )
@@ -1771,13 +2121,13 @@ def test_fault_backtrace_inside_handler_callee_unwinds_msp_and_psp_frames(gdb_se
             faulting_index = 1
         assert hf_data["frames"][faulting_index]["method"] == "exception", hf_data
         assert "gdr_fault_undefinstr_leaf" in hf_symbols[faulting_index], hf_symbols
-        assert any("gdr_fault_task" in sym for sym in hf_symbols), hf_symbols
+        assert any(_FAULT_FUNC in sym for sym in hf_symbols), hf_symbols
 
         if _ISA in _MM_ISAS:
             _stop_at(gdb_session, "gdr_fault_mm_stop")
             _stop_at(gdb_session, "MemManage_Handler")
             _stop_at(gdb_session, "gdr_fault_frame")
-            mm_data = _trace_active(gdb_session, "gdr_fault")
+            mm_data = _trace_active(gdb_session, _FAULT_TASK)
             assert (
                 mm_data["complete"] and mm_data["stop_reason"] == "synchronous-fault"
             ), mm_data
@@ -1790,7 +2140,7 @@ def test_fault_backtrace_inside_handler_callee_unwinds_msp_and_psp_frames(gdb_se
                 faulting_index = 1
             assert mm_data["frames"][faulting_index]["method"] == "exception", mm_data
             assert "gdr_fault_memmanage_leaf" in mm_symbols[faulting_index], mm_symbols
-            assert any("gdr_fault_task" in sym for sym in mm_symbols), mm_symbols
+            assert any(_FAULT_FUNC in sym for sym in mm_symbols), mm_symbols
 
 
 @_irq_skip()
@@ -2576,6 +2926,134 @@ print(json.dumps({{
     finally:
         _clear_breakpoints(gdb_session)
         gdb_session.run("set var gdr_irq_hold = 0")
+
+
+@pytest.mark.skipif(not _IS_MPU, reason="requires a FreeRTOS Armv8-M MPU v2 fixture")
+def test_mpu_unpriv_saved_in_syscall_unwinds_across_bridge(gdb_session):
+    """A task blocked inside an SVC system call bridges to its primary stack."""
+    session = gdb_session
+    _halt(session)
+    _write_u32(session, "gdr_mpu_mode", 0)
+    _write_u32(session, "gdr_fault_gate", 0)
+    _write_u32(session, "gdr_mpu_syscall_irq_gate", 0)
+    meta = None
+    for _ in range(40):
+        _stop_at(session, "gdr_irq_cycle_done")
+        meta = _tcb_metadata(session, "gdr_mpu_unpriv")
+        if meta["pul_task_stack"] != 0:
+            break
+    assert meta is not None and meta["pul_task_stack"] != 0, meta
+    assert meta["syscall_low"] <= meta["saved_psp"] <= meta["syscall_high"], meta
+    assert meta["flags"] & 1 == 0, meta
+    assert meta["saved_psplim"] == 0 or (
+        meta["syscall_low"] <= meta["saved_psplim"] <= meta["saved_psp"]
+    ), meta
+    restored = meta["pul_task_stack"]
+    assert meta["stack_low"] <= restored <= meta["stack_high"], meta
+    assert meta["entry_psplim"] == 0 or (
+        meta["stack_low"] <= meta["entry_psplim"] <= restored
+    ), meta
+    data = _backtrace(session, "gdr_mpu_unpriv")
+    assert data["source"] == "saved", data
+    assert data["complete"] and data["stop_reason"] == "task-exit", data
+    symbols = [frame["symbol"] or "" for frame in data["frames"]]
+    assert any("MPU_vTaskDelayImpl" in name for name in symbols), symbols
+    assert any("gdr_mpu_unpriv_task" in name for name in symbols), symbols
+    messages = " ".join(data["messages"])
+    assert "task-syscall -> task:" in messages, messages
+    assert "syscall-exit" in messages, messages
+    assert any(frame["method"] == "exception" for frame in data["frames"]), data
+    _clear_breakpoints(session)
+
+
+@pytest.mark.skipif(not _IS_MPU, reason="requires a FreeRTOS Armv8-M MPU v2 fixture")
+def test_mpu_unpriv_live_in_syscall_and_padding_bridge(gdb_session):
+    """Live syscall execution bridges on both aligned and padded task frames."""
+    session = gdb_session
+    try:
+        for mode, padding in ((0, False), (1, True)):
+            meta = _stop_at_mpu_unpriv_syscall(
+                session, "MPU_vTaskDelayImpl", mode=mode, padding=padding
+            )
+            assert meta["syscall_low"] <= meta["psp"] <= meta["syscall_high"], meta
+            assert bool(meta["flags"] & 1) is padding, meta
+            assert meta["syscall_low"] <= meta["psplim"] <= meta["psp"], meta
+            restored = meta["pul_task_stack"] + (4 if padding else 0)
+            assert meta["stack_low"] <= restored <= meta["stack_high"], meta
+            assert meta["entry_psplim"] == 0 or (
+                meta["stack_low"] <= meta["entry_psplim"] <= restored
+            ), meta
+            data = _trace_active(session, "gdr_mpu_unpriv")
+            assert data["complete"] and data["stop_reason"] == "task-exit", (
+                data["stop_reason"],
+                data["messages"],
+                [(f["pc"], f["symbol"], f["method"]) for f in data["frames"]],
+            )
+            symbols = [frame["symbol"] or "" for frame in data["frames"]]
+            assert any("MPU_vTaskDelayImpl" in name for name in symbols), symbols
+            assert any("gdr_mpu_unpriv_task" in name for name in symbols), symbols
+            messages = " ".join(data["messages"])
+            assert "task-syscall -> task:" in messages, messages
+            assert "syscall-exit" in messages, messages
+    finally:
+        _clear_breakpoints(session)
+        _write_u32(session, "gdr_mpu_mode", 0)
+
+
+@pytest.mark.skipif(not _IS_MPU, reason="requires a FreeRTOS Armv8-M MPU v2 fixture")
+def test_mpu_unpriv_irq_in_syscall_unwinds_three_segments(gdb_session):
+    """A timer IRQ preempting a system call crosses MSP, syscall, and task stacks."""
+    session = gdb_session
+    try:
+        _halt(session)
+        _write_u32(session, "gdr_mpu_mode", 0)
+        _write_u32(session, "gdr_fault_gate", 0)
+        _write_u32(session, "gdr_mpu_syscall_irq_gate", 1)
+        _stop_at(session, "gdr_mpu_syscall_irq_stop")
+        raw = json_line(
+            session.run_python(
+                """
+import gdb, json
+frame = gdb.newest_frame()
+xpsr = int(frame.read_register("xpsr"))
+print(json.dumps({
+    "ipsr": xpsr & 0x1FF,
+    "psp": int(frame.read_register("psp")),
+    "msp": int(frame.read_register("msp")),
+}))
+"""
+            )
+        )
+        assert raw["ipsr"] == _TIMER0_EXC, raw
+        meta = _tcb_metadata(session, "gdr_mpu_unpriv")
+        assert meta["pul_task_stack"] != 0, meta
+        assert meta["syscall_low"] <= raw["psp"] <= meta["syscall_high"], (meta, raw)
+        data = _trace_active(session, "gdr_mpu_unpriv")
+        assert data["complete"] and data["stop_reason"] == "task-exit", (
+            data["stop_reason"],
+            data["messages"],
+            [(f["pc"], f["symbol"], f["method"]) for f in data["frames"]],
+        )
+        symbols = [frame["symbol"] or "" for frame in data["frames"]]
+        assert any("Timer0_Handler" in name for name in symbols), symbols
+        assert any("MPU_vTaskDelayImpl" in name for name in symbols), symbols
+        assert any("gdr_mpu_unpriv_task" in name for name in symbols), symbols
+        messages = " ".join(data["messages"])
+        assert (
+            f"exception transition exception:{_TIMER0_EXC} -> task-syscall" in messages
+        ), messages
+        assert "task-syscall -> task:" in messages, messages
+        assert "syscall-exit" in messages, messages
+        methods = [frame["method"] for frame in data["frames"]]
+        assert methods.count("exception") >= 2, data["frames"]
+    finally:
+        _clear_breakpoints(session)
+        _write_u32(session, "gdr_mpu_syscall_irq_gate", 0)
+        with contextlib.suppress(AssertionError, RuntimeError, pexpect.TIMEOUT):
+            session.run("tbreak gdr_irq_cycle_done")
+            out = session.run("continue", timeout=20)
+            assert "breakpoint" in out.lower(), out
+            _clear_breakpoints(session)
 
 
 def _elf_dir(session) -> str:

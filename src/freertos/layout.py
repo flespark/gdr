@@ -515,6 +515,33 @@ def build_layout(
         tcb_fields["stack_end"] = StructField((cfg.stack_end_field,))
     if cfg.mpu_context:
         tcb_fields["mpu_context"] = StructField(("xMPUSettings", "ulContext"))
+        tcb_fields["mpu_task_flags"] = StructField(("xMPUSettings", "ulTaskFlags"))
+        tcb_fields["syscall_stack_buffer"] = StructField(
+            ("xMPUSettings", "xSystemCallStackInfo", "ulSystemCallStackBuffer")
+        )
+        tcb_fields["syscall_stack_top"] = StructField(
+            ("xMPUSettings", "xSystemCallStackInfo", "pulSystemCallStack")
+        )
+        tcb_fields["syscall_stack_limit"] = StructField(
+            ("xMPUSettings", "xSystemCallStackInfo", "pulSystemCallStackLimit")
+        )
+        tcb_fields["syscall_task_stack"] = StructField(
+            ("xMPUSettings", "xSystemCallStackInfo", "pulTaskStack")
+        )
+        tcb_fields["syscall_entry_lr"] = StructField(
+            (
+                "xMPUSettings",
+                "xSystemCallStackInfo",
+                "ulLinkRegisterAtSystemCallEntry",
+            )
+        )
+        tcb_fields["syscall_entry_psplim"] = StructField(
+            (
+                "xMPUSettings",
+                "xSystemCallStackInfo",
+                "ulStackLimitRegisterAtSystemCallEntry",
+            )
+        )
     if cfg.tls_field:
         tcb_fields["tls"] = StructField((cfg.tls_field,))
     if cfg.smp:

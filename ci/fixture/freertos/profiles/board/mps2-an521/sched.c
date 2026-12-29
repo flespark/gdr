@@ -125,11 +125,7 @@ void gdr_sched_timer1_isr(void)
 BaseType_t gdr_sched_timer0_begin(void)
 {
     gdr_sched_timer_stop(gdr_sched_timer0);
-#if (configNUMBER_OF_CORES > 1)
-    TaskHandle_t current = pxCurrentTCBs[0];
-#else
-    TaskHandle_t current = pxCurrentTCB;
-#endif
+    TaskHandle_t current = xTaskGetCurrentTaskHandle();
     if (current != gdr_sched_task_handle) {
         gdr_sched_timer_arm(gdr_sched_timer0, 4000U);
         return pdFALSE;
@@ -188,16 +184,21 @@ __attribute__((noinline, used)) static void gdr_sched_task(void *argument)
 
 void gdr_sched_fixture_start(void)
 {
+#if (configENABLE_MPU == 1)
+    const UBaseType_t priv = portPRIVILEGE_BIT;
+#else
+    const UBaseType_t priv = 0U;
+#endif
     BaseType_t ok = xTaskCreate(gdr_sched_first_task, "gdr_sched_first", 192,
-                                NULL, 5, &gdr_sched_first_handle);
+                                NULL, 5 | priv, &gdr_sched_first_handle);
     configASSERT(ok == pdPASS);
-    ok = xTaskCreate(gdr_sched_irq_hi_task, "gdr_sched_irq", 192, NULL, 4,
-                     &gdr_sched_irq_handle);
+    ok = xTaskCreate(gdr_sched_irq_hi_task, "gdr_sched_irq", 192, NULL,
+                     4 | priv, &gdr_sched_irq_handle);
     configASSERT(ok == pdPASS);
-    ok = xTaskCreate(gdr_sched_tick_hi_task, "gdr_sched_tick", 192, NULL, 4,
-                     &gdr_sched_tick_handle);
+    ok = xTaskCreate(gdr_sched_tick_hi_task, "gdr_sched_tick", 192, NULL,
+                     4 | priv, &gdr_sched_tick_handle);
     configASSERT(ok == pdPASS);
-    ok = xTaskCreate(gdr_sched_task, "gdr_sched", 192, NULL, 3,
+    ok = xTaskCreate(gdr_sched_task, "gdr_sched", 192, NULL, 3 | priv,
                      &gdr_sched_task_handle);
     configASSERT(ok == pdPASS);
 #if (configNUMBER_OF_CORES > 1)

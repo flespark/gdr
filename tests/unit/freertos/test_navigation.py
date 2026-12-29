@@ -1524,6 +1524,72 @@ def test_saved_context_bounds_requires_an_address_and_a_size(monkeypatch):
     assert navigation.saved_context_bounds(object(), layout) == (None, None)
 
 
+def test_mpu_syscall_context_reads_buffer_and_flags(monkeypatch):
+    """The MPU v2 syscall reader decodes the buffer span and padding flag."""
+    layout = build_layout(FreeRtosConfig(mpu_context=True), (11, 3, 1))
+    buffer = types.SimpleNamespace(type="array")
+    values = {
+        "syscall_stack_buffer": buffer,
+        "syscall_task_stack": 0x20001020,
+        "syscall_entry_lr": 0x10001235,
+        "syscall_entry_psplim": 0x20000800,
+        "mpu_task_flags": 1,
+    }
+    monkeypatch.setattr(
+        navigation,
+        "read_field",
+        lambda _value, _sl, field: values[field],
+    )
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x20002000)
+    monkeypatch.setattr(navigation, "type_size", lambda _type: 0x200)
+    context = navigation.mpu_syscall_context(object(), layout)
+    assert context == navigation.MpuSyscallContext(
+        syscall_low=0x20002000,
+        syscall_high=0x20002200,
+        pul_task_stack=0x20001020,
+        entry_lr=0x10001235,
+        entry_psplim=0x20000800,
+        has_padding=True,
+    )
+    values["mpu_task_flags"] = 2
+    cleared = navigation.mpu_syscall_context(object(), layout)
+    assert cleared is not None and cleared.has_padding is False
+
+
+def test_mpu_syscall_context_guards(monkeypatch):
+    """Non-MPU layouts and unreadable fields fail closed."""
+    non_mpu = build_layout(FreeRtosConfig(), (11, 3, 1))
+    assert navigation.mpu_syscall_context(object(), non_mpu) is None
+
+    layout = build_layout(FreeRtosConfig(mpu_context=True), (11, 3, 1))
+    monkeypatch.setattr(navigation, "read_field", lambda *_args: None)
+    assert navigation.mpu_syscall_context(object(), layout) is None
+
+    buffer = types.SimpleNamespace(type="array")
+    values = {
+        "syscall_stack_buffer": buffer,
+        "syscall_task_stack": 1,
+        "syscall_entry_lr": 2,
+        "syscall_entry_psplim": 3,
+        "mpu_task_flags": 0,
+    }
+    monkeypatch.setattr(navigation, "read_field", lambda _v, _sl, field: values[field])
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0)
+    monkeypatch.setattr(navigation, "type_size", lambda _type: 0x20)
+    assert navigation.mpu_syscall_context(object(), layout) is None
+    monkeypatch.setattr(navigation, "value_address", lambda _value: 0x2000)
+    for field in (
+        "syscall_task_stack",
+        "syscall_entry_lr",
+        "syscall_entry_psplim",
+        "mpu_task_flags",
+    ):
+        original = values[field]
+        values[field] = None
+        assert navigation.mpu_syscall_context(object(), layout) is None
+        values[field] = original
+
+
 def test_queue_value_requires_gdb_and_the_queue_layout(monkeypatch):
     """Casting a Queue_t needs a GDB session and the DWARF struct layout."""
     layout = build_layout(FreeRtosConfig(), (11, 1, 0))

@@ -691,6 +691,50 @@ def test_mpu_saved_context_requires_both_pool_and_tcb_settings(
     assert ("mpu_context" in fields) is (pool and settings)
     if pool and settings:
         assert fields["mpu_context"].path == ("xMPUSettings", "ulContext")
+        assert fields["mpu_task_flags"].path == ("xMPUSettings", "ulTaskFlags")
+        assert fields["syscall_stack_buffer"].path == (
+            "xMPUSettings",
+            "xSystemCallStackInfo",
+            "ulSystemCallStackBuffer",
+        )
+        assert fields["syscall_stack_top"].path == (
+            "xMPUSettings",
+            "xSystemCallStackInfo",
+            "pulSystemCallStack",
+        )
+        assert fields["syscall_stack_limit"].path == (
+            "xMPUSettings",
+            "xSystemCallStackInfo",
+            "pulSystemCallStackLimit",
+        )
+        assert fields["syscall_task_stack"].path == (
+            "xMPUSettings",
+            "xSystemCallStackInfo",
+            "pulTaskStack",
+        )
+        assert fields["syscall_entry_lr"].path == (
+            "xMPUSettings",
+            "xSystemCallStackInfo",
+            "ulLinkRegisterAtSystemCallEntry",
+        )
+        assert fields["syscall_entry_psplim"].path == (
+            "xMPUSettings",
+            "xSystemCallStackInfo",
+            "ulStackLimitRegisterAtSystemCallEntry",
+        )
+    else:
+        assert not any(
+            name in fields
+            for name in (
+                "mpu_task_flags",
+                "syscall_stack_buffer",
+                "syscall_stack_top",
+                "syscall_stack_limit",
+                "syscall_task_stack",
+                "syscall_entry_lr",
+                "syscall_entry_psplim",
+            )
+        )
 
 
 def test_heap_protector_detected_via_x_heap_canary(monkeypatch):

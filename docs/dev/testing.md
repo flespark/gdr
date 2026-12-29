@@ -242,7 +242,7 @@ the companion DWARF `.elf`.
 | `rv32` | RT-Thread | `qemu-system-riscv32 -M virt -cpu rv32 -m 256M -bios rtthread.bin` | `rtthread.elf` | 32-bit RISC-V (`riscv:rv32`) |
 | `mps2-an385` | FreeRTOS | `qemu-system-arm -M mps2-an385 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv7-M (Cortex-M3) |
 | `mps2-an386` | FreeRTOS | `qemu-system-arm -M mps2-an386 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv7E-M (single Cortex-M4; `soft`/`softfp`/`fpu`) |
-| `mps2-an505` | FreeRTOS | `qemu-system-arm -M mps2-an505 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv8-M Mainline (single Cortex-M33; `full`/`fpu`) |
+| `mps2-an505` | FreeRTOS | `qemu-system-arm -M mps2-an505 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv8-M Mainline (single Cortex-M33; `full`/`fpu`/`mpu-fpu`) |
 | `mps2-an521` | FreeRTOS | `qemu-system-arm -M mps2-an521 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv8-M Mainline (dual Cortex-M33, SSE-200) |
 | `microbit` | FreeRTOS | `qemu-system-arm -M microbit -global nrf51-soc.sram-size=262144 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv6-M (Cortex-M0, Thumb-1) |
 | `qemu-virt-rv32` | FreeRTOS | `qemu-system-riscv32 -M virt -cpu rv32 -m 256M -bios freertos.bin -semihosting-config enable=on` | `freertos.elf` | 32-bit RISC-V (`riscv:rv32`) |
@@ -339,10 +339,15 @@ Verification spans four execution arms:
      and CM3/CM4F scheduler stages.
    - **Single-core Armv8-M Mainline (`mps2-an505` / `11.3.1` / `full`, `fpu`,
      `mpu-fpu`)**: `ARM_CM33_NTZ/non_secure` in single-Secure-state QEMU
-     execution; integer and FPU saved frames, active `FPCA`/`SFPA` live tasks,
-     MPU wrappers v2 basic/extended TCB contexts (`mpu-fpu`), external IRQs,
-     lazy FPU stacking, SysTick, synchronous faults, and CM33 basic/FPU
-     scheduler transitions.
+     execution; integer and FPU saved/live frames, active `FPCA`/`SFPA` live
+     tasks, MPU wrappers v2 basic/extended TCB contexts (`mpu-fpu`), external
+     IRQs, lazy FPU stacking, SysTick, synchronous faults, and CM33 basic/FPU
+     scheduler transitions. `mpu-fpu` additionally verifies `arm-cm33-mpu-fpu`
+     8-region PendSV/SVC stages (save-copy partial context, restore and
+     first-start/incoming unstarted proofs), live fault/IRQ cross-stack
+     unwinding from the restricted unprivileged task `gdr_mpu_unpriv`, and
+     saved/live/IRQ-in-syscall dual-segment (`task` + `task-syscall`)
+     `vRequestSystemCallExit` bridging.
    - **Dual-core SMP & MPU (`mps2-an521` / `11.3.1` / `smp`, `smp-fpu`,
      `mpu`)**: Dual Cortex-M33 on SSE-200 (`cpu1_start.c` wakes CPU1 via
      `INITSVTOR1` then `CPUWAIT`) verifying `pxCurrentTCBs[]`, `CPU`,
@@ -355,8 +360,10 @@ Verification spans four execution arms:
      `unstarted`), and per-core MSP bounds. SSE-200 CPU0 lacks FPU hardware, so
      live CPU0 lazy-FPU IRQ stacking is a board/fixture limit; `smp-fpu`
      verifies FPU extended frames through CPU1 saved contexts instead. The MPU
-     fixture (`configUSE_MPU_WRAPPERS_V1 = 0`) verifies `xKernelObjectPool`
-     discovery and external-index-to-handle translation.
+     variant (`configUSE_MPU_WRAPPERS_V1 = 0`) verifies `xKernelObjectPool`
+     discovery, external-index-to-handle translation, `arm-cm33-mpu` scheduler
+     stages, live IRQ/fault cross-stack unwinding from `gdr_mpu_unpriv`, and
+     IRQ-in-syscall dual-segment bridging with stack padding.
    - **RISC-V (`qemu-virt-rv32` `10.3.1`/`10.4.6`/`11.1.0`/`11.3.1` `base`,
      `qemu-virt-rv64` `10.4.6`/`11.1.0`/`11.3.1` `rv64`)**: `rv32imac_zicsr`
      (`ilp32`) and `rv64imac_zicsr` (`lp64`, 64-bit ticks and heap bitmasks);
@@ -393,7 +400,7 @@ Verification spans four execution arms:
 | `test_smp.py` | Dual-core `pxCurrentTCBs[0..1]` running-task resolution, `CPU` placement, core-affinity masks (`gdr_bound`), and preemption-disable state (`gdr_preempt`). |
 | `test_snapshot.py` | File-only negative testing for `frt check` and inline `Check[...]` failure/mismatch/corrupt verdicts on `freertos.elf` and `snapshot_heap.elf`. |
 | `test_startup.py` | Pre-task-creation vs post-scheduler-startup command output on `mps2-an385/full`. |
-| `test_backtrace.py` | Saved-context and live chains across all ports, proven exit completeness versus partial RISC-V first-task chains, external IRQ & SysTick cross-stack unwinding (including extended FPU frames on `mps2-an386`), real ARM M-profile PendSV/SVC and RISC-V `xPortStartFirstTask`/`ecall`/trap-prologue/`vTaskSwitchContext`/`processed_source` transition stages with raw oracles, deterministic synchronous faults (`synchronous-fault` on M3/M4/M33, `fault-frame-imprecise` on M0, `exception-frame-type-unproven` on non-`ecall` RISC-V), bounded depth, explicit refusals, and unchanged halted target state. |
+| `test_backtrace.py` | Saved-context and live chains across all ports, proven exit completeness versus partial RISC-V first-task chains, external IRQ & SysTick cross-stack unwinding (including extended FPU frames on `mps2-an386`), real ARM M-profile PendSV/SVC and RISC-V `xPortStartFirstTask`/`ecall`/trap-prologue/`vTaskSwitchContext`/`processed_source` transition stages with raw oracles, MPU v2 save-copy/restore/first-start/incoming scheduler stages, live/saved/IRQ-in-syscall dual-segment bridge and padding checks, deterministic synchronous faults (`synchronous-fault` on M3/M4/M33 including MPU restricted unprivileged tasks, `fault-frame-imprecise` on M0, `exception-frame-type-unproven` on non-`ecall` RISC-V), bounded depth, explicit refusals, and unchanged halted target state. |
 
 ### Isolated `.eh_frame` variant
 

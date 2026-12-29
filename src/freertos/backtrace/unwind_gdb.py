@@ -63,6 +63,7 @@ from freertos.backtrace.scheduler_seed import (
 from freertos.navigation import (
     current_tasks,
     iter_tasks,
+    mpu_syscall_context,
     task_state,
 )
 from freertos.stack_frame_profile import (
@@ -414,6 +415,7 @@ def _backtrace_task_value(
             bounds=bounds,
             target=target,
         )
+    syscall = mpu_syscall_context(value, adapter.layout)
     ctx = unwind_context.TargetContext(
         adapter=adapter,
         value=value,
@@ -428,6 +430,7 @@ def _backtrace_task_value(
         max_depth=max_depth,
         live_owner=live_owner,
         trap_top_override=trap_top_override,
+        syscall=syscall,
         interrupted_task_finder=lambda snap, ctx_obj, mstatus_off, ext_pc: (
             _resolve_riscv_interrupted_task(
                 adapter,

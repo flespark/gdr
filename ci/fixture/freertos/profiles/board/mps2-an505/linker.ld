@@ -84,6 +84,15 @@ SECTIONS
     .bss (NOLOAD) : ALIGN(4)
     {
         _sbss = .;
+        . = ALIGN(32);
+        __gdr_mpu_ro_start__ = .;
+        KEEP(*(.gdr_mpu_ro))
+        . = ALIGN(32);
+        __gdr_mpu_ro_end__ = .;
+        __gdr_mpu_shared_start__ = .;
+        KEEP(*(.gdr_mpu_shared))
+        . = ALIGN(32);
+        __gdr_mpu_shared_end__ = .;
         *(.bss*)
         *(COMMON)
         . = ALIGN(4);
