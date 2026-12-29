@@ -84,6 +84,7 @@ def _irq_skip(*, fpu_only: bool = False):
     invalid_an505 = SPEC.target == "mps2-an505" and SPEC.config_variant not in {
         "",
         "fpu",
+        "softfp",
     }
     return pytest.mark.skipif(
         SPEC.target not in _M_PROFILE_TARGETS
@@ -129,7 +130,10 @@ def _fault_skip(*, memmanage: bool = False):
             SPEC.target == "mps2-an386"
             and SPEC.config_variant not in {"fpu", "soft", "softfp"}
         )
-        or (SPEC.target == "mps2-an505" and SPEC.config_variant not in {"", "fpu"}),
+        or (
+            SPEC.target == "mps2-an505"
+            and SPEC.config_variant not in {"", "fpu", "softfp"}
+        ),
         reason="requires an RT-Thread ARM M-profile synchronous-fault fixture",
     )
 
@@ -673,6 +677,25 @@ def test_fpu_task_backtrace_is_complete(gdb_session):
     assert data["method"] == "leaf", data
     assert data["stop_reason"] == "task-exit", data
     assert data["complete"] and not data["truncated"], data
+    functions = [frame["symbol"] or "" for frame in data["frames"]]
+    assert any("worker_fpu_entry" in function for function in functions), functions
+
+
+@_fpu_skip("mps2-an505")
+def test_fpu_live_thread_admits_active_fpca_control_state(gdb_session):
+    gdb_session.run(
+        "tbreak rt_thread_mdelay if rt_current_thread == &worker_fpu_thread"
+    )
+    hit = gdb_session.run("continue", timeout=30)
+    assert "Temporary breakpoint" in hit, hit
+    control = int(
+        gdb_session.run("p/x $control").split("=")[1].strip(),
+        16,
+    )
+    assert control & 0x6 == 0x6, f"expected active FPCA in CONTROL={control:#x}"
+    data = _backtrace(gdb_session, "worker_fpu")
+    assert data["source"] == "current", data
+    assert data["complete"] and data["stop_reason"] == "task-exit", data
     functions = [frame["symbol"] or "" for frame in data["frames"]]
     assert any("worker_fpu_entry" in function for function in functions), functions
 

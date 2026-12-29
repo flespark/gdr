@@ -172,6 +172,7 @@ RTTHREAD_ARM_PORTS = (
     Lane("rtthread", "mps2-an386", "4.0.5", "softfp"),
     Lane("rtthread", "mps2-an386", "4.0.5", "fpu"),
     Lane("rtthread", "mps2-an505", "4.0.5"),
+    Lane("rtthread", "mps2-an505", "4.0.5", "softfp"),
     Lane("rtthread", "mps2-an505", "4.0.5", "fpu"),
 )
 RTTHREAD_A9 = tuple(

@@ -16,7 +16,7 @@ cleans an existing working tree.
 | `microbit` | Armv6-M | `4.0.5` | default | `bsp/gdr-microbit` (patch) | `sched` (first-start & PendSV stages), `irq` (single, nested, 4B `STKALIGN`), saved/live Thumb-1, exit sentinel; no M0 fault fixture (`CFSR` and exception hook absent; FreeRTOS `microbit` covers `fault-frame-imprecise`) |
 | `mps2-an385` | Armv7-M | `4.0.5` | default | `bsp/gdr-mps2-an385` (patch) | `sched` (PendSV & `rt_hw_context_switch`), `irq` (single, nested, 4B `STKALIGN`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`, HardFault hook trampoline) |
 | `mps2-an386` | Armv7E-M | `4.0.5` | `fpu`, `softfp`, `soft` | `bsp/gdr-mps2-an386` (patch + `softfp`/`soft` overlays) | `sched` (CM3 integer on `soft`; CM4F integer+FPU stages on `fpu`/`softfp`), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`/`softfp`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`, 36B `soft` vs 40B `fpu`/`softfp` trampoline) |
-| `mps2-an505` | Armv8-M Mainline | `4.0.5` | default, `fpu` | `bsp/gdr-mps2-an505` (patch) | `sched` (single Secure state CM33 stages), `irq` (single, nested, 4B `STKALIGN`, SysTick; FP lazy stacking in `fpu`), `fault` (`UNDEFINSTR`, precise `BusFault`; MPU-blocked loads raise BusFault on QEMU AN505); TZ dual-world and nonzero `SPLIM` unsupported |
+| `mps2-an505` | Armv8-M Mainline | `4.0.5` | default, `softfp`, `fpu` | `bsp/gdr-mps2-an505` (patch + `softfp`/`fpu` overlays) | `sched` (single Secure state CM33 stages), `irq` (single, nested, 4B `STKALIGN`, SysTick; FP lazy stacking in `softfp`/`fpu`), `fault` (`UNDEFINSTR`, precise `BusFault`; MPU-blocked loads raise BusFault on QEMU AN505); TZ dual-world and nonzero `SPLIM` unsupported |
 | — | Armv8-M Baseline | — | — | — | No QEMU Cortex-M23 CPU/machine model; verified in unit tests only |
 | `rv32` | RV32 | `4.0.5` | default | `bsp/gdr-rv32` (patch) | Saved/live CFI (`ilp32`), M-mode `trap_entry` cross-stack (E310 `deferred-mepc`; nested `>1` fails `nested-trap-epc-unproven`), `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `spurious_interrupt` / `exit` stages; no vendor IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) |
 | `rv64` | RV64 | `4.0.4, 4.0.5, 4.1.0, 4.1.1` | default | `bsp/qemu-riscv-virt64` (`4.0.4–4.1.0`), `bsp/qemu-virt64-riscv` (`4.1.1`) | Saved/live CFI (`lp64`), M-mode `trap_entry` (`stacked-epc`), `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `rt_hw_context_switch_exit` stages; no vendor IRQ/fault extensions |
@@ -240,6 +240,7 @@ and `005-fault-fixture.patch` add the runtime-gated exception fixtures.
 
 ```bash
 python3 ci/test.py run rtthread mps2-an505 4.0.5
+python3 ci/test.py run rtthread mps2-an505 4.0.5 softfp
 python3 ci/test.py run rtthread mps2-an505 4.0.5 fpu
 ```
 
@@ -262,8 +263,9 @@ Base compiles upstream `libcpu/arm/cortex-m33/` with
 the initial hardware PC, and constructs `0xFFFFFFFD` for the first Thread/PSP
 return without adding saved slots or CFI directives to `libcpu`; `004-irq-fixture.patch`
 and `005-fault-fixture.patch` add the runtime-gated IRQ and fault threads. The
-`fpu` overlay switches to `-mfloat-abi=hard -mfpu=fpv5-sp-d16`, enables CP10/CP11
-in board init, wraps `VSTMDBEQ`/`VLDMIAEQ` in `IT eq`, and adds `worker_fpu`.
+`fpu` and `softfp` overlays switch to `-mfloat-abi=hard -mfpu=fpv5-sp-d16` and
+`-mfloat-abi=softfp -mfpu=fpv5-sp-d16` respectively, enable CP10/CP11 in board
+init, wrap `VSTMDBEQ`/`VLDMIAEQ` in `IT eq`, and add `worker_fpu`.
 The M33 hard-fault resume path (libcpu trampoline plus the fixture hook's
 `PSP+52` fixup) restores only the hardware exception frame; the saved
 callee-saved registers on the pushed block are skipped, so the fixture's
@@ -279,11 +281,11 @@ trigger call does not survive a resumed fault under `-Os`/`-O2`.
 ### Unwind testcase
 
 - **Scheduled & saved**: CM33 single-Secure-state PendSV/switch stages,
-  `gdr_unstarted`, live 3-function chain (`gdr_bt_live_stop`), and `fpu`
-  extended frame checks when built with `fpu`.
+  `gdr_unstarted`, live 3-function chain (`gdr_bt_live_stop`), and `softfp`/`fpu`
+  extended frame checks when built with `softfp` or `fpu`.
 - **IRQ (`004-irq-fixture.patch` + SysTick)**: `GDR_IRQ_SCENARIO_SINGLE`,
   `GDR_IRQ_SCENARIO_NESTED`, `GDR_IRQ_SCENARIO_ALIGN`, SysTick cross-stack,
-  and conditional `GDR_IRQ_SCENARIO_FP` under `fpu` (`__VFP_FP__`).
+  and conditional `GDR_IRQ_SCENARIO_FP` under `softfp`/`fpu` (`__VFP_FP__`).
 - **Fault (`005-fault-fixture.patch`, `gdr_fault_gate`)**: `GDR_FAULT_SCENARIO_UNDEFINSTR` and
   `GDR_FAULT_SCENARIO_BUS` (`0xA0000000`); M33 hook compensates `libcpu`'s
   13-word (52-byte) software block (`r4-r11`, TrustZone/LR metadata).

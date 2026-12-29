@@ -264,7 +264,7 @@ def test_basic_arm_fixture_opens_its_instruction_proven_runtime_profile(gdb_sess
 def test_armv8m_mainline_fixture_compiled_layout_and_tick_evidence(gdb_session):
     evidence = _json(
         gdb_session.run_python(
-            """
+            f"""
 import json
 from core.elf import cpu_of
 from core.backtrace.unwind import UnwindMetadata
@@ -278,18 +278,18 @@ assert elf is not None
 cpu = cpu_of(elf)
 verify = (
     _armv8m_mainline_fpu_verify_context
-    if cpu.abi == "aapcs32-vfp"
+    if {SPEC.config_variant!r} in ("fpu", "softfp")
     else _armv8m_mainline_verify_context
 )
 frame = gdb.lookup_type('struct stack_frame')
-offsets = {field.name: field.bitpos // 8 for field in frame.fields()}
+offsets = {{field.name: field.bitpos // 8 for field in frame.fields()}}
 base = offsets.pop('exception_stack_frame')
 hardware = gdb.lookup_type('struct exception_stack_frame')
-offsets.update({'hw_' + field.name: base + field.bitpos // 8 for field in hardware.fields()})
-print(json.dumps({'isa': cpu.isa, 'abi': cpu.abi, 'word': elf.pointer_size,
+offsets.update({{'hw_' + field.name: base + field.bitpos // 8 for field in hardware.fields()}})
+print(json.dumps({{'isa': cpu.isa, 'abi': cpu.abi, 'word': elf.pointer_size,
                   'size': frame.sizeof, 'offsets': offsets, 'matched': verify(elf),
                   'metadata': UnwindMetadata.from_elf(elf).available(),
-                  'ticks': int(gdb.lookup_global_symbol('gdr_tick_interrupts').value())}))
+                  'ticks': int(gdb.lookup_global_symbol('gdr_tick_interrupts').value())}}))
 """
         )
     )

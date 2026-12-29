@@ -308,7 +308,7 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
         return StackContextSelection.from_cpu(
             cpu, None, "unsupported-extension-context", ("aapcs32-vfp ABI",)
         )
-    if isa == "armv8-m.mainline" and cpu.abi == "aapcs32-vfp":
+    if isa == "armv8-m.mainline":
         if _armv8m_mainline_fpu_verify_context(elf):
             return StackContextSelection.from_cpu(
                 cpu,
@@ -317,9 +317,10 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
                 (".ARM.attributes", "compiled libcpu FPU save/restore"),
                 alt_context=ARMV8M_MAINLINE_FPU,
             )
-        return StackContextSelection.from_cpu(
-            cpu, None, "unrecognizable-stack-frame-layout", ("aapcs32-vfp ABI",)
-        )
+        if cpu.abi == "aapcs32-vfp":
+            return StackContextSelection.from_cpu(
+                cpu, None, "unrecognizable-stack-frame-layout", ("aapcs32-vfp ABI",)
+            )
     context = {
         "armv6-m": ARMV6M_INTEGER,
         "armv7-m": ARMV7M_INTEGER,

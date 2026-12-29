@@ -452,6 +452,41 @@ def test_armv8m_current_seed_requires_integer_single_security_context(
 
 
 @pytest.mark.parametrize(
+    "control,reason",
+    [
+        (2, "ok"),
+        (6, "ok"),
+        (14, "ok"),
+        (3, "unsupported-extension-context"),
+        (10, "unsupported-extension-context"),
+        (16, "unsupported-extension-context"),
+    ],
+)
+def test_armv8m_current_seed_admits_active_fpu_control_bits_when_fpu_enabled(
+    monkeypatch, control, reason
+):
+    seed = SeedFrame(0x1000, 0x2080, {13: 0x2080}, source="current", process_sp=0x2080)
+    monkeypatch.setattr(
+        unwind_context, "_core_live_seed_detail", lambda *_args, **_kwargs: (seed, "ok")
+    )
+    frame = SimpleNamespace(
+        read_register=lambda name: {"control": control, "psplim": 0}[name]
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "gdb",
+        SimpleNamespace(newest_frame=lambda: frame, error=RuntimeError),
+    )
+    _patch_gdb_read(monkeypatch, "eval_identifier", lambda name: name)
+    _patch_gdb_read(monkeypatch, "read_int", lambda _value: 0)
+    result, actual = unwind_context._live_seed_detail(
+        "arm", "armv8-m.mainline", None, 0x2000, 0x2100, True
+    )
+    assert actual == reason
+    assert (result is not None) == (reason == "ok")
+
+
+@pytest.mark.parametrize(
     "exc,sp,psp,psplim,reason",
     [
         (0, 0x2080, 0x2080, 0x2000, "ok"),
@@ -2512,7 +2547,20 @@ def test_resolve_live_seed_passes_the_bounds_only_for_armv8m(monkeypatch):
         is_current=True,
     )
     assert unwind_context._resolve_live_seed(armv8m) is seed
-    assert captured[-1] == ("arm", "armv8-m.mainline", 0x1200, 0x2000, 0x3000)
+    assert captured[-1] == ("arm", "armv8-m.mainline", 0x1200, 0x2000, 0x3000, False)
+
+    armv8m_fpu = _target_context(
+        selection=StackContextSelection(
+            "armv8-m.mainline",
+            "arm",
+            ARMV8M_MAINLINE_INTEGER,
+            "ok",
+            alt_context=ARMV8M_MAINLINE_FPU,
+        ),
+        is_current=True,
+    )
+    assert unwind_context._resolve_live_seed(armv8m_fpu) is seed
+    assert captured[-1] == ("arm", "armv8-m.mainline", 0x1200, 0x2000, 0x3000, True)
 
     plain = _target_context(is_current=True)
     assert unwind_context._resolve_live_seed(plain) is seed

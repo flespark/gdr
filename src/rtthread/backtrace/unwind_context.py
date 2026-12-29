@@ -121,6 +121,7 @@ def _live_seed_detail(
     root_pc: int | None,
     stack_low: int | None = None,
     stack_high: int | None = None,
+    allow_fpu: bool = False,
 ) -> tuple[SeedFrame | None, str]:
     m_profile = isa in ("armv6-m", "armv7-m", "armv7e-m", "armv8-m.mainline")
     seed, reason = _core_live_seed_detail(
@@ -151,10 +152,11 @@ def _live_seed_detail(
         tz = read_int(eval_identifier("rt_trustzone_current_context"))
         if tz is None:
             return None, "port-configuration-unavailable"
+        allowed_controls = (2, 6, 14) if allow_fpu else (2,)
         if (
             tz != 0
             or (psplim & 0x7) != 0
-            or (not seed.exception_number and control != 2)
+            or (not seed.exception_number and control not in allowed_controls)
         ):
             return None, "unsupported-extension-context"
         if not seed.exception_number:
@@ -483,6 +485,7 @@ def _resolve_live_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
             thread.entry or None,
             ctx.low,
             ctx.high,
+            ctx.selection.alt_context is not None,
         )
     else:
         seed, live_reason = _live_seed_detail(

@@ -237,7 +237,7 @@ the companion DWARF `.elf`.
 | `rv64` | RT-Thread | `qemu-system-riscv64 -M virt -cpu rv64 -m 256M -bios rtthread.bin` | `rtthread.elf` | 64-bit RISC-V (`riscv:rv64`) |
 | `mps2-an385` | RT-Thread | `qemu-system-arm -M mps2-an385 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv7-M (Cortex-M3) |
 | `microbit` | RT-Thread | `qemu-system-arm -M microbit -global nrf51-soc.sram-size=262144 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv6-M (Cortex-M0) |
-| `mps2-an505` | RT-Thread | `qemu-system-arm -M mps2-an505 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv8-M Mainline (single Cortex-M33; default/`fpu`) |
+| `mps2-an505` | RT-Thread | `qemu-system-arm -M mps2-an505 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv8-M Mainline (single Cortex-M33; default/`softfp`/`fpu`) |
 | `mps2-an386` | RT-Thread | `qemu-system-arm -M mps2-an386 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv7E-M (single Cortex-M4; `soft`/`softfp`/`fpu`) |
 | `rv32` | RT-Thread | `qemu-system-riscv32 -M virt -cpu rv32 -m 256M -bios rtthread.bin` | `rtthread.elf` | 32-bit RISC-V (`riscv:rv32`) |
 | `mps2-an385` | FreeRTOS | `qemu-system-arm -M mps2-an385 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv7-M (Cortex-M3) |
@@ -273,7 +273,7 @@ and cache `ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/rtthread.e
   `4.1.1`). Upstream has no QEMU RV64 BSP for `3.1.x`.
 - **Arm Cortex-M and RV32 ports (`4.0.5`)**: `microbit` (Armv6-M),
   `mps2-an385` (Armv7-M), `mps2-an386` (`soft`/`softfp`/`fpu` Armv7E-M),
-  `mps2-an505` (default and `fpu` single-core Armv8-M Mainline), and `rv32`
+  `mps2-an505` (default, `softfp`, and `fpu` single-core Armv8-M Mainline), and `rv32`
   run the shared suite plus compiled-port/saved-frame, initial entry/exit,
   IRQ/SysTick, fault, and scheduler-transition checks.
 - **Optimization lanes (`opt` group & `--opt`)**: any live RT-Thread lane

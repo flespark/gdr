@@ -470,6 +470,46 @@ def test_soft_abi_armv7em_admits_integer_and_softfp_fpu(monkeypatch):
     assert softfp_selected.alt_context.profile_id == "rtthread/armv7e-m/fpu"
 
 
+def test_soft_abi_armv8m_mainline_admits_integer_and_softfp_fpu(monkeypatch):
+    image, _data = _image("armv8-m.mainline")
+    soft_attrs = attributes_blob(
+        b"aeabi", ((5, "8-M.main"), (6, 17), (7, "M"), (9, 2), (28, 0))
+    )
+    soft_image = replace(
+        image,
+        sections=(
+            image.sections[0],
+            replace(image.sections[1], data=soft_attrs),
+        ),
+    )
+    monkeypatch.setattr(
+        "rtthread.stack_frame_profile._armv8m_mainline_fpu_verify_context",
+        lambda _elf: False,
+    )
+    monkeypatch.setattr(
+        "rtthread.stack_frame_profile._armv8m_mainline_verify_context",
+        lambda _elf: True,
+    )
+    soft_selected = select_context(soft_image)
+    assert soft_selected.reason == "ok"
+    assert soft_selected.abi == "aapcs32"
+    assert soft_selected.context is not None
+    assert soft_selected.context.profile_id == "rtthread/armv8-m.mainline/integer"
+    assert soft_selected.alt_context is None
+
+    monkeypatch.setattr(
+        "rtthread.stack_frame_profile._armv8m_mainline_fpu_verify_context",
+        lambda _elf: True,
+    )
+    softfp_selected = select_context(soft_image)
+    assert softfp_selected.reason == "ok"
+    assert softfp_selected.abi == "aapcs32"
+    assert softfp_selected.context is not None
+    assert softfp_selected.context.profile_id == "rtthread/armv8-m.mainline/integer"
+    assert softfp_selected.alt_context is not None
+    assert softfp_selected.alt_context.profile_id == "rtthread/armv8-m.mainline/fpu"
+
+
 @pytest.mark.skipif(not _CACHE_ELFS, reason="no cached RT-Thread firmware ELFs")
 @pytest.mark.parametrize(
     "path",
