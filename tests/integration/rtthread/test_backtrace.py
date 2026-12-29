@@ -53,8 +53,7 @@ pytestmark = pytest.mark.skipif(
 
 def _saved_skip():
     return pytest.mark.skipif(
-        SPEC.target not in _ISA_BY_TARGET
-        or (SPEC.target == "cortex-a9" and SPEC.version.startswith("3.")),
+        SPEC.target not in _ISA_BY_TARGET,
         reason="requires an RT-Thread lane with a verified saved-context layout",
     )
 

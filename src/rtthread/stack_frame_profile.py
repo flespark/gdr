@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from core.backtrace.unwind_riscv import RiscvTrapFrameLayout, RiscvTrapSpan
 from core.elf import Cpu, ElfImage, cpu_of
@@ -24,6 +24,7 @@ from core.stack_frame_parser import (
 
 from .backtrace.unwind import (
     ARMV6M_INTEGER,
+    ARMV7A_INTEGER,
     ARMV7A_LWP_INTEGER,
     ARMV7EM_FPU,
     ARMV7EM_INTEGER,
@@ -321,12 +322,30 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
             return StackContextSelection.from_cpu(
                 cpu, None, "unrecognizable-stack-frame-layout", ("aapcs32-vfp ABI",)
             )
+    if isa == "armv7-a":
+        variant = _armv7a_context_variant(elf)
+        if variant == "lwp":
+            return StackContextSelection.from_cpu(
+                cpu,
+                ARMV7A_LWP_INTEGER,
+                "ok",
+                (".ARM.attributes", "compiled libcpu save/restore (LWP)"),
+            )
+        if variant == "plain":
+            return StackContextSelection.from_cpu(
+                cpu,
+                ARMV7A_INTEGER,
+                "ok",
+                (".ARM.attributes", "compiled libcpu save/restore"),
+            )
+        return StackContextSelection.from_cpu(
+            cpu, None, "unrecognizable-stack-frame-layout"
+        )
     context = {
         "armv6-m": ARMV6M_INTEGER,
         "armv7-m": ARMV7M_INTEGER,
         "armv7e-m": ARMV7M_INTEGER,
         "armv8-m.mainline": ARMV8M_MAINLINE_INTEGER,
-        "armv7-a": ARMV7A_LWP_INTEGER,
     }.get(isa)
     if context is None or not context.verified:
         return StackContextSelection.from_cpu(cpu, None, "unverified-port")
@@ -335,7 +354,6 @@ def _select_arm_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
         "armv7-m": _armv7m_verify_context,
         "armv7e-m": _armv7m_verify_context,
         "armv8-m.mainline": _armv8m_mainline_verify_context,
-        "armv7-a": _armv7a_verify_context,
     }[isa]
     proven = matcher(elf)
     if not proven:
@@ -748,24 +766,22 @@ _A32_LR_BITMAP = 0x4000
 _A32_CORE_BITMAP = 0x5FFF
 
 
-def _armv7a_verify_context(elf: ElfImage) -> bool:
-    """Prove the integer LWP-header port from decoded save/restore effects."""
+def _armv7a_context_variant(elf: ElfImage) -> Literal["lwp", "plain"] | None:
+    """Prove the Armv7-A integer port layout (72B LWP vs. 64B plain) from save code."""
     if elf.symbol_address("rt_hw_stack_init") is None:
-        return False
+        return None
     switch = _port_instructions(
         elf, "rt_hw_context_switch", "rt_hw_context_switch_interrupt", decode_arm
     )
     if switch is None:
-        return False
-    # An 8-byte LWP header (CPSR/SPSR) separates the saved integer frame from
-    # the exception frame; without it the LWP slot table does not apply.
-    if not any(
+        return None
+    if any(
         instruction.mnemonic == "sub"
-        and instruction.operands.get("rd") == 13
-        and instruction.operands.get("immediate") == _A32_LWP_HEADER
+        and instruction.operands.get("rn") == 13
+        and instruction.operands.get("rd") != 13
         for instruction in switch
     ):
-        return False
+        return None
     # rt_hw_context_switch(from=r0, to=r1) stores the old SP through r0 and
     # loads the new SP through r1 at offset zero of the thread control block.
     if not any(
@@ -781,14 +797,37 @@ def _armv7a_verify_context(elf: ElfImage) -> bool:
         and instruction.operands.get("offset") == 0
         for instruction in switch
     ):
-        return False
+        return None
     saves = _reglists(switch, ("stmdb", "stm"))
     if _A32_LR_BITMAP not in saves or _A32_CORE_BITMAP not in saves:
-        return False
-    return any(
+        return None
+    if not any(
         instruction.mnemonic == "mrs" and instruction.operands.get("psr") == "cpsr"
         for instruction in switch
+    ):
+        return None
+    sp_subs = [
+        instruction.operands.get("immediate")
+        for instruction in switch
+        if instruction.mnemonic == "sub"
+        and instruction.operands.get("rd") == 13
+        and instruction.operands.get("rn") == 13
+    ]
+    has_user_bank = any(
+        instruction.mnemonic in ("stmdb", "stm")
+        and instruction.operands.get("user_bank")
+        for instruction in switch
     )
+    if sp_subs == [_A32_LWP_HEADER]:
+        return "lwp"
+    if not sp_subs and not has_user_bank:
+        return "plain"
+    return None
+
+
+def _armv7a_verify_context(elf: ElfImage) -> bool:
+    """Prove the integer LWP-header port from decoded save/restore effects."""
+    return _armv7a_context_variant(elf) == "lwp"
 
 
 @dataclass(frozen=True)

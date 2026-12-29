@@ -130,7 +130,7 @@ def _armv7a(*, lwp: bool) -> SavedStackContext:
         sp_offset=bias + 64,
         context_span=(0, bias + 64),
         fill_word=0xDEADBEEF,
-        validation="live" if lwp else "synthetic",
+        validation="live",
     )
 
 

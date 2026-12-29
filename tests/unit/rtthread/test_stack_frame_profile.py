@@ -158,7 +158,8 @@ def test_synthetic_ports_prove_their_layout(isa):
 @pytest.mark.parametrize(
     "offset,raw,label",
     [
-        (0x10, struct.pack("<I", _A32_NOP), "no LWP header bias"),
+        (0x10, struct.pack("<I", 0xE24DD00C), "unexpected SP header bias"),
+        (0x10, struct.pack("<I", 0xE94D6000), "user-bank save without LWP SP sub"),
         (0x04, struct.pack("<I", 0xE92D5FFE), "truncated save bitmap"),
         (0x08, struct.pack("<I", _A32_NOP), "no CPSR save"),
         (0x14, struct.pack("<I", _A32_NOP), "no from-SP store"),
@@ -171,6 +172,16 @@ def test_a32_mutations_are_refused(offset, raw, label):
     result = select_context(broken)
     assert result.context is None, label
     assert result.reason == "unrecognizable-stack-frame-layout", label
+
+
+def test_a32_plain_non_lwp_selects_64_byte_profile():
+    image, _data = _image("armv7-a")
+    plain = _mutate(image, 0x1010, struct.pack("<I", _A32_NOP))
+    result = select_context(plain)
+    assert result.reason == "ok" and result.context is not None
+    assert result.context.profile_id == "rtthread/armv7-a/integer"
+    assert result.context.sp_offset == 64
+    assert result.context.verified
 
 
 @pytest.mark.parametrize(
@@ -337,13 +348,13 @@ def test_cached_firmware_selects_a_layout_only_with_lwp_evidence(path):
     image = ElfImage.from_path(path)
     assert image is not None
     result = select_context(image)
+    assert result.reason == "ok" and result.context is not None
     if "cortex-a9/3.1" in str(path):
-        # Pre-4.0 ports lack the 8-byte LWP header; the LWP slot table does
-        # not apply, so refusing them is a layout decision, not a stale hash.
-        assert result.context is None
-        assert result.reason == "unrecognizable-stack-frame-layout"
-    else:
-        assert result.reason == "ok" and result.context is not None
+        assert result.context.profile_id == "rtthread/armv7-a/integer"
+        assert result.context.sp_offset == 64
+    elif "cortex-a9/4." in str(path):
+        assert result.context.profile_id == "rtthread/armv7-a/integer-lwp"
+        assert result.context.sp_offset == 72
 
 
 def _vfp_image(cpu_arch: int) -> ElfImage:

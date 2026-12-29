@@ -326,7 +326,7 @@ live in `docs/dev/backtrace/<rtos>.md`.
 | Runtime / RTOS | Command | Supported versions | Backtrace reference |
 | --- | --- | --- | --- |
 | Bare-metal | `gdr bt` (pre-init) | N/A (ELF-only live registers) | This document |
-| RT-Thread | `rtt bt` | `3.1.x` (Armv7-A saved-PC only), `4.0.0–4.1.1` | [`backtrace/rtthread.md`](backtrace/rtthread.md) |
+| RT-Thread | `rtt bt` | `3.1.0–3.1.5`, `4.0.0–4.1.1` | [`backtrace/rtthread.md`](backtrace/rtthread.md) |
 | FreeRTOS | `frt bt` | `10.3.0–11.3.x` | [`backtrace/freertos.md`](backtrace/freertos.md) |
 
 ### 2. Cross-ISA Support Matrix
@@ -338,7 +338,7 @@ live in `docs/dev/backtrace/<rtos>.md`.
 | Armv7E-M (integer + FPU) | Supported (live, IRQ, precise fault) | Supported (`soft`/`softfp`/`fpu`: saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler) | Supported (`ARM_CM3` soft, `ARM_CM4F` `softfp`/`fpu`: saved/live/first-start+incoming PendSV unstarted/IRQ+lazy FPU/precise fault/scheduler) | Unavailable FPU state fails closed |
 | Armv8-M Mainline | Supported (live, IRQ, precise fault; single-Secure NTZ) | Supported (`mps2-an505` single-Secure `tz=0` integer/`softfp`/`fpu` saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler); SMP Excluded (upstream `cortex-m33` port lacks `RT_USING_SMP`); dual-world TZ Deferred | Supported (`ARM_CM33_NTZ` integer/`fpu` saved/live/first-start+incoming PendSV unstarted/IRQ+lazy FPU/precise fault/scheduler; `mps2-an521` separate SMP/MPU saved/live on selected core); combined SMP+MPU Excluded (upstream `#error`); other-core SMP Excluded (halted-core limit: `smp-no-context`); SMP/MPU handlers, MPU+FPU & dual-world TZ Deferred | ISA vs. upstream vs. fixture vs. deferred separated |
 | Armv8-M Baseline | Excluded (ISA/port unverified: `unverified-port`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port + fixture) |
-| Armv7-A | Supported (live, no FP fallback) | Supported (`4.0.5` saved/live/SMP/LWP/signal); `3.1.x` saved-PC only; `4.0.0` unstarted Excluded (upstream zero-fill); IRQ/fault/scheduler/VFP Deferred | Deferred (no FreeRTOS Cortex-A9 adapter lane) | FP fallback disabled by ABI policy |
+| Armv7-A | Supported (live, no FP fallback) | Supported (`3.1.0–3.1.5` 64B plain & `4.0.0–4.1.1` 72B LWP saved/live/SMP/signal); `4.0.0` unstarted Excluded (upstream zero-fill); IRQ/fault/scheduler/VFP Deferred | Deferred (no FreeRTOS Cortex-A9 adapter lane) | FP fallback disabled by ABI policy |
 | RV32 / RV64 | Supported (live, M-mode trap) | Supported (`4.0.5` RV32 E310, `4.0.4–4.1.1` RV64 virt64: saved/live/unstarted/M-mode IRQ/precise sync fault/scheduler); E310 nested trap Excluded (port ABI: `nested-trap-epc-unproven`); RV FPU/SMP Deferred | Supported (`10.3.x–11.3.x` RV32/RV64: saved/live/first-start+incoming unstarted/M-mode IRQ+yield/precise sync fault/scheduler); SMP Excluded (upstream port lacks SMP); RV FPU Deferred | ISA/ABI/upstream vs. deferred separated |
 
 ### 3. Cross-Hardware-Coupled RTOS Configurations
