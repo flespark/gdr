@@ -2231,6 +2231,70 @@ print(json.dumps({{
         gdb_session.run("set var gdr_irq_hold = 0")
 
 
+@_rv_skip()
+def test_riscv_live_synchronous_faults_unwind_to_faulting_task(gdb_session):
+    """Real hardware IllegalInstruction and LoadAccessFault unwind across M-mode traps."""
+    if SPEC.version.startswith("10."):
+        with _paused_session() as gdb:
+            gdb.run("set var gdr_fault_gate = 1")
+            _stop_at(gdb, "gdr_fault_illegal_stop")
+            _stop_at(gdb, "is_exception")
+            mcause = int(gdb.run("p/u $mcause").split("=")[1].strip())
+            mepc = int(gdb.run("p/x $mepc").split("=")[1].strip(), 16)
+            assert mcause == 2, mcause
+            data = _backtrace(gdb, "gdr_fault")
+            assert data["complete"] is True, data
+            assert data["stop_reason"] == "synchronous-fault", data
+            assert data["frames"][0]["pc"] == mepc, data
+            assert any("Exception:IllegalInstruction" in m for m in data["messages"]), (
+                data
+            )
+            symbols = [frame["symbol"] or "" for frame in data["frames"]]
+            assert any("gdr_fault_illegal_leaf" in sym for sym in symbols), symbols
+            assert any("gdr_fault_task" in sym for sym in symbols), symbols
+        return
+
+    with _with_gate(gdb_session, "gdr_fault_gate"):
+        for stop_sym, expected_cause, expected_exc, expected_leaf in (
+            (
+                "gdr_fault_illegal_stop",
+                2,
+                "Exception:IllegalInstruction",
+                "gdr_fault_illegal_leaf",
+            ),
+            (
+                "gdr_fault_load_stop",
+                5,
+                "Exception:LoadAccessFault",
+                "gdr_fault_load_leaf",
+            ),
+        ):
+            _stop_at(gdb_session, stop_sym)
+            _stop_at(gdb_session, "gdr_rv_fault_handler_stop")
+            mcause = int(gdb_session.run("p/u $mcause").split("=")[1].strip())
+            mepc = int(gdb_session.run("p/x $mepc").split("=")[1].strip(), 16)
+            assert mcause == expected_cause, (stop_sym, mcause)
+            data = _backtrace(gdb_session, "gdr_fault")
+            assert data["task"] == "gdr_fault" and data["source"] == "current", data
+            assert data["architecture"] == _ISA, data
+            assert data["complete"] is True, (stop_sym, data)
+            assert data["stop_reason"] == "synchronous-fault", (stop_sym, data)
+            assert any(expected_exc in m for m in data["messages"]), (stop_sym, data)
+            transitions = _exception_frames(data)
+            assert len(transitions) == 1 and transitions[0]["pc"] == mepc, (
+                stop_sym,
+                hex(mepc),
+                data,
+            )
+            symbols = [frame["symbol"] or "" for frame in data["frames"]]
+            assert any(
+                "freertos_risc_v_application_exception_handler" in sym
+                for sym in symbols
+            ), symbols
+            assert any(expected_leaf in sym for sym in symbols), symbols
+            assert any("gdr_fault_task" in sym for sym in symbols), symbols
+
+
 @pytest.mark.skipif(
     SPEC.target != "mps2-an505",
     reason="requires FreeRTOS Armv8-M Mainline PSPLIM fixture",

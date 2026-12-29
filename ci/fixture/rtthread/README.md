@@ -18,8 +18,8 @@ cleans an existing working tree.
 | `mps2-an386` | Armv7E-M | `4.0.5` | `fpu`, `softfp`, `soft` | `bsp/gdr-mps2-an386` (patch + `softfp`/`soft` overlays) | `sched` (CM3 integer on `soft`; CM4F integer+FPU stages on `fpu`/`softfp`), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`/`softfp`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`, 36B `soft` vs 40B `fpu`/`softfp` trampoline) |
 | `mps2-an505` | Armv8-M Mainline | `4.0.5` | default, `softfp`, `fpu` | `bsp/gdr-mps2-an505` (patch + `softfp`/`fpu` overlays) | `sched` (single Secure state CM33 stages), `irq` (single, nested, 4B `STKALIGN`, SysTick; FP lazy stacking in `softfp`/`fpu`), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL` via PMSAv8 read-only store); TZ dual-world and nonzero `SPLIM` unsupported |
 | — | Armv8-M Baseline | — | — | — | No QEMU Cortex-M23 CPU/machine model; verified in unit tests only |
-| `rv32` | RV32 | `4.0.5` | default | `bsp/gdr-rv32` (patch) | Saved/live CFI (`ilp32`), M-mode `trap_entry` cross-stack (E310 `deferred-mepc`; nested `>1` fails `nested-trap-epc-unproven`), `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `spurious_interrupt` / `exit` stages; no vendor IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) |
-| `rv64` | RV64 | `4.0.4, 4.0.5, 4.1.0, 4.1.1` | default | `bsp/qemu-riscv-virt64` (`4.0.4–4.1.0`), `bsp/qemu-virt64-riscv` (`4.1.1`) | Saved/live CFI (`lp64`), M-mode `trap_entry` (`stacked-epc`), `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `rt_hw_context_switch_exit` stages; no vendor IRQ/fault extensions |
+| `rv32` | RV32 | `4.0.5` | default | `bsp/gdr-rv32` (patch) | Saved/live CFI (`ilp32`), M-mode `trap_entry` cross-stack (E310 `deferred-mepc`; nested `>1` fails `nested-trap-epc-unproven`), live `IllegalInstruction` / `LoadAccessFault` sync faults, `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `spurious_interrupt` / `exit` stages; no vendor IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) |
+| `rv64` | RV64 | `4.0.4, 4.0.5, 4.1.0, 4.1.1` | default | `bsp/qemu-riscv-virt64` (`4.0.4–4.1.0`), `bsp/qemu-virt64-riscv` (`4.1.1`) | Saved/live CFI (`lp64`), M-mode `trap_entry` (`stacked-epc`), live `IllegalInstruction` / `LoadAccessFault` sync faults, `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `rt_hw_context_switch_exit` stages; no vendor IRQ/fault extensions |
 
 Patch series live under `patches/<target>/<version>/`. A patch must apply
 cleanly to its own BSP and toolchain; do not share patches between the
@@ -326,9 +326,11 @@ Covers 32-bit pointer width, saved/live `ilp32` CFI, `gdr_unstarted`, live
 `gdr_irq_hold` spin gate), M-mode CLINT `trap_entry` -> `handle_trap` ->
 `rt_tick_increase` cross-stack unwind, `rt_hw_context_switch_to`,
 `rt_hw_context_switch`, `trap_entry` epilogue switch windows, `spurious_interrupt` /
-`rt_hw_context_switch_exit`, and fail-closed `nested-trap-epc-unproven` under E310
-nesting. Vendor IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) are not
-supported or built. Trap unwinding scope lives in
+`rt_hw_context_switch_exit`, live `gdr_fault_gate`-controlled `IllegalInstruction` /
+`LoadAccessFault` sync faults (`003-fault-fixture.patch`), and fail-closed
+`nested-trap-epc-unproven` under E310 nesting. Vendor IRQ/fault extensions
+(XuanTie, Nuclei ECLIC, WCH PFIC) are not supported or built. Trap unwinding
+scope lives in
 [RT-Thread backtrace matrix](../../../docs/dev/backtrace/rtthread.md#rt-thread-backtrace-matrix).
 
 ## `rv64` (RV64)
@@ -360,5 +362,6 @@ Covers 64-bit pointer width, saved/live `lp64` CFI, IPC blocking/unstarted
 threads, `gdr_bt_live_middle` -> `gdr_bt_live_leaf` (`gdr_irq_hold` spin gate),
 M-mode CLINT `trap_entry` -> `handle_trap` -> `rt_tick_increase` cross-stack unwind,
 and `rt_hw_context_switch_to` / `rt_hw_context_switch` / `trap_entry` epilogue /
-`rt_hw_context_switch_exit` scheduler stages. Vendor IRQ/fault extensions are
-unsupported.
+`rt_hw_context_switch_exit` scheduler stages, plus live `gdr_fault_gate`-controlled
+`IllegalInstruction` / `LoadAccessFault` sync faults (`002-fault-fixture.patch`).
+Vendor IRQ/fault extensions are unsupported.

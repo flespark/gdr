@@ -29,8 +29,8 @@ preparation.
 | `mps2-an505` | Armv8-M Mainline | `11.3.1` | `full`, `fpu` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an505/` | `sched` (single Secure state CM33 integer/FPU stages), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL` via PMSAv8 read-only store); TZ dual-world unsupported |
 | `mps2-an521` | Armv8-M Mainline | `11.3.1`, `11.1.0` | `11.3.1`: `smp`, `mpu`; `11.1.0`: `snapshot` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an521/` | Saved/live task unwind on `smp` (with `smp-no-context` cross-core refusal) and `mpu` (`mpu-pool`); `snapshot` file-only negative ELF; SMP/MPU handler cross-stack unsupported |
 | — | Armv8-M Baseline | — | — | — | No QEMU Cortex-M23 CPU/machine model; verified in unit tests only |
-| `qemu-virt-rv32` | RV32 | `10.3.1`, `10.4.6`, `11.1.0`, `11.3.1` | `base` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv32/` | Saved/live CFI (`ilp32`), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.3.x–11.3.1` trap layouts (non-`ecall` sync faults fail closed); no vendor IRQ/fault extensions |
-| `qemu-virt-rv64` | RV64 | `10.4.6`, `11.1.0`, `11.3.1` | `rv64` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv64/` | Saved/live CFI (`lp64`, 64-bit tick), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.4.x–11.3.1` trap layouts (non-`ecall` sync faults fail closed); no vendor IRQ/fault extensions |
+| `qemu-virt-rv32` | RV32 | `10.3.1`, `10.4.6`, `11.1.0`, `11.3.1` | `base` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv32/` | Saved/live CFI (`ilp32`), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.3.x–11.3.1` trap layouts (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
+| `qemu-virt-rv64` | RV64 | `10.4.6`, `11.1.0`, `11.3.1` | `rv64` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv64/` | Saved/live CFI (`lp64`, 64-bit tick), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.4.x–11.3.1` trap layouts (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
 
 ## Build dependencies and overrides
 
@@ -258,7 +258,7 @@ GDB loads `freertos.elf` (`riscv:rv32`).
 
 ### Unwind testcase
 
-Covers 32-bit pointer width (`ilp32`), saved-context and live C CFI chains (matching RV64's first saved PC slot layout with 4-byte words), M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext` before/after writeback, `processed_source` restore stages, and fail-closed non-`ecall` sync faults. Vendor RISC-V IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) are unsupported.
+Covers 32-bit pointer width (`ilp32`), saved-context and live C CFI chains (matching RV64's first saved PC slot layout with 4-byte words), M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext` before/after writeback, `processed_source` restore stages, live `gdr_fault_gate`-controlled `IllegalInstruction` / `LoadAccessFault` sync faults (resumable via `freertos_risc_v_application_exception_handler` on V11.x), and fail-closed unmodeled sync-fault refusal. Vendor RISC-V IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) are unsupported.
 
 ## `qemu-virt-rv64` (RV64)
 
@@ -286,7 +286,7 @@ GDB loads `freertos.elf` (`riscv:rv64`).
 
 ### Unwind testcase
 
-Covers 64-bit pointer/tick width (`lp64`), non-first task exit sentinel (`0`), live CFI chains, M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext`, `processed_source` restore stages, and fail-closed sync-fault refusal. Vendor RISC-V IRQ/fault extensions are unsupported.
+Covers 64-bit pointer/tick width (`lp64`), non-first task exit sentinel (`0`), live CFI chains, M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext`, `processed_source` restore stages, live `gdr_fault_gate`-controlled `IllegalInstruction` / `LoadAccessFault` sync faults, and fail-closed unmodeled sync-fault refusal. Vendor RISC-V IRQ/fault extensions are unsupported.
 
 ## Shared config variants
 

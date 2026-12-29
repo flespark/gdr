@@ -252,6 +252,8 @@ compile_fixture() {
        [[ ("$TARGET" == "mps2-an505") && ("$CONFIG_VARIANT" == "full" || "$CONFIG_VARIANT" == "fpu" || "$CONFIG_VARIANT" == "softfp") ]] ||
        [[ "$TARGET" == "mps2-an386" && ("$CONFIG_VARIANT" == "fpu" || "$CONFIG_VARIANT" == "soft" || "$CONFIG_VARIANT" == "softfp") ]]; then
         sources+=("$board_dir/irq.c" "$board_dir/sched.c" "$board_dir/fault.c")
+    elif [[ "$TARGET" == "qemu-virt-rv32" || "$TARGET" == "qemu-virt-rv64" ]]; then
+        sources+=("$board_dir/fault.c")
     fi
 
     # NOTE: --specs=nano.specs/nosys.specs are ARM multilib specs; the

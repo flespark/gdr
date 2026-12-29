@@ -46,5 +46,7 @@
 /* main.c's gdr_semihosting_write0 is the ARM bkpt-0xab form; the RISC-V
  * board provides its own ebreak-sequenced implementation. */
 #define GDR_BOARD_PROVIDES_SEMIHOSTING 1
+#define GDR_BOARD_HAS_FAULT_FIXTURE 1
+#define GDR_FIXTURE_FAULT_TESTS 1
 
 #endif
