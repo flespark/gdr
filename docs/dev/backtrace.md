@@ -351,9 +351,9 @@ live in `docs/dev/backtrace/<rtos>.md`.
 - **SMP**: Halted-core tasks unwind from live registers and other-core actively
   running tasks fail closed with `smp-no-context`. Live multi-core SMP unwinding
   is verified on FreeRTOS Armv8-M Mainline (`mps2-an521` `smp` saved/live on
-  selected core); on RT-Thread Armv7-A (`cortex-a9`), 4.x builds expose `_cpus`
-  SMP globals and cross-core `smp-no-context` refusal is covered by unit tests
-  (no live multi-core RT-Thread QEMU lane).
+  selected core) and RT-Thread Armv7-A (`cortex-a9` `4.0.5` `smp` `-smp 2`
+  dual-core lane with `_cpus` globals and live cross-core `smp-no-context`
+  refusal).
 - **Armv8-M MPU wrappers v2**: FreeRTOS `mps2-an521` stores task saved contexts
   in the TCB (`context_in_tcb=True`), recovering the real task SP from the saved
   SP slot while keeping saved/live unwinding on the selected core; SMP/MPU

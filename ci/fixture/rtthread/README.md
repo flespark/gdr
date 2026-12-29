@@ -12,7 +12,7 @@ cleans an existing working tree.
 
 | Target | ISA | Releases | Variants | BSP source | Unwind coverage |
 | --- | --- | --- | --- | --- | --- |
-| `cortex-a9` | Armv7-A | `3.1.0–3.1.5, 4.0.0–4.1.1` | default | `bsp/qemu-vexpress-a9` | Saved integer context (`context_gcc.S`), live C EHABI/CFI, initial entry root, `rt_thread_exit` sentinel; no ARM M-profile `sched`/`irq`/`fault` lanes |
+| `cortex-a9` | Armv7-A | `3.1.0–3.1.5, 4.0.0–4.1.1` | default, `smp` (`4.0.5`) | `bsp/qemu-vexpress-a9` (+ `smp` overlay) | Saved integer context (`context_gcc.S`), live C EHABI/CFI, initial entry root, `rt_thread_exit` sentinel, live dual-core `-smp 2` cross-core `smp-no-context` refusal (`4.0.5` `smp`); no ARM M-profile `sched`/`irq`/`fault` lanes |
 | `microbit` | Armv6-M | `4.0.5` | default | `bsp/gdr-microbit` (patch) | `sched` (first-start & PendSV stages), `irq` (single, nested, 4B `STKALIGN`), saved/live Thumb-1, exit sentinel; no M0 fault fixture (`CFSR` and exception hook absent; FreeRTOS `microbit` covers `fault-frame-imprecise`) |
 | `mps2-an385` | Armv7-M | `4.0.5` | default | `bsp/gdr-mps2-an385` (patch) | `sched` (PendSV & `rt_hw_context_switch`), `irq` (single, nested, 4B `STKALIGN`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`, HardFault hook trampoline) |
 | `mps2-an386` | Armv7E-M | `4.0.5` | `fpu`, `softfp`, `soft` | `bsp/gdr-mps2-an386` (patch + `softfp`/`soft` overlays) | `sched` (CM3 integer on `soft`; CM4F integer+FPU stages on `fpu`/`softfp`), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`/`softfp`, SysTick), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`, 36B `soft` vs 40B `fpu`/`softfp` trampoline) |
@@ -58,6 +58,7 @@ the [shared CLI guide](../../README.md); standing optimization lanes
 
 ```bash
 python3 ci/test.py run rtthread cortex-a9 4.0.5
+python3 ci/test.py run rtthread cortex-a9 4.0.5 smp
 python3 ci/test.py matrix smoke
 ```
 
@@ -81,16 +82,19 @@ run in an isolated Python 2 / SCons 3 environment.
 
 ### QEMU boot
 
-`qemu-system-arm -M vexpress-a9 -kernel rtthread.elf` without semihosting;
-serial readiness string is `"GDR test fixture ready."` and GDB uses `arm`.
+`qemu-system-arm -M vexpress-a9 -kernel rtthread.elf` (adding `-smp 2` on the
+`4.0.5` `smp` variant, whose `001-smp-auto-boot.patch` overlay enables
+`RT_SMP_AUTO_BOOT` to wake CPU 1) without semihosting; serial readiness string
+is `"GDR test fixture ready."` and GDB uses `arm`.
 
 ### Unwind testcase
 
 Covers saved integer thread context (`context_gcc.S`), live C EHABI/CFI
 through the `gdr_bt_live_middle` -> `gdr_bt_live_leaf` (`gdr_bt_live_stop`)
 chain (4.0.4+), unstarted-thread entry (`gdr_unstarted`), `rt_thread_exit`
-stop sentinel, and omitted-target live unwind (`rt bt`). Acceptance and runtime
-limits live in [testing](../../../docs/dev/testing.md#rt-thread-suite-organization-and-capability-coverage)
+stop sentinel, omitted-target live unwind (`rt bt`), and live dual-core SMP
+selected-core unwind plus cross-core `smp-no-context` refusal (`4.0.5` `smp`).
+Acceptance and runtime limits live in [testing](../../../docs/dev/testing.md#rt-thread-suite-organization-and-capability-coverage)
 and [RT-Thread backtrace matrix](../../../docs/dev/backtrace/rtthread.md#rt-thread-backtrace-matrix).
 
 ## `microbit` (Armv6-M)

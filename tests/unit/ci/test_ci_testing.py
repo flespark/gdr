@@ -342,7 +342,14 @@ def test_new_port_bsp_and_application_patches_only_add_fixture_files(target):
         assert "+.cpu cortex-m33" in compat
         assert "+    stack_frame->lr = 0xFFFFFFFD;" in compat
     else:
-        assert len(list(patches.glob("*.patch"))) == 2
+        assert len(list(patches.glob("*.patch"))) == 3
+        fault_stat = subprocess.check_output(
+            ["git", "apply", "--numstat", str(patches / "003-fault-fixture.patch")],
+            text=True,
+        )
+        for line in fault_stat.splitlines():
+            _, _, path = line.split("\t", 2)
+            assert path.startswith("bsp/gdr-rv32/")
         bsp = (patches / "001-qemu-bsp.patch").read_text()
         assert (
             "libcpu/risc-v/common" in bsp

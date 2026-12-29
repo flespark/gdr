@@ -40,6 +40,8 @@ def get_rtthread_qemu_profile(
             pointer_width=4,
             qemu_args=("-global", "nrf51-soc.sram-size=262144")
             if spec.target == "microbit"
+            else ("-smp", "2")
+            if spec.target == "cortex-a9" and spec.config_variant == "smp"
             else (),
             init_command=f"gdr init rtthread {spec.version}",
         )

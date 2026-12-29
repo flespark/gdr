@@ -175,19 +175,22 @@ RTTHREAD_ARM_PORTS = (
     Lane("rtthread", "mps2-an505", "4.0.5", "softfp"),
     Lane("rtthread", "mps2-an505", "4.0.5", "fpu"),
 )
-RTTHREAD_A9 = tuple(
-    Lane("rtthread", "cortex-a9", v)
-    for v in (
-        "3.1.0",
-        "3.1.1",
-        "3.1.2",
-        "3.1.3",
-        "3.1.4",
-        "3.1.5",
-        "4.0.0",
-        "4.0.5",
-        "4.1.1",
-    )
+RTTHREAD_A9 = (
+    *tuple(
+        Lane("rtthread", "cortex-a9", v)
+        for v in (
+            "3.1.0",
+            "3.1.1",
+            "3.1.2",
+            "3.1.3",
+            "3.1.4",
+            "3.1.5",
+            "4.0.0",
+            "4.0.5",
+            "4.1.1",
+        )
+    ),
+    Lane("rtthread", "cortex-a9", "4.0.5", "smp"),
 )
 RTTHREAD_RV32 = (Lane("rtthread", "rv32", "4.0.5"),)
 RTTHREAD_RV64 = tuple(
