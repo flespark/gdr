@@ -56,6 +56,7 @@ from freertos import stack_frame_profile as freertos_profiles
 from freertos.backtrace import arm_scheduler_switch as freertos_arm
 from freertos.backtrace import riscv_scheduler_switch as freertos_riscv
 from freertos.backtrace import scheduler_seed as freertos_seed
+from freertos.backtrace import scheduler_seed_riscv as freertos_riscv_seed
 from freertos.backtrace import switch_runtime
 from freertos.backtrace import unwind as freertos_unwind
 from rtthread import stack_frame_profile as rtthread_profiles
@@ -1942,7 +1943,7 @@ class _SwitchOracle:
             for task, top in zip(
                 (self.trace.task_a, self.trace.task_b), step.task_tops, strict=True
             )
-            if freertos_seed.riscv_interrupted_frame_matches(
+            if freertos_riscv_seed.riscv_interrupted_frame_matches(
                 top,
                 task.stack.low,
                 task.stack.high,
@@ -2068,7 +2069,7 @@ class _SwitchOracle:
         else:
             assert isinstance(profile, freertos_riscv.RiscvSchedulerProfile)
             assert isinstance(stage, freertos_riscv.RiscvSchedulerStage)
-            result = freertos_seed.build_riscv_stage_seed(
+            result = freertos_riscv_seed.build_riscv_stage_seed(
                 profile,
                 stage,
                 **args,

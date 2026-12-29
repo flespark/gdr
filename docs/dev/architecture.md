@@ -53,10 +53,10 @@ pure abstractions without duplicating implementations (enforced by
   [Pure]     formatting, insn_{arm,      stackpc.py / stack_frame_profile.py
              thumb,riscv},               backtrace/{unwind,unwind_gdb,
              stack_frame_parser,         unwind_context,scheduler_seed,
-             backtrace/{unwind_segments, arm_scheduler_switch,
-             unwind_expr,unwind_cfi,     riscv_scheduler_switch}.py
-             unwind_ehabi,unwind_leaf,
-             unwind_epilogue,unwind}
+             backtrace/{unwind_segments, scheduler_seed_riscv,
+             unwind_expr,unwind_cfi,     arm_scheduler_switch,
+             unwind_ehabi,unwind_leaf,   arm_scheduler_specs,
+             unwind_epilogue,unwind}     riscv_scheduler_switch}.py
   [Contracts presentation, heapmap,
    & Bridge] gdb_bridge, gdb_macros,
              gdb_layout
@@ -140,8 +140,8 @@ pure abstractions without duplicating implementations (enforced by
 | `backtrace/arm_scheduler_specs.py` | Pure compiled ARM M-profile port sequence specifications consumed by `arm_scheduler_switch.py`, including SMP two-word literal pools and MPU v2 8/16-region `program_mpu` blocks. |
 | `backtrace/arm_switch_static.py` | Optional bounded static Thumb analysis extracting unique `vTaskSwitchContext` `pxCurrentTCB`/`pxCurrentTCBs` update or select-call offsets when statically provable. |
 | `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V assembly transition profiles (`xPortStartFirstTask`, `freertos_risc_v_trap_handler`) and optional static `vTaskSwitchContext` store partitioning across `10.3.x–11.3.1` port variants. |
-| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified ARM M-profile stages (basic/FPU, TCB contexts, save-copy partial saves, restore/first-start unstarted proofs); re-exports RISC-V seed helpers from its sibling. |
-| `backtrace/scheduler_seed_riscv.py` | RISC-V owner-consistent scheduler/trap stage seed decoding split from `scheduler_seed.py`. |
+| `backtrace/scheduler_seed.py` | Owner-consistent seeds from classified ARM M-profile stages (basic/FPU, TCB contexts, save-copy partial saves, restore/first-start unstarted proofs). |
+| `backtrace/scheduler_seed_riscv.py` | RISC-V owner-consistent scheduler/trap stage seed decoding. |
 | `backtrace/switch_runtime.py` | Runtime stage classification inside compiled FreeRTOS `vTaskSwitchContext` from Arm handler stack/TCB alignment (single-core, SMP, MPU v2 TCB/syscall contexts) or RISC-V Machine-mode trap state and interrupted frames. |
 | `objects.py` | Per-kind decode: software timers, event groups, stream/message buffers. |
 | `heap.py` | Heap-1..5 snapshot, canary decode, free-list/linear walks with cross-check verdicts. |

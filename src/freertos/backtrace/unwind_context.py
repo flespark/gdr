@@ -102,10 +102,8 @@ from freertos.backtrace.riscv_scheduler_switch import (
     classify_riscv_stage,
     riscv_pc_in_scheduler_symbol,
 )
-from freertos.backtrace.scheduler_seed import (
-    build_riscv_stage_seed,
-    build_stage_seed,
-)
+from freertos.backtrace.scheduler_seed import build_stage_seed
+from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
 from freertos.backtrace.switch_runtime import (
     resolve_arm_switch_runtime_stage,
     resolve_riscv_switch_runtime_stage,

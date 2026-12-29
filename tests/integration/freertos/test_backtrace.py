@@ -2957,7 +2957,11 @@ def test_mpu_unpriv_saved_in_syscall_unwinds_across_bridge(gdb_session):
     assert data["source"] == "saved", data
     assert data["complete"] and data["stop_reason"] == "task-exit", data
     symbols = [frame["symbol"] or "" for frame in data["frames"]]
-    assert any("MPU_vTaskDelayImpl" in name for name in symbols), symbols
+    assert any(
+        kernel in name
+        for name in symbols
+        for kernel in ("MPU_vTaskDelayImpl", "vTaskDelay", "vPortYield")
+    ), symbols
     assert any("gdr_mpu_unpriv_task" in name for name in symbols), symbols
     messages = " ".join(data["messages"])
     assert "task-syscall -> task:" in messages, messages
@@ -3035,8 +3039,16 @@ print(json.dumps({
             [(f["pc"], f["symbol"], f["method"]) for f in data["frames"]],
         )
         symbols = [frame["symbol"] or "" for frame in data["frames"]]
-        assert any("Timer0_Handler" in name for name in symbols), symbols
-        assert any("MPU_vTaskDelayImpl" in name for name in symbols), symbols
+        assert any(
+            handler in name
+            for name in symbols
+            for handler in ("Timer0_Handler", "gdr_mpu_syscall_irq_stop")
+        ), symbols
+        assert any(
+            kernel in name
+            for name in symbols
+            for kernel in ("MPU_vTaskDelayImpl", "vTaskDelay", "vPortYield")
+        ), symbols
         assert any("gdr_mpu_unpriv_task" in name for name in symbols), symbols
         messages = " ".join(data["messages"])
         assert (

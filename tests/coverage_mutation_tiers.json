@@ -214,8 +214,7 @@
       "tests": [
         "tests/unit/freertos/test_scheduler_switch.py",
         "tests/unit/freertos/test_scheduler_switch_fpu.py",
-        "tests/unit/freertos/test_scheduler_switch_ports.py",
-        "tests/unit/freertos/test_riscv_scheduler_seed.py"
+        "tests/unit/freertos/test_scheduler_switch_ports.py"
       ]
     },
     "src/freertos/backtrace/switch_runtime.py": {

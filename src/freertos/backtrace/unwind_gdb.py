@@ -57,7 +57,7 @@ from freertos.backtrace.riscv_scheduler_switch import (
 from freertos.backtrace.riscv_scheduler_switch import (
     build_riscv_profile as build_riscv_scheduler_profile,
 )
-from freertos.backtrace.scheduler_seed import (
+from freertos.backtrace.scheduler_seed_riscv import (
     riscv_interrupted_frame_matches,
 )
 from freertos.navigation import (

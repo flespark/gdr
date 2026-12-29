@@ -24,7 +24,7 @@ from freertos.backtrace.riscv_scheduler_switch import (
     build_riscv_profile,
     classify_riscv_stage,
 )
-from freertos.backtrace.scheduler_seed import (
+from freertos.backtrace.scheduler_seed_riscv import (
     build_riscv_stage_seed,
 )
 from freertos.backtrace.unwind import RISCV32_INTEGER, RISCV64_INTEGER
@@ -1103,7 +1103,7 @@ def test_riscv_sync_fault_stages_recover_mepc_and_attach_fault():
 
 
 def test_riscv_historical_unhandled_sync_fault_uses_saved_tcb_frame():
-    from freertos.backtrace.scheduler_seed import (
+    from freertos.backtrace.scheduler_seed_riscv import (
         riscv_interrupted_frame_matches,
     )
     from freertos.stack_frame_profile import riscv_zero_lr_sentinel, select_context
@@ -1194,7 +1194,7 @@ def test_riscv_historical_unhandled_sync_fault_uses_saved_tcb_frame():
 
 
 def test_riscv_11_3_swapped_header_seed_and_frame_match():
-    from freertos.backtrace.scheduler_seed import (
+    from freertos.backtrace.scheduler_seed_riscv import (
         riscv_interrupted_frame_matches,
     )
     from freertos.stack_frame_profile import select_context
@@ -1714,7 +1714,7 @@ def test_riscv_scheduler_seed_edge_guards_and_all_branches() -> None:
     from dataclasses import replace
 
     from freertos.backtrace.riscv_scheduler_switch import RiscvSchedulerStage
-    from freertos.backtrace.scheduler_seed import (
+    from freertos.backtrace.scheduler_seed_riscv import (
         _riscv_decode_task_frame,
         _riscv_entry_candidate,
         _riscv_trap_csrs_ok,
@@ -2850,7 +2850,7 @@ def test_riscv_scheduler_seed_edge_guards_and_all_branches() -> None:
 
 
 def test_riscv_decode_task_frame_returns_ok_reason() -> None:
-    from freertos.backtrace.scheduler_seed import _riscv_decode_task_frame
+    from freertos.backtrace.scheduler_seed_riscv import _riscv_decode_task_frame
 
     mem = _Mem(4)
     mem.write_frame(

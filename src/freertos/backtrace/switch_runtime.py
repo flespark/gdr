@@ -21,10 +21,12 @@ from .scheduler_seed import (
     XPSR_ALIGN_BIT,
     XPSR_T_BIT,
     _resolve_pair_profile,
-    _riscv_resume_pc,
-    _riscv_trap_csrs_ok,
     _saved_seed,
     _saved_slot_extended,
+)
+from .scheduler_seed_riscv import (
+    _riscv_resume_pc,
+    _riscv_trap_csrs_ok,
     riscv_interrupted_frame_matches,
 )
 from .unwind import (

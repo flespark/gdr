@@ -3153,7 +3153,7 @@ def _riscv_is_entry(elf, address: int) -> bool:
 def test_riscv_stage_seeds_report_exact_stage_owner_and_evidence():
     from core.backtrace.scheduler_seed import SchedulerSeed
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _NEW_HIGH,
@@ -3288,7 +3288,7 @@ def test_riscv_sync_fault_evidence_is_exact():
 
     from core.backtrace.scheduler_seed import SchedulerSeed
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _OLD_HIGH,
@@ -3491,7 +3491,7 @@ _RISCV_BOUND_STAGES = [
 @pytest.mark.parametrize("side", ["below-stack", "above-stack"])
 def test_riscv_task_frame_reads_are_bounded_by_the_task_stack(field, sp_mode, side):
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _ISR_HIGH,
@@ -3542,7 +3542,7 @@ def test_riscv_task_frame_reads_are_bounded_by_the_task_stack(field, sp_mode, si
 def test_riscv_trap_entry_admits_the_task_stack_top_boundary():
     from core.backtrace.scheduler_seed import SchedulerSeed
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _OLD_HIGH,
@@ -3579,7 +3579,7 @@ def test_riscv_trap_entry_admits_the_task_stack_top_boundary():
 def test_riscv_stacked_frame_epc_must_match_the_fault_instruction():
     from core.backtrace.scheduler_seed import SchedulerSeed
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _ISR_HIGH,
@@ -3622,7 +3622,7 @@ def test_riscv_stacked_frame_epc_must_match_the_fault_instruction():
 def test_riscv_start_first_requires_a_nonzero_entry_word():
     from core.backtrace.scheduler_seed import SchedulerSeed
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _NEW_HIGH,
@@ -3669,7 +3669,7 @@ def test_riscv_start_first_requires_a_nonzero_entry_word():
 def test_riscv_trap_entry_accepts_a_sync_fault_and_wide_interrupt_cause():
     from core.backtrace.scheduler_seed import SchedulerSeed
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _OLD_HIGH,
@@ -3760,7 +3760,7 @@ def _riscv_fault_frame(epc: int, *, status: int = 0) -> bytes:
 
 
 def test_riscv_interrupted_frame_rejects_a_misaligned_frame_top():
-    from freertos.backtrace.scheduler_seed import riscv_interrupted_frame_matches
+    from freertos.backtrace.scheduler_seed_riscv import riscv_interrupted_frame_matches
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _OLD_HIGH,
         _OLD_LOW,
@@ -3787,7 +3787,7 @@ def test_riscv_interrupted_frame_rejects_a_misaligned_frame_top():
 
 
 def test_riscv_interrupted_frame_requires_both_stack_bounds():
-    from freertos.backtrace.scheduler_seed import riscv_interrupted_frame_matches
+    from freertos.backtrace.scheduler_seed_riscv import riscv_interrupted_frame_matches
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _OLD_HIGH,
         _OLD_LOW,
@@ -3828,7 +3828,7 @@ def test_riscv_interrupted_frame_requires_both_stack_bounds():
 
 
 def test_riscv_interrupted_frame_accepts_a_zero_status_offset():
-    from freertos.backtrace.scheduler_seed import riscv_interrupted_frame_matches
+    from freertos.backtrace.scheduler_seed_riscv import riscv_interrupted_frame_matches
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _OLD_HIGH,
         _OLD_LOW,
@@ -3856,7 +3856,7 @@ def test_riscv_interrupted_frame_accepts_a_zero_status_offset():
 
 
 def test_riscv_interrupted_frame_rejects_a_status_offset_past_the_frame():
-    from freertos.backtrace.scheduler_seed import riscv_interrupted_frame_matches
+    from freertos.backtrace.scheduler_seed_riscv import riscv_interrupted_frame_matches
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _OLD_HIGH,
         _OLD_LOW,
@@ -3886,7 +3886,7 @@ def test_riscv_interrupted_frame_rejects_a_status_offset_past_the_frame():
 
 
 def test_riscv_interrupted_frame_requires_the_exact_frame_size():
-    from freertos.backtrace.scheduler_seed import riscv_interrupted_frame_matches
+    from freertos.backtrace.scheduler_seed_riscv import riscv_interrupted_frame_matches
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _OLD_HIGH,
         _OLD_LOW,
@@ -3920,7 +3920,7 @@ def test_riscv_interrupted_frame_requires_the_exact_frame_size():
 @pytest.mark.parametrize("side", ["below-stack", "above-stack"])
 def test_riscv_start_first_frame_reads_are_bounded_by_the_task_stack(side):
     from freertos.backtrace.riscv_scheduler_switch import classify_riscv_stage
-    from freertos.backtrace.scheduler_seed import build_riscv_stage_seed
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
     from tests.unit.freertos.test_riscv_scheduler_seed import (
         _EXIT_PC,
         _NEW_HIGH,

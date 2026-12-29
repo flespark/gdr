@@ -22,8 +22,8 @@
 
 ## 4. End-to-End Verification and Gate Parity
 
-- [ ] 4.1 Run full unit suite with two-tier branch coverage (`uv run pytest tests/unit --cov=src --cov-branch --cov-report=json:coverage.json && python3 ci/checks/coverage_gate.py --coverage-json coverage.json`), Tier 1 incremental mutation gate (`python3 ci/test.py mutation --changed`), static checks (`uv run ruff check . && uv run ruff format --check . && uv run pyright`), and `gdr-arch-audit` across all touched modules.
-- [ ] 4.2 Run regression QEMU verification on single-core baseline (`python3 ci/test.py run freertos mps2-an505 11.3.1 full` and `fpu`) alongside `mps2-an521 11.3.1 smp`, `smp-fpu`, `mpu`, and `mps2-an505 11.3.1 mpu-fpu` to confirm zero regressions.
+- [x] 4.1 Run full unit suite with two-tier branch coverage (`uv run pytest tests/unit --cov=src --cov-branch --cov-report=json:coverage.json && python3 ci/checks/coverage_gate.py --coverage-json coverage.json`), Tier 1 incremental mutation gate (`python3 ci/test.py mutation --changed`), static checks (`uv run ruff check . && uv run ruff format --check . && uv run pyright`), and `gdr-arch-audit` across all touched modules.
+- [x] 4.2 Run regression QEMU verification on single-core baseline (`python3 ci/test.py run freertos mps2-an505 11.3.1 full` and `fpu`) alongside `mps2-an521 11.3.1 smp`, `smp-fpu`, `mpu`, and `mps2-an505 11.3.1 mpu-fpu` to confirm zero regressions.
 
 ## Workflow follow-up
 

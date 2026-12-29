@@ -1,10 +1,11 @@
-"""Owner-consistent scheduler seeds from classified transition stages (pure).
+"""ARM M-profile scheduler seeds from classified transition stages (pure).
 
-Proves one task seed from a verified scheduler stop: the compiled stage, the
-saved core and hardware frame, and the software-block geometry of the port's
-basic or FPU layout.  It never reads target memory itself: the adapter supplies
-a reader and the live registers, and every returned seed is bounded by the
-task's recorded stack span.
+Proves one task seed from a verified ARM M-profile scheduler stop: the
+compiled stage, the saved core and hardware frame, and the software-block
+geometry of the port's basic, FPU, or MPU v2 layout.  It never reads target
+memory itself: the adapter supplies a reader and the live registers, and every
+returned seed is bounded by the task's recorded stack span.  RISC-V seeds live
+in :mod:`freertos.backtrace.scheduler_seed_riscv`.
 """
 
 from __future__ import annotations
@@ -28,18 +29,6 @@ from core.elf import Reader
 from core.stack_frame_parser import SavedStackContext, read_slot
 
 from .arm_scheduler_switch import SchedulerProfile, SchedulerStage
-from .scheduler_seed_riscv import (
-    _riscv_decode_task_frame as _riscv_decode_task_frame,
-)
-from .scheduler_seed_riscv import (
-    _riscv_entry_candidate as _riscv_entry_candidate,
-)
-from .scheduler_seed_riscv import _riscv_resume_pc as _riscv_resume_pc
-from .scheduler_seed_riscv import _riscv_trap_csrs_ok as _riscv_trap_csrs_ok
-from .scheduler_seed_riscv import build_riscv_stage_seed as build_riscv_stage_seed
-from .scheduler_seed_riscv import (
-    riscv_interrupted_frame_matches as riscv_interrupted_frame_matches,
-)
 from .unwind import (
     CM4F_EXC_RETURN_SLOT,
     CM33_EXC_RETURN_SLOT,
