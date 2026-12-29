@@ -16,13 +16,13 @@
 
 ### RT-Thread
 
-- `3.1.x` 覆盖 Armv7-A（`cortex-a9`），已保存上下文仅验证了 `stackpc` 解码，未验证其栈回溯和 RV64 支持。`4.0.x–4.1.1` 覆盖 Armv6-M/v7-M/v7E-M/v8-M Mainline、Armv7-A、RV32（`4.0.5`）与 RV64（`4.0.4–4.1.1`）。
+- `3.1.x`（`3.1.0–3.1.5`）覆盖 Armv7-A（`cortex-a9` 64 字节 plain 已保存上下文与运行态栈回溯及 `PC` 解码）；`4.0.x–4.1.1` 覆盖 Armv6-M / Armv7-M / Armv7E-M（`soft`/`softfp`/`fpu`）/ Armv8-M Mainline（单安全态 `tz=0` 整数/`softfp`/`fpu`）、Armv7-A（72 字节 LWP 及 `4.0.5` 双核 SMP）、RV32（`4.0.5`）与 RV64（`4.0.4–4.1.1`）。
 - 支持的堆管理器：`small_mem`、`slab` 与 `memheap`（按符号探测分派，缺失计数器显示 `N/A`）。
-- Armv8-M Baseline（Cortex-M23）、非安全 TrustZone 返回、RT-Thread SMP/MPU ARM M-profile 上下文以及 RISC-V FPU/厂商中断扩展均处于拒绝或未验证范围。
+- `4.0.0` 零填充未启动分类、Armv8-M Baseline（Cortex-M23）、双安全世界 TrustZone、RT-Thread ARM M-profile SMP/MPU、Armv7-A IRQ/故障/调度器/VFP 以及 RISC-V FPU/SMP/厂商中断扩展均处于拒绝或未验证范围。
 
 ### FreeRTOS
 
-- 覆盖 `ARM_CM0`、`ARM_CM3`、`ARM_CM4F`（`softfp`/`hard`）、`ARM_CM33_NTZ`（含双核 SMP 与 MPU wrappers v2）以及 RV32 / RV64。
+- 覆盖 `ARM_CM0`、`ARM_CM3`、`ARM_CM4F`（`softfp`/`fpu`）、`ARM_CM33_NTZ`（单核整数/`fpu`/`mpu-fpu` 与独立的双核 `smp`/`smp-fpu`、`mpu` 变体；上游不支持同时启用 SMP 与 MPU）以及 RV32 / RV64。
 - 任务表不含 `Entry` 列（`tskTaskControlBlock` 在创建任务后不保留入口指针）；`Stack`、`Used` 与 `HighWater` 依赖 `configRECORD_STACK_HIGH_ADDRESS=1`。
 - 对象枚举合并六条发现渠道（`mpu-pool`、`registry`、`active`、`symbol`、`waiter`、`user`）；未注册且无全局句柄可达的动态对象以及已停止/已过期的单次定时器无法枚举。
 - `heap_1`–`heap_5` 均支持摘要与按能力遍历，`heap_3` 包装标准库 `malloc` 无可遍历堆区；`BlockLink_t` 无属主字段，不提供按任务堆归属。
@@ -47,7 +47,7 @@
 ### 栈回溯通用门限
 
 - **栈展开表失败不降级**：一旦 EHABI 或 DWARF CFI 覆盖目标 PC 但解析或求值失败，严格禁止回退至帧指针；Armv7-A 始终禁用帧指针回退。
-- **ARM M-profile**：IRQ 跨栈回溯限制外部向量容量 `<= 47`，拒绝 `NMI` 与 `DebugMonitor`（`exception-number-unverified`）；非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
-- **RISC-V**：要求直接模式 `mtvec` 分发（`mstatus.MPP == M`）、已知 ISR 栈边界及已验证的调度器/陷阱指令序列；厂商中断扩展、RISC-V FPU 与非 `ecall` 同步故障不受支持。
+- **ARM M-profile**：IRQ 跨栈回溯按目标向量表边界限制外部向量容量（保留异常号或越界向量返回 `exception-number-unverified`）；`NMI`、`DebugMonitor`、缺少故障状态寄存器的 Armv6-M `HardFault` 以及非精确、压栈、取向量与调试事件故障返回 `fault-frame-imprecise`；Cortex-M0+、重定位 Armv6-M VTOR 与 Armv8-M Baseline（Cortex-M23）未验证。
+- **RISC-V**：支持直接或向量模式 M-mode `mtvec` 分发（`mstatus.MPP == M`）、已知 ISR 栈边界、已验证的调度器/陷阱指令序列以及精确 M-mode 同步故障（`mcause` `0`/`1`/`2`/`4`/`5`/`6`/`7`）；未建模同步故障原因（`exception-frame-type-unproven`）、厂商中断/故障扩展、RISC-V FPU 与 RISC-V SMP 不受支持。
 
 固件构建与链接配置步骤见 [栈回溯指南](../guides/backtrace.md#固件编译与配置要求)；完整逐靶机、逐变体边界与排除清单见 GitHub 仓库的 [docs/dev/rtos-adapter.md](https://github.com/flespark/gdr/blob/main/docs/dev/rtos-adapter.md) 与 [docs/dev/backtrace.md](https://github.com/flespark/gdr/blob/main/docs/dev/backtrace.md)。

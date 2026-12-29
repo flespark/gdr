@@ -190,7 +190,11 @@ bounds, and external vector capacity verification:
     capacity and readable floating-point context state when decoding extended
     VFP exception frames.
 - **Exception numbers and faults**:
-  - `NMI` and `DebugMonitor` stop with `exception-number-unverified`.
+  - System exceptions (`NMI`, `DebugMonitor`, `SysTick`) unwind across the
+    handler stack; reserved exception numbers stop with
+    `exception-number-invalid` and external IRQs beyond resolved vector capacity
+    stop with `exception-number-unimplemented` (or `exception-capacity-unavailable`
+    when capacity cannot be proved).
   - Synchronous faults unwind into the faulting task with
     `stop_reason=synchronous-fault` only when system fault status registers
     prove a precise fault cause; imprecise, stacking, vector-fetch, and
@@ -296,11 +300,13 @@ The operational limits below apply across bare-metal and all RTOS adapters:
   TrustZone switches, and hardware fault suites are outside the current Unicorn
   fixture scope.
 - **ARM M-profile exclusions**: IRQ cross-stack unwinding enforces bounded
-  external vector capacity and rejects `NMI`/`DebugMonitor`
-  (`exception-number-unverified`); Cortex-M0+ and relocated Armv6-M vector
-  tables are unverified. Imprecise, stacking, vector-fetch, and debug-event
-  faults refuse (`fault-frame-imprecise`), and `IACCVIOL` has no live QEMU fault
-  path. Armv8-M Mainline requires explicit FPU/TrustZone/MPU compile macros
+  external vector capacity (`exception-number-unimplemented` /
+  `exception-capacity-unavailable`) and rejects reserved exception numbers
+  (`exception-number-invalid`); Cortex-M0+ and relocated Armv6-M vector
+  tables are unverified (standard QEMU and Unicorn lack `cortex-m0plus` models).
+  Imprecise, stacking, vector-fetch, and debug-event faults refuse
+  (`fault-frame-imprecise`), and `IACCVIOL` has no live QEMU fault path. Armv8-M
+  Mainline requires explicit FPU/TrustZone/MPU compile macros
   (`port-configuration-unavailable`); Armv8-M Baseline (`Cortex-M23`) is
   unsupported (`unverified-port`).
 - **RISC-V exclusions**: Unwinding requires the
@@ -327,13 +333,13 @@ live in `docs/dev/backtrace/<rtos>.md`.
 
 | ISA | Bare-metal (`gdr bt`) | RT-Thread (`rtt bt`) | FreeRTOS (`frt bt`) | Limit classification |
 | --- | --- | --- | --- | --- |
-| Armv6-M | Supported (live, IRQ) | Supported (`4.0.5`: saved/live/unstarted/IRQ/scheduler); fault Excluded (ISA architectural limit: no CFSR/MMFAR/BFAR); M0+/relocated VTOR Excluded (board/fixture limit) | Supported (`ARM_CM0`: saved/live/first-start/IRQ/scheduler); fault Excluded (ISA architectural limit); PendSV unstarted Excluded (RTOS ABI: no retained TCB entry) | ISA vs. board/fixture separated |
-| Armv7-M | Supported (live, IRQ, precise fault) | Supported (`4.0.5`: saved/live/unstarted/IRQ/precise fault/scheduler) | Supported (`ARM_CM3`: saved/live/first-start/IRQ/precise fault/scheduler) | Bounded external vector capacity |
-| Armv7E-M (integer + FPU) | Supported (live, IRQ, precise fault) | Supported (`soft`/`softfp`/`fpu`: saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler) | Supported (`ARM_CM3` soft, `ARM_CM4F` `softfp`/`fpu`: saved/live/first-start/IRQ+lazy FPU/precise fault/scheduler) | Unavailable FPU state fails closed |
-| Armv8-M Mainline | Supported (live, IRQ, precise fault; single-Secure NTZ) | Supported (`mps2-an505` single-Secure `tz=0` integer/`fpu`); dual-world TZ/SMP/MPU Deferred; `DACCVIOL` Excluded (board/fixture limit on AN505) | Supported (`ARM_CM33_NTZ` integer/`fpu`; `mps2-an521` separate SMP/MPU saved/live on selected core); other-core SMP Excluded (halted-core limit: `smp-no-context`); SMP/MPU handlers & dual-world TZ Deferred | ISA vs. board/fixture vs. deferred separated |
-| Armv8-M Baseline | Excluded (ISA/port unverified: `unverified-port`) | Excluded (ISA/port unverified; Unicorn lacks CPU model) | Excluded (ISA/port unverified; Unicorn lacks CPU model) | Excluded (ISA/port + fixture) |
-| Armv7-A | Supported (live, no FP fallback) | Supported (`4.0.5` saved/live/SMP/LWP/signal); `3.1.x` saved-PC only; IRQ/fault/scheduler Deferred | Deferred (no FreeRTOS Cortex-A9 adapter lane) | FP fallback disabled by policy |
-| RV32 / RV64 | Supported (live, M-mode trap) | Supported (`4.0.5` RV32 E310, `4.0.4–4.1.1` RV64 virt64: saved/live/unstarted/M-mode IRQ/scheduler); E310 nested trap Excluded (port ABI: `nested-trap-epc-unproven`); RV FPU/SMP/faults Deferred | Supported (`10.3.x–11.3.x` RV32/RV64: saved/live/first-start+incoming unstarted/M-mode IRQ+yield/scheduler); non-yield faults/SMP/RV FPU Deferred | ISA/ABI vs. deferred separated |
+| Armv6-M | Supported (live, IRQ) | Supported (`4.0.5`: saved/live/unstarted/IRQ/scheduler); fault Excluded (ISA architectural limit: no CFSR/MMFAR/BFAR); M0+/relocated VTOR Excluded (board/fixture limit: no QEMU `cortex-m0plus`) | Supported (`ARM_CM0`: saved/live/first-start+incoming PendSV unstarted/IRQ/scheduler); fault Excluded (ISA architectural limit); saved-only unstarted Excluded (RTOS ABI: no retained TCB entry) | ISA vs. board/fixture separated |
+| Armv7-M | Supported (live, IRQ, precise fault) | Supported (`4.0.5`: saved/live/unstarted/IRQ/precise fault/scheduler) | Supported (`ARM_CM3`: saved/live/first-start+incoming PendSV unstarted/IRQ/precise fault/scheduler) | Bounded external vector capacity |
+| Armv7E-M (integer + FPU) | Supported (live, IRQ, precise fault) | Supported (`soft`/`softfp`/`fpu`: saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler) | Supported (`ARM_CM3` soft, `ARM_CM4F` `softfp`/`fpu`: saved/live/first-start+incoming PendSV unstarted/IRQ+lazy FPU/precise fault/scheduler) | Unavailable FPU state fails closed |
+| Armv8-M Mainline | Supported (live, IRQ, precise fault; single-Secure NTZ) | Supported (`mps2-an505` single-Secure `tz=0` integer/`fpu`); SMP Excluded (upstream `cortex-m33` port lacks `RT_USING_SMP`); dual-world TZ/`softfp` Deferred; `DACCVIOL` Excluded (PMSAv8 fixture limit on AN505) | Supported (`ARM_CM33_NTZ` integer/`fpu` saved/live/first-start+incoming PendSV unstarted/IRQ+lazy FPU/precise fault/scheduler; `mps2-an521` separate SMP/MPU saved/live on selected core); combined SMP+MPU Excluded (upstream `#error`); other-core SMP Excluded (halted-core limit: `smp-no-context`); SMP/MPU handlers, MPU+FPU & dual-world TZ Deferred | ISA vs. upstream vs. fixture vs. deferred separated |
+| Armv8-M Baseline | Excluded (ISA/port unverified: `unverified-port`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port + fixture) |
+| Armv7-A | Supported (live, no FP fallback) | Supported (`4.0.5` saved/live/SMP/LWP/signal); `3.1.x` saved-PC only; `4.0.0` unstarted Excluded (upstream zero-fill); IRQ/fault/scheduler/VFP Deferred | Deferred (no FreeRTOS Cortex-A9 adapter lane) | FP fallback disabled by ABI policy |
+| RV32 / RV64 | Supported (live, M-mode trap) | Supported (`4.0.5` RV32 E310, `4.0.4–4.1.1` RV64 virt64: saved/live/unstarted/M-mode IRQ/scheduler; modeled sync faults without live fixture); E310 nested trap Excluded (port ABI: `nested-trap-epc-unproven`); RV FPU/SMP/live fault fixture Deferred | Supported (`10.3.x–11.3.x` RV32/RV64: saved/live/first-start+incoming unstarted/M-mode IRQ+yield/scheduler; modeled sync faults without live fixture); SMP Excluded (upstream port lacks SMP); RV FPU/live fault fixture Deferred | ISA/ABI/upstream vs. deferred separated |
 
 ### 3. Cross-Hardware-Coupled RTOS Configurations
 

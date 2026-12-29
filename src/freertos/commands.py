@@ -356,7 +356,10 @@ def _backtrace_help() -> CommandHelp:
             ("PC", "Instruction address of the frame."),
             ("Function", "Symbol at the PC, or its hexadecimal address."),
             ("Source", "Resolved source file and line when debug info covers the PC."),
-            ("Method", "Evidence for the frame: seed, ehabi, cfi or frame-pointer."),
+            (
+                "Method",
+                "Evidence for the frame: seed, ehabi, cfi, leaf, epilogue, frame-pointer or exception.",
+            ),
         ),
         tips=(
             "The last line reports the port, evidence, completeness and exact stop reason.",
@@ -368,7 +371,7 @@ def _backtrace_help() -> CommandHelp:
             "Handler-mode IRQ unwinding resolves interrupt stack bounds from standard linker symbols (__StackLimit..__StackTop, _sstack.._estack), ELF stack sections (.irq_stack, .isr_stack, .stack), or the vector-table initial MSP paired with the halted MSP (with __gdr_irq_stack_low/__gdr_irq_stack_top as optional overrides); Armv6-M vector capacity resolves from .isr_vector, __Vectors_End, or the first code symbol after 0x0 (with __gdr_vector_table_end/__gdr_armv6m_irq_count as optional overrides).",
         ),
         limitations=(
-            "Armv8-M Mainline FPU/TrustZone context variants are not verified.",
+            "Dual-world TrustZone, MVE/PACBTI, combined SMP+MPU, and SMP/MPU exception or scheduler handlers are not verified.",
             "Initial registers alone do not prove an unstarted task; repeated PC/SP pairs remain partial loops.",
             "A frame-pointer record is used only when alignment, stack bounds, progress and the return PC validate.",
             "The target stays halted and GDR never calls inferior code or writes target memory.",

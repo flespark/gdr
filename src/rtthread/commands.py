@@ -317,7 +317,10 @@ def _backtrace_help() -> CommandHelp:
             ("PC", "Instruction address of the frame."),
             ("Function", "Symbol at the PC, or its hexadecimal address."),
             ("Source", "Resolved source file and line when debug info covers the PC."),
-            ("Method", "Evidence for the frame: seed, ehabi, cfi or frame-pointer."),
+            (
+                "Method",
+                "Evidence for the frame: seed, ehabi, cfi, leaf, epilogue, frame-pointer or exception.",
+            ),
         ),
         tips=(
             "The last line reports the port, evidence, completeness and exact stop reason.",
@@ -327,7 +330,7 @@ def _backtrace_help() -> CommandHelp:
             "The firmware must retain an ELF symbol table and applicable unwind data (ARM EHABI or DWARF CFI), or compile frame-pointer records.",
         ),
         limitations=(
-            "Only RT-Thread RV64 saved contexts have closed-loop verification; other ports report unverified-port.",
+            "Unverified ports or extensions (such as Armv8-M Baseline, dual-world TrustZone, RISC-V FPU, or vendor IRQ extensions) report unverified-port or unsupported-extension-context.",
             "The target stays halted and GDR never calls inferior code or writes target memory.",
             "The maximum depth is 64 frames; a deeper walk stops at max-depth and is marked partial.",
         ),

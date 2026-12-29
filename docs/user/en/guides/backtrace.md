@@ -78,14 +78,14 @@ Common `stop_reason` values:
 
 | `stop_reason` | Meaning and action |
 | --- | --- |
-| `synchronous-fault` | Crossed a precise ARM M-profile synchronous fault (`UsageFault`/`BusFault`/`MemManage`) into the faulting task. |
+| `synchronous-fault` | Crossed a precise ARM M-profile (`UsageFault`/`BusFault`/`MemManage`) or RISC-V M-mode (`mcause` 0/1/2/4/5/6/7) synchronous fault into the faulting task. |
 | `max-depth` | Reached `--max-depth N` (maximum `64`). Increase `--max-depth` if the call stack is deeper. |
 | `stack-bounds-unavailable` | Task stack bounds are missing. Enable `configRECORD_STACK_HIGH_ADDRESS=1` on FreeRTOS or verify that RT-Thread's DWARF types describe `stack_addr` and `stack_size`. |
 | `smp-no-context` | Target task is actively running on a different SMP core than the halted GDB core. |
 | `no-unwind-info` | No EHABI, DWARF CFI, `leaf` proof, or valid `frame-pointer` chain covered the frame PC. Check `-g3 -gdwarf-4` and `-funwind-tables`. |
 | `ehabi-prologue-unexecuted` | Halted at an Arm function entry or pre-prologue prefix where EHABI's post-prologue rule does not apply and neither per-PC DWARF CFI nor `leaf` proof recovered a caller. |
-| `fault-frame-imprecise` | Imprecise, stacking, vector-fetch, or debug-event fault cannot be unwound reliably. |
-| `exception-number-unverified` | Halted in `NMI`, `DebugMonitor`, or an out-of-range external vector. |
+| `fault-frame-imprecise` | Imprecise, stacking, vector-fetch, debug-event, `NMI`, `DebugMonitor`, or Armv6-M `HardFault` frame cannot be unwound reliably. |
+| `exception-number-unverified` | Halted in a reserved exception number or an out-of-range external vector. |
 | `port-configuration-unavailable` | Armv8-M Mainline ELF is missing required FPU/TrustZone/MPU compile macros (build with `-g3 -gdwarf-4`). |
 | `unverified-port` | Target ISA/port or scheduler routine has no verified unwind profile (for example, Armv8-M Baseline / Cortex-M23). |
 | `nested-trap-epc-unproven` | Nested RISC-V trap overwrote `mepc` before saving it (for example, RT-Thread E310 with `rt_interrupt_nest > 1`). |

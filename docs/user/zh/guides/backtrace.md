@@ -76,14 +76,14 @@ GDR 逐帧按严格优先级尝试恢复调用者：
 
 | `stop_reason` | 含义与排查方向 |
 | --- | --- |
-| `synchronous-fault` | 精确同步故障（如 Arm `UsageFault`/`BusFault`/`MemManage`）已跨栈回溯至触发故障的任务 |
+| `synchronous-fault` | 精确同步故障（ARM M-profile 的 `UsageFault`/`BusFault`/`MemManage` 或 RISC-V M-mode 的 `mcause` `0`/`1`/`2`/`4`/`5`/`6`/`7`）已跨栈回溯至触发故障的任务 |
 | `max-depth` | 达到 `--max-depth N` 上限（可调大至最多 `64`） |
 | `stack-bounds-unavailable` | 缺少可验证的任务栈边界（FreeRTOS 需启用 `configRECORD_STACK_HIGH_ADDRESS=1`，RT-Thread 需确认 DWARF 类型包含 `stack_addr` 与 `stack_size`） |
 | `smp-no-context` | SMP 系统中该任务正在非当前 GDB 停机核心上运行，无已保存上下文 |
 | `no-unwind-info` | 当前 PC 缺少可用的 `.ARM.exidx`、`.debug_frame`/`.eh_frame`、`leaf` 证明或合法 `frame-pointer` 链，请检查 `-g3 -gdwarf-4` 与 `-funwind-tables` |
 | `ehabi-prologue-unexecuted` | 停在 Arm 函数入口或序言前前缀，EHABI 序言后规则不适用且按 PC 的 DWARF CFI 与 `leaf` 证明均未恢复调用者 |
-| `fault-frame-imprecise` | 故障为非精确、压栈失败、取向量失败或调试事件故障，无法可靠恢复异常帧 |
-| `exception-number-unverified` | 遇到 `NMI`、`DebugMonitor` 或超出外部向量容量门限的异常号 |
+| `fault-frame-imprecise` | 故障为非精确、压栈失败、取向量失败、调试事件、`NMI`、`DebugMonitor` 或缺少故障状态寄存器的 Armv6-M `HardFault`，无法可靠恢复异常帧 |
+| `exception-number-unverified` | 遇到保留异常号或超出目标外部向量容量上限的异常号 |
 | `port-configuration-unavailable` | Armv8-M Mainline ELF 缺少必需的 FPU/TrustZone/MPU 编译宏（请使用 `-g3 -gdwarf-4` 编译） |
 | `unverified-port` | 目标架构或端口配置不在已验证范围内（例如 Armv8-M Baseline / Cortex-M23） |
 | `nested-trap-epc-unproven` | 嵌套 RISC-V 陷阱在保存 `mepc` 前已将其覆盖（例如 RT-Thread E310 且 `rt_interrupt_nest > 1`） |

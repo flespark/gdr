@@ -13,12 +13,12 @@ fixtures live in
 
 | ISA / Target | Saved / Live task | Unstarted task | IRQ / Trap cross-stack | Fault cross-stack | Scheduler transition stop | SMP / MPU / FPU | Primary exclusion / gate |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Armv6-M (`microbit`, `ARM_CM0`) | Integer Thumb-1 (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Refused (`fault-frame-imprecise`) | `ARM_CM0` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Cortex-M0+ & relocated VTOR unverified |
-| Armv7-M (`mps2-an385`, `ARM_CM3`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`/`-Ofast`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Bounded external vector capacity |
-| Armv7E-M (`mps2-an386`: `ARM_CM3` `soft`, `ARM_CM4F` `softfp`/`fpu`) | Integer (`soft`, `aapcs32`) + basic/extended FPU (`softfp`/`fpu`, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og` plus `fpu` `-O2`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking (`softfp`/`fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` (`soft`) and `ARM_CM4F` basic/FPU (`softfp`/`fpu`) PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable` |
-| Armv8-M Mainline (`mps2-an505`, `ARM_CM33_NTZ`) | Integer & FPU (single-Secure NTZ, lazy FP, live/saved stack limit & control checks, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og`/`-Os`) | `first-start` SVC only; PendSV refused | Single, nested, SysTick, lazy FPU stacking | Precise `UsageFault`/`BusFault` (`DACCVIOL` unavailable on AN505) | `ARM_CM33_NTZ` basic & FPU PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`fpu`) | Dual-world TZ, `SecureFault`, MVE/PACBTI, MPU+FPU variants excluded |
+| Armv6-M (`microbit`, `ARM_CM0`) | Integer Thumb-1 (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick | Refused (`fault-frame-imprecise`) | `ARM_CM0` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Cortex-M0+ & relocated VTOR unverified |
+| Armv7-M (`mps2-an385`, `ARM_CM3`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`/`-Ofast`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Bounded external vector capacity |
+| Armv7E-M (`mps2-an386`: `ARM_CM3` `soft`, `ARM_CM4F` `softfp`/`fpu`) | Integer (`soft`, `aapcs32`) + basic/extended FPU (`softfp`/`fpu`, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og` plus `fpu` `-O2`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick, lazy FPU stacking (`softfp`/`fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` (`soft`) and `ARM_CM4F` basic/FPU (`softfp`/`fpu`) PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable` |
+| Armv8-M Mainline (`mps2-an505`, `ARM_CM33_NTZ`) | Integer & FPU (single-Secure NTZ, lazy FP, live/saved stack limit & control checks, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og`/`-Os`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick, lazy FPU stacking | Precise `UsageFault`/`BusFault` (`DACCVIOL` unavailable on AN505) | `ARM_CM33_NTZ` basic & FPU PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`fpu`) | Dual-world TZ, `SecureFault`, MVE/PACBTI, MPU+FPU variants excluded |
 | Armv8-M SMP/MPU (`mps2-an521`) | Integer on selected core (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`) | Refused (no scheduler profile) | Unsupported | Unsupported | Unsupported | SMP or MPU v2 (separate lanes) | Other cores -> `smp-no-context`; SMP/MPU handlers refused |
-| RV32 / RV64 (`qemu-virt-rv32`, `qemu-virt-rv64`, `10.3.x–11.3.x`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-Og`, `rv32` `-Os`, `rv64` `-O2`; `pxPortInitialiseStack` recognizer verified `-O0`–`-Ofast`) | `xPortStartFirstTask` + incoming switch target (`unstarted`) | M-mode direct or vectored trap IRQ + yield trap | Refused (`exception-frame-type-unproven` for non-yield faults) | `xPortStartFirstTask`/trap assembly transitions and static/runtime `vTaskSwitchContext`, `processed_source` (`10.3.x`–`11.3.1` layouts) | — | Vendor IRQs/faults, SMP, RV FPU saved contexts, preempted first-start exit refused |
+| RV32 / RV64 (`qemu-virt-rv32`, `qemu-virt-rv64`, `10.3.x–11.3.x`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-Og`, `rv32` `-Os`, `rv64` `-O2`; `pxPortInitialiseStack` recognizer verified `-O0`–`-Ofast`) | `xPortStartFirstTask` + incoming switch target (`unstarted`); saved-only refused | M-mode direct or vectored trap IRQ + yield trap | Modeled M-mode sync faults (`mcause` 0/1/2/4/5/6/7; no live fault fixture); unmodeled causes -> `exception-frame-type-unproven` | `xPortStartFirstTask`/trap assembly transitions and static/runtime `vTaskSwitchContext`, `processed_source` (`10.3.x`–`11.3.1` layouts) | — | Vendor IRQs/faults, SMP, RV FPU saved contexts, preempted first-start exit refused |
 
 ## Unstarted Tasks and Scheduler Partitioning Rules
 
@@ -37,6 +37,54 @@ closed, a started first task terminates cleanly rather than treating its entry
 link as a caller (other tasks reach `xTaskReturnAddress`), and preemption inside
 the final first-start exit window fails closed
 (`scheduler-first-start-entry-unproven`).
+
+## Unfillable Limits and Evidence
+
+The exclusions below reflect ISA architecture, upstream kernel port, halted-target
+contract, or verification-platform limits rather than deferred implementation:
+
+- **Armv6-M fault cross-stack (`fault-frame-imprecise`) — ISA architectural limit**:
+  Armv6-M lacks configurable fault status and address registers (`CFSR`, `HFSR`,
+  `MMFAR`, `BFAR`). Precise, imprecise, stacking, and vector-fetch faults all
+  collapse into unclassified `HardFault` (exception `3`), leaving the stacked PC
+  unproven.
+- **Saved-only unstarted task classification — RTOS ABI limit**: FreeRTOS
+  `tskTaskControlBlock` discards the task entry pointer after creation. Outside a
+  verified `first-start` or incoming scheduler transition with ELF entry-symbol
+  evidence, a saved context cannot distinguish an unstarted task from a running
+  task preempted at its entry address, so saved frames remain `source=saved`.
+- **Armv8-M Mainline combined SMP + MPU or SMP + TrustZone — upstream port compile limit**:
+  Upstream FreeRTOS `ARM_CM33_NTZ` (`portmacrocommon.h`) raises a compile-time
+  `#error` whenever `configNUMBER_OF_CORES > 1` is combined with
+  `configENABLE_MPU == 1` or `configENABLE_TRUSTZONE == 1`.
+- **Armv8-M Mainline MVE and PACBTI on `ARM_CM33_NTZ` — ISA generation limit**:
+  Helium MVE and PACBTI are Armv8.1-M extensions (Cortex-M55/M85), not Armv8-M
+  Mainline (Cortex-M33). Upstream `ARM_CM33_NTZ` (`portmacro.h`) rejects
+  `configENABLE_MVE != 0` at compile time.
+- **Other-core running tasks in SMP (`smp-no-context`) — halted-target contract**:
+  Tasks actively executing on cores other than GDB's selected core have no saved
+  context in RAM, and GDR inspects halted targets read-only without switching
+  GDB inferiors or reading remote-core register banks (see
+  [`gdb-bridge.md`](../gdb-bridge.md#halted-target-non-intrusion-and-smp-contract)).
+- **RV32 / RV64 SMP — upstream port absence**: Upstream FreeRTOS
+  `10.3.x–11.3.x` `portable/GCC/RISC-V` implements single-core scheduling only
+  and defines neither `portVALIDATED_FOR_SMP` nor multi-core `pxCurrentTCBs`.
+- **RV32 / RV64 preempted first-start exit and identical-EPC collisions — port ABI limits**:
+  `xPortStartFirstTask` enables global Machine interrupts before returning to the
+  first task; preemption in that exit window overwrites
+  `pxCurrentTCB->pxTopOfStack` with an interior `xPortStartFirstTask` address,
+  erasing entry proof (`scheduler-first-start-entry-unproven`). Across
+  ISR-triggered switches, the RISC-V port keeps no outgoing-task global pointer,
+  so post-update matching relies on the interrupted EPC; multiple halted tasks
+  sharing that EPC fail closed (`exception-task-context-conflict` or
+  `scheduler-stage-ambiguous:vTaskSwitchContext`).
+- **Cortex-M0+ / relocated Armv6-M VTOR, Armv8-M Baseline, `IACCVIOL`, and vendor RISC-V IRQs — verification-platform limits**:
+  Cortex-M0 hardware omits `VTOR`, and standard QEMU (`qemu-system-arm`) and
+  Unicorn provide neither `cortex-m0plus` nor `cortex-m23` CPU models. QEMU MPS2
+  cannot raise a recoverable direct `IACCVIOL` fault on execute-never branches,
+  and standard QEMU RISC-V `virt` lacks vendor interrupt controllers and custom
+  CSRs (XuanTie CLIC, Nuclei ECLIC, WCH PFIC), preventing `ValidationLevel = "live"`
+  verification.
 
 ## Related References
 

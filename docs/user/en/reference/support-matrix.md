@@ -16,11 +16,11 @@ Quick lookup for supported RTOS versions, ISA coverage for backtraces and saved 
 | ISA family | RT-Thread | FreeRTOS | Key exclusions |
 | --- | --- | --- | --- |
 | **Armv6-M** | `4.0.5` saved/live, IRQ cross-stack, scheduler stops | `ARM_CM0` saved/live, IRQ cross-stack, scheduler stops | Cortex-M0+, relocated VTOR, fault cross-stack unverified/refused |
-| **Armv7-M** | `4.0.5` saved/live, IRQ & precise fault cross-stack, scheduler stops | `ARM_CM3` saved/live, IRQ & precise fault cross-stack, scheduler stops | External vector capacity `> 47`, `NMI`, `DebugMonitor` refused |
+| **Armv7-M** | `4.0.5` saved/live, IRQ & precise fault cross-stack, scheduler stops | `ARM_CM3` saved/live, IRQ & precise fault cross-stack, scheduler stops | Bounded external vector capacity; `NMI` and `DebugMonitor` fail closed (`fault-frame-imprecise`) |
 | **Armv7E-M** | `soft`, `softfp`, `fpu` saved/live, IRQ & precise fault cross-stack, lazy FPU | `ARM_CM3` (`soft`), `ARM_CM4F` (`softfp`/`fpu`) saved/live, IRQ & precise fault, lazy FPU | Missing `FPCCR` refuses FPU exception decode (`exception-fp-state-unavailable`) |
-| **Armv8-M Mainline** | Single-Secure `tz=0` integer & `fpu`, IRQ & precise fault | `ARM_CM33_NTZ` integer & FPU, plus SMP+MPU v2 task unwind on halted core | Armv8-M Baseline (`Cortex-M23`), dual-world TrustZone, `SecureFault`, MVE/PACBTI, and SMP/MPU exception handlers unsupported |
-| **Armv7-A** | `4.0.5` integer SMP/signal/LWP saved/live (`EHABI`; no FP fallback) | — | RT-Thread `3.1.x` has `stackpc` only; IRQ/fault/scheduler transitions refused |
-| **RV32 / RV64** | RV32 (`4.0.5`) & RV64 (`4.0.4–4.1.1`) integer `ilp32`/`lp64`, M-mode direct `mtvec` traps | `V10.3.x–V11.3.x` integer `ilp32`/`lp64`, M-mode direct `mtvec` IRQs & `ecall` yield | RISC-V FPU, SMP, vendor IRQ extensions, and non-`ecall` sync faults unsupported |
+| **Armv8-M Mainline** | Single-Secure `tz=0` integer, `softfp` & `fpu` saved/live, IRQ, precise fault & scheduler stops | `ARM_CM33_NTZ` integer & `fpu` (saved/live/IRQ/fault/scheduler), plus separate SMP, SMP+FPU, MPU v2 & MPU+FPU saved/live task unwind on halted core | Armv8-M Baseline (`Cortex-M23`), dual-world TrustZone, `SecureFault`, MVE/PACBTI, combined SMP+MPU (upstream `#error`), and SMP/MPU exception or scheduler handlers unsupported |
+| **Armv7-A** | `3.1.0–3.1.5` (64B plain) & `4.0.0–4.1.1` (72B LWP, including `4.0.5` dual-core SMP) integer saved/live (`EHABI`; no FP fallback) | — | `4.0.0` unstarted classification (zero-fill), Armv7-A IRQ/fault/scheduler transitions, and VFP unsupported |
+| **RV32 / RV64** | RV32 (`4.0.5`) & RV64 (`4.0.4–4.1.1`) integer `ilp32`/`lp64`, M-mode direct or vectored `mtvec` IRQs, precise sync faults (`mcause` 0/1/2/4/5/6/7), scheduler stops | `V10.3.x–V11.3.x` integer `ilp32`/`lp64`, M-mode direct or vectored `mtvec` IRQs, `ecall` yield, precise sync faults (`mcause` 0/1/2/4/5/6/7), scheduler stops | RISC-V FPU, SMP, vendor IRQ/fault extensions, and unmodeled sync-fault causes unsupported |
 
 ## General Operational Limits
 
