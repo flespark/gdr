@@ -2,8 +2,8 @@
 
 ## 1. Core Per-Core MSP Bounds and Thumb-2 Decoder Completeness
 
-- [ ] 1.1 Extend `core.backtrace.unwind_arm.resolve_arm_irq_stack_bounds_detail()` (and `resolve_arm_irq_stack_bounds()`) with optional `core_id: int | None = None` so non-zero cores resolve explicit `__gdr_irq_stack_low_cpu<N>` / `__gdr_irq_stack_top_cpu<N>` pairs and fail closed (`None`) when missing, partial, misaligned, or inverted without falling back to CPU0 bounds; verify with unit tests in `tests/unit/core/test_unwind_arm_fault.py` (`uv run pytest tests/unit/core/test_unwind_arm_fault.py`).
-- [ ] 1.2 Extend `core.insn_thumb.decode_thumb()` to decode `dmb` (`0xF3BF 0x8F5F`) and non-writeback `vldmia` (`first & 0xFFB0 == 0xEC90`, single- and double-precision) and verify Capstone parity plus zero `other` opcodes on compiled `V11.3.1` `mpu`/`mpu-fpu` `PendSV_Handler` and `vRestoreContextOfFirstTask` via `tests/unit/core/test_insn_arm.py`, `tests/unit/core/test_oracle_decoders.py`, and `python3 ci/test.py mutation --module src/core/insn_thumb.py`.
+- [x] 1.1 Extend `core.backtrace.unwind_arm.resolve_arm_irq_stack_bounds_detail()` (and `resolve_arm_irq_stack_bounds()`) with optional `core_id: int | None = None` so non-zero cores resolve explicit `__gdr_irq_stack_low_cpu<N>` / `__gdr_irq_stack_top_cpu<N>` pairs and fail closed (`None`) when missing, partial, misaligned, or inverted without falling back to CPU0 bounds; verify with unit tests in `tests/unit/core/test_unwind_arm_fault.py` (`uv run pytest tests/unit/core/test_unwind_arm_fault.py`).
+- [x] 1.2 Extend `core.insn_thumb.decode_thumb()` to decode `dmb` (`0xF3BF 0x8F5F`) and non-writeback `vldmia` (`first & 0xFFB0 == 0xEC90`, single- and double-precision) and verify Capstone parity plus zero `other` opcodes on compiled `V11.3.1` `mpu`/`mpu-fpu` `PendSV_Handler` and `vRestoreContextOfFirstTask` via `tests/unit/core/test_insn_arm.py`, `tests/unit/core/test_oracle_decoders.py`, and `python3 ci/test.py mutation --module src/core/insn_thumb.py`.
 
 ## 2. FreeRTOS Armv8-M Mainline SMP Cross-Stack, Scheduler, and Unstarted Support
 

@@ -455,6 +455,98 @@ def test_thumb_preindexed_writeback_store_decodes_with_signed_offset():
 
 
 @pytest.mark.parametrize(
+    "halfwords,expected",
+    [
+        ((0xF3BF, 0x8F4F), "dsb"),
+        ((0xF3BF, 0x8F5F), "dmb"),
+        ((0xF3BF, 0x8F6F), "isb"),
+    ],
+)
+def test_thumb_barriers_match_capstone(halfwords, expected):
+    blob = struct.pack("<HH", *halfwords)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == expected and reference.op_str == "sy"
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str)
+    assert decoded.size == reference.size == 4
+    assert decoded.mnemonic == expected and decoded.operands == {}
+
+
+@pytest.mark.parametrize(
+    "halfwords",
+    [
+        (0xF3BF, 0x8F5E),
+        (0xF3BF, 0x8F50),
+        (0xF3BE, 0x8F5F),
+        (0xF3BF, 0x8F4E),
+        (0xF3BF, 0x8F6E),
+        (0xF3BF, 0x8F5D),
+    ],
+)
+def test_thumb_non_sy_barrier_encodings_stay_undecoded(halfwords):
+    blob = struct.pack("<HH", *halfwords)
+    reference = list(_thumb_engine().disasm(blob, 0x1000))
+    assert (
+        not reference
+        or reference[0].mnemonic not in {"dsb", "dmb", "isb"}
+        or ("sy" not in reference[0].op_str)
+    )
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
+
+
+@pytest.mark.parametrize(
+    "halfwords,expected_rn,expected_single,expected_first,expected_count",
+    [
+        ((0xEC92, 0x0A11), 2, True, 0, 17),
+        ((0xECD0, 0x0A11), 0, True, 1, 17),
+        ((0xEC9D, 0x0A03), 13, True, 0, 3),
+        ((0xEC92, 0x0B08), 2, False, 0, 4),
+        ((0xECD0, 0x0B04), 0, False, 16, 2),
+        ((0xEC9D, 0x8B04), 13, False, 8, 2),
+    ],
+)
+def test_thumb_non_writeback_vldmia_matches_capstone(
+    halfwords, expected_rn, expected_single, expected_first, expected_count
+):
+    blob = struct.pack("<HH", *halfwords)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == "vldmia"
+    assert reference.writeback is False
+    assert _cap_reg(reference.operands[0].reg) == expected_rn
+    register_base = cs.arm.ARM_REG_S0 if expected_single else cs.arm.ARM_REG_D0
+    fp_registers = [operand.reg for operand in reference.operands[1:]]
+    assert fp_registers == list(
+        range(
+            register_base + expected_first,
+            register_base + expected_first + expected_count,
+        )
+    )
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str)
+    assert decoded.size == reference.size == 4
+    expected_operands: dict[str, int | bool] = {
+        "rn": expected_rn,
+        "first": expected_first,
+        "count": expected_count,
+        "wback": False,
+    }
+    if expected_single:
+        expected_operands["single"] = True
+    assert decoded.mnemonic == "vldmia"
+    assert decoded.operands == expected_operands
+
+
+@pytest.mark.parametrize("halfwords", [(0xEC90, 0x8B03), (0xEC90, 0x0B07)])
+def test_thumb_non_writeback_vldmia_excludes_odd_imm8_opcodes(halfwords):
+    blob = struct.pack("<HH", *halfwords)
+    (reference,) = _thumb_engine().disasm(blob, 0x1000)
+    assert reference.mnemonic == "fldmiax"
+    decoded = decode_thumb(_image(blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
+
+
+@pytest.mark.parametrize(
     "halfwords",
     [(0xF841, 0x4704), (0xF841, 0x4404), (0xF841, 0x4104)],
 )
@@ -860,6 +952,43 @@ _CACHE_SOURCES = [
     (f"cache/{path.relative_to(fixture_cache_root())}", str(path))
     for path in cached_elfs()
 ]
+
+
+_MPU_CACHED_LANES = (("mps2-an521", "mpu"), ("mps2-an505", "mpu-fpu"))
+
+
+@pytest.mark.parametrize("target,variant", _MPU_CACHED_LANES)
+def test_cached_mpu_v1131_handlers_decode_without_other_opcodes(target, variant):
+    path = (
+        fixture_cache_root() / "freertos" / target / "11.3.1" / variant / "freertos.elf"
+    )
+    if not path.is_file():
+        pytest.skip(f"cached {target}/{variant} fixture not built")
+    image = ElfImage.from_path(path)
+    assert image is not None
+    checked = 0
+    mnemonics: set[str] = set()
+    for name in ("PendSV_Handler", "vRestoreContextOfFirstTask"):
+        symbol = next((item for item in image.symbols if item.name == name), None)
+        assert symbol is not None, (target, variant, name)
+        address = symbol.start
+        while address < symbol.end:
+            decoded = decode_thumb(image, address, symbol.end)
+            assert not isinstance(decoded, str), (target, variant, name, address)
+            assert decoded.mnemonic != "other", (
+                target,
+                variant,
+                name,
+                hex(address),
+                decoded,
+            )
+            mnemonics.add(decoded.mnemonic)
+            address += decoded.size
+            checked += 1
+        assert address == symbol.end
+    assert checked > 0 and "dmb" in mnemonics
+    if variant == "mpu-fpu":
+        assert "vldmia" in mnemonics
 
 
 @pytest.mark.skipif(not _CACHE_SOURCES, reason="no cached firmware ELFs")

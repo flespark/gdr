@@ -578,6 +578,15 @@ def test_thumb_reads_decode_guards_and_missing_encodings():
         (0xED6D, 0xFB04),  # double vfp first + count > 32
         (0xED2D, 0x8A00),  # single vfp count == 0
         (0xED6D, 0xFA04),  # single vfp first + count > 32
+        (0xEC90, 0x8B00),  # non-writeback double vfp count == 0
+        (0xEC90, 0x8B03),  # non-writeback double vfp odd imm8
+        (0xEC90, 0x0B22),  # non-writeback double vfp count > 16
+        (0xECD0, 0xFB04),  # non-writeback double vfp first + count > 32
+        (0xEC90, 0x0A00),  # non-writeback single vfp count == 0
+        (0xECD0, 0xFA04),  # non-writeback single vfp first + count > 32
+        (0xF3BF, 0x8F5E),  # dmb with non-sy option
+        (0xF3BF, 0x8F50),  # dmb option 0
+        (0xF3BE, 0x8F5F),  # dmb with wrong first halfword
         (0xF0A0, 0x0001),  # 0xF000 unmapped op=5
         (0xF1F0, 0x0F00),  # 0xF000 test_alias unmapped op=15
         (0xEA60, 0x0001),  # 0xEA00 unmapped op=3
@@ -842,6 +851,42 @@ def test_thumb_full_decoder_and_token_contracts():
         ),
         (0xED2D, 0x8B04, "vstmdb", {"rn": 13, "first": 8, "count": 2}),
         (0xECBD, 0x8B04, "vldmia", {"rn": 13, "first": 8, "count": 2}),
+        (
+            0xEC92,
+            0x0A11,
+            "vldmia",
+            {
+                "rn": 2,
+                "first": 0,
+                "count": 17,
+                "single": True,
+                "wback": False,
+            },
+        ),
+        (
+            0xECD0,
+            0x0A11,
+            "vldmia",
+            {
+                "rn": 0,
+                "first": 1,
+                "count": 17,
+                "single": True,
+                "wback": False,
+            },
+        ),
+        (
+            0xEC92,
+            0x0B08,
+            "vldmia",
+            {"rn": 2, "first": 0, "count": 4, "wback": False},
+        ),
+        (
+            0xECD0,
+            0x0B04,
+            "vldmia",
+            {"rn": 0, "first": 16, "count": 2, "wback": False},
+        ),
         (0xECA1, 0x8B04, "vstmia", {"rn": 1, "first": 8, "count": 2}),
         (0xED31, 0x8B04, "vldmdb", {"rn": 1, "first": 8, "count": 2}),
         (0xED6D, 0x2A03, "vstmdb", {"rn": 13, "first": 5, "count": 3, "single": True}),
@@ -849,6 +894,7 @@ def test_thumb_full_decoder_and_token_contracts():
         (0xECA1, 0x8A10, "vstmia", {"rn": 1, "first": 16, "count": 16, "single": True}),
         (0xED31, 0x8A10, "vldmdb", {"rn": 1, "first": 16, "count": 16, "single": True}),
         (0xF3BF, 0x8F4F, "dsb", {}),
+        (0xF3BF, 0x8F5F, "dmb", {}),
         (0xF3BF, 0x8F6F, "isb", {}),
         (0xF64A, 0x32CD, "movw", {"rd": 2, "imm": 0xABCD}),
         (0xF6CA, 0x32CD, "movt", {"rd": 2, "imm": 0xABCD}),
@@ -1078,3 +1124,52 @@ def test_thumb_full_decoder_and_token_contracts():
         None,
         "profile-mismatch:m:96:truncated",
     )
+
+
+_V1131_MPU_PENDSV_BYTES = bytes.fromhex(
+    "324a10680168eff30982a1e8f00f92e8f00fa1e8f00feff30b83eff31484a1e81c40"
+    "01604ff0040080f31188bff34f8fbff36f8ffdf77efa4ff0000080f31188224a1068"
+    "bff35f8f21490a6822f001020a60043001681f4a116004301e491f4a04230b60b0e8"
+    "f00f82e8f00f18490a6842f001020a60bff34f8f144a1068016831e91c4082f30988"
+    "83f30b8884f3148831e9f00fa2e8f00f31e9f00f01607047"
+)
+_V1131_MPU_RESTORE_BYTES = bytes.fromhex(
+    "5f4a1068bff35f8f5e490a6822f001020a60043001685c4a116004305b495c4a04230"
+    "b60b0e8f00f82e8f00f55490a6842f001020a60bff34f8f514a1068016831e91c4082"
+    "f3098883f30b8884f3148831e9f00fa2e8f00f31e9f00f01604ff0000080f3118870"
+    "47"
+)
+_V1131_MPU_FPU_PENDSV_BYTES = bytes.fromhex(
+    "3d4a10680168eff3098202f120021ef0100f02bfa1ec108a92ec110aa1ec110aa2f1"
+    "2002a1e8f00f92e8f00fa1e8f00feff30b83eff31484a1e81c4001604ff0040080f3"
+    "1188bff34f8fbff36f8ffdf74bfa4ff0000080f31188274a1068bff35f8f26490a68"
+    "22f001020a6004300168234a116004302349234a04230b60b0e8f00f82e8f00f1d49"
+    "0a6842f001020a60bff34f8f184a1068016831e91c4082f3098883f30b8884f31488"
+    "31e9f00fa2e8f00f31e9f00f1ef0100f02bf31ed110aa2ec110a31ed108a01607047"
+)
+_V1131_MPU_FPU_RESTORE_BYTES = bytes.fromhex(
+    "6a4a1068bff35f8f69490a6822f001020a6004300168674a116004306649674a04230"
+    "b60b0e8f00f82e8f00f60490a6842f001020a60bff34f8f5c4a1068016831e91c4082"
+    "f3098883f30b8884f3148831e9f00fa2e8f00f31e9f00f01604ff0000080f3118870"
+    "47"
+)
+
+
+def test_compiled_v1131_mpu_handlers_decode_without_other_opcodes():
+    cases = (
+        ("mpu-pendsv", _V1131_MPU_PENDSV_BYTES),
+        ("mpu-restore", _V1131_MPU_RESTORE_BYTES),
+        ("mpu-fpu-pendsv", _V1131_MPU_FPU_PENDSV_BYTES),
+        ("mpu-fpu-restore", _V1131_MPU_FPU_RESTORE_BYTES),
+    )
+    for label, blob in cases:
+        elf = _image(blob)
+        address, end = 0x1000, 0x1000 + len(blob)
+        count = 0
+        while address < end:
+            decoded = decode_thumb(elf, address, end)
+            assert not isinstance(decoded, str), (label, hex(address), decoded)
+            assert decoded.mnemonic != "other", (label, hex(address), decoded)
+            address += decoded.size
+            count += 1
+        assert address == end and count > 0, label

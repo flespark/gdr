@@ -12,6 +12,8 @@ from core.backtrace.unwind_arm import (
     armv7m_exception_return_candidate,
     armv7m_exception_transition,
     prepare_arm_handler_unwind,
+    resolve_arm_irq_stack_bounds,
+    resolve_arm_irq_stack_bounds_detail,
 )
 from core.backtrace.unwind_segments import StackSegment
 from tests.unit.core.test_unwind import _Memory
@@ -487,3 +489,177 @@ def test_armv8m_mainline_transition_decodes_the_shared_frame():
     assert result.pc == 0x1010
     assert result.evidence.startswith("EXC_RETURN=0xfffffff1 handler/main")
     assert result.source == "armv7m-basic-exception-frame"
+
+
+class _BoundsElf:
+    """ELF stand-in exposing stack and vector sections without symbol access."""
+
+    def __init__(self, sections: dict[str, tuple[int, bytes]]) -> None:
+        self._sections = dict(sections)
+
+    def section_bounds(self, name: str) -> tuple[int, int] | None:
+        entry = self._sections.get(name)
+        return None if entry is None else (entry[0], entry[0] + len(entry[1]))
+
+
+def _fallback_bounds(**overrides: int):
+    symbols = {
+        "__gdr_irq_stack_low": 0x3000,
+        "__gdr_irq_stack_top": 0x4000,
+        "__StackLimit": 0x3000,
+        "__StackTop": 0x4000,
+        **overrides,
+    }
+    elf = _BoundsElf(
+        {
+            ".irq_stack": (0x5000, bytes(0x1000)),
+            ".isr_vector": (0, struct.pack("<I", 0x7000)),
+        }
+    )
+    read = _Memory({0xE000ED08: struct.pack("<I", 0), 0: struct.pack("<I", 0x7000)})
+    return symbols.get, elf, read
+
+
+@pytest.mark.parametrize("core_id", [None, 0])
+def test_core_zero_and_none_keep_four_tier_resolution(core_id):
+    assert resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup={
+            "__gdr_irq_stack_low": 0x3000,
+            "__gdr_irq_stack_top": 0x4000,
+        }.get,
+        read=lambda _a, _s: None,
+        elf=None,
+        core_id=core_id,
+    ) == (0x3000, 0x4000, "linker:__gdr_irq_stack_low..__gdr_irq_stack_top")
+    assert resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup={"__StackLimit": 0x3100, "__StackTop": 0x4100}.get,
+        read=lambda _a, _s: None,
+        elf=None,
+        core_id=core_id,
+    ) == (0x3100, 0x4100, "linker:__StackLimit..__StackTop")
+    assert resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=lambda _name: None,
+        read=lambda _a, _s: None,
+        elf=_BoundsElf({".irq_stack": (0x5000, bytes(0x1000))}),
+        core_id=core_id,
+    ) == (0x5000, 0x6000, "section:.irq_stack")
+    assert resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=lambda _name: None,
+        read=_Memory({0xE000ED08: struct.pack("<I", 0), 0: struct.pack("<I", 0x7000)}),
+        elf=None,
+        live_msp=0x6FC0,
+        core_id=core_id,
+    ) == (0x6FC0, 0x7000, "msp:live..vector[0]")
+
+
+@pytest.mark.parametrize("core_id", [1, 2])
+def test_nonzero_core_resolves_only_its_explicit_symbol_pair(core_id):
+    low_name = f"__gdr_irq_stack_low_cpu{core_id}"
+    top_name = f"__gdr_irq_stack_top_cpu{core_id}"
+    symbol_lookup, elf, read = _fallback_bounds(**{low_name: 0x5100, top_name: 0x6100})
+    assert resolve_arm_irq_stack_bounds_detail(
+        symbol_lookup=symbol_lookup,
+        read=read,
+        elf=elf,
+        live_msp=0x6FC0,
+        core_id=core_id,
+    ) == (0x5100, 0x6100, f"linker:{low_name}..{top_name}")
+    assert resolve_arm_irq_stack_bounds(
+        symbol_lookup=symbol_lookup,
+        read=read,
+        elf=elf,
+        live_msp=0x6FC0,
+        core_id=core_id,
+    ) == (0x5100, 0x6100)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"__gdr_irq_stack_low_cpu1": 0x5100},
+        {"__gdr_irq_stack_top_cpu1": 0x6100},
+        {"__gdr_irq_stack_low_cpu1": 0, "__gdr_irq_stack_top_cpu1": 0x6100},
+        {"__gdr_irq_stack_low_cpu1": 0x5100, "__gdr_irq_stack_top_cpu1": 0},
+        {"__gdr_irq_stack_low_cpu1": 0x5101, "__gdr_irq_stack_top_cpu1": 0x6100},
+        {"__gdr_irq_stack_low_cpu1": 0x5100, "__gdr_irq_stack_top_cpu1": 0x6102},
+        {"__gdr_irq_stack_low_cpu1": 0x6100, "__gdr_irq_stack_top_cpu1": 0x6100},
+        {"__gdr_irq_stack_low_cpu1": 0x6200, "__gdr_irq_stack_top_cpu1": 0x6100},
+    ],
+)
+def test_nonzero_core_invalid_bounds_fail_closed_without_cpu0_fallback(overrides):
+    symbol_lookup, elf, read = _fallback_bounds(**overrides)
+    assert (
+        resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=symbol_lookup,
+            read=read,
+            elf=elf,
+            live_msp=0x6FC0,
+            task_bounds=(0x2000, 0x2200),
+            core_id=1,
+        )
+        is None
+    )
+    assert (
+        resolve_arm_irq_stack_bounds(
+            symbol_lookup=symbol_lookup,
+            read=read,
+            elf=elf,
+            live_msp=0x6FC0,
+            task_bounds=(0x2000, 0x2200),
+            core_id=1,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("core_id", [-1, -2])
+def test_negative_core_id_fails_closed_even_with_signed_symbol_names(core_id):
+    symbol_lookup, elf, read = _fallback_bounds(
+        **{
+            f"__gdr_irq_stack_low_cpu{core_id}": 0x5100,
+            f"__gdr_irq_stack_top_cpu{core_id}": 0x6100,
+        }
+    )
+    assert (
+        resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=symbol_lookup,
+            read=read,
+            elf=elf,
+            live_msp=0x6FC0,
+            core_id=core_id,
+        )
+        is None
+    )
+    assert (
+        resolve_arm_irq_stack_bounds(
+            symbol_lookup=symbol_lookup,
+            read=read,
+            elf=elf,
+            live_msp=0x6FC0,
+            core_id=core_id,
+        )
+        is None
+    )
+
+
+def test_handler_prepare_reports_unavailable_nonzero_core_bounds():
+    symbol_lookup, elf, read = _fallback_bounds()
+    result = prepare_arm_handler_unwind(
+        _systick_seed(),
+        "armv8-m.mainline",
+        scheduler_running=lambda: True,
+        irq_stack_bounds=lambda: resolve_arm_irq_stack_bounds_detail(
+            symbol_lookup=symbol_lookup,
+            read=read,
+            elf=elf,
+            live_msp=0x3010,
+            core_id=1,
+        ),
+        capacity_reader=lambda: 47,
+        stkalign_reader=lambda: True,
+        vector_entry_reader=lambda _number: None,
+        read=read,
+    )
+    assert isinstance(result, tuple)
+    assert result[0] == "exception-stack-bounds-unavailable"

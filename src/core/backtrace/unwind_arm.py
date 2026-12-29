@@ -1110,8 +1110,12 @@ def resolve_arm_irq_stack_bounds_detail(
     elf: Any = None,
     live_msp: int | None = None,
     task_bounds: tuple[int, int] | None = None,
+    core_id: int | None = None,
 ) -> tuple[int, int, str] | None:
     """Resolve the ARM M-profile interrupt stack ``(low, high, source)``.
+
+    Positive ``core_id`` uses only its explicit cpu-specific pair and fails
+    closed; negative ids fail closed; ``None``/``0`` use the tiers below.
 
     Resolution tiers:
     1. Explicit ``__gdr_irq_stack_low`` and ``__gdr_irq_stack_top`` override
@@ -1126,6 +1130,18 @@ def resolve_arm_irq_stack_bounds_detail(
 
     def _lookup(name: str) -> int | None:
         return resolve_symbol_or_elf(name, symbol_lookup, elf)
+
+    if core_id is not None and core_id != 0:
+        if core_id < 0:
+            return None
+        low_name = f"__gdr_irq_stack_low_cpu{core_id}"
+        top_name = f"__gdr_irq_stack_top_cpu{core_id}"
+        low, high = _lookup(low_name), _lookup(top_name)
+        if low is None or high is None or low <= 0 or high <= low or (low & 0x3) != 0:
+            return None
+        if (high & 0x3) != 0:
+            return None
+        return low, high, f"linker:{low_name}..{top_name}"
 
     gdr_low = _lookup("__gdr_irq_stack_low")
     gdr_high = _lookup("__gdr_irq_stack_top")
@@ -1211,6 +1227,7 @@ def resolve_arm_irq_stack_bounds(
     elf: Any = None,
     live_msp: int | None = None,
     task_bounds: tuple[int, int] | None = None,
+    core_id: int | None = None,
 ) -> tuple[int, int] | None:
     """Return the resolved ``(low, high)`` Arm interrupt stack span, or ``None``."""
     detail = resolve_arm_irq_stack_bounds_detail(
@@ -1220,6 +1237,7 @@ def resolve_arm_irq_stack_bounds(
         elf=elf,
         live_msp=live_msp,
         task_bounds=task_bounds,
+        core_id=core_id,
     )
     return (detail[0], detail[1]) if detail is not None else None
 

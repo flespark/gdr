@@ -33,6 +33,7 @@ _THUMB_CONDITIONS = (
 
 _VFP_BLOCK_MNEMONICS = {
     0xED20: "vstmdb",
+    0xEC90: "vldmia",
     0xECB0: "vldmia",
     0xECA0: "vstmia",
     0xED30: "vldmdb",
@@ -446,16 +447,14 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
             return ThumbInstruction(
                 address, 4, "other", {"first": first, "second": second}
             )
-        return ThumbInstruction(
-            address,
-            4,
-            vfp_mnemonic,
-            {
-                "rn": first & 0xF,
-                "first": first_register,
-                "count": count,
-            },
-        )
+        operands: dict[str, int | bool] = {
+            "rn": first & 0xF,
+            "first": first_register,
+            "count": count,
+        }
+        if not first & 0x20:
+            operands["wback"] = False
+        return ThumbInstruction(address, 4, vfp_mnemonic, operands)
     if vfp_mnemonic is not None and second & 0x0F00 == 0x0A00:
         first_register = (((second >> 12) & 0xF) << 1) | ((first >> 6) & 1)
         count = second & 0xFF
@@ -463,19 +462,18 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
             return ThumbInstruction(
                 address, 4, "other", {"first": first, "second": second}
             )
-        return ThumbInstruction(
-            address,
-            4,
-            vfp_mnemonic,
-            {
-                "rn": first & 0xF,
-                "first": first_register,
-                "count": count,
-                "single": True,
-            },
-        )
-    if first == 0xF3BF and second in (0x8F4F, 0x8F6F):
-        return ThumbInstruction(address, 4, "dsb" if second == 0x8F4F else "isb", {})
+        operands = {
+            "rn": first & 0xF,
+            "first": first_register,
+            "count": count,
+            "single": True,
+        }
+        if not first & 0x20:
+            operands["wback"] = False
+        return ThumbInstruction(address, 4, vfp_mnemonic, operands)
+    if first == 0xF3BF and second in (0x8F4F, 0x8F5F, 0x8F6F):
+        mnemonic = {0x8F4F: "dsb", 0x8F5F: "dmb", 0x8F6F: "isb"}[second]
+        return ThumbInstruction(address, 4, mnemonic, {})
     wide_encoding = first & 0xFBF0
     if wide_encoding in (0xF240, 0xF2C0) and second & 0x8000 == 0:
         immediate = (
