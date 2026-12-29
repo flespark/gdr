@@ -66,7 +66,10 @@ msp = int(gdb.parse_and_eval("$msp"))
 sp = int(gdb.parse_and_eval("$sp"))
 xpsr = int(gdb.parse_and_eval("$xpsr"))
 control = int(gdb.parse_and_eval("$control"))
-tcb = gdb.parse_and_eval("pxCurrentTCB")
+try:
+    tcb = gdb.parse_and_eval("pxCurrentTCBs[0]")
+except gdb.error:
+    tcb = gdb.parse_and_eval("pxCurrentTCB")
 if tcb.type.code == gdb.TYPE_CODE_PTR:
     tcb = tcb.dereference()
 words = [u32(frame_base + 4 * index) for index in range(8)]
@@ -117,7 +120,10 @@ psp = int(gdb.parse_and_eval("$psp"))
 msp = int(gdb.parse_and_eval("$msp"))
 xpsr = int(gdb.parse_and_eval("$xpsr"))
 words = [u32(psp + 4 * index) for index in range(8)]
-tcb = gdb.parse_and_eval("pxCurrentTCB")
+try:
+    tcb = gdb.parse_and_eval("pxCurrentTCBs[0]")
+except gdb.error:
+    tcb = gdb.parse_and_eval("pxCurrentTCB")
 if tcb.type.code == gdb.TYPE_CODE_PTR:
     tcb = tcb.dereference()
 print(json.dumps({
@@ -170,7 +176,8 @@ handles = {{
                  "gdr_sched_irq_handle", "gdr_sched_first_handle")
 }}
 tcbs = {{name: tcb(name) for name in handles}}
-current = int(gdb.parse_and_eval("pxCurrentTCB"))
+current_expr = "pxCurrentTCBs[0]" if {prof.is_smp!r} else "pxCurrentTCB"
+current = int(gdb.parse_and_eval(current_expr))
 psp_val = int(gdb.parse_and_eval("$psp"))
 try:
     tick_next = (
@@ -306,7 +313,7 @@ for value, _state, _core in iter_tasks(layout):
 def verify_readonly_backtrace(session, task: str, *, include_tick: bool) -> dict:
     """Run ``freertos.backtrace.unwind_gdb.backtrace`` and assert registers/stacks stay unchanged."""
     extra = (
-        ', str(gdb.parse_and_eval("pxCurrentTCB")), int(gdb.parse_and_eval("xTickCount"))'
+        ', str(current_tcb_value()), int(gdb.parse_and_eval("xTickCount"))'
         if include_tick
         else ""
     )
@@ -317,12 +324,18 @@ import gdb, hashlib, json
 from core.adapter import active
 import freertos.backtrace.unwind_gdb as bt
 
+def current_tcb_value():
+    try:
+        return gdb.parse_and_eval("pxCurrentTCBs[0]")
+    except gdb.error:
+        return gdb.parse_and_eval("pxCurrentTCB")
+
 def snapshot():
     frame = gdb.newest_frame()
     registers = [int(frame.read_register(name)) for name in
                  [*(f"r{{i}}" for i in range(13)), "sp", "lr", "pc",
                   "msp", "psp", "xpsr", "control", "primask"]]
-    task = gdb.parse_and_eval("pxCurrentTCB").dereference()
+    task = current_tcb_value().dereference()
     spans = [(int(task["pxStack"]), int(task["pxEndOfStack"]) + 4),
              (int(gdb.parse_and_eval("&__gdr_irq_stack_low")),
               int(gdb.parse_and_eval("&__gdr_irq_stack_top")))]
@@ -391,7 +404,10 @@ def systick_probe(session) -> dict:
             """
 import gdb, json
 frame = gdb.newest_frame()
-tcb = gdb.parse_and_eval("pxCurrentTCB")
+try:
+    tcb = gdb.parse_and_eval("pxCurrentTCBs[0]")
+except gdb.error:
+    tcb = gdb.parse_and_eval("pxCurrentTCB")
 if tcb.type.code == gdb.TYPE_CODE_PTR:
     tcb = tcb.dereference()
 print(json.dumps({
@@ -435,7 +451,10 @@ ctx.build_scheduler_profile = lambda _elf: (None, {reason!r})
 try:
     name = {task!r}
     if name is None:
-        tcb = gdb.parse_and_eval("pxCurrentTCB")
+        try:
+            tcb = gdb.parse_and_eval("pxCurrentTCBs[0]")
+        except gdb.error:
+            tcb = gdb.parse_and_eval("pxCurrentTCB")
         name = tcb["pcTaskName"].string().rstrip("\\\\x00")
     report = bt.backtrace(active(), name)
 finally:

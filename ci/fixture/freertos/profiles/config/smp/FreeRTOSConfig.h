@@ -11,6 +11,9 @@
 
 #include "gdr_board.h"
 #define configRECORD_STACK_HIGH_ADDRESS 1
+#define GDR_FIXTURE_IRQ_TESTS 1
+#define GDR_FIXTURE_SCHED_TESTS 1
+#define GDR_FIXTURE_FAULT_TESTS 1
 #include "gdr_fixture_common.h"
 
 /* The common header defaults configUSE_PORT_OPTIMISED_TASK_SELECTION to 1,

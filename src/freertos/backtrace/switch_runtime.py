@@ -96,7 +96,7 @@ def resolve_arm_switch_runtime_stage(
 
     if psp <= 0 or (psp & 3) != 0 or task_top <= 0:
         return _AMBIGUOUS_SWITCH_REASON
-    is_cm33 = profile.port in ("arm-cm33", "arm-cm33-fpu")
+    is_cm33 = profile.port.startswith("arm-cm33")
     if not context.fpu and fpu_context is None:
         evidenced: bool | str = False
     else:

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import struct
+from typing import Any
+
 import pytest
 
 from core.backtrace.unwind import UnwindMetadata
@@ -25,6 +28,8 @@ from freertos.backtrace.unwind import (
     ARMV7M_CM4F_FPU,
     ARMV8M_MAINLINE_FPU,
     ARMV8M_MAINLINE_INTEGER,
+    ARMV8M_MAINLINE_SMP_FPU,
+    ARMV8M_MAINLINE_SMP_INTEGER,
 )
 from tests.support.loader import cached_elfs, fixture_cache_root
 
@@ -3952,3 +3957,813 @@ def test_riscv_start_first_frame_reads_are_bounded_by_the_task_stack(side):
         is_entry=lambda address: _riscv_is_entry(elf, address),
     )
     assert refusal == "scheduler-first-start-entry-unproven"
+
+
+# --- Armv8-M Mainline SMP port specifications and stage contracts ------------
+
+SMP_PENDSV = bytes.fromhex(
+    "eff30980eff30b82734620e9fc0f16490cc9126853f8221008604ff0040080f31188"
+    "bff34f8fbff36f8f1046fdf710ff4ff0000080f311880b490cc9126853f822100868"
+    "b0e8fc0f82f30b8880f30988184700bfaff30080aff30080aff3008000f00150b4"
+    "010028"
+)
+SMP_PENDSV_FPU = bytes.fromhex(
+    "eff309801ef0100f08bf20ed108aeff30b82734620e9fc0f17490cc9126853f82210"
+    "08604ff0040080f31188bff34f8fbff36f8f1046fdf7fffe4ff0000080f311880d"
+    "490cc9126853f822100868b0e8fc0f13f0100f08bfb0ec108a82f30b8880f30988"
+    "184700bfaff30080aff3008000f00150b8010028"
+)
+SMP_SVC = bytes.fromhex(
+    "11490cc9126853f82210086806c881f30b88eff3148151f0020181f314882030"
+    "80f30988bff36f8f4ff0000080f31188104700bfaff30080aff30080aff300"
+    "8000f00150b4010028"
+)
+SMP_START = bytes.fromhex("06480068006880f3088862b661b6bff34f8fbff36f8f66df00bf")
+SMP_SWITCH = bytes.fromhex(
+    "38b50546c4b201221146204601f064ff01220021204601f05fff144b53f82430"
+    "8bb9134b1b689bb1124b012243f8252000221146204601f04fff002201212046"
+    "01f04aff38bd41f2c640fff725f8e8e7084b002243f825202846fff73bfd01f0"
+    "ebff054b53f82030e2e700bf5c02002898000028b0000028b4010028"
+)
+SMP_SWITCH_FPU = bytes.fromhex(
+    "38b50546c4b201221146204601f06cff01220021204601f067ff144b53f82430"
+    "8bb9134b1b689bb1124b012243f8252000221146204601f057ff002201212046"
+    "01f052ff38bd41f2c640fff72df8e8e7084b002243f825202846fff741fd01f0"
+    "f3ff054b53f82030e2e700bf600200289c000028b4000028b8010028"
+)
+SMP_TCB_POINTER = 0x280001B4
+SMP_FPU_TCB_POINTER = 0x280001B8
+SMP_SWITCH_OFFSET = 0x2000
+
+
+def _smp_encode_bl(address: int, target: int) -> bytes:
+    offset = target - (address + 4)
+    s = (offset >> 24) & 1
+    i1 = (offset >> 23) & 1
+    i2 = (offset >> 22) & 1
+    imm10 = (offset >> 12) & 0x3FF
+    imm11 = (offset >> 1) & 0x7FF
+    j1 = (~(i1 ^ s)) & 1
+    j2 = (~(i2 ^ s)) & 1
+    return struct.pack(
+        "<HH", 0xF000 | (s << 10) | imm10, 0xD000 | (j1 << 13) | (j2 << 11) | imm11
+    )
+
+
+def _cm33_smp_image(
+    *,
+    fpu: bool = False,
+    pendsv: bytes | None = None,
+    svc: bytes | None = None,
+    switch: bytes | None = None,
+    switch_offset: int | None = None,
+    pool_core: int = 0x5001F000,
+    pool_array: int | None = None,
+    pool_pointer: int | None = None,
+    svc_pool_core: int = 0x5001F000,
+    svc_pool_array: int | None = None,
+    svc_pool_pointer: int | None = None,
+    select_symbol: bool = True,
+    scalar_tcb: bool = False,
+) -> ElfImage:
+    text_base = 0x10000000
+    base = bytearray(0x4000)
+    tcb_ptr = SMP_FPU_TCB_POINTER if fpu else SMP_TCB_POINTER
+    array_ptr = tcb_ptr if pool_array is None else pool_array
+    svc_array_ptr = tcb_ptr if svc_pool_array is None else svc_pool_array
+    svc_off = 0x37C0 if fpu else 0x3780
+    start_off = svc_off + 0x4C
+    pendsv_off = svc_off + 0x90
+    switch_off = (0x1688 if fpu else 0x1660) if switch_offset is None else switch_offset
+    select_off = 0x1168 if fpu else 0x1134
+    svc_bytes = bytearray(svc if svc is not None else SMP_SVC)
+    pendsv_bytes = bytearray(
+        pendsv if pendsv is not None else (SMP_PENDSV_FPU if fpu else SMP_PENDSV)
+    )
+    switch_bytes = (
+        switch if switch is not None else (SMP_SWITCH_FPU if fpu else SMP_SWITCH)
+    )
+    svc_pool_off = 0x40
+    svc_bytes[svc_pool_off : svc_pool_off + 8] = struct.pack(
+        "<II", svc_pool_core, svc_array_ptr
+    )
+    pendsv_pool_off = len(pendsv_bytes) - 8
+    pendsv_bytes[pendsv_pool_off : pendsv_pool_off + 8] = struct.pack(
+        "<II", pool_core, array_ptr
+    )
+    base[svc_off : svc_off + len(svc_bytes)] = svc_bytes
+    base[svc_off + len(svc_bytes) : svc_off + len(svc_bytes) + 4] = struct.pack(
+        "<I",
+        text_base + svc_off + svc_pool_off
+        if svc_pool_pointer is None
+        else svc_pool_pointer,
+    )
+    base[start_off : start_off + len(SMP_START)] = SMP_START
+    base[start_off + 0x1C : start_off + 0x20] = struct.pack("<I", 0xE000ED08)
+    base[pendsv_off : pendsv_off + len(pendsv_bytes)] = pendsv_bytes
+    base[pendsv_off + len(pendsv_bytes) : pendsv_off + len(pendsv_bytes) + 4] = (
+        struct.pack(
+            "<I",
+            text_base + pendsv_off + pendsv_pool_off
+            if pool_pointer is None
+            else pool_pointer,
+        )
+    )
+    if switch_off >= 0 and switch_off + len(switch_bytes) <= len(base):
+        base[switch_off : switch_off + len(switch_bytes)] = switch_bytes
+    if select_symbol:
+        base[select_off : select_off + 2] = bytes.fromhex("7047")
+    anchors = [
+        ("pxCurrentTCBs", tcb_ptr),
+        ("ulFirstTaskLiteralPool", text_base + svc_off + svc_pool_off),
+        ("ulPendSVLiteralPool", text_base + pendsv_off + pendsv_pool_off),
+    ]
+    symbols = [
+        CodeSymbol("vTaskSwitchContext", text_base + switch_off, len(switch_bytes)),
+        CodeSymbol("vRestoreContextOfFirstTask", text_base + svc_off, len(svc_bytes)),
+        CodeSymbol("vStartFirstTask", text_base + start_off, len(SMP_START)),
+        CodeSymbol("PendSV_Handler", text_base + pendsv_off, len(pendsv_bytes)),
+        CodeSymbol("task_entry", text_base + ENTRY_PC, 0x20),
+    ]
+    if select_symbol:
+        symbols.append(
+            CodeSymbol("prvSelectHighestPriorityTask", text_base + select_off, 4)
+        )
+        anchors.append(("prvSelectHighestPriorityTask", text_base + select_off))
+    if scalar_tcb:
+        anchors.append(("pxCurrentTCB", 0x28000200))
+    return ElfImage(
+        pointer_size=4,
+        endian="little",
+        machine=40,
+        sections=(ElfSection(".text", text_base, bytes(base), SHF_EXECINSTR, 1),),
+        symbols=tuple(symbols),
+        anchors=tuple(anchors),
+    )
+
+
+def _smp_switch_address() -> int:
+    return 0x10000000 + 0x1660
+
+
+def _smp_inlined_switch(
+    kind: str = "valid",
+    *,
+    base: int = 0x10001660,
+    select_address: int = 0x10001134,
+) -> bytes:
+    if kind == "valid":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D02)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "shift_one":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D02)
+            + struct.pack("<HH", 0xF845, 0x2014)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "rt_is_base":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D02)
+            + struct.pack("<HH", 0xF845, 0x5024)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "str_imm":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D01)
+            + struct.pack("<H", 0x602A)
+            + struct.pack("<H", 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "double_store":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D03)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "no_barrier":
+        return struct.pack("<HH", 0x4604, 0x4770)
+    if kind == "boundary":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D01)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "opaque_reload":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D03)
+            + struct.pack("<H", 0x4780)
+            + struct.pack("<H", 0x4D02)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "branch_entry":
+        return (
+            struct.pack("<H", 0x4604)
+            + struct.pack("<H", 0x4D02)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<HH", 0xE7FA, 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "merge_conflict":
+        return (
+            struct.pack("<H", 0x4D02)
+            + struct.pack("<H", 0xB100)
+            + struct.pack("<H", 0x2500)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<H", 0x4770)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "merge_equal":
+        return (
+            struct.pack("<H", 0xB108)
+            + struct.pack("<H", 0x4D04)
+            + struct.pack("<H", 0xE002)
+            + struct.pack("<H", 0xBF00)
+            + struct.pack("<H", 0x4D02)
+            + struct.pack("<H", 0xBF00)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "caller_saved_bl":
+        return (
+            struct.pack("<H", 0x4A02)
+            + _smp_encode_bl(base + 2, base + 0x200)
+            + struct.pack("<HH", 0xF842, 0x3024)
+            + struct.pack("<H", 0x4770)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "load_first":
+        return (
+            struct.pack("<H", 0x4D01)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<H", 0x4770)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "merge_order":
+        return (
+            struct.pack("<H", 0xB110)
+            + struct.pack("<H", 0x4D03)
+            + struct.pack("<HH", 0xBF00, 0xBF00)
+            + struct.pack("<HH", 0xF845, 0x2024)
+            + struct.pack("<H", 0x4770)
+            + struct.pack("<H", 0xBF00)
+            + struct.pack("<I", SMP_TCB_POINTER)
+        )
+    if kind == "double_bl":
+        return (
+            struct.pack("<H", 0x4604)
+            + _smp_encode_bl(base + 2, select_address)
+            + _smp_encode_bl(base + 6, select_address)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+        )
+    if kind == "single_bl":
+        return (
+            struct.pack("<H", 0x4604)
+            + _smp_encode_bl(base + 2, select_address)
+            + struct.pack("<HH", 0x4770, 0xBF00)
+        )
+    raise AssertionError(kind)
+
+
+@pytest.mark.parametrize(
+    ("fpu", "expected_port", "expected_profile_id", "expected_tcb"),
+    [
+        (
+            False,
+            "arm-cm33-smp",
+            "freertos/armv8-m.mainline/arm-cm33-smp-pendsv-v1",
+            SMP_TCB_POINTER,
+        ),
+        (
+            True,
+            "arm-cm33-smp-fpu",
+            "freertos/armv8-m.mainline/arm-cm33-smp-fpu-pendsv-v1",
+            SMP_FPU_TCB_POINTER,
+        ),
+    ],
+)
+def test_cm33_smp_profiles_verify_two_word_pools_and_stages(
+    fpu, expected_port, expected_profile_id, expected_tcb
+):
+    image = _cm33_smp_image(fpu=fpu)
+    profile, reason = build_profile(image)
+    assert reason == "ok" and profile is not None, reason
+    assert profile.port == expected_port
+    assert profile.profile_id == expected_profile_id
+    assert profile.px_current_tcb == expected_tcb
+    assert profile.is_smp is True
+    assert profile.svc_symbol == "vRestoreContextOfFirstTask"
+    assert profile.start_first_symbol == "vStartFirstTask"
+    assert profile.switch_update is not None
+    assert profile.switch_after_update is not None
+    assert profile.switch_static_reason == "ok"
+    assert profile.switch_signature == (
+        "vTaskSwitchContext:count=42:"
+        "store=bl:fn:prvSelectHighestPriorityTask:"
+        "base=select-call:source=out-of-line:after=bl"
+    )
+    stage_checks = [
+        ("pendsv_entry", "pendsv-entry", "old", "live-frame"),
+        ("pendsv_save_pending", "pendsv-save-pending", "old", "live-frame"),
+        ("pendsv_writeback", "pendsv-writeback", "old", "saved-tcb"),
+        ("pendsv_switch_call", "pendsv-switch-call", "old", "saved-tcb"),
+        ("pendsv_after_switch", "pendsv-after-switch", "new", "saved-tcb"),
+        ("pendsv_select", "pendsv-select", "new", "saved-tcb"),
+        ("pendsv_saved_sp", "pendsv-saved-sp", "new", "saved-tcb"),
+        (
+            "pendsv_restored_pending_psp",
+            "pendsv-restored-pending-psp",
+            "new",
+            "restore-buffer",
+        ),
+        (
+            "pendsv_exception_return",
+            "pendsv-exception-return",
+            "new",
+            "live-frame-new",
+        ),
+        ("svc_entry", "svc-entry", "new", "first-start-saved"),
+        ("svc_saved_sp", "svc-saved-sp", "new", "first-start-saved"),
+        (
+            "svc_restored_pending_psp",
+            "svc-restored-pending-psp",
+            "new",
+            "first-start-buffer",
+        ),
+        ("svc_psp_written", "svc-psp-written", "new", "first-start-live"),
+        ("svc_exception_return", "svc-exception-return", "new", "first-start-live"),
+        ("switch_entry", "switch-entry", "old", "saved-tcb"),
+        ("switch_update", "switch-before-update", "old", "saved-tcb"),
+        ("switch_after_update", "switch-after-update", "new", "saved-tcb"),
+        ("start_first_svc", "start-first-svc-pending", "pending", "none"),
+    ]
+    if profile.pendsv_save_written is not None:
+        stage_checks.append(
+            ("pendsv_save_written", "pendsv-save-written", "old", "saved-buffer")
+        )
+    if profile.pendsv_psp_written is not None:
+        stage_checks.append(
+            ("pendsv_psp_written", "pendsv-psp-written", "new", "live-frame-new")
+        )
+    for attribute, name, owner, seed in stage_checks:
+        address = getattr(profile, attribute)
+        assert classify_stage(profile, address) == SchedulerStage(
+            name, owner, seed, address
+        )
+    assert profile.switch_update == (0x100016E2 if fpu else 0x100016BA)
+    ambiguous_offset = 8 if fpu else 4
+    ambiguous = classify_stage(profile, profile.pendsv_entry + ambiguous_offset)
+    assert isinstance(ambiguous, str) and ambiguous.startswith(
+        "scheduler-stage-ambiguous:"
+    )
+
+
+def test_cm33_smp_pool_and_instruction_mismatches_fail_closed():
+    cases = [
+        (
+            _cm33_smp_image(pool_core=0),
+            "scheduler-profile-mismatch:PendSV_Handler:smp-literal",
+        ),
+        (
+            _cm33_smp_image(pool_array=0x28000100),
+            "scheduler-profile-mismatch:PendSV_Handler:smp-literal",
+        ),
+        (
+            _cm33_smp_image(pool_pointer=0x10003871),
+            "scheduler-profile-mismatch:PendSV_Handler:smp-literal",
+        ),
+        (
+            _cm33_smp_image(pool_pointer=0x20000000),
+            "scheduler-profile-mismatch:PendSV_Handler:smp-literal",
+        ),
+        (
+            _cm33_smp_image(svc_pool_core=0),
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:smp-literal",
+        ),
+        (
+            _cm33_smp_image(svc_pool_array=0x28000100),
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:smp-literal",
+        ),
+        (
+            _cm33_smp_image(svc_pool_pointer=0x20000000),
+            "scheduler-profile-mismatch:vRestoreContextOfFirstTask:smp-literal",
+        ),
+    ]
+    for image, expected in cases:
+        profile, reason = build_profile(image)
+        assert profile is None and reason == expected, reason
+
+    bad_pendsv = bytes([0xBF, 0x00]) + SMP_PENDSV[2:]
+    profile, reason = build_profile(_cm33_smp_image(pendsv=bad_pendsv))
+    assert profile is None and reason.startswith(
+        "scheduler-profile-mismatch:PendSV_Handler:"
+    )
+    bad_svc = bytes([0xBF, 0x00]) + SMP_SVC[2:]
+    profile, reason = build_profile(_cm33_smp_image(svc=bad_svc))
+    assert profile is None and reason.startswith(
+        "scheduler-profile-mismatch:vRestoreContextOfFirstTask:"
+    )
+
+
+def test_cm33_smp_combined_mpu_and_scalar_symbol_conflicts_are_refused(monkeypatch):
+    import freertos.stack_frame_profile as stack_frame_profile
+    from core.elf import Cpu
+
+    monkeypatch.setattr(
+        stack_frame_profile, "cpu_of", lambda _elf: Cpu("armv8-m.mainline", "arm", "ok")
+    )
+    macros = {
+        "configENABLE_FPU": "0",
+        "configENABLE_TRUSTZONE": "0",
+        "configENABLE_MPU": "1",
+        "configUSE_MPU_WRAPPERS_V1": "0",
+    }
+    combined = stack_frame_profile.select_context(
+        _cm33_smp_image(), smp=True, mpu=True, macros=macros
+    )
+    assert combined.context is None and combined.reason in {
+        "unsupported-extension-context",
+        "port-configuration-conflict",
+        "unverified-port",
+    }
+    profile, reason = build_profile(_cm33_smp_image(scalar_tcb=True))
+    assert (
+        profile is None and reason == "scheduler-profile-symbol-conflict:pxCurrentTCB"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_reason", "has_update"),
+    [
+        ("valid", "ok", True),
+        ("shift_one", "ambiguous-store", False),
+        ("rt_is_base", "ambiguous-store", False),
+        ("str_imm", "ambiguous-store", False),
+        ("double_store", "update-count", False),
+        ("no_barrier", "update-count", False),
+        ("boundary", "update-boundary", False),
+        ("opaque_reload", "opaque-instruction", False),
+        ("branch_entry", "ok", True),
+        ("merge_conflict", "update-count", False),
+        ("merge_equal", "ok", True),
+        ("double_bl", "update-count", False),
+        ("single_bl", "ok", True),
+        ("caller_saved_bl", "update-count", False),
+        ("load_first", "ok", True),
+        ("merge_order", "update-count", False),
+    ],
+)
+def test_cm33_smp_indexed_switch_partition_and_refusals(
+    kind, expected_reason, has_update
+):
+    image = _cm33_smp_image(
+        switch=_smp_inlined_switch(kind),
+        select_symbol=True,
+    )
+    profile, reason = build_profile(image)
+    assert reason == "ok" and profile is not None, reason
+    if has_update:
+        assert profile.switch_update is not None
+        assert profile.switch_static_reason == "ok"
+        if kind == "valid":
+            assert profile.switch_signature == (
+                "vTaskSwitchContext:count=5:"
+                "store=str_reg:rm=4,rn=5,rt=2,shift_amount=2:"
+                "base=literal:source=indexed-store:after=bx"
+            )
+        update_addr = profile.switch_update
+        assert update_addr is not None
+        update = classify_stage(profile, update_addr)
+        assert isinstance(update, SchedulerStage)
+        if kind == "branch_entry":
+            assert update.name == "switch-runtime-pending"
+        else:
+            assert update.name == "switch-before-update" and update.owner == "old"
+            after_addr = profile.switch_after_update
+            assert after_addr is not None
+            after = classify_stage(profile, after_addr)
+            assert isinstance(after, SchedulerStage)
+            assert after.name == "switch-after-update" and after.owner == "new"
+    else:
+        assert profile.switch_update is None
+        assert profile.switch_after_update is None
+        assert profile.switch_static_reason == (
+            f"scheduler-profile-mismatch:vTaskSwitchContext:{expected_reason}"
+        )
+        pending = classify_stage(profile, profile.switch_entry + 2)
+        assert pending == SchedulerStage(
+            "switch-runtime-pending", "runtime", "saved-tcb", profile.switch_entry + 2
+        )
+    if kind == "valid":
+        no_select, no_select_reason = build_profile(
+            _cm33_smp_image(switch=_smp_inlined_switch("valid"), select_symbol=False)
+        )
+        assert no_select_reason == "ok" and no_select is not None
+        assert no_select.switch_update == _smp_switch_address() + 4
+    if kind == "single_bl":
+        from dataclasses import replace as dataclass_replace
+
+        base_image = _cm33_smp_image(
+            switch=_smp_inlined_switch("single_bl", select_address=0x10001136),
+        )
+        odd_image = dataclass_replace(
+            base_image,
+            anchors=tuple(
+                (
+                    name,
+                    0x10001137 if name == "prvSelectHighestPriorityTask" else address,
+                )
+                for name, address in base_image.anchors
+            ),
+        )
+        odd_profile, odd_reason = build_profile(odd_image)
+        assert odd_reason == "ok" and odd_profile is not None
+        assert odd_profile.switch_update == 0x10001660 + 2
+
+
+def _smp_saved_memory(
+    top: int,
+    *,
+    core: tuple[int, ...] = tuple(0x40 + index for index in range(8)),
+    lr: int = EXIT_PC,
+    pc: int = ENTRY_PC,
+    xpsr: int = 0x01000000,
+    exc_return: int = 0xFFFFFFFD,
+) -> _Memory:
+    mem = _Memory()
+    mem[top] = TASK_LOW
+    mem[top + 4] = exc_return
+    for index, value in enumerate(core):
+        mem[top + 8 + index * 4] = value
+    for offset in range(40, 60, 4):
+        mem[top + offset] = 0x01010101
+    mem[top + 60] = lr
+    mem[top + 64] = pc
+    mem[top + 68] = xpsr
+    return mem
+
+
+def _smp_live_registers() -> dict[int, int]:
+    registers = {register: 0x40 + register - 4 for register in range(4, 12)}
+    registers.update(
+        {0: 0, 1: 0, 2: 0, 3: 0xFFFFFFFD, 12: 0, 13: 0x20004000, 14: 0xFFFFFFFD}
+    )
+    return registers
+
+
+def test_cm33_smp_pendsv_stages_build_owner_consistent_seeds():
+    profile, reason = build_profile(_cm33_smp_image())
+    assert reason == "ok" and profile is not None
+    top = 0x20002100
+    psp = top + 40
+    msp = 0x20004000
+    entry = 0x10000000 + ENTRY_PC
+    memory = _smp_saved_memory(top, pc=entry)
+    base_regs = _smp_live_registers()
+    for stage_name, overrides, psp_override in (
+        ("pendsv_entry", {}, psp),
+        ("pendsv_save_pending", {}, psp),
+        ("pendsv_save_written", {0: top}, psp),
+        ("pendsv_writeback", {}, psp),
+        ("pendsv_switch_call", {}, psp),
+        ("pendsv_after_switch", {}, psp),
+        ("pendsv_select", {1: TASK_TCB}, psp),
+        ("pendsv_saved_sp", {0: top}, psp),
+        ("pendsv_restored_pending_psp", {0: psp}, psp),
+        ("pendsv_exception_return", {}, psp),
+    ):
+        stage = classify_stage(profile, getattr(profile, stage_name))
+        assert isinstance(stage, SchedulerStage), (stage_name, stage)
+        seed = build_stage_seed(
+            profile,
+            stage,
+            read=memory.read,
+            context=ARMV8M_MAINLINE_SMP_INTEGER,
+            task_tcb=TASK_TCB,
+            task_top=top,
+            task_low=TASK_LOW,
+            task_high=TASK_HIGH,
+            psp=psp_override,
+            msp=msp,
+            registers={**base_regs, **overrides},
+            xpsr=0x0100000E,
+            stkalign=True,
+            current_tcb=TASK_TCB,
+            exit_pc=EXIT_PC,
+            is_entry=lambda pc: pc == entry,
+            live_psplim=TASK_LOW,
+        )
+        assert not isinstance(seed, str), (stage_name, seed)
+        assert seed.seed.pc == entry, (stage_name, seed.seed)
+
+
+def test_cm33_smp_pendsv_new_owner_proves_unstarted_and_refuses_bad_psplim():
+    profile, reason = build_profile(_cm33_smp_image())
+    assert reason == "ok" and profile is not None
+    top = 0x20002100
+    psp = top + 40
+    entry = 0x10000000 + ENTRY_PC
+    initial = ARMV8M_MAINLINE_SMP_INTEGER.initial_registers or ()
+    memory = _smp_saved_memory(top, core=initial)
+    memory[top + 60] = EXIT_PC
+    memory[top + 64] = entry
+    memory[top + 68] = 0x01000000
+    base_regs = _smp_live_registers()
+    for register, value in enumerate(initial, start=4):
+        base_regs[register] = value
+    for stage_name, overrides in (
+        ("pendsv_after_switch", {}),
+        ("pendsv_select", {1: TASK_TCB}),
+        ("pendsv_saved_sp", {0: top}),
+        ("pendsv_restored_pending_psp", {0: psp}),
+        ("pendsv_exception_return", {}),
+    ):
+        stage = classify_stage(profile, getattr(profile, stage_name))
+        assert isinstance(stage, SchedulerStage)
+        seed = build_stage_seed(
+            profile,
+            stage,
+            read=memory.read,
+            context=ARMV8M_MAINLINE_SMP_INTEGER,
+            task_tcb=TASK_TCB,
+            task_top=top,
+            task_low=TASK_LOW,
+            task_high=TASK_HIGH,
+            psp=psp,
+            msp=0x20004000,
+            registers={**base_regs, **overrides},
+            xpsr=0x0100000E,
+            stkalign=True,
+            current_tcb=TASK_TCB,
+            exit_pc=EXIT_PC,
+            is_entry=lambda pc: pc == entry,
+            live_psplim=TASK_LOW,
+        )
+        assert not isinstance(seed, str), (stage_name, seed)
+        assert seed.seed.source == "unstarted", stage_name
+        assert seed.seed.root_reason == "task-entry", stage_name
+
+    # PSPlLIM outside the task stack fails closed for a saved old-owner stage.
+    stage = classify_stage(profile, profile.pendsv_writeback)
+    assert isinstance(stage, SchedulerStage)
+    refused = build_stage_seed(
+        profile,
+        stage,
+        read=_smp_saved_memory(top).read,
+        context=ARMV8M_MAINLINE_SMP_INTEGER,
+        task_tcb=TASK_TCB,
+        task_top=top,
+        task_low=TASK_LOW,
+        task_high=TASK_HIGH,
+        psp=psp,
+        msp=0x20004000,
+        registers=base_regs,
+        xpsr=0x0100000E,
+        stkalign=True,
+        current_tcb=TASK_TCB,
+        exit_pc=EXIT_PC,
+        is_entry=lambda pc: pc == entry,
+        live_psplim=TASK_LOW + 4,
+    )
+    assert refused == "unsupported-extension-context"
+
+
+def test_cm33_smp_svc_first_start_stages_prove_unstarted_entry():
+    profile, reason = build_profile(_cm33_smp_image(fpu=True))
+    assert reason == "ok" and profile is not None
+    top = 0x20002100
+    entry = 0x10000000 + ENTRY_PC
+    initial = ARMV8M_MAINLINE_SMP_FPU.initial_registers or ()
+    memory = _Memory()
+    memory[top] = TASK_LOW
+    memory[top + 4] = 0xFFFFFFED
+    for index, value in enumerate(initial):
+        memory[top + 8 + index * 4] = value
+    for offset in range(40, 104, 4):
+        memory[top + offset] = 0
+    for offset in range(104, 124, 4):
+        memory[top + offset] = 0
+    memory[top + 124] = EXIT_PC | 1
+    memory[top + 128] = entry | 1
+    memory[top + 132] = 0x01000000
+    for offset in range(136, 208, 4):
+        memory[top + offset] = 0
+    base_regs = {
+        **dict(enumerate(initial, start=4)),
+        0: top + 104,
+        1: 0,
+        2: 0xFFFFFFFD,
+        3: 0,
+        13: 0x20004000,
+        14: 0xFFFFFFF9,
+    }
+    for stage_name, psp in (
+        ("svc_entry", 0),
+        ("svc_saved_sp", 0),
+        ("svc_restored_pending_psp", 0),
+        ("svc_psp_written", top + 104),
+        ("svc_exception_return", top + 104),
+    ):
+        stage = classify_stage(profile, getattr(profile, stage_name))
+        assert isinstance(stage, SchedulerStage), stage_name
+        seed = build_stage_seed(
+            profile,
+            stage,
+            read=memory.read,
+            context=ARMV8M_MAINLINE_SMP_FPU,
+            task_tcb=TASK_TCB,
+            task_top=top,
+            task_low=TASK_LOW,
+            task_high=TASK_HIGH,
+            psp=psp,
+            msp=0x20004000,
+            registers=base_regs,
+            xpsr=XPSR_T_BIT | 11,
+            stkalign=True,
+            current_tcb=TASK_TCB,
+            exit_pc=EXIT_PC,
+            is_entry=lambda pc: pc == entry,
+            live_psplim=TASK_LOW,
+        )
+        assert not isinstance(seed, str), (stage_name, seed)
+        assert seed.seed.source == "unstarted", stage_name
+        assert seed.seed.root_reason == "task-entry", stage_name
+
+    exception_return_stage = classify_stage(profile, profile.svc_exception_return)
+    assert isinstance(exception_return_stage, SchedulerStage)
+    broken = build_stage_seed(
+        profile,
+        exception_return_stage,
+        read=memory.read,
+        context=ARMV8M_MAINLINE_SMP_FPU,
+        task_tcb=TASK_TCB,
+        task_top=top,
+        task_low=TASK_LOW,
+        task_high=TASK_HIGH,
+        psp=top + 104,
+        msp=0x20004000,
+        registers={**base_regs, 2: 0xFFFFFFF9},
+        xpsr=XPSR_T_BIT | 11,
+        stkalign=True,
+        current_tcb=TASK_TCB,
+        exit_pc=EXIT_PC,
+        is_entry=lambda pc: pc == entry,
+        live_psplim=TASK_LOW,
+    )
+    assert isinstance(broken, str) and broken == "scheduler-stack-selection-unproven"
+
+
+def test_cm33_smp_switch_runtime_stage_and_psplim_bounds():
+    image = _cm33_smp_image()
+    profile, reason = build_profile(image)
+    assert reason == "ok" and profile is not None
+    top = 0x20002100
+    psp = top + 40
+    msp = 0x20004000
+    entry = 0x10000000 + ENTRY_PC
+    memory = _smp_saved_memory(top)
+    common: dict[str, Any] = {
+        "elf": image,
+        "metadata": None,
+        "read": memory.read,
+        "context": ARMV8M_MAINLINE_SMP_INTEGER,
+        "fpu_context": None,
+        "task_tcb": TASK_TCB,
+        "task_top": top,
+        "task_low": TASK_LOW,
+        "task_high": TASK_HIGH,
+        "msp": msp,
+        "registers": {13: msp, 14: profile.pendsv_after_switch | 1},
+        "xpsr": 0x0100000E,
+        "stkalign": True,
+        "current_tcb": TASK_TCB,
+        "irq_low": msp - 0x100,
+        "irq_high": msp + 0x100,
+        "exit_pc": EXIT_PC,
+        "is_entry": lambda pc: pc == entry,
+    }
+    assert resolve_arm_switch_runtime_stage(
+        profile, profile.switch_entry, psp=psp, **common
+    ) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", profile.switch_entry
+    )
+    assert resolve_arm_switch_runtime_stage(
+        profile, profile.switch_entry, psp=TASK_LOW - 0x100, **common
+    ) == SchedulerStage("switch-after-update", "new", "saved-tcb", profile.switch_entry)

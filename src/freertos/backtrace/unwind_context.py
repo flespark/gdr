@@ -50,6 +50,7 @@ from core.backtrace.unwind_gdb import (
     build_arm_scheduler_handler,
     cached_unwind_metadata,
     read_armv8m_regs,
+    selected_core,
 )
 from core.backtrace.unwind_gdb import (
     live_seed_detail as _core_live_seed_detail,
@@ -74,6 +75,7 @@ from core.backtrace.unwind_segments import (
 from core.elf import is_clone_symbol
 from core.gdb_bridge import (
     arch_or_default,
+    array_item,
     eval_identifier,
     linker_symbol_address,
     loaded_object_path,
@@ -208,6 +210,7 @@ def _irq_stack_bounds(
     elf: ElfImage | None = None,
     live_msp: int | None = None,
     task_bounds: tuple[int, int] | None = None,
+    core_id: int | None = None,
 ) -> tuple[int, int] | None:
     """Return the resolved MSP span, or ``None`` when bounds are unproven."""
     return resolve_arm_irq_stack_bounds(
@@ -217,6 +220,7 @@ def _irq_stack_bounds(
         elf=elf,
         live_msp=live_msp,
         task_bounds=task_bounds,
+        core_id=core_id,
     )
 
 
@@ -282,8 +286,18 @@ def scheduler_running() -> bool | None:
     return value != 0
 
 
-def current_tcb_address() -> int | None:
-    """Read ``pxCurrentTCB`` target address without mutating target state."""
+def current_tcb_address(core_id: int | None = None) -> int | None:
+    """Read the selected core's current TCB address without mutating state.
+
+    SMP images expose ``pxCurrentTCBs[]`` and read the selected core (or an
+    explicit ``core_id``); single-core images keep ``pxCurrentTCB``.
+    """
+    array = eval_identifier("pxCurrentTCBs")
+    if array is not None and not isinstance(array, str):
+        core = selected_core(gdb) if core_id is None else core_id
+        pointer = array_item(array, core)
+        if pointer is not None:
+            return read_int(pointer)
     return read_int(eval_identifier("pxCurrentTCB"))
 
 
@@ -457,6 +471,7 @@ def _scheduler_live_decision(
     *,
     isa: str | None = "armv7-m",
     metadata: UnwindMetadata | None = None,
+    core_id: int | None = None,
 ) -> _SchedulerDecision | None:
     """Classify a live Arm stop without assuming every stop is an IRQ.
 
@@ -516,12 +531,14 @@ def _scheduler_live_decision(
             reason="scheduler-handler-mode-unproven",
             message="the live SP is not the handler MSP at a scheduler transition",
         )
+    core = selected_core(gdb) if core_id is None else core_id
     irq_bounds = (
         _irq_stack_bounds(
             isa=isa or "armv7-m",
             elf=elf,
             live_msp=snapshot.msp,
             task_bounds=(low, high),
+            core_id=core,
         )
         if _irq_stack_bounds is _DEFAULT_IRQ_STACK_BOUNDS
         else _irq_stack_bounds()
@@ -546,7 +563,7 @@ def _scheduler_live_decision(
             reason="exception-alignment-unavailable",
             message="CCR.STKALIGN is not readable; the frame layout is unproven",
         )
-    current = current_tcb_address()
+    current = current_tcb_address() if core == 0 else current_tcb_address(core)
     if current is None:
         return _SchedulerDecision(
             reason="scheduler-current-tcb-unavailable",
@@ -711,6 +728,7 @@ def _resolve_live_seed(
             fpu_context=ctx.selection.alt_context,
             isa=ctx.architecture,
             metadata=ctx.metadata,
+            core_id=ctx.current_core,
         )
     elif (
         ctx.selection.family == "riscv"
@@ -873,6 +891,7 @@ def _prepare_arm_handler(
                 elf=elf_image,
                 live_msp=seed.sp,
                 task_bounds=(ctx.low, ctx.high),
+                core_id=ctx.current_core,
             )
         )
         if _irq_stack_bounds is _DEFAULT_IRQ_STACK_BOUNDS

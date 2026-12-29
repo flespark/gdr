@@ -2861,3 +2861,48 @@ def test_split_vtask_switch_tail_branch_bl_call_and_discovery():
     assert overlap_prof is None and overlap_reason.startswith(
         "scheduler-profile-symbol-overlap:"
     )
+
+
+def test_smp_switch_partitions_out_of_line_and_inlined_indexed_stores():
+    from tests.unit.freertos.test_scheduler_switch_ports import (
+        _cm33_smp_image,
+        _smp_inlined_switch,
+        _smp_switch_address,
+    )
+
+    out_of_line, reason = build_profile(_cm33_smp_image())
+    assert reason == "ok" and out_of_line is not None
+    assert out_of_line.is_smp and out_of_line.port == "arm-cm33-smp"
+    out_update = out_of_line.switch_update
+    assert out_update is not None
+    assert out_update == out_of_line.switch_start + 0x5A
+    assert classify_stage(out_of_line, out_update) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", out_update
+    )
+
+    inlined, reason = build_profile(
+        _cm33_smp_image(switch=_smp_inlined_switch("valid"))
+    )
+    assert reason == "ok" and inlined is not None
+    assert inlined.switch_update is not None
+    inlined_update = inlined.switch_update
+    inlined_after = inlined.switch_after_update
+    assert inlined_update == _smp_switch_address() + 4
+    assert inlined_after is not None
+    assert classify_stage(inlined, inlined_update) == SchedulerStage(
+        "switch-before-update", "old", "saved-tcb", inlined_update
+    )
+    assert classify_stage(inlined, inlined_after) == SchedulerStage(
+        "switch-after-update", "new", "saved-tcb", inlined_after
+    )
+
+    ambiguous, reason = build_profile(
+        _cm33_smp_image(switch=_smp_inlined_switch("shift_one"))
+    )
+    assert reason == "ok" and ambiguous is not None
+    assert ambiguous.switch_update is None
+    assert "ambiguous-store" in ambiguous.switch_static_reason
+    pending = classify_stage(ambiguous, ambiguous.switch_entry + 2)
+    assert isinstance(pending, SchedulerStage)
+    assert pending.name == "switch-runtime-pending"
+    assert pending.owner == "runtime"

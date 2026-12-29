@@ -194,6 +194,183 @@ def _written_registers(instruction: ThumbInstruction) -> set[int] | None:
     return written
 
 
+def _switch_edges(
+    instructions: tuple[ThumbInstruction, ...],
+    *,
+    extra_spans: tuple[tuple[int, int], ...] = (),
+) -> dict[int, tuple[int, ...]]:
+    """Return local Thumb control-flow successors for one decoded switch body."""
+    by_addr = {instruction.address for instruction in instructions}
+    edges: dict[int, list[int]] = {
+        instruction.address: [] for instruction in instructions
+    }
+    companion_entries = {es for es, _ in extra_spans}
+    call_returns: dict[int, list[int]] = {}
+    for instruction in instructions:
+        if instruction.mnemonic == "bl":
+            call_target = instruction.operands.get("target")
+            if isinstance(call_target, int) and call_target in companion_entries:
+                ret_addr = instruction.address + instruction.size
+                if ret_addr in by_addr:
+                    call_returns.setdefault(call_target, []).append(ret_addr)
+    it_remaining = 0
+    for instruction in instructions:
+        in_it = it_remaining > 0
+        if instruction.mnemonic == "it":
+            it_remaining = int(instruction.operands.get("count", 1))
+        elif in_it:
+            it_remaining -= 1
+        mnemonic = instruction.mnemonic
+        next_addr = instruction.address + instruction.size
+        fallthrough = next_addr if next_addr in by_addr else None
+        reglist = instruction.operands.get("reglist")
+        reglist_int = int(reglist) if isinstance(reglist, int) else 0
+        pop_pc = (
+            mnemonic == "pop" and instruction.size == 2 and bool(reglist_int & (1 << 8))
+        ) or (mnemonic in {"pop", "ldmia", "ldmdb"} and bool(reglist_int & (1 << 15)))
+        target = instruction.operands.get("target")
+        target_addr = target if isinstance(target, int) and target in by_addr else None
+        if mnemonic == "b":
+            if target_addr is not None:
+                edges[instruction.address].append(target_addr)
+            if in_it and fallthrough is not None:
+                edges[instruction.address].append(fallthrough)
+        elif mnemonic == "bl" and target_addr in companion_entries:
+            edges[instruction.address].append(target_addr)
+        elif mnemonic in {"b_cond", "cbz", "cbnz"}:
+            if fallthrough is not None:
+                edges[instruction.address].append(fallthrough)
+            if target_addr is not None:
+                edges[instruction.address].append(target_addr)
+        elif pop_pc or mnemonic == "bx":
+            if in_it and fallthrough is not None:
+                edges[instruction.address].append(fallthrough)
+            for es, ee in extra_spans:
+                if es <= instruction.address < ee and es in call_returns:
+                    edges[instruction.address].extend(call_returns[es])
+        elif fallthrough is not None:
+            edges[instruction.address].append(fallthrough)
+    return {address: tuple(targets) for address, targets in edges.items()}
+
+
+def _indexed_store_candidates(
+    elf: ElfImage,
+    instructions: tuple[ThumbInstruction, ...],
+    tcb_pointer: int,
+    *,
+    extra_spans: tuple[tuple[int, int], ...] = (),
+) -> list[ThumbInstruction] | str:
+    """Find indexed stores through a provably literal ``&pxCurrentTCBs`` base."""
+    edges = _switch_edges(instructions, extra_spans=extra_spans)
+    by_addr = {instruction.address: instruction for instruction in instructions}
+    entry = instructions[0].address
+    states: dict[int, frozenset[int]] = {entry: frozenset()}
+    queue: deque[int] = deque([entry])
+    candidates: dict[int, ThumbInstruction] = {}
+    while queue:
+        address = queue.popleft()
+        instruction = by_addr[address]
+        state = states[address]
+        mnemonic = instruction.mnemonic
+        rn = instruction.operands.get("rn")
+        if mnemonic in _STORES and isinstance(rn, int) and rn in state:
+            rt = instruction.operands.get("rt")
+            if (
+                mnemonic == "str_reg"
+                and instruction.operands.get("shift_amount") == 2
+                and isinstance(rt, int)
+                and rt != rn
+            ):
+                candidates[instruction.address] = instruction
+            else:
+                return "scheduler-profile-mismatch:vTaskSwitchContext:ambiguous-store"
+        written = _written_registers(instruction)
+        if written is None:
+            out: set[int] = set()
+        else:
+            out = set(state).difference(written)
+        if mnemonic == "bl":
+            out.difference_update(_AAPCS_CALLER_SAVED)
+        if mnemonic == "ldr_literal":
+            rt = instruction.operands.get("rt")
+            if (
+                isinstance(rt, int)
+                and _resolved_literal(elf, instruction) == tcb_pointer
+            ):
+                out.add(rt)
+        next_state = frozenset(out)
+        for target in edges[address]:
+            if target == entry:
+                continue
+            previous = states.get(target)
+            merged = next_state if previous is None else previous & next_state
+            if previous is None or merged != previous:
+                states[target] = merged
+                queue.append(target)
+    if not candidates:
+        return []
+    store = next(iter(candidates.values()))
+    if any(
+        instruction.mnemonic == "other" and instruction.address < store.address
+        for instruction in instructions
+    ):
+        return "scheduler-profile-mismatch:vTaskSwitchContext:opaque-instruction"
+    return list(candidates.values())
+
+
+def _indexed_switch_update(
+    elf: ElfImage,
+    instructions: tuple[ThumbInstruction, ...],
+    tcb_pointer: int,
+    *,
+    extra_spans: tuple[tuple[int, int], ...],
+) -> tuple[ThumbInstruction, str] | str:
+    """Prove the SMP ``vTaskSwitchContext`` barrier (owner update or select call)."""
+    barriers: list[tuple[ThumbInstruction, bool]] = []
+    select = elf.symbol_address("prvSelectHighestPriorityTask")
+    if select is not None:
+        calls = [
+            instruction
+            for instruction in instructions
+            if instruction.mnemonic == "bl"
+            and isinstance(instruction.operands.get("target"), int)
+            and (int(instruction.operands["target"]) & ~1) == (select & ~1)
+        ]
+        if len(calls) > 1:
+            return "scheduler-profile-mismatch:vTaskSwitchContext:update-count"
+        if calls:
+            barriers.append((calls[0], False))
+    found = _indexed_store_candidates(
+        elf, instructions, tcb_pointer, extra_spans=extra_spans
+    )
+    if isinstance(found, str):
+        return found
+    if len(found) > 1:
+        return "scheduler-profile-mismatch:vTaskSwitchContext:update-count"
+    barriers.extend((store, True) for store in found)
+    if len(barriers) != 1:
+        return "scheduler-profile-mismatch:vTaskSwitchContext:update-count"
+    barrier, indexed = barriers[0]
+    following = next(
+        (
+            instruction.mnemonic
+            for instruction in instructions
+            if instruction.address == barrier.address + barrier.size
+        ),
+        None,
+    )
+    if following is None:
+        return "scheduler-profile-mismatch:vTaskSwitchContext:update-boundary"
+    signature = (
+        f"vTaskSwitchContext:count={len(instructions)}"
+        f":store={_semantic_token(elf, barrier)}"
+        f":base={'literal' if indexed else 'select-call'}"
+        f":source={'indexed-store' if indexed else 'out-of-line'}"
+        f":after={following}"
+    )
+    return barrier, signature
+
+
 def find_switch_update(
     elf: ElfImage,
     start: int,
@@ -201,6 +378,7 @@ def find_switch_update(
     tcb_pointer: int,
     *,
     extra_spans: tuple[tuple[int, int], ...] = (),
+    indexed: bool = False,
 ) -> tuple[ThumbInstruction, str] | str:
     """Prove one globally unique pxCurrentTCB store fed by a ready-list owner.
 
@@ -208,7 +386,10 @@ def find_switch_update(
     ``&pxCurrentTCB``, a ready-list item pointer or that item's owner.  A store
     through a proven ``&pxCurrentTCB`` base is accepted only when it is the
     single ``str rt, [rn, #0]`` whose source is a proven owner.  Control-flow
-    joins, calls and opaque instructions invalidate the tracked state.
+    joins, calls and opaque instructions invalidate the tracked state.  With
+    ``indexed=True`` (SMP), the unique indexed ``pxCurrentTCBs`` store or the
+    unique out-of-line ``prvSelectHighestPriorityTask`` call is accepted as the
+    switch barrier.
     """
     instructions, reason = decode_switch_instructions(
         elf, start, end, extra_spans=extra_spans
@@ -222,6 +403,10 @@ def find_switch_update(
         or first.mnemonic in _SINGLE_STORE
     ):
         return "scheduler-profile-mismatch:vTaskSwitchContext:entry"
+    if indexed:
+        return _indexed_switch_update(
+            elf, instructions, tcb_pointer, extra_spans=extra_spans
+        )
     branch_targets = {es for es, _ in extra_spans} | {
         int(instruction.operands["target"])
         for instruction in instructions
@@ -367,56 +552,7 @@ def switch_cfg_partition(
     placed after the normal return keep their pre-update ownership. Returns
     the pre-update, post-update and shared sets.
     """
-    by_addr = {instruction.address for instruction in instructions}
-    edges: dict[int, list[int]] = {
-        instruction.address: [] for instruction in instructions
-    }
-    companion_entries = {es for es, _ in extra_spans}
-    call_returns: dict[int, list[int]] = {}
-    for instruction in instructions:
-        if instruction.mnemonic == "bl":
-            call_target = instruction.operands.get("target")
-            if isinstance(call_target, int) and call_target in companion_entries:
-                ret_addr = instruction.address + instruction.size
-                if ret_addr in by_addr:
-                    call_returns.setdefault(call_target, []).append(ret_addr)
-    it_remaining = 0
-    for instruction in instructions:
-        in_it = it_remaining > 0
-        if instruction.mnemonic == "it":
-            it_remaining = int(instruction.operands.get("count", 1))
-        elif in_it:
-            it_remaining -= 1
-        mnemonic = instruction.mnemonic
-        next_addr = instruction.address + instruction.size
-        fallthrough = next_addr if next_addr in by_addr else None
-        reglist = instruction.operands.get("reglist")
-        reglist_int = int(reglist) if isinstance(reglist, int) else 0
-        pop_pc = (
-            mnemonic == "pop" and instruction.size == 2 and bool(reglist_int & (1 << 8))
-        ) or (mnemonic in {"pop", "ldmia", "ldmdb"} and bool(reglist_int & (1 << 15)))
-        target = instruction.operands.get("target")
-        target_addr = target if isinstance(target, int) and target in by_addr else None
-        if mnemonic == "b":
-            if target_addr is not None:
-                edges[instruction.address].append(target_addr)
-            if in_it and fallthrough is not None:
-                edges[instruction.address].append(fallthrough)
-        elif mnemonic == "bl" and target_addr in companion_entries:
-            edges[instruction.address].append(target_addr)
-        elif mnemonic in {"b_cond", "cbz", "cbnz"}:
-            if fallthrough is not None:
-                edges[instruction.address].append(fallthrough)
-            if target_addr is not None:
-                edges[instruction.address].append(target_addr)
-        elif pop_pc or mnemonic == "bx":
-            if in_it and fallthrough is not None:
-                edges[instruction.address].append(fallthrough)
-            for es, ee in extra_spans:
-                if es <= instruction.address < ee and es in call_returns:
-                    edges[instruction.address].extend(call_returns[es])
-        elif fallthrough is not None:
-            edges[instruction.address].append(fallthrough)
+    edges = _switch_edges(instructions, extra_spans=extra_spans)
 
     pre: set[int] = set()
     queue = deque([instructions[0].address])

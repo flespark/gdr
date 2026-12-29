@@ -1639,3 +1639,109 @@ def test_mutant_killers_psp_geometry_code_span_and_riscv_trap() -> None:
     # Replace mepc store (`sw a0, 0(sp)`) in elf32_def with `sw a0, 4(sp)` -> neither pre_call nor post_call stores mepc at 0(sp)
     bad_mepc_imm4 = _patch_rv(elf32_def, 0x4B4, [_encode_s(35, 2, 10, 2, 4)])
     assert analyze_riscv_trap_profile(bad_mepc_imm4) is None
+
+
+def test_armv6m_and_armv7a_verifiers_use_exact_isa_and_variant(monkeypatch):
+    from rtthread import stack_frame_profile as ports
+
+    seen: dict[str, object] = {}
+    sentinel, _ = _image("armv7-m")
+
+    def verify(elf, isa):
+        seen["elf"] = elf
+        seen["isa"] = isa
+        return True
+
+    monkeypatch.setattr(ports, "_m_profile_verify_context", verify)
+    assert ports._armv6m_verify_context(sentinel) is True
+    assert seen == {"elf": sentinel, "isa": "armv6-m"}
+
+    monkeypatch.setattr(ports, "_armv7a_context_variant", lambda _elf: "lwp")
+    assert ports._armv7a_verify_context(sentinel) is True
+    monkeypatch.setattr(ports, "_armv7a_context_variant", lambda _elf: "plain")
+    assert ports._armv7a_verify_context(sentinel) is False
+
+
+def test_select_arm_context_records_exact_lwp_plain_and_thumb_evidence():
+    from rtthread.stack_frame_profile import select_context
+
+    lwp, _ = _image("armv7-a")
+    lwp_result = select_context(lwp)
+    assert lwp_result.reason == "ok"
+    assert lwp_result.evidence == (
+        ".ARM.attributes",
+        "compiled libcpu save/restore (LWP)",
+    )
+
+    plain = _mutate(lwp, 0x1010, struct.pack("<I", _A32_NOP))
+    plain_result = select_context(plain)
+    assert plain_result.reason == "ok"
+    assert plain_result.evidence == (
+        ".ARM.attributes",
+        "compiled libcpu save/restore",
+    )
+
+    thumb, _ = _image("armv7-m")
+    thumb_result = select_context(thumb)
+    assert thumb_result.reason == "ok"
+    assert thumb_result.evidence == (
+        ".ARM.attributes",
+        "compiled libcpu save/restore/initial context",
+    )
+
+
+def test_port_instructions_refuse_other_undecodable_and_excess_instruction_spans():
+    from core.insn_thumb import decode_thumb
+    from rtthread.stack_frame_profile import _port_instructions
+
+    image, _ = _image("armv7-m")
+    assert (
+        _port_instructions(
+            image, "rt_hw_context_switch", "PendSV_Handler", decode_thumb
+        )
+        is not None
+    )
+    other_elf = _mutate(image, 0x1000, struct.pack("<H", _THUMB_UDF))
+    assert (
+        _port_instructions(
+            other_elf, "rt_hw_context_switch", "PendSV_Handler", decode_thumb
+        )
+        is None
+    )
+    incomplete_text = struct.pack("<H", 0xF000)
+    incomplete_elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, incomplete_text, _SHT_PROGBITS, _SHF_CODE),
+            ),
+            symbols=(SymbolSpec("truncated_wide", 0x1000, 2, 2),),
+        )
+    )
+    assert incomplete_elf is not None
+    assert (
+        _port_instructions(incomplete_elf, "truncated_wide", None, decode_thumb) is None
+    )
+    exact_text = struct.pack("<520H", *([_THUMB_NOP] * 520))
+    limited_elf = ElfImage.from_bytes(
+        build_elf(
+            is_64=False,
+            endian="little",
+            machine=40,
+            sections=(
+                SectionSpec(".text", 0x1000, exact_text, _SHT_PROGBITS, _SHF_CODE),
+            ),
+            symbols=(
+                SymbolSpec("exact_256", 0x1000, 512, 2),
+                SymbolSpec("over_257", 0x1000, 514, 2),
+            ),
+        )
+    )
+    assert limited_elf is not None
+    assert (
+        len(_port_instructions(limited_elf, "exact_256", None, decode_thumb) or ())
+        == 256
+    )
+    assert _port_instructions(limited_elf, "over_257", None, decode_thumb) is None

@@ -664,28 +664,90 @@ def test_thumb_pc_relative_adr_is_excluded_from_wide_arithmetic(
 
 
 @pytest.mark.parametrize(
-    "halfwords,cap_mnemonic",
+    "halfwords,cap_mnemonic,expected_mnemonic",
     [
-        ((0x97FF,), "str"),
-        ((0xA000,), "adr"),
-        ((0xF20D, 0x8104), "bhi.w"),
-        ((0xF1A7, 0x8104), "bvs.w"),
-        ((0xF2AD, 0x8104), "bge.w"),
-        ((0xF10D, 0x8D04), "bmi.w"),
-        ((0xF24D, 0x8104), "bls.w"),
-        ((0xF2C1, 0x8104), "blt.w"),
-        ((0xF300, 0x011F), "ssat"),
+        ((0x97FF,), "str", "str_imm"),
+        ((0xA000,), "adr", "other"),
+        ((0xF20D, 0x8104), "bhi.w", "b_cond"),
+        ((0xF1A7, 0x8104), "bvs.w", "b_cond"),
+        ((0xF2AD, 0x8104), "bge.w", "b_cond"),
+        ((0xF10D, 0x8D04), "bmi.w", "b_cond"),
+        ((0xF24D, 0x8104), "bls.w", "b_cond"),
+        ((0xF2C1, 0x8104), "blt.w", "b_cond"),
+        ((0xF300, 0x011F), "ssat", "other"),
     ],
 )
 def test_thumb_adjacent_encodings_have_distinct_mnemonics(
-    halfwords: tuple[int, ...], cap_mnemonic: str
+    halfwords: tuple[int, ...], cap_mnemonic: str, expected_mnemonic: str
 ) -> None:
     blob = struct.pack(f"<{len(halfwords)}H", *halfwords)
     (reference,) = _thumb_engine().disasm(blob, 0x1000)
     assert reference.mnemonic == cap_mnemonic
     decoded = decode_thumb(_image(blob), 0x1000, 0x1000 + len(blob))
-    assert not isinstance(decoded, str) and decoded.mnemonic == "other"
+    assert not isinstance(decoded, str) and decoded.mnemonic == expected_mnemonic
     assert decoded.size == reference.size
+
+
+def test_thumb_wide_conditional_branch_and_indexed_store_match_capstone():
+    cases = (
+        (struct.pack("<HH", 0xF6FF, 0xAF73), 0x1000),
+        (struct.pack("<HH", 0xF000, 0x8092), 0x1000),
+        (struct.pack("<HH", 0xF24D, 0x8104), 0x1000),
+        (struct.pack("<HH", 0xF845, 0x6024), 0x1000),
+        (struct.pack("<HH", 0xF847, 0x2025), 0x1000),
+        (struct.pack("<HH", 0xFB06, 0x8303), 0x1000),
+        (struct.pack("<HH", 0xFA0C, 0xF603), 0x1000),
+        (struct.pack("<HH", 0xF853, 0x1C08), 0x1000),
+        (struct.pack("<H", 0x9300), 0x1000),
+    )
+    for blob, address in cases:
+        (reference,) = _thumb_engine().disasm(blob, address)
+        decoded = decode_thumb(
+            _image(blob, address=address), address, address + len(blob)
+        )
+        assert not isinstance(decoded, str)
+        assert decoded.size == reference.size
+        if reference.mnemonic.startswith(("beq", "blt", "bls")):
+            immediate = next(
+                operand.imm
+                for operand in reference.operands
+                if operand.type == cs.arm.ARM_OP_IMM
+            )
+            assert decoded.mnemonic == "b_cond"
+            assert decoded.operands["target"] == immediate & 0xFFFFFFFF
+        elif reference.mnemonic.startswith("str"):
+            assert decoded.mnemonic in {"str_reg", "str_imm"}
+        elif reference.mnemonic.startswith("ldr"):
+            assert decoded.mnemonic == "ldr_imm"
+            rt, mem = reference.operands
+            assert decoded.operands["rt"] == _cap_reg(rt.reg)
+            assert decoded.operands["imm"] == mem.mem.disp
+        else:
+            assert decoded.mnemonic == reference.mnemonic.split(".")[0]
+            assert [
+                _cap_reg(operand.reg)
+                for operand in reference.operands
+                if operand.type == cs.arm.ARM_OP_REG
+            ] == [decoded.operands[key] for key in ("rd", "rn", "rm")] + (
+                [decoded.operands["ra"]] if "ra" in decoded.operands else []
+            )
+
+
+def test_thumb_negative_ldr_literal_and_pc_base_store_stay_undecoded():
+    literal_blob = struct.pack("<HH", 0xF85F, 0x1C04)
+    (reference,) = _thumb_engine().disasm(literal_blob, 0x1000)
+    assert reference.mnemonic == "ldr.w"
+    decoded = decode_thumb(_image(literal_blob), 0x1000, 0x1004)
+    assert not isinstance(decoded, str)
+    assert decoded.mnemonic == "other"
+    assert decoded.size == reference.size
+
+    store_blob = struct.pack("<HH", 0xF84F, 0x1022)
+    assert list(_thumb_engine().disasm(store_blob, 0x1000)) == []
+    store_decoded = decode_thumb(_image(store_blob), 0x1000, 0x1004)
+    assert not isinstance(store_decoded, str)
+    assert store_decoded.mnemonic == "other"
+    assert store_decoded.size == 4
 
 
 @pytest.mark.parametrize(

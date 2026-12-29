@@ -51,6 +51,8 @@ CM0_PROFILE_ID = "freertos/armv6-m/arm-cm0-pendsv-v1"
 CM4F_PROFILE_ID = "freertos/armv7e-m/arm-cm4f-pendsv-v1"
 CM33_PROFILE_ID = "freertos/armv8-m.mainline/arm-cm33-pendsv-v1"
 CM33_FPU_PROFILE_ID = "freertos/armv8-m.mainline/arm-cm33-fpu-pendsv-v1"
+CM33_SMP_PROFILE_ID = "freertos/armv8-m.mainline/arm-cm33-smp-pendsv-v1"
+CM33_SMP_FPU_PROFILE_ID = "freertos/armv8-m.mainline/arm-cm33-smp-fpu-pendsv-v1"
 
 _CORE_REGLIST = 0xFF0
 _CORE_LR_REGLIST = 0x4FF0
@@ -133,6 +135,8 @@ class SchedulerProfile:
     switch_static_reason: str = "ok"
     switch_shared_pcs: frozenset[int] = frozenset()
     switch_spans: tuple[tuple[int, int], ...] = ()
+    is_smp: bool = False
+    switch_signature: str = ""
 
     @property
     def all_switch_spans(self) -> tuple[tuple[int, int], ...]:
@@ -259,6 +263,9 @@ class _PortSpec:
     svc_psp_written_idx: int
     svc_exception_return_idx: int
     start_first_svc_idx: int
+    pendsv_smp_pools: tuple[int, ...] = ()
+    svc_smp_pools: tuple[int, ...] = ()
+    is_smp: bool = False
 
 
 def _has_sized_symbol(elf: ElfImage, name: str) -> bool:
@@ -281,6 +288,14 @@ def _stream_has_fpu_stacking(elf: ElfImage, symbol: str) -> bool:
         addr += decoded.size
         count += 1
     return False
+
+
+def _is_smp_image(elf: ElfImage) -> bool:
+    """Whether the image exposes the SMP current-TCB array without a scalar."""
+    return (
+        elf.symbol_address("pxCurrentTCBs") is not None
+        and elf.symbol_address("pxCurrentTCB") is None
+    )
 
 
 def _select_port(elf: ElfImage) -> str:
@@ -308,11 +323,10 @@ def _select_port(elf: ElfImage) -> str:
                         is_cm33 = True
                         break
         if is_cm33:
-            return (
-                "arm-cm33-fpu"
-                if _stream_has_fpu_stacking(elf, "PendSV_Handler")
-                else "arm-cm33"
-            )
+            fpu = _stream_has_fpu_stacking(elf, "PendSV_Handler")
+            if _is_smp_image(elf):
+                return "arm-cm33-smp-fpu" if fpu else "arm-cm33-smp"
+            return "arm-cm33-fpu" if fpu else "arm-cm33"
         return "arm-cm0"
     for sym in ("PendSV_Handler", "SVC_Handler"):
         span = _symbol_span(elf, sym)
@@ -587,6 +601,189 @@ def _port_spec(port: str, switch_start: int) -> _PortSpec:
             svc_exception_return_idx=9,
             start_first_svc_idx=3,
         )
+    if port in ("arm-cm33-smp", "arm-cm33-smp-fpu"):
+        fpu = port == "arm-cm33-smp-fpu"
+        fpu_save = (
+            (
+                ("tst_imm", {"rn": 14, "imm": 16}),
+                ("it", {"firstcond": 0, "mask": 8}),
+                (
+                    "vstmdb",
+                    {"rn": 0, "single": True, "first": 16, "count": 16},
+                ),
+            )
+            if fpu
+            else ()
+        )
+        fpu_restore = (
+            (
+                ("tst_imm", {"rn": 3, "imm": 16}),
+                ("it", {"firstcond": 0, "mask": 8}),
+                (
+                    "vldmia",
+                    {"rn": 0, "single": True, "first": 16, "count": 16},
+                ),
+            )
+            if fpu
+            else ()
+        )
+        s_off = 3 if fpu else 0
+        r_off = 3 if fpu else 0
+        return _PortSpec(
+            port=port,
+            profile_id=CM33_SMP_FPU_PROFILE_ID if fpu else CM33_SMP_PROFILE_ID,
+            pendsv_symbol="PendSV_Handler",
+            svc_symbol="vRestoreContextOfFirstTask",
+            start_first_symbol="vStartFirstTask",
+            switch_symbol="vTaskSwitchContext",
+            pendsv_expected=(
+                ("mrs", {"rd": 0, "sysm": _PSP_SYSM}),
+                *fpu_save,
+                ("mrs", {"rd": 2, "sysm": _PSPLIM_SYSM}),
+                ("mov", {"rd": 3, "rm": 14, "set_flags": False}),
+                (
+                    "stmdb",
+                    {
+                        "rn": 0,
+                        "wback": True,
+                        "load": False,
+                        "direction": "db",
+                        "reglist": _CM33_REGLIST,
+                    },
+                ),
+                ("ldr_literal", {"rt": 1}),
+                (
+                    "ldmia",
+                    {
+                        "rn": 1,
+                        "wback": True,
+                        "load": True,
+                        "direction": "ia",
+                        "reglist": 12,
+                    },
+                ),
+                ("ldr_imm", {"rt": 2, "rn": 2, "imm": 0}),
+                (
+                    "ldr_reg",
+                    {"rt": 1, "rn": 3, "rm": 2, "shift_amount": 2},
+                ),
+                ("str_imm", {"rt": 0, "rn": 1, "imm": 0}),
+                ("mov_imm", {"rd": 0, "imm": 4}),
+                ("msr", {"rn": 0, "sysm": _BASEPRI_SYSM}),
+                ("dsb", {}),
+                ("isb", {}),
+                ("mov", {"rd": 0, "rm": 2, "set_flags": False}),
+                ("bl", {"target": switch_start}),
+                ("mov_imm", {"rd": 0, "imm": 0}),
+                ("msr", {"rn": 0, "sysm": _BASEPRI_SYSM}),
+                ("ldr_literal", {"rt": 1}),
+                (
+                    "ldmia",
+                    {
+                        "rn": 1,
+                        "wback": True,
+                        "load": True,
+                        "direction": "ia",
+                        "reglist": 12,
+                    },
+                ),
+                ("ldr_imm", {"rt": 2, "rn": 2, "imm": 0}),
+                (
+                    "ldr_reg",
+                    {"rt": 1, "rn": 3, "rm": 2, "shift_amount": 2},
+                ),
+                ("ldr_imm", {"rt": 0, "rn": 1, "imm": 0}),
+                (
+                    "ldmia",
+                    {
+                        "rn": 0,
+                        "wback": True,
+                        "load": True,
+                        "direction": "ia",
+                        "reglist": _CM33_REGLIST,
+                    },
+                ),
+                *fpu_restore,
+                ("msr", {"rn": 2, "sysm": _PSPLIM_SYSM}),
+                ("msr", {"rn": 0, "sysm": _PSP_SYSM}),
+                ("bx", {"rm": 3}),
+            ),
+            svc_expected=(
+                ("ldr_literal", {"rt": 1}),
+                (
+                    "ldmia",
+                    {
+                        "rn": 1,
+                        "wback": True,
+                        "load": True,
+                        "direction": "ia",
+                        "reglist": 12,
+                    },
+                ),
+                ("ldr_imm", {"rt": 2, "rn": 2, "imm": 0}),
+                (
+                    "ldr_reg",
+                    {"rt": 1, "rn": 3, "rm": 2, "shift_amount": 2},
+                ),
+                ("ldr_imm", {"rt": 0, "rn": 1, "imm": 0}),
+                (
+                    "ldmia",
+                    {
+                        "rn": 0,
+                        "wback": True,
+                        "load": True,
+                        "direction": "ia",
+                        "reglist": _CM33_SVC_REGLIST,
+                    },
+                ),
+                ("msr", {"rn": 1, "sysm": _PSPLIM_SYSM}),
+                ("mrs", {"rd": 1, "sysm": _CONTROL_SYSM}),
+                ("orr_imm", {"rd": 1, "rn": 1, "imm": 2}),
+                ("msr", {"rn": 1, "sysm": _CONTROL_SYSM}),
+                ("adds", {"rd": 0, "rn": 0, "imm": 32, "set_flags": True}),
+                ("msr", {"rn": 0, "sysm": _PSP_SYSM}),
+                ("isb", {}),
+                ("mov_imm", {"rd": 0, "imm": 0}),
+                ("msr", {"rn": 0, "sysm": _BASEPRI_SYSM}),
+                ("bx", {"rm": 2}),
+            ),
+            start_expected=(
+                ("ldr_literal", {"rt": 0}),
+                ("ldr_imm", {"rt": 0, "rn": 0, "imm": 0}),
+                ("ldr_imm", {"rt": 0, "rn": 0, "imm": 0}),
+                ("msr", {"rn": 0, "sysm": _MSP_SYSM}),
+                ("cpsie", {"flag": "i"}),
+                ("cpsie", {"flag": "f"}),
+                ("dsb", {}),
+                ("isb", {}),
+                ("svc", {"imm": 102}),
+                ("nop", {}),
+            ),
+            pendsv_tcb_literals=(),
+            svc_tcb_literals=(),
+            start_vtor_literal=0,
+            basepri_mask_index=9 + s_off,
+            pendsv_entry_idx=0,
+            pendsv_save_pending_idx=1 if fpu else 3,
+            pendsv_save_written_idx=8 + s_off,
+            pendsv_writeback_idx=9 + s_off,
+            pendsv_switch_call_idx=14 + s_off,
+            pendsv_after_switch_idx=15 + s_off,
+            pendsv_select_idx=21 + s_off,
+            pendsv_saved_sp_idx=22 + s_off,
+            pendsv_restored_pending_psp_idx=24 + s_off + r_off,
+            pendsv_psp_written_idx=None,
+            pendsv_exception_return_idx=25 + s_off + r_off,
+            svc_entry_idx=0,
+            svc_saved_sp_idx=5,
+            svc_restored_pending_psp_idx=11,
+            svc_psp_written_idx=12,
+            svc_exception_return_idx=15,
+            start_first_svc_idx=8,
+            pendsv_smp_pools=(4 + s_off, 17 + s_off),
+            svc_smp_pools=(0,),
+            is_smp=True,
+        )
     if port in ("arm-cm33", "arm-cm33-fpu"):
         fpu = port == "arm-cm33-fpu"
         fpu_save = (
@@ -836,6 +1033,28 @@ def _port_spec(port: str, switch_start: int) -> _PortSpec:
     )
 
 
+def _check_smp_pools(
+    elf: ElfImage,
+    instructions: tuple[ThumbInstruction, ...],
+    indices: tuple[int, ...],
+    tcb_pointer: int,
+    symbol: str,
+) -> str | None:
+    """Verify each SMP two-word literal pool (core-id register, TCB array)."""
+    for index in indices:
+        pool = _resolved_literal(elf, instructions[index])
+        if pool is None or pool & 0x3:
+            return f"scheduler-profile-mismatch:{symbol}:smp-literal"
+        raw = elf.read_at(pool, 8)
+        if raw is None or len(raw) != 8:
+            return f"scheduler-profile-mismatch:{symbol}:smp-literal"
+        core_register = int.from_bytes(raw[:4], "little")
+        array_pointer = int.from_bytes(raw[4:8], "little")
+        if core_register == 0 or array_pointer != tcb_pointer:
+            return f"scheduler-profile-mismatch:{symbol}:smp-literal"
+    return None
+
+
 def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
     """Verify every compiled transition sequence and return its stage map.
 
@@ -879,14 +1098,19 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
     ):
         if cstart < pend:
             return None, (f"scheduler-profile-symbol-overlap:{previous}:{current}")
-    tcb_pointer = elf.symbol_address("pxCurrentTCB")
-    if tcb_pointer is None:
-        return None, "scheduler-profile-symbol-missing:pxCurrentTCB"
     code_ends = {
         name: _code_stream_end(elf, span[0], span[1]) for name, span in spans.items()
     }
     spec = _port_spec(port, switch_start)
-
+    if (
+        elf.symbol_address("pxCurrentTCB") is not None
+        and elf.symbol_address("pxCurrentTCBs") is not None
+    ):
+        return None, "scheduler-profile-symbol-conflict:pxCurrentTCB"
+    tcb_symbol = "pxCurrentTCBs" if spec.is_smp else "pxCurrentTCB"
+    tcb_pointer = elf.symbol_address(tcb_symbol)
+    if tcb_pointer is None:
+        return None, f"scheduler-profile-symbol-missing:{tcb_symbol}"
     pendsv, reason = _decode_expected(
         elf,
         spec.pendsv_symbol,
@@ -900,6 +1124,12 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
     for lit_idx in spec.pendsv_tcb_literals:
         if _resolved_literal(elf, pendsv[lit_idx]) != tcb_pointer:
             return None, f"scheduler-profile-mismatch:{spec.pendsv_symbol}:tcb-literal"
+    if spec.is_smp:
+        reason = _check_smp_pools(
+            elf, pendsv, spec.pendsv_smp_pools, tcb_pointer, spec.pendsv_symbol
+        )
+        if reason is not None:
+            return None, reason
     svc, reason = _decode_expected(
         elf, spec.svc_symbol, svc_start, code_ends[spec.svc_symbol], spec.svc_expected
     )
@@ -908,6 +1138,12 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
     for lit_idx in spec.svc_tcb_literals:
         if _resolved_literal(elf, svc[lit_idx]) != tcb_pointer:
             return None, f"scheduler-profile-mismatch:{spec.svc_symbol}:tcb-literal"
+    if spec.is_smp:
+        reason = _check_smp_pools(
+            elf, svc, spec.svc_smp_pools, tcb_pointer, spec.svc_symbol
+        )
+        if reason is not None:
+            return None, reason
     start_first, reason = _decode_expected(
         elf,
         spec.start_first_symbol,
@@ -958,7 +1194,12 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
     switch_shared_pcs: frozenset[int] = frozenset()
     switch_static_reason = "ok"
     update = _find_switch_update(
-        elf, switch_start, switch_end, tcb_pointer, extra_spans=extra_switch_spans
+        elf,
+        switch_start,
+        switch_end,
+        tcb_pointer,
+        extra_spans=extra_switch_spans,
+        indexed=spec.is_smp,
     )
     if isinstance(update, str):
         switch_static_reason = update
@@ -1045,6 +1286,8 @@ def build_profile(elf: ElfImage) -> tuple[SchedulerProfile | None, str]:
             switch_static_reason=switch_static_reason,
             switch_shared_pcs=switch_shared_pcs,
             switch_spans=switch_spans,
+            is_smp=spec.is_smp,
+            switch_signature=switch_signature,
         ),
         "ok",
     )

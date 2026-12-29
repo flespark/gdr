@@ -301,7 +301,7 @@ Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
 | `test_commands.py` | Every `rtt` list and detail command (`threads`/`thread`, `semaphores`, `mutexes`, `events`, `mailboxes`, `msgqueues`, `mempools`, `timers`, `objects`, `system`, `heap`, `heap dump`, `check`, `watch`/`unwatch`), waiter chains (`count@names`), mailbox slot addresses, timer `Src` discovery channels (`registry+active`), and proven saved-frame `PC`. |
 | `test_api.py` | `$gdr_json`, `$gdr_json_chunk`, `$gdr_dump`, `gdr api <subcommand>`, `gdr probe` evidence, and `gdr reset` / `--force` / `--allow-unverified` session lifecycle. |
 | `test_startup.py` | Separate paused-at-reset QEMU session verifying that snapshots taken before kernel initialization safely stop on `NULL` timer-list heads instead of fabricating wrapped object addresses, and recover once the scheduler starts. |
-| `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386 and `worker_fpu` FPU frames on AN386/AN505), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding, real ARM M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` hook frames, `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, and unchanged target state. |
+| `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386 and `worker_fpu` FPU frames on AN386/AN505), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding (including Armv8-M SMP selected-core IRQs), real ARM M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (including SMP `PendSV_Handler`, static/runtime `vTaskSwitchContext`, and `vRestoreContextOfFirstTask` first-start; `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` frames (including Armv8-M SMP faults), `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, `smp-no-context`, and unchanged target state. |
 | `test_fixtures.py` | Consolidated port/fixture oracles: Armv6-M/Armv7-M, Armv8-M Mainline, and RV32 saved-frame offsets, raw-seed exit checks, bounded interrupt-stack/heap/vector evidence, and `microbit` PendSV/timer/IRQ vector checks. |
 
 ### FreeRTOS (`tests/integration/freertos/`)
@@ -346,10 +346,17 @@ Verification spans four execution arms:
    - **Dual-core SMP & MPU (`mps2-an521` / `11.3.1` / `smp`, `smp-fpu`,
      `mpu`)**: Dual Cortex-M33 on SSE-200 (`cpu1_start.c` wakes CPU1 via
      `INITSVTOR1` then `CPUWAIT`) verifying `pxCurrentTCBs[]`, `CPU`,
-     `Affinity`, and CPU1 extended FPU saved frames (`smp-fpu`) without
-     `target extended-remote`. The MPU fixture
-     (`configUSE_MPU_WRAPPERS_V1 = 0`) verifies `xKernelObjectPool` discovery
-     and external-index-to-handle translation.
+     `Affinity`, CPU1 extended FPU saved frames (`smp-fpu`), and `smp-no-context`
+     without `target extended-remote`. The SMP lanes also verify live CPU0
+     single/nested/SysTick IRQs, synchronous faults (`UNDEFINSTR`, precise
+     `BusFault`, PMSAv8 `MemManage` `DACCVIOL`), `arm-cm33-smp` /
+     `arm-cm33-smp-fpu` scheduler stages (`PendSV_Handler`,
+     `vTaskSwitchContext`, `vRestoreContextOfFirstTask` first-start
+     `unstarted`), and per-core MSP bounds. SSE-200 CPU0 lacks FPU hardware, so
+     live CPU0 lazy-FPU IRQ stacking is a board/fixture limit; `smp-fpu`
+     verifies FPU extended frames through CPU1 saved contexts instead. The MPU
+     fixture (`configUSE_MPU_WRAPPERS_V1 = 0`) verifies `xKernelObjectPool`
+     discovery and external-index-to-handle translation.
    - **RISC-V (`qemu-virt-rv32` `10.3.1`/`10.4.6`/`11.1.0`/`11.3.1` `base`,
      `qemu-virt-rv64` `10.4.6`/`11.1.0`/`11.3.1` `rv64`)**: `rv32imac_zicsr`
      (`ilp32`) and `rv64imac_zicsr` (`lp64`, 64-bit ticks and heap bitmasks);

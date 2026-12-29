@@ -141,6 +141,13 @@ def decode_thumb16(address: int, hw: int) -> ThumbInstruction:
             "ldr_imm",
             {"rt": (hw >> 8) & 7, "rn": 13, "imm": (hw & 0xFF) * 4},
         )
+    if hw & 0xF800 == 0x9000:
+        return ThumbInstruction(
+            address,
+            2,
+            "str_imm",
+            {"rt": (hw >> 8) & 7, "rn": 13, "imm": (hw & 0xFF) * 4},
+        )
     if hw & 0xF800 == 0x6000:
         return ThumbInstruction(
             address,
@@ -531,6 +538,54 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
                 "shift_amount": (second >> 4) & 3,
             },
         )
+    if first & 0xFFF0 == 0xF840 and first & 0xF != 15 and second & 0x0FC0 == 0:
+        return ThumbInstruction(
+            address,
+            4,
+            "str_reg",
+            {
+                "rt": (second >> 12) & 0xF,
+                "rn": first & 0xF,
+                "rm": second & 0xF,
+                "shift_amount": (second >> 4) & 3,
+            },
+        )
+    if first & 0xFFF0 == 0xF850 and first & 0xF != 15 and second & 0x0F00 == 0x0C00:
+        return ThumbInstruction(
+            address,
+            4,
+            "ldr_imm",
+            {
+                "rn": first & 0xF,
+                "rt": (second >> 12) & 0xF,
+                "imm": -(second & 0xFF),
+            },
+        )
+    if first & 0xFFF0 == 0xFB00 and second & 0x00F0 == 0 and second & 0xF000 != 0xF000:
+        return ThumbInstruction(
+            address,
+            4,
+            "mla",
+            {
+                "rd": (second >> 8) & 0xF,
+                "rn": first & 0xF,
+                "rm": second & 0xF,
+                "ra": (second >> 12) & 0xF,
+            },
+        )
+    if first & 0xFF80 == 0xFA00 and second & 0xF0F0 == 0xF000:
+        operation = (first >> 5) & 3
+        return ThumbInstruction(
+            address,
+            4,
+            ("lsl", "lsr", "asr", "ror")[operation],
+            {
+                "rd": (second >> 8) & 0xF,
+                "rn": first & 0xF,
+                "rm": second & 0xF,
+                "set_flags": bool(first & 0x10),
+            },
+        )
     if first & 0xFE00 == 0xEA00 and second & 0x8000 == 0:
         operation = (first >> 5) & 0xF
         if operation == 0xD:
@@ -543,6 +598,29 @@ def decode_thumb32(address: int, first: int, second: int) -> ThumbInstruction:
                     "rd": (second >> 8) & 0xF,
                     "lsb": (((second >> 12) & 7) << 2) | ((second >> 6) & 3),
                     "width": (second & 0x1F) + 1,
+                },
+            )
+    if first & 0xF800 == 0xF000 and second & 0xD000 == 0x8000:
+        condition = (first >> 6) & 0xF
+        if condition < 0xE:
+            s = (first >> 10) & 1
+            j1 = (second >> 13) & 1
+            j2 = (second >> 11) & 1
+            offset = _sign_extend(
+                (s << 20)
+                | (j2 << 19)
+                | (j1 << 18)
+                | ((first & 0x3F) << 12)
+                | ((second & 0x7FF) << 1),
+                21,
+            )
+            return ThumbInstruction(
+                address,
+                4,
+                "b_cond",
+                {
+                    "cond": _THUMB_CONDITIONS[condition],
+                    "target": address + 4 + offset,
                 },
             )
     if first & 0xF800 == 0xF000 and second & 0xD000 in (0x9000, 0xD000):

@@ -466,7 +466,7 @@ def _check_pendsv_exc_return(
             return _require_exception_return(lr, "thread", "process")
         return None
     if stage_name in ("pendsv-restored-pending-psp", "pendsv-psp-written"):
-        if port in ("arm-cm33", "arm-cm33-fpu"):
+        if port.startswith("arm-cm33"):
             return _require_exception_return(
                 registers.get(3, 0) & 0xFFFFFFFF, "thread", "process"
             )
@@ -479,7 +479,7 @@ def _check_pendsv_exc_return(
             return _require_exception_return(slot, "thread", "process")
         return _require_exception_return(lr, "thread", "process")
     if stage_name == "pendsv-exception-return":
-        reg = 3 if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu") else 14
+        reg = 3 if port == "arm-cm0" or port.startswith("arm-cm33") else 14
         return _require_exception_return(
             registers.get(reg, 0) & 0xFFFFFFFF, "thread", "process"
         )
@@ -493,7 +493,7 @@ def _check_svc_exc_return(
 ) -> str | None:
     """Validate EXC_RETURN for the active first-start restore stage and port."""
     lr = registers.get(14, 0) & 0xFFFFFFFF
-    if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu"):
+    if port == "arm-cm0" or port.startswith("arm-cm33"):
         if stage_name in (
             "svc-restored-pending-psp",
             "svc-psp-written",
@@ -519,7 +519,7 @@ def _check_svc_exc_return(
 def _stage_live_core_regs(port: str, seed_kind: str) -> tuple[int, ...]:
     """Return callee-saved core registers already live in CPU regs at ``seed_kind``."""
     if seed_kind in ("first-start-buffer", "first-start-live"):
-        if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu"):
+        if port == "arm-cm0" or port.startswith("arm-cm33"):
             return ()
         return _CORE_REGS
     if seed_kind in ("restore-buffer", "live-frame-new"):
@@ -538,7 +538,7 @@ def _live_core_mapping(
             return {r: registers[r] for r in (8, 9, 10, 11)}
         return {r: registers[r] for r in _CORE_REGS}
     if seed_kind in ("first-start-buffer", "first-start-live"):
-        if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu"):
+        if port == "arm-cm0" or port.startswith("arm-cm33"):
             return {}
         return {r: registers[r] for r in _CORE_REGS}
     return {r: registers[r] for r in _CORE_REGS}
@@ -610,7 +610,7 @@ def build_stage_seed(
         return "scheduler-stage-ambiguous"
     if current_tcb != task_tcb:
         return "scheduler-current-tcb-mismatch"
-    is_cm33 = port in ("arm-cm33", "arm-cm33-fpu")
+    is_cm33 = port.startswith("arm-cm33")
     if stage.seed in ("live-frame", "saved-buffer"):
         if live_extended is None:
             return "scheduler-fpu-context-unproven"
@@ -889,7 +889,7 @@ def build_stage_seed(
             check_regs=match_regs,
         ):
             return "scheduler-saved-buffer-inconsistent"
-        exc_reg = 2 if port in ("arm-cm0", "arm-cm33", "arm-cm33-fpu") else 14
+        exc_reg = 2 if port == "arm-cm0" or port.startswith("arm-cm33") else 14
         if (
             stage.name == "svc-exception-return"
             and registers.get(exc_reg) != EXC_RETURN_THREAD_PROCESS

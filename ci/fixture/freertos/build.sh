@@ -257,6 +257,7 @@ compile_fixture() {
     fi
     if [[ ("$TARGET" == "mps2-an385" || "$TARGET" == "microbit") && "$CONFIG_VARIANT" == "full" ]] ||
        [[ ("$TARGET" == "mps2-an505") && ("$CONFIG_VARIANT" == "full" || "$CONFIG_VARIANT" == "fpu" || "$CONFIG_VARIANT" == "softfp") ]] ||
+       [[ "$TARGET" == "mps2-an521" && ("$CONFIG_VARIANT" == "smp" || "$CONFIG_VARIANT" == "smp-fpu") ]] ||
        [[ "$TARGET" == "mps2-an386" && ("$CONFIG_VARIANT" == "fpu" || "$CONFIG_VARIANT" == "soft" || "$CONFIG_VARIANT" == "softfp") ]]; then
         sources+=("$board_dir/irq.c" "$board_dir/sched.c" "$board_dir/fault.c")
     elif [[ "$TARGET" == "qemu-virt-rv32" || "$TARGET" == "qemu-virt-rv64" ]]; then

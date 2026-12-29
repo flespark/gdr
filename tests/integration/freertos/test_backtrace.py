@@ -64,22 +64,30 @@ _ISA_BY_TARGET = {
 _ISA = _ISA_BY_TARGET.get(SPEC.target, "")
 _XLEN = 64 if _ISA == "riscv64" else 32
 _M_FULL_TARGETS = {"microbit", "mps2-an385", "mps2-an386", "mps2-an505"}
-_HAS_FULL_BACKTRACE = SPEC.target in _M_FULL_TARGETS and (
-    (SPEC.target == "mps2-an386" and SPEC.config_variant in {"fpu", "soft", "softfp"})
-    or (SPEC.target == "mps2-an505" and SPEC.config_variant in {"full", "fpu"})
-    or (
-        SPEC.target not in {"mps2-an386", "mps2-an505"}
-        and SPEC.config_variant == "full"
+_HAS_FULL_BACKTRACE = (
+    SPEC.target in _M_FULL_TARGETS
+    and (
+        (
+            SPEC.target == "mps2-an386"
+            and SPEC.config_variant in {"fpu", "soft", "softfp"}
+        )
+        or (SPEC.target == "mps2-an505" and SPEC.config_variant in {"full", "fpu"})
+        or (
+            SPEC.target not in {"mps2-an386", "mps2-an505"}
+            and SPEC.config_variant == "full"
+        )
     )
-)
+) or (SPEC.target == "mps2-an521" and SPEC.config_variant in {"smp", "smp-fpu"})
 _ABI = "aapcs32-vfp" if SPEC.config_variant in {"fpu", "mpu-fpu"} else "aapcs32"
-_TIMER0_EXC = 19 if SPEC.target == "mps2-an505" else 24
-_TIMER1_EXC = 20 if SPEC.target == "mps2-an505" else 25
+_TIMER0_EXC = 19 if SPEC.target in {"mps2-an505", "mps2-an521"} else 24
+_TIMER1_EXC = 20 if SPEC.target in {"mps2-an505", "mps2-an521"} else 25
 _T_BIT = 1 << 24
 _ALIGN_BIT = 1 << 9
 _PRECISE_ISAS = ("armv7-m", "armv7e-m", "armv8-m.mainline")
 _MM_ISAS = _PRECISE_ISAS
-_BUS_FAULT_ADDR = 0xA0000000 if SPEC.target == "mps2-an505" else 0x50000000
+_BUS_FAULT_ADDR = (
+    0xA0000000 if SPEC.target in {"mps2-an505", "mps2-an521"} else 0x50000000
+)
 
 _PORT_SPECS = {
     "mps2-an385": ("arm-cm3", 0x20, 0x00, False),
@@ -93,6 +101,11 @@ _PORT_SPECS = {
         ("arm-cm33-fpu", 0x28, 0x08, True)
         if SPEC.config_variant in {"fpu", "softfp"}
         else ("arm-cm33", 0x28, 0x08, True)
+    ),
+    "mps2-an521": (
+        ("arm-cm33-smp-fpu", 0x28, 0x08, True)
+        if SPEC.config_variant == "smp-fpu"
+        else ("arm-cm33-smp", 0x28, 0x08, True)
     ),
 }
 _PORT, _SW_SIZE, _R4_OFF, _EXC_RET_IN_R3 = _PORT_SPECS.get(
@@ -267,6 +280,16 @@ def _state(session) -> dict:
     return sched_state(session, _profile(), _R4_OFF, _SW_SIZE)
 
 
+def _cross_switch_update(session, prof: SchedulerProfile) -> None:
+    """Move past the proven switch barrier to its post-update instruction."""
+    if SPEC.target == "mps2-an521":
+        session.run(f"tbreak *{prof.switch_after_update:#x}")
+        output = session.run("continue", timeout=30)
+        assert "breakpoint" in output.lower(), output
+    else:
+        session.run("stepi", timeout=10)
+
+
 def _wait_stage(session, address: int, predicate, attempts: int = 40) -> dict:
     for _ in range(attempts):
         session.run(f"tbreak *{address:#x}")
@@ -350,6 +373,28 @@ def _stop_at_fault(session, leaf: str) -> None:
     _stop_at(session, "HardFault_Handler")
 
 
+def _seed_secondary_ready(session) -> None:
+    """Seed the secondary ready flag for paused dual-core QEMU gdb sessions.
+
+    QEMU's -S gdbstub resume does not start the secondary SSE-200 core, so
+    the primary core would wait forever in xPortStartScheduler before any
+    first-start breakpoint is reached.
+    """
+    if SPEC.target != "mps2-an521":
+        return
+    session.run_python(
+        """
+import gdb
+class _SeedSecondaryReady(gdb.Breakpoint):
+    def stop(self):
+        gdb.execute("set var ucSecondaryCoresReadyFlags[0] = 1")
+        self.enabled = False
+        return False
+_SeedSecondaryReady("xPortStartScheduler")
+"""
+    )
+
+
 @pytest.fixture(scope="module")
 def first_start_session():
     if not _HAS_FULL_BACKTRACE:
@@ -364,10 +409,46 @@ def first_start_session():
     try:
         session.start()
         session.run(f"gdr init freertos {SPEC.version}", timeout=30)
+        _seed_secondary_ready(session)
         yield session
     finally:
         session.stop()
         qemu.stop()
+
+
+@pytest.mark.skipif(
+    SPEC.target != "mps2-an521" or SPEC.config_variant not in {"smp", "smp-fpu"},
+    reason="requires an Armv8-M Mainline SMP fixture",
+)
+def test_non_selected_smp_core_reports_smp_no_context(gdb_session):
+    """A task running on a non-selected SMP core fails closed."""
+    probe = json_line(
+        gdb_session.run_python(
+            """
+import gdb, json
+from core.adapter import active
+from core.gdb_bridge import value_address
+from freertos.navigation import current_tasks, iter_tasks
+layout = active().layout
+selected = gdb.selected_thread().num - 1
+current = dict(current_tasks(layout))
+core = 1 if selected == 0 else 0
+address = current.get(core)
+name = None
+if address is not None:
+    for value, _state, _core in iter_tasks(layout):
+        if value_address(value) == address:
+            name = value["pcTaskName"].string().rstrip("\\x00")
+            break
+print(json.dumps({"name": name, "core": core, "selected": selected}))
+"""
+        )
+    )
+    assert probe["name"] is not None, probe
+    data = _backtrace(gdb_session, probe["name"])
+    assert data["complete"] is False, data
+    assert data["stop_reason"] == "smp-no-context", data
+    assert data["frames"] == [], data
 
 
 def test_saved_task_backtrace_has_a_known_chain(gdb_session):
@@ -384,13 +465,18 @@ def test_saved_task_backtrace_has_a_known_chain(gdb_session):
     functions = [frame["symbol"] or "" for frame in data["frames"]]
     # -Os may tail-call vTaskDelay's port yield, eliding the vTaskDelay frame.
     assert any(
-        "vTaskDelay" in function or "vPortYield" in function for function in functions
+        "vTaskDelay" in function
+        or "vPortYield" in function
+        or (SPEC.target == "mps2-an521" and "vClearInterruptMask" in function)
+        for function in functions
     ), functions
     assert any("gdr_ready_task" in function for function in functions), functions
     delay = next(
         i
         for i, name in enumerate(functions)
-        if "vTaskDelay" in name or "vPortYield" in name
+        if "vTaskDelay" in name
+        or "vPortYield" in name
+        or (SPEC.target == "mps2-an521" and "vClearInterruptMask" in name)
     )
     entry = next(i for i, name in enumerate(functions) if "gdr_ready_task" in name)
     assert delay < entry, functions
@@ -577,7 +663,15 @@ def test_fpu_saved_slot_names_the_extended_frame(gdb_session):
         tasks_data["value_rows"][fpu_idx],
         data,
     )
-    running_row = next(r for r in tasks_data["rows"] if r[state_idx] == "Running")
+    if SPEC.target == "mps2-an521":
+        cpu_idx = headers.index("CPU")
+        running_row = next(
+            r
+            for r in tasks_data["rows"]
+            if r[state_idx] == "Running" and r[cpu_idx] == "0"
+        )
+    else:
+        running_row = next(r for r in tasks_data["rows"] if r[state_idx] == "Running")
     assert running_row[pc_idx] != "N/A", running_row
 
 
@@ -1081,7 +1175,7 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
             assert data["source"] == "saved" and data["complete"], data
             assert "stage=switch-before-update" in " ".join(data["messages"]), data
 
-            gdb_session.run("stepi", timeout=10)
+            _cross_switch_update(gdb_session, prof)
             after = _state(gdb_session)
             assert after["pc"] == prof.switch_after_update, after
         else:
@@ -1127,7 +1221,9 @@ def test_tick_preemption_updates_current_tcb_inside_vTaskSwitchContext(gdb_sessi
         delay = next(
             i
             for i, name in enumerate(symbols)
-            if "vTaskDelay" in name or "vPortYield" in name
+            if "vTaskDelay" in name
+            or "vPortYield" in name
+            or (SPEC.target == "mps2-an521" and "vClearInterruptMask" in name)
         )
         tick_entry = next(
             i for i, name in enumerate(symbols) if "gdr_sched_tick_hi_task" in name
@@ -1318,7 +1414,7 @@ def test_nested_irq_requesting_scheduling_keeps_the_interrupted_task_owner(
                     item["current"] == item["handles"]["gdr_sched_task_handle"]
                 ),
             )
-            gdb_session.run("stepi", timeout=10)
+            _cross_switch_update(gdb_session, prof)
         else:
             # Without a statically proven store the switch stages resolve at
             # runtime; cross the update by stepping until the incoming task
@@ -1355,7 +1451,9 @@ def test_unsupported_and_mismatched_scheduler_stops_are_refused(gdb_session):
     """Verify live ambiguous-PC refusal plus synthetic profile-mismatch refusal."""
     prof = _profile()
     ambig_pc = (
-        prof.pendsv_entry + 8 if _PORT == "arm-cm33-fpu" else prof.pendsv_entry + 4
+        prof.pendsv_entry + 8
+        if _PORT in {"arm-cm33-fpu", "arm-cm33-smp-fpu"}
+        else prof.pendsv_entry + 4
     )
     with _with_sched_gate(gdb_session, 1):
         state = _wait_stage(
@@ -1407,11 +1505,17 @@ def test_first_task_start_uses_the_independent_svc_restore_path(first_start_sess
         session.run("continue", timeout=20),
     )
 
+    smp = SPEC.target == "mps2-an521"
+    first_name = "gdr_sched_first"
     _, output = _stop_at_addr(prof.start_first_start)
     assert "breakpoint" in output.lower(), output
     state = _state(session)
-    assert state["current"] == state["handles"]["gdr_sched_first_handle"], state
-    data = _backtrace(session, "gdr_sched_first")
+    if smp:
+        first_name = current_task_name(session)
+        assert first_name and state["pc"] == prof.start_first_start, state
+    else:
+        assert state["current"] == state["handles"]["gdr_sched_first_handle"], state
+    data = _backtrace(session, first_name)
     assert data["frames"] == [], data
     assert data["stop_reason"].startswith("scheduler-stage-ambiguous"), data
 
@@ -1419,7 +1523,7 @@ def test_first_task_start_uses_the_independent_svc_restore_path(first_start_sess
     assert "breakpoint" in output.lower(), output
     state = _state(session)
     assert state["pc"] == prof.start_first_svc, state
-    data = _backtrace(session, "gdr_sched_first")
+    data = _backtrace(session, first_name)
     assert data["frames"] == [], data
     assert data["stop_reason"] == "scheduler-first-start-pending", data
 
@@ -1431,12 +1535,19 @@ def test_first_task_start_uses_the_independent_svc_restore_path(first_start_sess
     if prof.svc_symbol == "SVC_Handler":
         assert state["lr"] == 0xFFFFFFF9, state
     assert state["psp"] == 0, state
-    first = state["tcbs"]["gdr_sched_first_handle"]
-    data = _backtrace(session, "gdr_sched_first")
+    if smp:
+        first_top = task_top_of_stack(session, first_name)
+        first_frame = read_u32_words(session, first_top + _SW_SIZE, 8)
+        first_frame_pc = first_frame[6] & ~1
+    else:
+        first = state["tcbs"]["gdr_sched_first_handle"]
+        first_top = first["top"]
+        first_frame_pc = first["frame"][6] & ~1
+    data = _backtrace(session, first_name)
     assert data["source"] == "unstarted", data
     assert data["complete"] and data["stop_reason"] == "task-entry", data
     assert data["frames"][0]["pc"] == prof.svc_entry, data
-    assert data["frames"][1]["pc"] == first["frame"][6] & ~1, data
+    assert data["frames"][1]["pc"] == first_frame_pc, data
     assert data["frames"][1]["method"] == "exception", data
     assert "stage=svc-entry" in " ".join(data["messages"]), data
 
@@ -1444,17 +1555,17 @@ def test_first_task_start_uses_the_independent_svc_restore_path(first_start_sess
         (
             "svc-saved-sp",
             prof.svc_saved_sp,
-            lambda st: st["psp"] == 0 and st["regs"]["r0"] == first["top"],
+            lambda st: st["psp"] == 0 and st["regs"]["r0"] == first_top,
         ),
         (
             "svc-restored-pending-psp",
             prof.svc_restored_pending_psp,
-            lambda st: st["psp"] == 0 and st["regs"]["r0"] == first["top"] + _SW_SIZE,
+            lambda st: st["psp"] == 0 and st["regs"]["r0"] == first_top + _SW_SIZE,
         ),
         (
             "svc-psp-written",
             prof.svc_psp_written,
-            lambda st: st["psp"] == first["top"] + _SW_SIZE,
+            lambda st: st["psp"] == first_top + _SW_SIZE,
         ),
         (
             "svc-exception-return",
@@ -1466,26 +1577,33 @@ def test_first_task_start_uses_the_independent_svc_restore_path(first_start_sess
         assert "breakpoint" in output.lower(), output
         cur = _state(session)
         assert check(cur), cur
-        data = _backtrace(session, "gdr_sched_first")
+        data = _backtrace(session, first_name)
         assert data["complete"] and data["source"] == "unstarted", data
         assert f"stage={stage_name}" in " ".join(data["messages"]), data
 
     session.run("stepi", timeout=10)
     returned = _state(session)
-    assert (
-        first["top"] + _SW_SIZE <= returned["psp"] <= first["top"] + _SW_SIZE + 0x20
-    ), returned
-    assert returned["current"] == returned["handles"]["gdr_sched_first_handle"], (
+    assert first_top + _SW_SIZE <= returned["psp"] <= first_top + _SW_SIZE + 0x20, (
         returned
     )
+    if smp:
+        assert current_task_name(session) == first_name, returned
+    else:
+        assert returned["current"] == returned["handles"]["gdr_sched_first_handle"], (
+            returned
+        )
     assert returned["pc"] != prof.svc_exception_return, returned
 
+    incoming_name = first_name
     # First PendSV after gdr_sched_first suspends switches into an unstarted task.
     if prof.switch_after_update is not None:
         _, output = _stop_at_addr(prof.switch_after_update)
         assert "breakpoint" in output.lower(), output
         incoming_name = current_task_name(session)
-        assert incoming_name and incoming_name != "gdr_sched_first", incoming_name
+        if smp:
+            assert incoming_name == "gdr_sched_first", incoming_name
+        else:
+            assert incoming_name and incoming_name != "gdr_sched_first", incoming_name
         data = _backtrace(session, incoming_name)
         assert data["source"] == "unstarted", (incoming_name, data)
         assert data["complete"] and data["stop_reason"] == "task-entry", (
@@ -1497,7 +1615,10 @@ def test_first_task_start_uses_the_independent_svc_restore_path(first_start_sess
     _, output = _stop_at_addr(prof.pendsv_after_switch)
     assert "breakpoint" in output.lower(), output
     incoming_name = current_task_name(session)
-    assert incoming_name and incoming_name != "gdr_sched_first", incoming_name
+    if smp:
+        assert incoming_name == "gdr_sched_first", incoming_name
+    else:
+        assert incoming_name and incoming_name != "gdr_sched_first", incoming_name
     data = _backtrace(session, incoming_name)
     assert data["source"] == "unstarted", (incoming_name, data)
     assert data["complete"] and data["stop_reason"] == "task-entry", (
@@ -1753,6 +1874,7 @@ def _paused_session():
     try:
         session.start()
         session.run(f"gdr init freertos {SPEC.version}", timeout=30)
+        _seed_secondary_ready(session)
         yield session
     finally:
         session.stop()

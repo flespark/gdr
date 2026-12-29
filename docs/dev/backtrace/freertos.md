@@ -17,7 +17,8 @@ fixtures live in
 | Armv7-M (`mps2-an385`, `ARM_CM3`) | Integer (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`/`-Ofast`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | — | Bounded external vector capacity |
 | Armv7E-M (`mps2-an386`: `ARM_CM3` `soft`, `ARM_CM4F` `softfp`/`fpu`) | Integer (`soft`, `aapcs32`) + basic/extended FPU (`softfp`/`fpu`, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og` plus `fpu` `-O2`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick, lazy FPU stacking (`softfp`/`fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` | `ARM_CM3` (`soft`) and `ARM_CM4F` basic/FPU (`softfp`/`fpu`) PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs) | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable` |
 | Armv8-M Mainline (`mps2-an505`, `ARM_CM33_NTZ`) | Integer & FPU (single-Secure NTZ, `full`/`fpu`/`mpu-fpu`, lazy FP, live/saved stack limit & control checks, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og`/`-Os`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick, lazy FPU stacking (`full`/`fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` (`full`/`fpu`) | `ARM_CM33_NTZ` basic & FPU PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs; `full`/`fpu`) | FPU (`fpu`), MPU+FPU (`mpu-fpu`) | Dual-world TZ, `SecureFault`, MVE/PACBTI, MPU handlers excluded |
-| Armv8-M SMP/MPU (`mps2-an521`) | Integer & FPU on selected core (`smp`/`smp-fpu`/`mpu`; `EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`) | Refused (no scheduler profile) | Unsupported | Unsupported | Unsupported | SMP, SMP+FPU (`smp-fpu`), or MPU v2 (separate lanes) | Other cores -> `smp-no-context`; SMP/MPU handlers refused |
+| Armv8-M Mainline SMP (`mps2-an521`, `smp`/`smp-fpu`) | Integer on selected core; `smp-fpu` CPU1 extended FPU saved frames (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`, per-core MSP bounds, `pxCurrentTCBs[selected_core]`, stack limit & control checks) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick on selected core (CPU0); live CPU0 lazy-FPU IRQ excluded (SSE-200 CPU0 lacks FPU hardware) | Precise `UsageFault`/`BusFault`/`MemManage` on selected core | `arm-cm33-smp`/`arm-cm33-smp-fpu` basic & FPU PendSV/SVC transitions and static/runtime `vTaskSwitchContext` (out-of-line select call and inlined indexed array store) | SMP, SMP+FPU (`smp-fpu`), per-core MSP bounds, CPU1 extended FPU saved frames | CPU0 FPU absent (board/fixture limit for live lazy-FPU IRQs); other cores -> `smp-no-context`; combined SMP+MPU / SMP+TrustZone excluded (upstream `#error`) |
+| Armv8-M Mainline MPU v2 (`mps2-an521` `mpu`, `mps2-an505` `mpu-fpu`) | Integer & FPU saved/live on halted core (`EHABI`/`CFI`/`leaf`/`epilogue`; TCB `ulContext[]`, stack limit & control checks) | Refused (no scheduler profile) | Deferred (MPU exception handlers) | Deferred (MPU exception handlers) | Deferred (MPU scheduler stages) | MPU wrappers v2 (`context_in_tcb`), MPU+FPU (`mpu-fpu`) | Combined SMP+MPU excluded; MPU handler cross-stack deferred |
 | RV32 / RV64 (`qemu-virt-rv32`, `qemu-virt-rv64`, `10.3.x–11.3.x`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-Og`, `rv32` `-Os`, `rv64` `-O2`; `pxPortInitialiseStack` recognizer verified `-O0`–`-Ofast`) | `xPortStartFirstTask` + incoming switch target (`unstarted`); saved-only refused | M-mode direct or vectored trap IRQ + yield trap | Precise M-mode sync faults (`mcause` 0/1/2/4/5/6/7; live QEMU `IllegalInstruction` & `LoadAccessFault`); unmodeled causes -> `exception-frame-type-unproven` | `xPortStartFirstTask`/trap assembly transitions and static/runtime `vTaskSwitchContext`, `processed_source` (`10.3.x`–`11.3.1` layouts) | — | Vendor IRQs/faults, SMP, RV FPU saved contexts, preempted first-start exit refused |
 
 ## Unstarted Tasks and Scheduler Partitioning Rules
@@ -31,6 +32,16 @@ or `.cold` companions). Instructions reachable on both pre-update and
 post-update paths delegate to runtime ownership classification, while
 unreachable tail or literal-pool addresses remain refused
 (`scheduler-stage-ambiguous:vTaskSwitchContext`).
+
+On Armv8-M Mainline SMP, the scheduler profile verifies the two-word literal
+pools carrying the core-id register address and `pxCurrentTCBs`, then partitions
+`vTaskSwitchContext` at either the unique out-of-line
+`prvSelectHighestPriorityTask` call or a unique inlined indexed store through a
+proven `pxCurrentTCBs` base. Absent either proof, switch ownership falls back to
+runtime `pxCurrentTCBs[selected_core]` and frame matching. Every SMP core
+resolves its own interrupt-stack bounds and never falls back to core `0`;
+non-selected running cores fail closed with `smp-no-context`. The same unstarted-entry proof applies to `vRestoreContextOfFirstTask` and
+verified incoming scheduler stages on the selected core.
 
 On RISC-V, identical-EPC runtime collisions across multiple halted tasks fail
 closed, a started first task terminates cleanly rather than treating its entry
@@ -66,6 +77,10 @@ contract, or verification-platform limits rather than deferred implementation:
   context in RAM, and GDR inspects halted targets read-only without switching
   GDB inferiors or reading remote-core register banks (see
   [`gdb-bridge.md`](../gdb-bridge.md#halted-target-non-intrusion-and-smp-contract)).
+- **Armv8-M MPU v2 exception and scheduler handlers — deferred scope**:
+  MPU wrappers v2 saved/live task unwinding is verified on the halted core, while
+  MPU exception and scheduler transition handlers remain outside the verified
+  instruction-sequence profiles and fail closed.
 - **RV32 / RV64 SMP — upstream port absence**: Upstream FreeRTOS
   `10.3.x–11.3.x` `portable/GCC/RISC-V` implements single-core scheduling only
   and defines neither `portVALIDATED_FOR_SMP` nor multi-core `pxCurrentTCBs`.

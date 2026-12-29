@@ -3964,3 +3964,152 @@ def test_arm_decision_seeds_a_mainline_stage_with_readable_registers(monkeypatch
     assert decision.seed is seed
     assert decision.message == "stage=switch"
     assert decision.handler == "handler"
+
+
+def test_current_tcb_address_reads_selected_smp_core_and_explicit_core(monkeypatch):
+    """SMP images read pxCurrentTCBs[] for the selected or explicit core."""
+
+    class _Array:
+        def __init__(self, values):
+            self.values = values
+
+        def __getitem__(self, index):
+            if index < 0 or index >= len(self.values):
+                raise IndexError(index)
+            return self.values[index]
+
+    array = _Array([0xA000, 0xB000])
+    identifiers: dict[str, Any] = {"pxCurrentTCBs": array}
+    monkeypatch.setattr(unwind_context, "eval_identifier", identifiers.get)
+    monkeypatch.setattr(unwind_context, "read_int", lambda value: value)
+    monkeypatch.setattr(
+        unwind_context,
+        "gdb",
+        SimpleNamespace(selected_thread=lambda: SimpleNamespace(num=2)),
+    )
+    assert unwind_context.current_tcb_address() == 0xB000
+    assert unwind_context.current_tcb_address(0) == 0xA000
+    assert unwind_context.current_tcb_address(1) == 0xB000
+    assert unwind_context.current_tcb_address(2) is None
+
+    identifiers["pxCurrentTCB"] = 0xC000
+    identifiers["pxCurrentTCBs"] = "pxCurrentTCBs"
+    assert unwind_context.current_tcb_address() == 0xC000
+    del identifiers["pxCurrentTCBs"]
+    assert unwind_context.current_tcb_address() == 0xC000
+
+
+def test_arm_scheduler_decision_forwards_core_id_to_msp_bounds(monkeypatch):
+    """A non-zero selected core forwards its id into MSP bound resolution."""
+    seed = SeedFrame(0x1004, 0x2080, {13: 0x2080})
+    outcome = SimpleNamespace(seed=seed, evidence="stage=switch", fault=None)
+    env = _arm_decision_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="switch-before-update"),
+        seed=outcome,
+        psplim=0x2000,
+    )
+    captured: dict[str, Any] = {}
+
+    def bounds(**kwargs):
+        captured.update(kwargs)
+        return env["irq_bounds"]
+
+    monkeypatch.setattr(unwind_context, "_irq_stack_bounds", bounds)
+    monkeypatch.setattr(unwind_context, "_DEFAULT_IRQ_STACK_BOUNDS", bounds)
+    monkeypatch.setattr(
+        unwind_context,
+        "current_tcb_address",
+        lambda core_id=None: 0x4000 if core_id == 1 else 0x5000,
+    )
+    elf = cast(
+        Any,
+        SimpleNamespace(function_containing=lambda _pc: SimpleNamespace(name="x")),
+    )
+    task = FreeRtosTask(
+        name="worker", address=0x4000, top_of_stack=0x2080, stack_base=0x2000
+    )
+    decision = unwind_context._scheduler_live_decision(
+        elf,
+        object(),
+        task,
+        0x2000,
+        0x2200,
+        isa="armv8-m.mainline",
+        metadata=None,
+        core_id=1,
+    )
+    assert decision is not None and decision.seed is seed
+    assert captured["core_id"] == 1
+
+
+def test_prepare_arm_handler_forwards_core_id_to_msp_resolver(monkeypatch):
+    """Handler-mode MSP resolution receives the task's selected core."""
+    from dataclasses import replace
+
+    captured: dict[str, Any] = {}
+    seed = SeedFrame(
+        0x1004,
+        0x203FFFD0,
+        {13: 0x203FFFD0, 14: 0xFFFFFFFD},
+        source="current",
+        process_sp=0x20004000,
+        exception_number=24,
+    )
+
+    def detail(**kwargs):
+        captured.update(kwargs)
+        return (0x203FC000, 0x20400000, "linker:test")
+
+    def prepare(_seed, _isa, **kwargs):
+        kwargs["irq_stack_bounds"]()
+        return ("exception-stack-bounds-unavailable", "stop")
+
+    monkeypatch.setattr(unwind_context, "resolve_arm_irq_stack_bounds_detail", detail)
+    monkeypatch.setattr(unwind_context, "prepare_arm_handler_unwind", prepare)
+    monkeypatch.setattr(unwind_context, "scheduler_running", lambda: True)
+    ctx = replace(_ctx(live_owner=True), current_core=1)
+    report = unwind_context._prepare_arm_handler(ctx, seed, None)
+    assert isinstance(report, BacktraceReport)
+    assert captured["core_id"] == 1
+    assert captured["live_msp"] == seed.sp
+
+
+def test_live_core_one_uses_its_own_scheduler_context(monkeypatch):
+    """A live stop on selected core 1 reads pxCurrentTCBs[1] and CPU1 bounds."""
+    adapter, task = _session(monkeypatch, isa="armv8-m.mainline", smp=True)
+    monkeypatch.setattr(bridge, "current_tasks", lambda _layout: [(1, task.address)])
+    _patch_gdb_read(
+        monkeypatch,
+        "gdb",
+        SimpleNamespace(
+            selected_thread=lambda: SimpleNamespace(num=2),
+            error=RuntimeError,
+        ),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "unwind_metadata",
+        lambda _adapter: SimpleNamespace(elf=object()),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "_live_seed_detail",
+        lambda *_args: pytest.fail("generic live seed must not run"),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "_scheduler_live_decision",
+        lambda *_a, **kwargs: (
+            seen.update(kwargs)
+            or unwind_context._SchedulerDecision(
+                reason="scheduler-stage-ambiguous:vTaskSwitchContext",
+                message="unproven",
+            )
+        ),
+    )
+    seen: dict[str, Any] = {}
+    report = bridge.backtrace(adapter, "worker")
+    assert report.stop_reason == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    assert seen["core_id"] == 1
+    assert report.source == "current"

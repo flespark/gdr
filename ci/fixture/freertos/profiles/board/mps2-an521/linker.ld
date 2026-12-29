@@ -82,6 +82,20 @@ SECTIONS
     } > FLASH
     __unprivileged_flash_end__ = ORIGIN(FLASH) + LENGTH(FLASH) - 1;
 
+    .ARM.exidx :
+    {
+        __exidx_start = .;
+        *(.ARM.exidx*)
+        __exidx_end = .;
+        . = ALIGN(4);
+    } > FLASH
+
+    .ARM.extab :
+    {
+        *(.ARM.extab*)
+        . = ALIGN(4);
+    } > FLASH
+
     /* PRIVILEGED_DATA globals live at the start of RAM so the port's
      * privileged-SRAM region (xPortIsAuthorizedToAccessBuffer) covers just
      * them, not the whole data window.  This section is the first loadable
@@ -121,4 +135,19 @@ SECTIONS
         . = . + 32K;
         gdr_heap_limit = .;
     } > RAM
+
+    /* Reserved main-stack (MSP / interrupt) region. */
+    .irq_stack ORIGIN(RAM) + LENGTH(RAM) - 16K (NOLOAD) :
+    {
+        __gdr_irq_stack_low = .;
+        . += 16K;
+        __gdr_irq_stack_top = .;
+    } > RAM
 }
+
+ASSERT(__gdr_irq_stack_top == ORIGIN(RAM) + LENGTH(RAM),
+       "interrupt stack must end at the RAM top")
+ASSERT(__gdr_irq_stack_low >= _ebss,
+       "interrupt stack overlaps .bss")
+ASSERT(__gdr_irq_stack_low >= gdr_heap_limit,
+       "interrupt stack overlaps the heap reserve")

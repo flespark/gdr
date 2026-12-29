@@ -22,7 +22,7 @@
 
 ### FreeRTOS
 
-- 覆盖 `ARM_CM0`、`ARM_CM3`、`ARM_CM4F`（`softfp`/`fpu`）、`ARM_CM33_NTZ`（单核整数/`fpu`/`mpu-fpu` 与独立的双核 `smp`/`smp-fpu`、`mpu` 变体；上游不支持同时启用 SMP 与 MPU）以及 RV32 / RV64。
+- 覆盖 `ARM_CM0`、`ARM_CM3`、`ARM_CM4F`（`softfp`/`fpu`）、`ARM_CM33_NTZ`（单核整数/`fpu`/`mpu-fpu` 与独立的双核 `smp`/`smp-fpu`、`mpu` 变体；`smp`/`smp-fpu` 支持选定核心（CPU0）上的已保存/运行态、首次启动与切入未启动、单次/嵌套/SysTick IRQ、同步故障与调度器转换及逐核 MSP 边界，并通过 `smp-fpu` 的 CPU1 已保存上下文验证扩展 FPU 帧（SSE-200 CPU0 无 FPU 硬件，故实时 CPU0 惰性 FPU IRQ 属于板级/固件限制），`mpu`/`mpu-fpu` 仅支持停机核心上的已保存/运行态栈回溯；上游不支持同时启用 SMP 与 MPU）以及 RV32 / RV64。
 - 任务表不含 `Entry` 列（`tskTaskControlBlock` 在创建任务后不保留入口指针）；`Stack`、`Used` 与 `HighWater` 依赖 `configRECORD_STACK_HIGH_ADDRESS=1`。
 - 对象枚举合并六条发现渠道（`mpu-pool`、`registry`、`active`、`symbol`、`waiter`、`user`）；未注册且无全局句柄可达的动态对象以及已停止/已过期的单次定时器无法枚举。
 - `heap_1`–`heap_5` 均支持摘要与按能力遍历，`heap_3` 包装标准库 `malloc` 无可遍历堆区；`BlockLink_t` 无属主字段，不提供按任务堆归属。
@@ -37,7 +37,7 @@
 
 ### SMP 多核上下文
 
-- SMP 目标上的核心归属与每核当前任务指针取自内核共享内存（FreeRTOS `pxCurrentTCBs[]`、RT-Thread `rt_cpu_index`），GDR 不会切换 GDB inferior 或读取其他核心的寄存器组。
+- SMP 目标上的核心归属与每核当前任务指针取自内核共享内存（FreeRTOS `pxCurrentTCBs[]`、RT-Thread `rt_cpu_index`），非零选定核心解析显式逐核中断栈边界；GDR 不会切换 GDB inferior 或读取其他核心的寄存器组。
 - 正在非当前 GDB 停机核心上运行的任务没有已保存上下文，对其执行栈回溯统一返回 `smp-no-context`。
 
 ### 栈方向与栈边界
