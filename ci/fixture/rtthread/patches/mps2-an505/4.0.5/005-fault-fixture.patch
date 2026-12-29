@@ -3,25 +3,32 @@ new file mode 100644
 index 00000000..c1d5d259
 --- /dev/null
 +++ b/bsp/gdr-mps2-an505/fault.c
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,166 @@
 +/* Deterministic synchronous-fault fixture for the RT-Thread M33 port.
 + *
 + * UsageFault stays disabled so an undefined instruction escalates to
-+ * HardFault (FORCED + UFSR UNDEFINSTR), which GDR reports as a synchronous
-+ * fault through the Armv8-M Mainline fault-only handler path. Recovery uses
-+ * RT-Thread's own rt_exception_hook: the hook advances the stacked PC past
-+ * the 4-byte undefined word, clears the sticky status bits and returns
-+ * RT_EOK. The hook also compensates libcpu's context_gcc.S prologue, which
-+ * pushes r4-r11, the TrustZone context block (tz, EXC_RETURN copy, psplim,
-+ * control) and EXC_RETURN (13 words) below the hardware frame and repoints
-+ * PSP at the pushed block; without the 52-byte add-back the forced PSP
-+ * return would unstack garbage.
++ * HardFault (FORCED + UFSR UNDEFINSTR), a load from unmapped 0xA0000000
++ * escalates a precise BusFault (PRECISERR + BFARVALID), and a privileged
++ * store to a PMSAv8 read-only MPU region at 0x60000000 escalates MemManage
++ * (DACCVIOL + MMARVALID) to HardFault. Recovery uses RT-Thread's own
++ * rt_exception_hook: the hook advances the stacked PC past the faulting
++ * instruction, clears the sticky status bits and returns RT_EOK. The hook
++ * also compensates libcpu's context_gcc.S prologue, which pushes r4-r11,
++ * the TrustZone context block (tz, EXC_RETURN copy, psplim, control) and
++ * EXC_RETURN (13 words) below the hardware frame and repoints PSP at the
++ * pushed block; without the 52-byte add-back the forced PSP return would
++ * unstack garbage.
 + */
 +#include <rthw.h>
 +#include <rtthread.h>
 +
 +#define GDR_SCB_CFSR (*(volatile rt_uint32_t *)0xE000ED28u)
 +#define GDR_SCB_HFSR (*(volatile rt_uint32_t *)0xE000ED2Cu)
++#define GDR_MPU_CTRL (*(volatile rt_uint32_t *)0xE000ED94u)
++#define GDR_MPU_RNR (*(volatile rt_uint32_t *)0xE000ED98u)
++#define GDR_MPU_RBAR (*(volatile rt_uint32_t *)0xE000ED9Cu)
++#define GDR_MPU_RLAR (*(volatile rt_uint32_t *)0xE000EDA0u)
++#define GDR_MPU_MAIR0 (*(volatile rt_uint32_t *)0xE000EDC0u)
 +
 +static volatile rt_uint32_t gdr_fault_done;
 +static volatile rt_uint32_t gdr_fault_scenario;
@@ -31,6 +38,7 @@ index 00000000..c1d5d259
 +{
 +    GDR_FAULT_SCENARIO_UNDEFINSTR = 0,
 +    GDR_FAULT_SCENARIO_BUS = 1,
++    GDR_FAULT_SCENARIO_MEMMANAGE = 2,
 +};
 +
 +static struct rt_thread gdr_fault_thread;
@@ -48,7 +56,17 @@ index 00000000..c1d5d259
 +    __asm volatile(".global gdr_fault_bus_stop\ngdr_fault_bus_stop:\nnop" ::: "memory");
 +    __asm volatile(
 +        "ldr r0, =0xA0000000\n"
-+        "ldr r1, [r0]\n"
++        "ldr.n r1, [r0]\n"
++        ::: "r0", "r1", "memory");
++}
++
++__attribute__((noinline, used)) static void gdr_fault_memmanage_leaf(void)
++{
++    __asm volatile(".global gdr_fault_mm_stop\ngdr_fault_mm_stop:\nnop" ::: "memory");
++    __asm volatile(
++        "ldr r0, =0x60000000\n"
++        "movs r1, #0\n"
++        "str.n r1, [r0]\n"
 +        ::: "r0", "r1", "memory");
 +}
 +
@@ -58,6 +76,9 @@ index 00000000..c1d5d259
 +    {
 +    case GDR_FAULT_SCENARIO_BUS:
 +        gdr_fault_bus_leaf();
++        break;
++    case GDR_FAULT_SCENARIO_MEMMANAGE:
++        gdr_fault_memmanage_leaf();
 +        break;
 +    case GDR_FAULT_SCENARIO_UNDEFINSTR:
 +    default:
@@ -74,7 +95,7 @@ index 00000000..c1d5d259
 +       6 of the hook argument. */
 +    rt_uint32_t *frame = (rt_uint32_t *)context;
 +
-+    frame[6] += gdr_fault_scenario == GDR_FAULT_SCENARIO_BUS ? 2 : 4;
++    frame[6] += gdr_fault_scenario == GDR_FAULT_SCENARIO_UNDEFINSTR ? 4 : 2;
 +    GDR_SCB_CFSR = GDR_SCB_CFSR;
 +    GDR_SCB_HFSR = GDR_SCB_HFSR;
 +    /* NOTE: libcpu pushes 13 words before this hook runs; restore PSP to
@@ -123,11 +144,26 @@ index 00000000..c1d5d259
 +        gdr_fault_set_scenario(GDR_FAULT_SCENARIO_BUS);
 +        gdr_fault_trigger();
 +        rt_thread_mdelay(100);
++        gdr_fault_set_scenario(GDR_FAULT_SCENARIO_MEMMANAGE);
++        gdr_fault_trigger();
++        rt_thread_mdelay(100);
 +    }
++}
++
++static void gdr_fault_mpu_init(void)
++{
++    GDR_MPU_CTRL = 0u;
++    GDR_MPU_MAIR0 = 0x44u;
++    GDR_MPU_RNR = 0u;
++    GDR_MPU_RBAR = 0x60000000u | (2u << 1) | 1u;
++    GDR_MPU_RLAR = 0x600FFFE0u | 1u;
++    GDR_MPU_CTRL = (1u << 0) | (1u << 2);
++    __asm volatile("dsb\n isb\n" ::: "memory");
 +}
 +
 +void gdr_fault_fixture_start(void)
 +{
++    gdr_fault_mpu_init();
 +    rt_hw_exception_install(gdr_fault_hook);
 +    RT_ASSERT(rt_thread_init(&gdr_fault_thread, "gdr_fault", gdr_fault_entry,
 +                             RT_NULL, gdr_fault_stack, sizeof(gdr_fault_stack),

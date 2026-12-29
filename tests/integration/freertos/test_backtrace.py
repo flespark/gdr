@@ -78,7 +78,7 @@ _TIMER1_EXC = 20 if SPEC.target == "mps2-an505" else 25
 _T_BIT = 1 << 24
 _ALIGN_BIT = 1 << 9
 _PRECISE_ISAS = ("armv7-m", "armv7e-m", "armv8-m.mainline")
-_MM_ISAS = ("armv7-m", "armv7e-m")
+_MM_ISAS = _PRECISE_ISAS
 _BUS_FAULT_ADDR = 0xA0000000 if SPEC.target == "mps2-an505" else 0x50000000
 
 _PORT_SPECS = {

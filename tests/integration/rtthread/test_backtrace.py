@@ -119,11 +119,8 @@ def _sched_skip():
 
 
 def _fault_skip(*, memmanage: bool = False):
-    targets = (
-        {"mps2-an385", "mps2-an386"}
-        if memmanage
-        else {"mps2-an385", "mps2-an386", "mps2-an505"}
-    )
+    del memmanage
+    targets = {"mps2-an385", "mps2-an386", "mps2-an505"}
     return pytest.mark.skipif(
         SPEC.target not in targets
         or (
