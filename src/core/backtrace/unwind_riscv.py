@@ -39,6 +39,9 @@ MSTATUS_MIE = 1 << 3
 MSTATUS_MPIE = 1 << 7
 MSTATUS_MPP_MASK = 0x3 << 11
 MSTATUS_MPP_MACHINE = 0x3 << 11
+MSTATUS_FS_MASK = 0x3 << 13
+MSTATUS_FS_CLEAN = 0x2 << 13
+MSTATUS_FS_DIRTY = 0x3 << 13
 
 MTVEC_MODE_MASK = 0x3
 MTVEC_MODE_DIRECT = 0
@@ -302,6 +305,7 @@ class RiscvTrapFrameLayout:
     mstatus_offset: int | None = None
     epc_sync_addend: int = 0
     frame_pointer_register: int | None = None
+    fpu_layout: RiscvTrapFrameLayout | None = None
 
 
 @dataclass(frozen=True)
@@ -447,31 +451,46 @@ def riscv_trap_transition_factory(
         if isinstance(frame_addr, str):
             return frame_addr
         layout = span.layout
-        if not task_segment.contains(frame_addr, layout.total_frame_bytes):
+        active_layout = layout
+        if layout.fpu_layout is not None and layout.mstatus_offset is not None:
+            header_addr = frame_addr + layout.mstatus_offset
+            if not task_segment.contains(header_addr, word):
+                return "exception-frame-outside-bounds"
+            if word > context.remaining_exception_bytes:
+                return "exception-read-budget-exceeded"
+            header = context.read(header_addr, word)
+            if header is None or len(header) != word:
+                return "exception-frame-unreadable"
+            header_status = int.from_bytes(header, byteorder) & mask
+            if (header_status & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY:
+                active_layout = layout.fpu_layout
+        # NOTE: The mstatus probe reads inside the selected frame span, so only
+        # the selected frame size is charged to the read budget.
+        if not task_segment.contains(frame_addr, active_layout.total_frame_bytes):
             return "exception-frame-outside-bounds"
-        if layout.frame_bytes > context.remaining_exception_bytes:
+        if active_layout.frame_bytes > context.remaining_exception_bytes:
             return "exception-read-budget-exceeded"
-        raw = context.read(frame_addr, layout.frame_bytes)
-        if raw is None or len(raw) != layout.frame_bytes:
+        raw = context.read(frame_addr, active_layout.frame_bytes)
+        if raw is None or len(raw) != active_layout.frame_bytes:
             return "exception-frame-unreadable"
 
         def _word(offset: int) -> int:
             return int.from_bytes(raw[offset : offset + word], byteorder) & mask
 
-        if require_machine_mpp and layout.mstatus_offset is not None:
-            saved_mstatus = _word(layout.mstatus_offset)
+        if require_machine_mpp and active_layout.mstatus_offset is not None:
+            saved_mstatus = _word(active_layout.mstatus_offset)
             if (saved_mstatus & MSTATUS_MPP_MASK) != MSTATUS_MPP_MACHINE:
                 return "unsupported-exception-model"
 
-        if layout.epc_offset is not None:
-            stored_epc = _word(layout.epc_offset)
-            if not is_interrupt and layout.epc_sync_addend:
+        if active_layout.epc_offset is not None:
+            stored_epc = _word(active_layout.epc_offset)
+            if not is_interrupt and active_layout.epc_sync_addend:
                 if mepc_csr is not None and stored_epc == (
-                    (mepc_csr + layout.epc_sync_addend) & mask
+                    (mepc_csr + active_layout.epc_sync_addend) & mask
                 ):
                     interrupted_pc = mepc_csr
-                elif stored_epc > layout.epc_sync_addend:
-                    interrupted_pc = stored_epc - layout.epc_sync_addend
+                elif stored_epc > active_layout.epc_sync_addend:
+                    interrupted_pc = stored_epc - active_layout.epc_sync_addend
                 else:
                     return "exception-context-unproven"
             else:
@@ -487,12 +506,12 @@ def riscv_trap_transition_factory(
 
         if interrupted_pc <= 0 or (interrupted_pc & 1):
             return "exception-frame-pc-invalid"
-        interrupted_sp = (frame_addr + layout.total_frame_bytes) & mask
+        interrupted_sp = (frame_addr + active_layout.total_frame_bytes) & mask
         recovered: dict[int, int] = {
-            reg: _word(offset) for reg, offset in layout.reg_offsets.items()
+            reg: _word(offset) for reg, offset in active_layout.reg_offsets.items()
         }
         recovered[2] = interrupted_sp
-        epc_src = "stacked-epc" if layout.epc_offset is not None else "mepc-csr"
+        epc_src = "stacked-epc" if active_layout.epc_offset is not None else "mepc-csr"
         return ExceptionTransitionResult(
             segment=task_segment,
             pc=interrupted_pc,
@@ -500,7 +519,7 @@ def riscv_trap_transition_factory(
             registers=recovered,
             method="exception",
             source=f"riscv-trap-frame:{epc_src}",
-            bytes_read=layout.frame_bytes,
+            bytes_read=active_layout.frame_bytes,
             exact_pc=True,
             value=context.value,
             evidence=", ".join(

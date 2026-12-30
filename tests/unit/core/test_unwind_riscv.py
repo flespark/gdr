@@ -14,6 +14,9 @@ from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
 from core.backtrace.unwind_gdb import live_seed_detail
 from core.backtrace.unwind_riscv import (
     MCAUSE_EXC_ECALL_M,
+    MSTATUS_FS_CLEAN,
+    MSTATUS_FS_DIRTY,
+    MSTATUS_FS_MASK,
     MSTATUS_MPP_MACHINE,
     RiscvSnapshot,
     RiscvTrapFrameLayout,
@@ -1204,3 +1207,298 @@ def test_transition_factory_accepts_a_layout_without_a_saved_mstatus_slot():
     assert not isinstance(result, str)
     assert result is not None
     assert result.pc == 0x80003010
+
+
+def _fpu_trap_span() -> RiscvTrapSpan:
+    base = RiscvTrapFrameLayout(
+        frame_bytes=124,
+        total_frame_bytes=124,
+        reg_offsets={1: 8, 8: 24, 9: 28},
+        epc_offset=0,
+        mstatus_offset=4,
+        epc_sync_addend=4,
+    )
+    fpu = RiscvTrapFrameLayout(
+        frame_bytes=256,
+        total_frame_bytes=256,
+        reg_offsets={1: 140, 8: 156, 9: 160},
+        epc_offset=0,
+        mstatus_offset=4,
+        epc_sync_addend=4,
+    )
+    return RiscvTrapSpan(
+        entry=0x80001000,
+        save_complete=0x80001040,
+        call_start=0x80001040,
+        call_end=0x80001050,
+        exit_end=0x80001090,
+        layout=replace(base, fpu_layout=fpu),
+        evidence=("test-fpu-span",),
+    )
+
+
+def _fpu_frame_memory(
+    frame_addr: int,
+    *,
+    mstatus: int,
+    size: int,
+    regs: dict[int, int] | None = None,
+    epc: int = 0x80003010,
+) -> _Memory:
+    buf = bytearray(size)
+    struct.pack_into("<I", buf, 0, epc)
+    struct.pack_into("<I", buf, 4, mstatus)
+    for offset, value in (regs or {}).items():
+        struct.pack_into("<I", buf, offset, value & 0xFFFFFFFF)
+    return _Memory({frame_addr: bytes(buf)})
+
+
+def _fpu_context(
+    read: Any,
+    *,
+    remaining: int = MAX_EXCEPTION_READ_BYTES,
+    task: StackSegment | None = None,
+) -> ExceptionTransitionContext:
+    exc_seg = _exception_segment()
+    task_seg = task or _task_segment()
+    return ExceptionTransitionContext(
+        value=0x80001044,
+        registers={8: 0x80011E00},
+        frame_sp=0x80011E00,
+        current_segment=exc_seg,
+        segments={exc_seg.ident: exc_seg, task_seg.ident: task_seg},
+        process_sp=None,
+        read=read,
+        stkalign=True,
+        remaining_exception_bytes=remaining,
+    )
+
+
+def test_riscv_trap_transition_selects_fpu_layout_from_dirty_mstatus_fs():
+    assert MSTATUS_FS_MASK == 0x3 << 13
+    assert MSTATUS_FS_CLEAN == 0x2 << 13
+    assert MSTATUS_FS_DIRTY == 0x3 << 13
+    frame_addr = 0x80011E00
+    span = _fpu_trap_span()
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: frame_addr,
+    )
+    for fs_value, frame_size, layout_offsets in (
+        (0, 124, {1: 8, 8: 24, 9: 28}),
+        (1 << 13, 124, {1: 8, 8: 24, 9: 28}),
+        (MSTATUS_FS_CLEAN, 124, {1: 8, 8: 24, 9: 28}),
+        (MSTATUS_FS_DIRTY, 256, {1: 140, 8: 156, 9: 160}),
+    ):
+        values = {reg: 0x100 + index for index, reg in enumerate(layout_offsets)}
+        mem = _fpu_frame_memory(
+            frame_addr,
+            mstatus=MSTATUS_MPP_MACHINE | fs_value,
+            size=frame_size,
+            regs={layout_offsets[reg]: value for reg, value in values.items()},
+        )
+        result = hook(_fpu_context(mem))
+        assert not isinstance(result, str)
+        assert result is not None
+        assert result.pc == 0x80003010
+        assert result.sp == frame_addr + frame_size
+        assert result.bytes_read == frame_size
+        assert result.registers == {**values, 2: frame_addr + frame_size}
+        assert result.source == "riscv-trap-frame:stacked-epc"
+
+
+def test_riscv_trap_transition_fpu_layout_fail_closed_paths():
+    frame_addr = 0x80011E00
+    span = _fpu_trap_span()
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: frame_addr,
+    )
+    dirty_mem = _fpu_frame_memory(
+        frame_addr, mstatus=MSTATUS_MPP_MACHINE | MSTATUS_FS_DIRTY, size=256
+    )
+    clean_mem = _fpu_frame_memory(
+        frame_addr, mstatus=MSTATUS_MPP_MACHINE | MSTATUS_FS_CLEAN, size=124
+    )
+
+    bounded_task = replace(_task_segment(), high=frame_addr + 200)
+    assert hook(_fpu_context(dirty_mem, task=bounded_task)) == (
+        "exception-frame-outside-bounds"
+    )
+    assert not isinstance(hook(_fpu_context(clean_mem, task=bounded_task)), str)
+
+    tiny_task = replace(_task_segment(), high=frame_addr + 6)
+    assert hook(_fpu_context(dirty_mem, task=tiny_task)) == (
+        "exception-frame-outside-bounds"
+    )
+
+    assert hook(_fpu_context(dirty_mem, remaining=3)) == (
+        "exception-read-budget-exceeded"
+    )
+    assert hook(_fpu_context(clean_mem, remaining=123)) == (
+        "exception-read-budget-exceeded"
+    )
+    assert hook(_fpu_context(dirty_mem, remaining=255)) == (
+        "exception-read-budget-exceeded"
+    )
+    assert not isinstance(hook(_fpu_context(clean_mem, remaining=124)), str)
+    assert not isinstance(hook(_fpu_context(dirty_mem, remaining=256)), str)
+
+    assert hook(_fpu_context(_Memory({}))) == "exception-frame-unreadable"
+    dirty_header_only = _Memory(
+        {frame_addr + 4: struct.pack("<I", MSTATUS_MPP_MACHINE | MSTATUS_FS_DIRTY)}
+    )
+    clean_header_only = _Memory(
+        {frame_addr + 4: struct.pack("<I", MSTATUS_MPP_MACHINE | MSTATUS_FS_CLEAN)}
+    )
+    assert hook(_fpu_context(dirty_header_only)) == "exception-frame-unreadable"
+    assert hook(_fpu_context(clean_header_only)) == "exception-frame-unreadable"
+
+    bad_mpp_dirty = _fpu_frame_memory(frame_addr, mstatus=MSTATUS_FS_DIRTY, size=256)
+    assert hook(_fpu_context(bad_mpp_dirty)) == "unsupported-exception-model"
+
+
+def test_riscv_trap_transition_without_fpu_layout_or_mstatus_slot_uses_base_layout():
+    base_span = _span_with_layout(epc_offset=0, sync_addend=4)
+    hook = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=base_span,
+        task_frame_resolver=lambda _ctx: 0x80011E00,
+    )
+    dirty_mstatus = MSTATUS_MPP_MACHINE | MSTATUS_FS_DIRTY
+    result = hook(
+        _transition_context(read=_trap_frame(0x80003010, mstatus=dirty_mstatus))
+    )
+    assert not isinstance(result, str)
+    assert result is not None
+    assert result.bytes_read == 128
+    assert result.sp == 0x80011E00 + 128
+    assert result.pc == 0x80003010
+
+    span = _fpu_trap_span()
+    base = span.layout
+    assert base.fpu_layout is not None
+    no_status = replace(span, layout=replace(base, mstatus_offset=None))
+    frame_addr = 0x80011E00
+    hook_no_status = riscv_trap_transition_factory(
+        xlen=32,
+        endian="little",
+        mcause=0x80000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=no_status,
+        task_frame_resolver=lambda _ctx: frame_addr,
+    )
+    frame = _fpu_frame_memory(frame_addr, mstatus=0, size=124, epc=0x80003010)
+    result_no_status = hook_no_status(_fpu_context(frame))
+    assert not isinstance(result_no_status, str)
+    assert result_no_status is not None
+    assert result_no_status.bytes_read == 124
+    assert result_no_status.sp == frame_addr + 124
+    assert result_no_status.pc == 0x80003010
+
+
+def _rv64_fpu_trap_span() -> RiscvTrapSpan:
+    base = RiscvTrapFrameLayout(
+        frame_bytes=248,
+        total_frame_bytes=248,
+        reg_offsets={1: 16, 8: 48, 9: 56},
+        epc_offset=0,
+        mstatus_offset=8,
+        epc_sync_addend=4,
+    )
+    fpu = RiscvTrapFrameLayout(
+        frame_bytes=512,
+        total_frame_bytes=512,
+        reg_offsets={1: 280, 8: 312, 9: 320},
+        epc_offset=0,
+        mstatus_offset=8,
+        epc_sync_addend=4,
+    )
+    return RiscvTrapSpan(
+        entry=0x80001000,
+        save_complete=0x80001040,
+        call_start=0x80001040,
+        call_end=0x80001050,
+        exit_end=0x80001090,
+        layout=replace(base, fpu_layout=fpu),
+        evidence=("test-rv64-fpu-span",),
+    )
+
+
+def _rv64_fpu_frame_memory(
+    frame_addr: int,
+    *,
+    mstatus: int,
+    size: int,
+    regs: dict[int, int] | None = None,
+    epc: int = 0x80003010,
+) -> _Memory:
+    buf = bytearray(size)
+    struct.pack_into("<Q", buf, 0, epc)
+    struct.pack_into("<Q", buf, 8, mstatus)
+    for offset, value in (regs or {}).items():
+        struct.pack_into("<Q", buf, offset, value & 0xFFFFFFFFFFFFFFFF)
+    return _Memory({frame_addr: bytes(buf)})
+
+
+def test_rv64_dirty_fpu_trap_frame_fits_default_exception_read_budget():
+    assert MAX_EXCEPTION_READ_BYTES == 1024
+    frame_addr = 0x80011E00
+    span = _rv64_fpu_trap_span()
+    hook = riscv_trap_transition_factory(
+        xlen=64,
+        endian="little",
+        mcause=0x8000000000000007,
+        mepc_csr=0x80003010,
+        nest_count=1,
+        span=span,
+        task_frame_resolver=lambda _ctx: frame_addr,
+    )
+    for fs_value, frame_size, layout_offsets in (
+        (MSTATUS_FS_CLEAN, 248, {1: 16, 8: 48, 9: 56}),
+        (MSTATUS_FS_DIRTY, 512, {1: 280, 8: 312, 9: 320}),
+    ):
+        values = {reg: 0x1000 + index for index, reg in enumerate(layout_offsets)}
+        mem = _rv64_fpu_frame_memory(
+            frame_addr,
+            mstatus=MSTATUS_MPP_MACHINE | fs_value,
+            size=frame_size,
+            regs={layout_offsets[reg]: value for reg, value in values.items()},
+        )
+        result = hook(
+            _fpu_context(
+                mem,
+                remaining=MAX_EXCEPTION_READ_BYTES,
+            )
+        )
+        assert not isinstance(result, str)
+        assert result is not None
+        assert result.pc == 0x80003010
+        assert result.sp == frame_addr + frame_size
+        assert result.bytes_read == frame_size
+        assert result.registers == {**values, 2: frame_addr + frame_size}
+        assert result.source == "riscv-trap-frame:stacked-epc"
+
+    dirty_mem = _rv64_fpu_frame_memory(
+        frame_addr,
+        mstatus=MSTATUS_MPP_MACHINE | MSTATUS_FS_DIRTY,
+        size=512,
+    )
+    assert (
+        hook(_fpu_context(dirty_mem, remaining=511)) == "exception-read-budget-exceeded"
+    )

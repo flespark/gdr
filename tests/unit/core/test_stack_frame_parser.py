@@ -78,14 +78,14 @@ def test_compressed_stack_load_store_and_branch_targets():
 
 def test_unknown_or_non_integer_extensions_are_rejected():
     with pytest.raises(EvidenceError, match="unsupported"):
-        riscv_code_decoder(_i(0x07, 5, 3, 2, 0), 4, 0x1000, 64)
+        riscv_code_decoder(_i(0x07, 5, 1, 2, 0), 4, 0x1000, 64)
     with pytest.raises(EvidenceError, match="compressed"):
-        riscv_code_decoder(0x2002, 2, 0x1000, 32)
+        riscv_code_decoder(0x6002, 2, 0x1000, 64)
 
 
 def test_decode_rejects_unsupported_float_loads_and_malformed_encodings():
     with pytest.raises(EvidenceError, match="unsupported"):
-        riscv_code_decoder(_i(0x07, 5, 3, 2, 0), 4, 0x1000, 64)
+        riscv_code_decoder(_i(0x07, 5, 4, 2, 0), 4, 0x1000, 64)
     with pytest.raises(EvidenceError, match="unsupported"):
         riscv_code_decoder(0xFFFFFFFF, 4, 0x1000, 64)
 
@@ -210,11 +210,9 @@ def test_normalizes_compressed_integer_instructions(word, expected):
     assert riscv_code_decoder(word, 2, 0x1000, 64) == expected
 
 
-def test_compressed_wide_loads_are_rejected_on_rv32():
-    with pytest.raises(EvidenceError, match="compressed"):
-        riscv_code_decoder(0x6108, 2, 0x1000, 32)
-    with pytest.raises(EvidenceError, match="compressed"):
-        riscv_code_decoder(0xE02A, 2, 0x1000, 32)
+def test_compressed_wide_loads_decode_as_fp_on_rv32():
+    assert riscv_code_decoder(0x6108, 2, 0x1000, 32) == ("flw", 10, 10, 0)
+    assert riscv_code_decoder(0xE02A, 2, 0x1000, 32) == ("fsw", 10, 2, 0)
 
 
 def test_compressed_jal_decodes_on_rv32_without_breaking_rv64_addiw():

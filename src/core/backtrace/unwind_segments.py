@@ -16,7 +16,7 @@ from ..elf import Reader
 from .unwind_types import Method
 
 MAX_EXCEPTION_DEPTH = 8
-MAX_EXCEPTION_READ_BYTES = 256
+MAX_EXCEPTION_READ_BYTES = 1024
 
 
 @dataclass(frozen=True)

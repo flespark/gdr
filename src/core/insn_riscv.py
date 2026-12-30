@@ -33,6 +33,11 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
         if op == 35 and fn in (2, 3) and (fn == 2 or xlen == 64):
             offset = _sign_extend(((word >> 7) & 31) | ((word >> 25) << 5), 12)
             return ("sw" if fn == 2 else "sd", rt, rs, offset)
+        if op == 7 and fn in (2, 3):
+            return ("flw" if fn == 2 else "fld", rd, rs, imm)
+        if op == 39 and fn in (2, 3):
+            offset = _sign_extend(((word >> 7) & 31) | ((word >> 25) << 5), 12)
+            return ("fsw" if fn == 2 else "fsd", rt, rs, offset)
         if op == 19 and fn in (0, 6, 7):
             return ({0: "addi", 6: "ori", 7: "andi"}[fn], rd, rs, imm)
         if op == 19 and fn == 4:
@@ -142,6 +147,13 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
             return ("ret",)
         if fn == 0 and rd and 0 < (imm & 63) < xlen:
             return ("slli", rd, rd, imm & 63)
+        if fn == 1:
+            offset = (
+                ((word >> 5) & 3) << 3
+                | ((word >> 12) & 1) << 5
+                | ((word >> 2) & 7) << 6
+            )
+            return ("fld", rd, 2, offset)
         if fn == 2 and rd:
             offset = (
                 ((word >> 4) & 7) << 2
@@ -149,6 +161,13 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
                 | ((word >> 2) & 3) << 6
             )
             return ("lw", rd, 2, offset)
+        if fn == 3 and xlen == 32:
+            offset = (
+                ((word >> 4) & 7) << 2
+                | ((word >> 12) & 1) << 5
+                | ((word >> 2) & 3) << 6
+            )
+            return ("flw", rd, 2, offset)
         if fn == 3 and rd and xlen == 64:
             offset = (
                 ((word >> 5) & 3) << 3
@@ -165,8 +184,12 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
             if rs2 == 0:
                 return ("jalr", 0, rd, 0)
             return ("add", rd, 0, rs2)
+        if fn == 5:
+            return ("fsd", rt, 2, ((word >> 10) & 7) << 3 | ((word >> 7) & 7) << 6)
         if fn == 6:
             return ("sw", rt, 2, ((word >> 9) & 15) << 2 | ((word >> 7) & 3) << 6)
+        if fn == 7 and xlen == 32:
+            return ("fsw", rt, 2, ((word >> 9) & 15) << 2 | ((word >> 7) & 3) << 6)
         if fn == 7 and xlen == 64:
             return ("sd", rt, 2, ((word >> 10) & 7) << 3 | ((word >> 7) & 7) << 6)
     if quadrant == 0 and fn == 0:
@@ -178,8 +201,20 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
         )
         if offset:
             return ("addi", 8 + ((word >> 2) & 7), 2, offset)
-    if quadrant == 0 and fn in (2, 3, 6, 7):
+    if quadrant == 0 and fn in (1, 2, 3, 5, 6, 7):
+        dest = 8 + ((word >> 2) & 7)
+        base = 8 + ((word >> 7) & 7)
+        if fn in (1, 5):
+            offset = ((word >> 10) & 7) << 3 | ((word >> 5) & 3) << 6
+            return ("fld" if fn == 1 else "fsd", dest, base, offset)
         wide = fn in (3, 7)
+        if wide and xlen == 32:
+            offset = (
+                ((word >> 10) & 7) << 3
+                | ((word >> 6) & 1) << 2
+                | ((word >> 5) & 1) << 6
+            )
+            return ("flw" if fn == 3 else "fsw", dest, base, offset)
         if wide and xlen != 64:
             raise EvidenceError("non-integer compressed instruction")
         offset = ((word >> 10) & 7) << 3
@@ -189,7 +224,7 @@ def riscv_code_decoder(word: int, size: int, pc: int, xlen: int) -> tuple:
             else ((word >> 6) & 1) << 2 | ((word >> 5) & 1) << 6
         )
         mnemonic = {2: "lw", 3: "ld", 6: "sw", 7: "sd"}[fn]
-        return (mnemonic, 8 + ((word >> 2) & 7), 8 + ((word >> 7) & 7), offset)
+        return (mnemonic, dest, base, offset)
     raise EvidenceError("unsupported compressed instruction")
 
 
@@ -326,9 +361,21 @@ def riscv_next_pc(code: dict[int, tuple], pc: int) -> int | None:
 def riscv_frame_accesses(
     code: dict[int, tuple], operation: str, base: int
 ) -> dict[int, set[int]]:
-    """Map frame offsets to all registers saved or restored there."""
+    """Map frame offsets to all GPRs saved or restored there."""
     accesses: dict[int, set[int]] = {}
     allowed = ("sw", "sd") if operation == "store" else ("lw", "ld")
+    for op in code.values():
+        if op[0] in allowed and op[2] == base:
+            accesses.setdefault(op[3], set()).add(op[1])
+    return accesses
+
+
+def riscv_fp_frame_accesses(
+    code: dict[int, tuple], operation: str, base: int
+) -> dict[int, set[int]]:
+    """Map frame offsets to all floating-point registers saved or restored there."""
+    accesses: dict[int, set[int]] = {}
+    allowed = ("fsw", "fsd") if operation == "store" else ("flw", "fld")
     for op in code.values():
         if op[0] in allowed and op[2] == base:
             accesses.setdefault(op[3], set()).add(op[1])

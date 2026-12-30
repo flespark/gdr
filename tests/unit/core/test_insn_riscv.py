@@ -394,13 +394,13 @@ def test_riscv_decoder_full_instruction_set_and_frame_helpers():
     assert riscv_code_decoder(0x6108, 2, 0x1000, 64) == ("ld", 10, 10, 0)
     assert riscv_code_decoder(0xC02E, 2, 0x1000, 64) == ("sw", 11, 2, 0)
     assert riscv_code_decoder(0xE02E, 2, 0x1000, 64) == ("sd", 11, 2, 0)
+    assert riscv_code_decoder(0x6108, 2, 0x1000, 32) == ("flw", 10, 10, 0)
+    assert riscv_code_decoder(0xE028, 2, 0x1000, 32) == ("fsw", 10, 8, 64)
+    assert riscv_code_decoder(0xE02A, 2, 0x1000, 32) == ("fsw", 10, 2, 0)
     with pytest.raises(EvidenceError, match="non-integer compressed"):
-        riscv_code_decoder(0x6108, 2, 0x1000, 32)
+        riscv_code_decoder(0x6108, 2, 0x1000, 16)
     with pytest.raises(EvidenceError, match="non-integer compressed"):
-        riscv_code_decoder(0xE028, 2, 0x1000, 32)
-    # RV32 c.sdsp falls through to unsupported compressed instruction
-    with pytest.raises(EvidenceError, match="unsupported compressed"):
-        riscv_code_decoder(0xE02A, 2, 0x1000, 32)
+        riscv_code_decoder(0xE028, 2, 0x1000, 16)
 
     # RiscvCodeParser: invalid range, terminal hit, take cursor exhausted, expect & load_symbol success
     blob = (
@@ -894,3 +894,323 @@ def test_riscv_decoder_nonzero_fields_and_all_helper_variants():
         )
         is None
     )
+
+
+def test_riscv_fp_load_store_decoding_and_frame_accesses():
+    import pytest
+
+    from core.insn_riscv import (
+        EvidenceError,
+        riscv_code_decoder,
+        riscv_fp_frame_accesses,
+        riscv_frame_accesses,
+        riscv_written_register,
+    )
+
+    def _i(op: int, rd: int, fn: int, rs: int, imm: int) -> int:
+        return ((imm & 0xFFF) << 20) | (rs << 15) | (fn << 12) | (rd << 7) | op
+
+    def _s(op: int, rs1: int, rs2: int, imm: int, fn: int) -> int:
+        return (
+            (((imm >> 5) & 0x7F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (fn << 12)
+            | ((imm & 0x1F) << 7)
+            | op
+        )
+
+    def _q0(fn: int, dest: int, base: int, offset: int) -> int:
+        dest_bits, base_bits = dest - 8, base - 8
+        if fn in (1, 5):
+            imm_bits = ((offset >> 3) & 7) << 10 | ((offset >> 6) & 3) << 5
+        else:
+            imm_bits = (
+                ((offset >> 3) & 7) << 10
+                | ((offset >> 2) & 1) << 6
+                | ((offset >> 6) & 1) << 5
+            )
+        return (fn << 13) | imm_bits | (base_bits << 7) | (dest_bits << 2)
+
+    def _q2_ci(fn: int, rd: int, offset: int) -> int:
+        if fn == 1:
+            imm_bits = (
+                ((offset >> 5) & 1) << 12
+                | ((offset >> 3) & 3) << 5
+                | ((offset >> 6) & 7) << 2
+            )
+        else:
+            imm_bits = (
+                ((offset >> 5) & 1) << 12
+                | ((offset >> 2) & 7) << 4
+                | ((offset >> 6) & 3) << 2
+            )
+        return (fn << 13) | imm_bits | ((rd & 31) << 7) | 2
+
+    def _q2_css(fn: int, rs2: int, offset: int) -> int:
+        if fn == 5:
+            imm_bits = ((offset >> 3) & 7) << 10 | ((offset >> 6) & 7) << 7
+        else:
+            imm_bits = ((offset >> 2) & 15) << 9 | ((offset >> 6) & 3) << 7
+        return (fn << 13) | imm_bits | ((rs2 & 31) << 2) | 2
+
+    for xlen in (32, 64):
+        assert riscv_code_decoder(_i(7, 1, 2, 2, 8), 4, 0x1000, xlen) == (
+            "flw",
+            1,
+            2,
+            8,
+        )
+        assert riscv_code_decoder(_i(7, 31, 2, 9, -16), 4, 0x1000, xlen) == (
+            "flw",
+            31,
+            9,
+            -16,
+        )
+        assert riscv_code_decoder(_i(7, 0, 2, 10, 2047), 4, 0x1000, xlen) == (
+            "flw",
+            0,
+            10,
+            2047,
+        )
+        assert riscv_code_decoder(_i(7, 3, 3, 2, -2048), 4, 0x1000, xlen) == (
+            "fld",
+            3,
+            2,
+            -2048,
+        )
+        assert riscv_code_decoder(_i(7, 30, 3, 9, 1024), 4, 0x1000, xlen) == (
+            "fld",
+            30,
+            9,
+            1024,
+        )
+        assert riscv_code_decoder(_s(39, 2, 5, 12, 2), 4, 0x1000, xlen) == (
+            "fsw",
+            5,
+            2,
+            12,
+        )
+        assert riscv_code_decoder(_s(39, 10, 0, 2047, 2), 4, 0x1000, xlen) == (
+            "fsw",
+            0,
+            10,
+            2047,
+        )
+        assert riscv_code_decoder(_s(39, 2, 31, -2048, 2), 4, 0x1000, xlen) == (
+            "fsw",
+            31,
+            2,
+            -2048,
+        )
+        assert riscv_code_decoder(_s(39, 2, 7, -24, 3), 4, 0x1000, xlen) == (
+            "fsd",
+            7,
+            2,
+            -24,
+        )
+        assert riscv_code_decoder(_s(39, 9, 31, 2047, 3), 4, 0x1000, xlen) == (
+            "fsd",
+            31,
+            9,
+            2047,
+        )
+        assert riscv_code_decoder(_s(39, 10, 0, -2048, 3), 4, 0x1000, xlen) == (
+            "fsd",
+            0,
+            10,
+            -2048,
+        )
+        for op in (7, 39):
+            for fn in (0, 1, 4, 5, 6, 7):
+                with pytest.raises(EvidenceError, match="unsupported instruction"):
+                    riscv_code_decoder(_i(op, 3, fn, 4, -8), 4, 0x1000, xlen)
+
+        assert riscv_code_decoder(_q0(1, 10, 9, 248), 2, 0x1000, xlen) == (
+            "fld",
+            10,
+            9,
+            248,
+        )
+        assert riscv_code_decoder(_q0(1, 15, 8, 8), 2, 0x1000, xlen) == (
+            "fld",
+            15,
+            8,
+            8,
+        )
+        assert riscv_code_decoder(_q0(1, 9, 10, 64), 2, 0x1000, xlen) == (
+            "fld",
+            9,
+            10,
+            64,
+        )
+        assert riscv_code_decoder(_q0(5, 12, 9, 72), 2, 0x1000, xlen) == (
+            "fsd",
+            12,
+            9,
+            72,
+        )
+        assert riscv_code_decoder(_q0(5, 8, 8, 248), 2, 0x1000, xlen) == (
+            "fsd",
+            8,
+            8,
+            248,
+        )
+        assert riscv_code_decoder(_q2_ci(1, 0, 504), 2, 0x1000, xlen) == (
+            "fld",
+            0,
+            2,
+            504,
+        )
+        assert riscv_code_decoder(_q2_ci(1, 31, 0), 2, 0x1000, xlen) == (
+            "fld",
+            31,
+            2,
+            0,
+        )
+        for offset in (8, 16, 32, 64, 128, 256):
+            assert riscv_code_decoder(_q2_ci(1, 14, offset), 2, 0x1000, xlen) == (
+                "fld",
+                14,
+                2,
+                offset,
+            )
+        assert riscv_code_decoder(_q2_css(5, 0, 504), 2, 0x1000, xlen) == (
+            "fsd",
+            0,
+            2,
+            504,
+        )
+        assert riscv_code_decoder(_q2_css(5, 31, 8), 2, 0x1000, xlen) == (
+            "fsd",
+            31,
+            2,
+            8,
+        )
+        assert riscv_code_decoder(_q2_css(5, 10, 64), 2, 0x1000, xlen) == (
+            "fsd",
+            10,
+            2,
+            64,
+        )
+
+    assert riscv_code_decoder(_q0(3, 10, 9, 124), 2, 0x1000, 32) == (
+        "flw",
+        10,
+        9,
+        124,
+    )
+    assert riscv_code_decoder(_q0(3, 10, 9, 124), 2, 0x1000, 64) == (
+        "ld",
+        10,
+        9,
+        248,
+    )
+    assert riscv_code_decoder(_q0(7, 11, 10, 124), 2, 0x1000, 32) == (
+        "fsw",
+        11,
+        10,
+        124,
+    )
+    assert riscv_code_decoder(_q0(7, 11, 10, 124), 2, 0x1000, 64) == (
+        "sd",
+        11,
+        10,
+        248,
+    )
+    assert riscv_code_decoder(_q0(3, 10, 9, 4), 2, 0x1000, 32) == (
+        "flw",
+        10,
+        9,
+        4,
+    )
+    assert riscv_code_decoder(_q0(3, 10, 9, 64), 2, 0x1000, 32) == (
+        "flw",
+        10,
+        9,
+        64,
+    )
+    assert riscv_code_decoder(_q0(3, 10, 9, 4), 2, 0x1000, 64) == (
+        "ld",
+        10,
+        9,
+        128,
+    )
+    assert riscv_code_decoder(_q0(7, 10, 9, 64), 2, 0x1000, 64) == (
+        "sd",
+        10,
+        9,
+        64,
+    )
+
+    word_flwsp_f0 = _q2_ci(3, 0, 252)
+    word_flwsp_f31 = _q2_ci(3, 31, 252)
+    word_fswsp = _q2_css(7, 0, 252)
+    assert riscv_code_decoder(word_flwsp_f0, 2, 0x1000, 32) == (
+        "flw",
+        0,
+        2,
+        252,
+    )
+    assert riscv_code_decoder(word_flwsp_f31, 2, 0x1000, 32) == (
+        "flw",
+        31,
+        2,
+        252,
+    )
+    for offset in (4, 8, 16, 32, 64, 128):
+        assert riscv_code_decoder(_q2_ci(3, 14, offset), 2, 0x1000, 32) == (
+            "flw",
+            14,
+            2,
+            offset,
+        )
+    with pytest.raises(EvidenceError, match="unsupported compressed"):
+        riscv_code_decoder(word_flwsp_f0, 2, 0x1000, 64)
+    assert riscv_code_decoder(word_flwsp_f31, 2, 0x1000, 64) == (
+        "ld",
+        31,
+        2,
+        504,
+    )
+    assert riscv_code_decoder(word_fswsp, 2, 0x1000, 32) == (
+        "fsw",
+        0,
+        2,
+        252,
+    )
+    for offset in (4, 8, 16, 32, 64, 128):
+        assert riscv_code_decoder(_q2_css(7, 14, offset), 2, 0x1000, 32) == (
+            "fsw",
+            14,
+            2,
+            offset,
+        )
+    assert riscv_code_decoder(word_fswsp, 2, 0x1000, 64) == (
+        "sd",
+        0,
+        2,
+        504,
+    )
+    assert riscv_code_decoder(_q2_css(7, 14, 64), 2, 0x1000, 64) == (
+        "sd",
+        14,
+        2,
+        64,
+    )
+
+    for mnemonic in ("flw", "fld", "fsw", "fsd"):
+        assert riscv_written_register((mnemonic, 5, 2, 8)) is None
+
+    code = {
+        0x1000: ("fsw", 1, 2, 8),
+        0x1004: ("fsd", 3, 2, 16),
+        0x1008: ("flw", 5, 2, 16),
+        0x100C: ("fld", 7, 2, 24),
+        0x1010: ("sw", 9, 2, 32),
+        0x1014: ("fsw", 11, 3, 8),
+    }
+    assert riscv_fp_frame_accesses(code, "store", 2) == {8: {1}, 16: {3}}
+    assert riscv_fp_frame_accesses(code, "load", 2) == {16: {5}, 24: {7}}
+    assert riscv_frame_accesses(code, "store", 2) == {32: {9}}
+    assert riscv_frame_accesses(code, "load", 2) == {}

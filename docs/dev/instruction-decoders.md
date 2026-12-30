@@ -1,10 +1,10 @@
 # Instruction Decoders
 
 Strictly RTOS-agnostic, zero-`gdb`, zero-dependency instruction decoders for Arm
-A32, Arm Thumb/Thumb-2, and RISC-V RV32I/RV64I/RVC. Decoders read file-backed
-code bytes from `ElfImage` and expose normalized mnemonics and operands for
-unwind proofs and compiled port-evidence verification. Per-file module ownership
-lives in [`architecture.md`](architecture.md).
+A32, Arm Thumb/Thumb-2, and RISC-V RV32I/RV64I/RVC with scalar floating-point
+transfers. Decoders read file-backed code bytes from `ElfImage` and expose
+normalized mnemonics and operands for unwind proofs and compiled port-evidence
+verification. Per-file module ownership lives in [`architecture.md`](architecture.md).
 
 ## Normalized Mnemonic and Operand Rule
 
@@ -63,14 +63,24 @@ decoder unit tests is prohibited.
   - `riscv_code_decoder(word, size, pc, xlen)` normalizes the scalar
     RV32I/RV64I/RVC instruction subset used by leaf proofs and compiled port
     checks into structured mnemonic-first tuples, raising `EvidenceError` on any
-    unsupported or invalid encoding.
+    unsupported or invalid encoding. The decoded scalar floating-point subset
+    covers `flw`/`fld`/`fsw`/`fsd` plus compressed `c.flw`/`c.fld`/`c.fsw`/
+    `c.fsd`/`c.flwsp`/`c.fldsp`/`c.fswsp`/`c.fsdsp`, preserving XLEN-specific
+    compressed disambiguation (`c.flw`/`c.fsw` on RV32 vs. `c.ld`/`c.sd` on
+    RV64, and `c.flwsp` on RV32 vs. `c.ldsp` on RV64) and admitting `f0` on
+    compressed stack-pointer floating-point loads. Floating-point transfers
+    never report an integer GPR write, and unsupported widths such as `flh`
+    and `flq` fail closed with `EvidenceError`.
   - `RiscvCodeParser` provides a bounded, symbol-anchored view of file-backed
     RISC-V instructions from `ElfImage`.
 - **Bounded static analysis helpers**:
   - Sequential stepping and frame-slot inspection: `riscv_next_pc`,
     `riscv_decode_until_return`, `riscv_frame_accesses`,
-    `riscv_all_store_offsets`, `riscv_slot_map`, `riscv_stack_frame_size`,
-    `riscv_store_completion_slots`, `riscv_route_epc_store`.
+    `riscv_fp_frame_accesses`, `riscv_all_store_offsets`, `riscv_slot_map`,
+    `riscv_stack_frame_size`, `riscv_store_completion_slots`,
+    `riscv_route_epc_store`. `riscv_frame_accesses` covers integer GPR slots
+    only, while `riscv_fp_frame_accesses` maps floating-point save and restore
+    slots separately.
   - Address synthesis and linker-relaxation handling: `riscv_initial_const_addrs`
     (seeding global-pointer `gp` when present), `riscv_update_const_addr`,
     `riscv_target_loads`, `riscv_written_register`,
@@ -91,8 +101,9 @@ decoder unit tests is prohibited.
   advance safely, while proof consumers (leaf proofs, Arm epilogue proofs, and
   strict sequence matchers) reject `"other"` and fail closed.
 - **RISC-V unknown encodings**: `riscv_code_decoder` and `RiscvCodeParser` raise
-  `EvidenceError` immediately for unsupported, non-integer compressed,
-  out-of-range, unavailable, or budget-exceeded instructions.
+  `EvidenceError` immediately for unsupported or invalid encodings (including
+  unsupported floating-point transfer widths), out-of-range, unavailable, or
+  budget-exceeded instructions.
 
 ## Capstone Differential Oracle Verification
 
@@ -103,7 +114,10 @@ host-only test oracle (GDR retains zero runtime external dependencies):
 - Covers deterministic instruction streams, seeded random bit patterns, and code
   intervals extracted from cached firmware ELF files.
 - Verifies decoded instruction widths at Capstone-recognized positions and
-  semantic operand equivalence for admitted encodings.
+  semantic operand equivalence for admitted encodings, including RISC-V 32-bit
+  and compressed floating-point loads and stores across RV32 and RV64 (register
+  indices, base registers, offsets, XLEN disambiguation, `f0` stack-pointer
+  loads, and fail-closed rejection of `flh`/`flq` encodings).
 - Any newly admitted instruction encoding in the built-in decoders must add
   corresponding Capstone differential parity coverage in the unit suite.
 

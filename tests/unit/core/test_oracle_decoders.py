@@ -18,7 +18,7 @@ from capstone import arm, riscv
 from core.backtrace.unwind_leaf import prove_leaf_return
 from core.elf import EM_ARM, ElfImage, ElfSection
 from core.insn_arm import decode_arm
-from core.insn_riscv import EvidenceError, riscv_code_decoder
+from core.insn_riscv import EvidenceError, riscv_code_decoder, riscv_written_register
 from core.insn_thumb import decode_thumb
 from tests.support.loader import cached_elfs, fixture_cache_root
 
@@ -1012,6 +1012,282 @@ def test_riscv64_srli_decodes_high_shamt_against_capstone():
         riscv_code_decoder(words[1], 4, 0x1004, 32)
 
 
+_RISCV_GPR_NAMES = {
+    "zero": 0,
+    "ra": 1,
+    "sp": 2,
+    "gp": 3,
+    "tp": 4,
+    "t0": 5,
+    "t1": 6,
+    "t2": 7,
+    "s0": 8,
+    "s1": 9,
+    "a0": 10,
+    "a1": 11,
+    "a2": 12,
+    "a3": 13,
+    "a4": 14,
+    "a5": 15,
+    "a6": 16,
+    "a7": 17,
+    "s2": 18,
+    "s3": 19,
+    "s4": 20,
+    "s5": 21,
+    "s6": 22,
+    "s7": 23,
+    "s8": 24,
+    "s9": 25,
+    "s10": 26,
+    "s11": 27,
+    "t3": 28,
+    "t4": 29,
+    "t5": 30,
+    "t6": 31,
+    "fp": 8,
+}
+_RISCV_FPR_NAMES = {
+    **{f"ft{i}": i for i in range(8)},
+    **{f"fs{i}": i + 8 for i in range(2)},
+    **{f"fa{i}": i + 10 for i in range(8)},
+    **{f"fs{i}": i + 16 for i in range(2, 12)},
+    **{f"ft{i}": i + 20 for i in range(8, 12)},
+    **{f"f{i}": i for i in range(32)},
+}
+_RISCV_COMPRESSED_ALIASES = {
+    "c.lw": "lw",
+    "c.ld": "ld",
+    "c.sw": "sw",
+    "c.sd": "sd",
+    "c.lwsp": "lw",
+    "c.ldsp": "ld",
+    "c.swsp": "sw",
+    "c.sdsp": "sd",
+    "c.flw": "flw",
+    "c.fld": "fld",
+    "c.fsw": "fsw",
+    "c.fsd": "fsd",
+    "c.flwsp": "flw",
+    "c.fldsp": "fld",
+    "c.fswsp": "fsw",
+    "c.fsdsp": "fsd",
+}
+
+
+def _riscv_abi_register(engine: cs.Cs, reg_id: int) -> int:
+    name = engine.reg_name(reg_id)
+    if name in _RISCV_GPR_NAMES:
+        return _RISCV_GPR_NAMES[name]
+    if name in _RISCV_FPR_NAMES:
+        return _RISCV_FPR_NAMES[name]
+    raise AssertionError(f"unclassified RISC-V register {name!r}")
+
+
+def _capstone_riscv_memory_operands(engine: cs.Cs, instruction) -> tuple:
+    mnemonic = _RISCV_COMPRESSED_ALIASES.get(instruction.mnemonic, instruction.mnemonic)
+    operands = instruction.operands
+    memory = next(
+        (operand for operand in operands if operand.type == riscv.RISCV_OP_MEM),
+        None,
+    )
+    if memory is not None:
+        data = operands[0]
+        assert data.type == riscv.RISCV_OP_REG
+        return (
+            mnemonic,
+            _riscv_abi_register(engine, data.reg),
+            _riscv_abi_register(engine, memory.mem.base),
+            memory.mem.disp,
+        )
+    assert len(operands) == 3, (instruction.mnemonic, instruction.op_str)
+    data, offset, base = operands
+    assert data.type == riscv.RISCV_OP_REG
+    assert offset.type == riscv.RISCV_OP_IMM
+    assert base.type == riscv.RISCV_OP_REG
+    return (
+        mnemonic,
+        _riscv_abi_register(engine, data.reg),
+        _riscv_abi_register(engine, base.reg),
+        offset.imm,
+    )
+
+
+def _assert_riscv_memory_matches_capstone(xlen: int, word: int, size: int) -> tuple:
+    engine = _riscv_engine(xlen)
+    disasm = list(engine.disasm(word.to_bytes(size, "little"), 0x1000))
+    assert len(disasm) == 1, (xlen, hex(word), size, disasm)
+    instruction = disasm[0]
+    decoded = riscv_code_decoder(word, size, 0x1000, xlen)
+    assert decoded == _capstone_riscv_memory_operands(engine, instruction), (
+        xlen,
+        hex(word),
+        instruction.mnemonic,
+        instruction.op_str,
+        decoded,
+    )
+    if decoded[0] in ("flw", "fld", "fsw", "fsd"):
+        assert riscv_written_register(decoded) is None
+    return decoded
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+def test_riscv_fp_load_store_match_capstone(xlen):
+    def rv_i(op, rd, fn, rs1, imm):
+        return ((imm & 0xFFF) << 20) | (rs1 << 15) | (fn << 12) | (rd << 7) | op
+
+    def rv_s(op, rs1, rs2, imm, fn):
+        return (
+            (((imm >> 5) & 0x7F) << 25)
+            | (rs2 << 20)
+            | (rs1 << 15)
+            | (fn << 12)
+            | ((imm & 0x1F) << 7)
+            | op
+        )
+
+    def q0(fn, dest, base, offset, *, wide):
+        dest_bits, base_bits = dest - 8, base - 8
+        if wide:
+            imm_bits = ((offset >> 3) & 7) << 10 | ((offset >> 6) & 3) << 5
+        else:
+            imm_bits = (
+                ((offset >> 3) & 7) << 10
+                | ((offset >> 2) & 1) << 6
+                | ((offset >> 6) & 1) << 5
+            )
+        return (fn << 13) | imm_bits | (base_bits << 7) | (dest_bits << 2)
+
+    def ci(fn, rd, offset, *, wide):
+        if wide:
+            imm_bits = (
+                ((offset >> 5) & 1) << 12
+                | ((offset >> 3) & 3) << 5
+                | ((offset >> 6) & 7) << 2
+            )
+        else:
+            imm_bits = (
+                ((offset >> 5) & 1) << 12
+                | ((offset >> 2) & 7) << 4
+                | ((offset >> 6) & 3) << 2
+            )
+        return (fn << 13) | imm_bits | ((rd & 31) << 7) | 2
+
+    def css(fn, rs2, offset, *, wide):
+        if wide:
+            imm_bits = ((offset >> 3) & 7) << 10 | ((offset >> 6) & 7) << 7
+        else:
+            imm_bits = ((offset >> 2) & 15) << 9 | ((offset >> 6) & 3) << 7
+        return (fn << 13) | imm_bits | ((rs2 & 31) << 2) | 2
+
+    for word in (
+        rv_i(7, 1, 2, 2, 8),
+        rv_i(7, 31, 2, 9, -16),
+        rv_i(7, 0, 2, 10, 2047),
+        rv_i(7, 30, 2, 4, -2048),
+        rv_i(7, 3, 3, 2, -8),
+        rv_i(7, 31, 3, 9, 1024),
+        rv_i(7, 0, 3, 10, -2048),
+        rv_i(7, 30, 3, 4, 2047),
+        rv_s(39, 2, 5, 12, 2),
+        rv_s(39, 10, 31, -2048, 2),
+        rv_s(39, 2, 0, 2047, 2),
+        rv_s(39, 9, 3, -20, 3),
+        rv_s(39, 2, 31, 2047, 3),
+        rv_s(39, 10, 0, -2048, 3),
+    ):
+        _assert_riscv_memory_matches_capstone(xlen, word, 4)
+
+    for word in (
+        q0(1, 10, 9, 248, wide=True),
+        q0(1, 15, 8, 8, wide=True),
+        q0(1, 9, 10, 64, wide=True),
+        q0(5, 12, 9, 72, wide=True),
+        q0(5, 8, 10, 0, wide=True),
+        q0(2, 10, 9, 124, wide=False),
+        q0(6, 11, 8, 64, wide=False),
+        q0(3, 10, 9, 124, wide=False),
+        q0(3, 10, 9, 4, wide=False),
+        q0(3, 10, 9, 64, wide=False),
+        q0(7, 11, 8, 124, wide=False),
+        q0(7, 11, 8, 4, wide=False),
+        q0(7, 11, 8, 64, wide=False),
+        q0(3, 10, 9, 248, wide=True),
+        q0(7, 11, 8, 248, wide=True),
+    ):
+        _assert_riscv_memory_matches_capstone(xlen, word, 2)
+
+    f0_flwsp = ci(3, 0, 252, wide=False)
+    if xlen == 32:
+        assert _assert_riscv_memory_matches_capstone(32, f0_flwsp, 2) == (
+            "flw",
+            0,
+            2,
+            252,
+        )
+    else:
+        with pytest.raises(EvidenceError):
+            riscv_code_decoder(f0_flwsp, 2, 0x1000, 64)
+
+    for word in (
+        ci(1, 0, 504, wide=True),
+        ci(1, 31, 0, wide=True),
+        ci(1, 14, 72, wide=True),
+        ci(3, 31, 252, wide=False),
+        ci(3, 10, 4, wide=False),
+        ci(3, 10, 64, wide=False),
+        ci(3, 10, 252, wide=True),
+        css(5, 0, 504, wide=True),
+        css(5, 31, 8, wide=True),
+        css(5, 10, 72, wide=True),
+        css(7, 0, 252, wide=False),
+        css(7, 31, 4, wide=False),
+        css(7, 31, 64, wide=False),
+        css(7, 31, 252, wide=True),
+    ):
+        _assert_riscv_memory_matches_capstone(xlen, word, 2)
+
+    q0_flw = q0(3, 10, 9, 124, wide=False)
+    q0_fsw = q0(7, 11, 8, 124, wide=False)
+    assert _assert_riscv_memory_matches_capstone(xlen, q0_flw, 2) == (
+        "flw" if xlen == 32 else "ld",
+        10,
+        9,
+        124 if xlen == 32 else 248,
+    )
+    assert _assert_riscv_memory_matches_capstone(xlen, q0_fsw, 2) == (
+        "fsw" if xlen == 32 else "sd",
+        11,
+        8,
+        124 if xlen == 32 else 248,
+    )
+    assert _assert_riscv_memory_matches_capstone(
+        xlen, ci(3, 31, 252, wide=False), 2
+    ) == (
+        "flw" if xlen == 32 else "ld",
+        31,
+        2,
+        252 if xlen == 32 else 504,
+    )
+    assert _assert_riscv_memory_matches_capstone(
+        xlen, css(7, 0, 252, wide=False), 2
+    ) == (
+        "fsw" if xlen == 32 else "sd",
+        0,
+        2,
+        252 if xlen == 32 else 504,
+    )
+
+
+@pytest.mark.parametrize("xlen", [32, 64])
+@pytest.mark.parametrize("op", [7, 39])
+@pytest.mark.parametrize("fn", [0, 1, 4, 5, 6, 7])
+def test_riscv_unsupported_fp_widths_raise_evidence_error(xlen, op, fn):
+    word = (fn << 12) | (2 << 7) | op
+    with pytest.raises(EvidenceError):
+        riscv_code_decoder(word, 4, 0x1000, xlen)
+
+
 # ---------------------------------------------------------------------------
 # Cached firmware code intervals
 # ---------------------------------------------------------------------------
@@ -1169,6 +1445,18 @@ _RISCV_MEMORY_MNEMONICS = frozenset(
         "c.ldsp",
         "c.lw",
         "c.ld",
+        "flw",
+        "fld",
+        "fsw",
+        "fsd",
+        "c.flw",
+        "c.fld",
+        "c.fsw",
+        "c.fsd",
+        "c.flwsp",
+        "c.fldsp",
+        "c.fswsp",
+        "c.fsdsp",
         "nop",
         "c.nop",
         "ret",
