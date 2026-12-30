@@ -15,7 +15,7 @@ from freertos.backtrace.arm_scheduler_switch import (
     build_profile,
     classify_stage,
 )
-from freertos.backtrace.scheduler_seed import (
+from freertos.backtrace.scheduler_seed_arm import (
     XPSR_T_BIT,
     _decode_frame,
     _initial_pattern,
@@ -1629,7 +1629,7 @@ def test_arm_scheduler_seed_edge_guards_and_port_branches():
     from dataclasses import replace
 
     from core.stack_frame_parser import SavedStackContext
-    from freertos.backtrace.scheduler_seed import (
+    from freertos.backtrace.scheduler_seed_arm import (
         EXC_RETURN_THREAD_PROCESS,
         XPSR_ALIGN_BIT,
         XPSR_T_BIT,
@@ -5862,7 +5862,7 @@ def test_cm33_mpu_switch_runtime_stage_and_bounds():
 def test_cm33_mpu_frame_restored_sp_and_hardware_seed_guards():
     from dataclasses import replace as dc_replace
 
-    from freertos.backtrace.scheduler_seed import (
+    from freertos.backtrace.scheduler_seed_arm import (
         _frame_restored_sp,
         _mpu_hardware_seed,
         _saved_seed,
@@ -7368,8 +7368,8 @@ def test_arm_switch_runtime_stage_evidence_forwarding_contracts(monkeypatch):
 def test_scheduler_seed_direct_helpers_spies_reasons_and_bounds(monkeypatch):
     from dataclasses import replace
 
-    import freertos.backtrace.scheduler_seed as seed_mod
-    from freertos.backtrace.scheduler_seed import (
+    import freertos.backtrace.scheduler_seed_arm as seed_mod
+    from freertos.backtrace.scheduler_seed_arm import (
         _check_pendsv_exc_return,
         _check_svc_exc_return,
         _decode_frame,

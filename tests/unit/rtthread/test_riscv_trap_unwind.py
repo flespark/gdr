@@ -21,7 +21,11 @@ from core.backtrace.unwind_riscv import (
 from core.elf import CodeSymbol, ElfImage, ElfSection
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import Thread
-from rtthread.backtrace.unwind import RISCV32_INTEGER, RISCV64_INTEGER
+from rtthread.backtrace.unwind import (
+    RISCV32_INTEGER,
+    RISCV64_FPU_D,
+    RISCV64_INTEGER,
+)
 from rtthread.layout import RtConfig, build_layouts
 from rtthread.stack_frame_profile import analyze_riscv_trap_profile
 
@@ -31,10 +35,12 @@ def _patch_gdb_read(monkeypatch, name, value):
     monkeypatch.setattr(unwind_context, name, value)
 
 
-def _trap_span(*, epc_offset: int | None, word: int = 4) -> RiscvTrapSpan:
+def _trap_span(
+    *, epc_offset: int | None, word: int = 4, fpu_bytes: int = 0
+) -> RiscvTrapSpan:
     layout = RiscvTrapFrameLayout(
         frame_bytes=32 * word,
-        total_frame_bytes=32 * word,
+        total_frame_bytes=32 * word + fpu_bytes,
         reg_offsets={1: word, **{reg: reg * word for reg in range(4, 32)}},
         epc_offset=epc_offset,
         mstatus_offset=2 * word,
@@ -68,10 +74,17 @@ def _setup_rtt_session(
     is_current: bool = True,
     from_thread: int = 0,
     mcause: int | None = None,
+    fpu_bytes: int = 0,
 ):
     word = xlen // 8
     isa = "riscv64" if xlen == 64 else "riscv32"
-    ctx_prof = RISCV64_INTEGER if xlen == 64 else RISCV32_INTEGER
+    ctx_prof = (
+        RISCV64_FPU_D
+        if fpu_bytes and xlen == 64
+        else RISCV64_INTEGER
+        if xlen == 64
+        else RISCV32_INTEGER
+    )
     layout = build_layouts(RtConfig())
     selection = StackContextSelection(isa, "riscv", ctx_prof, "ok")
     adapter = SimpleNamespace(
@@ -138,7 +151,8 @@ def _setup_rtt_session(
     # tick_isr frame on IRQ stack: size 16 -> caller ra at sp + 16 - word
     mem[0x8001FFE0 + 16 - word] = struct.pack(fmt, ra)
     # task leaf frame at frame_addr + total_frame_bytes (size 32) -> ra at cfa - word
-    mem[frame_addr + 32 * word + 32 - word] = struct.pack(fmt, 0x80004000)
+    total_frame_bytes = 32 * word + fpu_bytes
+    mem[frame_addr + total_frame_bytes + 32 - word] = struct.pack(fmt, 0x80004000)
 
     def _read_bytes(addr: int, size: int) -> bytes | None:
         out = bytearray()
@@ -200,7 +214,7 @@ def _setup_rtt_session(
     monkeypatch.setattr(
         unwind_context,
         "analyze_riscv_trap_profile",
-        lambda _elf: _trap_span(epc_offset=epc_offset, word=word),
+        lambda _elf: _trap_span(epc_offset=epc_offset, word=word, fpu_bytes=fpu_bytes),
     )
     monkeypatch.setattr(
         unwind_context,
@@ -239,6 +253,18 @@ def test_rtthread_riscv_e310_deferred_mepc_and_virt64_stacked_epc(monkeypatch):
     assert report64.complete is True
     assert report64.stop_reason == "task-entry"
     assert [f.pc for f in report64.frames] == [0x80002010, 0x80003010, 0x80004000]
+
+
+def test_rtthread_riscv64_fpu_trap_crosses_512_byte_frame_to_task_stack(monkeypatch):
+    adapter, _ = _setup_rtt_session(
+        monkeypatch, xlen=64, epc_offset=0, fpu_bytes=32 * 8
+    )
+    report = bridge.backtrace(adapter, "bt")
+    assert report.complete is True
+    assert report.stop_reason == "task-entry"
+    assert [f.pc for f in report.frames] == [0x80002010, 0x80003010, 0x80004000]
+    assert report.frames[0].segment.startswith("exception:")
+    assert report.frames[1].segment == "task:0x80010000"
 
 
 def test_rtthread_riscv_e310_refuses_nested_and_missing_nest(monkeypatch):
@@ -305,6 +331,7 @@ def test_rtthread_riscv_precise_sync_fault_and_unmodeled_refusal(monkeypatch):
         ("ci/.cache/fixtures/rtthread/rv64/4.0.5/rtthread.elf", 0),
         ("ci/.cache/fixtures/rtthread/rv64/4.1.0/rtthread.elf", 0),
         ("ci/.cache/fixtures/rtthread/rv64/4.1.1/rtthread.elf", 0),
+        ("ci/.cache/fixtures/rtthread/rv64/4.1.1/fpu/rtthread.elf", 0),
     ],
 )
 def test_cached_rtthread_riscv_elfs_produce_verified_trap_span(elf_path, expected_epc):

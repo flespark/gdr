@@ -1,0 +1,124 @@
+diff --git a/bsp/qemu-virt64-riscv/applications/fault.c b/bsp/qemu-virt64-riscv/applications/fault.c
+index f98ff934..54491a73 100644
+--- a/bsp/qemu-virt64-riscv/applications/fault.c
++++ b/bsp/qemu-virt64-riscv/applications/fault.c
+@@ -4,6 +4,7 @@
+ 
+ static volatile rt_uint32_t gdr_fault_done;
+ static volatile rt_uint32_t gdr_fault_scenario;
++static volatile double gdr_fault_fp;
+ volatile rt_uint32_t gdr_fault_gate;
+ 
+ enum
+@@ -72,9 +73,11 @@ static void gdr_fault_entry(void *parameter)
+             rt_thread_mdelay(20);
+             continue;
+         }
++        gdr_fault_fp = gdr_fault_fp * 1.0000001 + 2.5;
+         gdr_fault_scenario = GDR_FAULT_SCENARIO_ILLEGAL;
+         gdr_fault_illegal_leaf();
+         rt_thread_mdelay(100);
++        gdr_fault_fp = gdr_fault_fp * 1.0000001 + 2.5;
+         gdr_fault_scenario = GDR_FAULT_SCENARIO_LOAD;
+         gdr_fault_load_leaf();
+         rt_thread_mdelay(100);
+diff --git a/bsp/qemu-virt64-riscv/applications/main.c b/bsp/qemu-virt64-riscv/applications/main.c
+index 9033bbb1..57156777 100644
+--- a/bsp/qemu-virt64-riscv/applications/main.c
++++ b/bsp/qemu-virt64-riscv/applications/main.c
+@@ -23,7 +23,7 @@
+ #include <rtthread.h>
+ extern void gdr_fault_fixture_start(void);
+ 
+-#define THREAD_STACK_SIZE 1024
++#define THREAD_STACK_SIZE 2048
+ #define THREAD_PRIORITY   20
+ #define MAILBOX_SIZE      4
+ #define MESSAGE_SIZE      8
+@@ -71,6 +71,8 @@ static rt_uint8_t worker8_stack[THREAD_STACK_SIZE];
+ static rt_uint8_t worker9_stack[THREAD_STACK_SIZE];
+ static rt_uint8_t worker10_stack[THREAD_STACK_SIZE];
+ static rt_uint8_t worker11_stack[THREAD_STACK_SIZE];
++static rt_uint8_t worker_fpu_stack[THREAD_STACK_SIZE];
++static rt_uint8_t gdr_unstarted_stack[THREAD_STACK_SIZE];
+ 
+ static struct rt_thread locker_thread;
+ static struct rt_thread worker1_thread;
+@@ -84,6 +86,8 @@ static struct rt_thread worker8_thread;
+ static struct rt_thread worker9_thread;
+ static struct rt_thread worker10_thread;
+ static struct rt_thread worker11_thread;
++static struct rt_thread worker_fpu_thread;
++static struct rt_thread gdr_unstarted_thread;
+ 
+ static void test_timer_timeout(void *parameter)
+ {
+@@ -125,6 +129,8 @@ static void worker2_entry(void *parameter)
+ }
+ 
+ static volatile rt_uint32_t gdr_irq_hold;
++static volatile double gdr_bt_live_fp;
++static volatile double gdr_fpu_value;
+ 
+ static __attribute__((noinline)) void gdr_bt_live_leaf(void)
+ {
+@@ -137,6 +143,7 @@ static __attribute__((noinline)) void gdr_bt_live_leaf(void)
+ 
+ static __attribute__((noinline)) void gdr_bt_live_middle(void)
+ {
++    gdr_bt_live_fp = gdr_bt_live_fp * 1.0000001 + 1.25;
+     gdr_bt_live_leaf();
+     __asm volatile("" ::: "memory");
+ }
+@@ -260,6 +267,30 @@ static void worker11_entry(void *parameter)
+     }
+ }
+ 
++/* worker_fpu: exercises real double-precision FPU state across context switches. */
++static void worker_fpu_entry(void *parameter)
++{
++    (void)parameter;
++    volatile double acc = 1.5;
++
++    while (1)
++    {
++        acc = acc * 1.0000001 + 0.25;
++        gdr_fpu_value = acc;
++        rt_thread_mdelay(120);
++    }
++}
++
++/* gdr_unstarted: initialized but never started; retains the initial fill frame. */
++static void gdr_unstarted_entry(void *parameter)
++{
++    (void)parameter;
++    while (1)
++    {
++        rt_thread_mdelay(100);
++    }
++}
++
+ int main(void)
+ {
+     rt_kprintf("GDR test fixture starting...\n");
+@@ -375,6 +406,12 @@ int main(void)
+     rt_thread_init(&worker11_thread, "worker11", worker11_entry, RT_NULL,
+                    worker11_stack, sizeof(worker11_stack),
+                    THREAD_PRIORITY + 10, 10);
++    rt_thread_init(&worker_fpu_thread, "worker_fpu", worker_fpu_entry, RT_NULL,
++                   worker_fpu_stack, sizeof(worker_fpu_stack),
++                   THREAD_PRIORITY + 10, 10);
++    rt_thread_init(&gdr_unstarted_thread, "gdr_unstarted", gdr_unstarted_entry,
++                   RT_NULL, gdr_unstarted_stack, sizeof(gdr_unstarted_stack),
++                   THREAD_PRIORITY + 10, 10);
+ 
+     rt_thread_startup(&locker_thread);
+     rt_thread_startup(&worker1_thread);
+@@ -388,6 +425,7 @@ int main(void)
+     rt_thread_startup(&worker9_thread);
+     rt_thread_startup(&worker10_thread);
+     rt_thread_startup(&worker11_thread);
++    rt_thread_startup(&worker_fpu_thread);
+ 
+     gdr_fault_fixture_start();
+     /* Allow every waiter to reach its blocked state before announcing

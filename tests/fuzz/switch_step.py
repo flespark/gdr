@@ -55,14 +55,15 @@ from core.stack_frame_parser import (
 from freertos import stack_frame_profile as freertos_profiles
 from freertos.backtrace import arm_scheduler_switch as freertos_arm
 from freertos.backtrace import riscv_scheduler_switch as freertos_riscv
-from freertos.backtrace import scheduler_seed as freertos_seed
+from freertos.backtrace import scheduler_seed_arm as freertos_seed
 from freertos.backtrace import scheduler_seed_riscv as freertos_riscv_seed
 from freertos.backtrace import switch_runtime
 from freertos.backtrace import unwind as freertos_unwind
 from rtthread import stack_frame_profile as rtthread_profiles
 from rtthread.backtrace import arm_scheduler_switch as rtthread_arm
 from rtthread.backtrace import riscv_scheduler_switch as rtthread_riscv
-from rtthread.backtrace import scheduler_seed as rtthread_seed
+from rtthread.backtrace import scheduler_seed_arm as rtthread_seed
+from rtthread.backtrace import scheduler_seed_riscv as rtthread_riscv_seed
 from rtthread.backtrace import unwind as rtthread_unwind
 
 from .corpus.rtos_slices.build import Rtos
@@ -2035,7 +2036,7 @@ class _SwitchOracle:
             )
         if isinstance(profile, rtthread_riscv.RiscvSchedulerProfile):
             assert isinstance(stage, rtthread_riscv.RiscvSchedulerStage)
-            return rtthread_seed.build_riscv_stage_seed(
+            return rtthread_riscv_seed.build_riscv_stage_seed(
                 profile,
                 self.selection,
                 stage,

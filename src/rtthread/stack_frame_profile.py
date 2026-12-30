@@ -12,6 +12,7 @@ from core.insn_arm import ArmInstruction, decode_arm
 from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
+    riscv_fp_frame_accesses,
     riscv_frame_accesses,
     riscv_slot_map,
     riscv_stack_frame_size,
@@ -31,7 +32,11 @@ from .backtrace.unwind import (
     ARMV7M_INTEGER,
     ARMV8M_MAINLINE_FPU,
     ARMV8M_MAINLINE_INTEGER,
+    RISCV32_FPU_D,
+    RISCV32_FPU_S,
     RISCV32_INTEGER,
+    RISCV64_FPU_D,
+    RISCV64_FPU_S,
     RISCV64_INTEGER,
 )
 
@@ -51,14 +56,141 @@ def select_context(elf: ElfImage) -> StackContextSelection:
 # --- RISC-V -----------------------------------------------------------------
 
 
+_RISCV_FRAME_WORDS = 32
+_RISCV_FPU_WIDTHS = (4, 8)
+
+
+def _riscv_fp_block_matches(
+    interior: dict[int, tuple], *, width: int, operation: str
+) -> bool:
+    """Prove exactly 32 FP transfers of one width at ``0..31 * width(sp)``."""
+    mnemonic = (
+        ("fsw" if width == 4 else "fsd")
+        if operation == "store"
+        else ("flw" if width == 4 else "fld")
+    )
+    if len(interior) != _RISCV_FRAME_WORDS or any(
+        op[0] != mnemonic or op[2] != 2 for op in interior.values()
+    ):
+        return False
+    accesses = riscv_fp_frame_accesses(interior, operation, 2)
+    return accesses == {index * width: {index} for index in range(_RISCV_FRAME_WORDS)}
+
+
+def riscv_fpu_save_prologue(
+    insns: dict[int, tuple], *, word: int
+) -> tuple[int, int] | None:
+    """Verify the optional FPU-first save block; return ``(fpu_reg_size, int_alloc_pc)``.
+
+    Integer-only prologues return ``(0, entry_pc)`` and leave the 32-word
+    integer frame-size check to the caller.  FPU prologues require an entry
+    ``addi sp, sp, -32 * F`` (``F in (4, 8)``), all 32 ``fsw``/``fsd`` stores
+    of ``f0..f31`` at ``0..31 * F(sp)``, and the immediately following
+    ``addi sp, sp, -32 * W`` integer allocation.
+    """
+    pcs = sorted(insns)
+    if not pcs:
+        return None
+    first = insns[pcs[0]]
+    if first[0] != "addi" or first[1:3] != (2, 2) or first[3] >= 0:
+        return None
+    fp_stores = {
+        pc for pc, op in insns.items() if op[0] in ("fsw", "fsd") and op[2] == 2
+    }
+    if not fp_stores:
+        return 0, pcs[0]
+    fpu_bytes = -first[3]
+    if fpu_bytes % _RISCV_FRAME_WORDS:
+        return None
+    fpu_reg_size = fpu_bytes // _RISCV_FRAME_WORDS
+    if fpu_reg_size not in _RISCV_FPU_WIDTHS:
+        return None
+    expected_int = ("addi", 2, 2, -_RISCV_FRAME_WORDS * word)
+    int_alloc_pc = next((pc for pc in pcs[1:] if insns[pc] == expected_int), None)
+    if int_alloc_pc is None:
+        return None
+    interior = {pc: insns[pc] for pc in pcs[1:] if pc < int_alloc_pc}
+    if not _riscv_fp_block_matches(interior, width=fpu_reg_size, operation="store"):
+        return None
+    if any(pc > int_alloc_pc for pc in fp_stores):
+        return None
+    if any(
+        pc not in (pcs[0], int_alloc_pc) and op[0] == "addi" and op[1:3] == (2, 2)
+        for pc, op in insns.items()
+    ):
+        return None
+    return fpu_reg_size, int_alloc_pc
+
+
+def riscv_fpu_restore_epilogue(
+    insns: dict[int, tuple], *, word: int
+) -> tuple[int, int | None, int | None] | None:
+    """Verify the optional FPU restore block; return ``(fpu_reg_size, int_pop_pc, fpu_pop_pc)``.
+
+    Integer-only epilogues return ``(0, None, None)`` and leave the single
+    32-word integer pop check to the caller.  FPU epilogues require the
+    32-word integer pop, all 32 ``flw``/``fld`` loads of ``f0..f31`` at
+    ``0..31 * F(sp)``, the matching ``addi sp, sp, +32 * F``, and ``mret``.
+    """
+    pcs = sorted(insns)
+    if not pcs:
+        return None
+    fp_loads = {
+        pc for pc, op in insns.items() if op[0] in ("flw", "fld") and op[2] == 2
+    }
+    if not fp_loads:
+        return 0, None, None
+    if len(pcs) < 35 or insns[pcs[-1]] != ("mret",):
+        return None
+    fpu_pop = insns[pcs[-2]]
+    if fpu_pop[0] != "addi" or fpu_pop[1:3] != (2, 2):
+        return None
+    fpu_bytes = fpu_pop[3]
+    if fpu_bytes % _RISCV_FRAME_WORDS:
+        return None
+    fpu_reg_size = fpu_bytes // _RISCV_FRAME_WORDS
+    if fpu_reg_size not in _RISCV_FPU_WIDTHS:
+        return None
+    int_pop_pc = pcs[-35]
+    if insns[int_pop_pc] != ("addi", 2, 2, _RISCV_FRAME_WORDS * word):
+        return None
+    interior = {pc: insns[pc] for pc in pcs[-34:-2]}
+    if not _riscv_fp_block_matches(interior, width=fpu_reg_size, operation="load"):
+        return None
+    if any(pc < int_pop_pc for pc in fp_loads):
+        return None
+    if any(
+        pc not in (int_pop_pc, pcs[-2]) and op[0] == "addi" and op[1:3] == (2, 2)
+        for pc, op in insns.items()
+    ):
+        return None
+    return fpu_reg_size, int_pop_pc, pcs[-2]
+
+
 def _select_riscv_context(elf: ElfImage, cpu: Cpu) -> StackContextSelection:
-    """Select and verify the RISC-V integer profile from compiled libcpu code."""
+    """Select and verify the RISC-V integer or FPU profile from compiled libcpu code."""
     context = _riscv_profile(cpu.isa)
     if context is None or not context.verified:
         return StackContextSelection.from_cpu(cpu, None, "unverified-port")
-    if not _riscv_verify_context_switch(elf):
+    fpu_reg_size = _riscv_verify_context_switch(elf)
+    if fpu_reg_size is None:
         return StackContextSelection.from_cpu(
             cpu, None, "unrecognizable-stack-frame-layout"
+        )
+    if fpu_reg_size > 0:
+        required = "d" if fpu_reg_size == 8 else "f"
+        if required not in cpu.extensions:
+            return StackContextSelection.from_cpu(
+                cpu, None, "unsupported-extension-context"
+            )
+        fpu_context = _riscv_fpu_profile(cpu.isa, fpu_reg_size)
+        if fpu_context is None or not fpu_context.verified:
+            return StackContextSelection.from_cpu(cpu, None, "unverified-port")
+        return StackContextSelection.from_cpu(
+            cpu,
+            fpu_context,
+            "ok",
+            (".riscv.attributes", "ELF e_flags", "compiled libcpu FPU save/restore"),
         )
     return StackContextSelection.from_cpu(
         cpu,
@@ -76,18 +208,31 @@ def _riscv_profile(isa: str | None) -> SavedStackContext | None:
     }.get(isa or "")
 
 
-def _riscv_verify_context_switch(elf: ElfImage) -> bool:
-    """Compare RT-Thread context-switch frame effects and restore control flow."""
+def _riscv_fpu_profile(isa: str | None, reg_size: int) -> SavedStackContext | None:
+    """Return the FPU saved-context profile for one ISA and FP register width."""
+    return {
+        ("riscv32", 4): RISCV32_FPU_S,
+        ("riscv32", 8): RISCV32_FPU_D,
+        ("riscv64", 4): RISCV64_FPU_S,
+        ("riscv64", 8): RISCV64_FPU_D,
+    }.get((isa or "", reg_size))
+
+
+def _riscv_verify_context_switch(elf: ElfImage) -> int | None:
+    """Compare context-switch frame effects and restore flow; return FP register width."""
     if elf.pointer_size not in (4, 8):
-        return False
+        return None
     word = elf.pointer_size
     try:
         switch = RiscvCodeParser(
             elf, "rt_hw_context_switch", "rt_hw_context_switch_exit"
         ).instructions()
-        frame_size = riscv_stack_frame_size(switch)
-        if frame_size != 32 * word:
-            return False
+        prologue = riscv_fpu_save_prologue(switch, word=word)
+        if prologue is None:
+            return None
+        switch_fpu_reg_size, _switch_int_alloc_pc = prologue
+        if switch_fpu_reg_size == 0 and riscv_stack_frame_size(switch) != 32 * word:
+            return None
         saves = riscv_slot_map(riscv_frame_accesses(switch, "store", 2))
         expected_saves = {
             1: {word, 0},
@@ -97,7 +242,7 @@ def _riscv_verify_context_switch(elf: ElfImage) -> bool:
             not offsets.issubset(saves.get(register, set()))
             for register, offsets in expected_saves.items()
         ):
-            return False
+            return None
         store, load = ("sd", "ld") if word == 8 else ("sw", "lw")
         old_sp = any(op == (store, 2, 10, 0) for op in switch.values())
         new_sp = {
@@ -108,16 +253,22 @@ def _riscv_verify_context_switch(elf: ElfImage) -> bool:
         # rt_hw_context_switch(from, to): the old SP is stored through a0 and
         # the next SP is loaded through a1; no current-thread symbol is read.
         if not old_sp or 0 not in new_sp:
-            return False
+            return None
         exit_address = elf.symbol_address("rt_hw_context_switch_exit")
         if exit_address is None or not any(
             op[0] == "jal" and op[1] == 0 and op[2] == exit_address
             for op in switch.values()
         ):
-            return False
+            return None
         restore = RiscvCodeParser(elf, "rt_hw_context_switch_exit").instructions(
             terminal=("mret",)
         )
+        epilogue = riscv_fpu_restore_epilogue(restore, word=word)
+        if epilogue is None:
+            return None
+        exit_fpu_reg_size, _exit_int_pop_pc, _exit_fpu_pop_pc = epilogue
+        if exit_fpu_reg_size != switch_fpu_reg_size:
+            return None
         loads = riscv_frame_accesses(restore, "load", 2)
         restored = riscv_slot_map(loads)
         # The restore path reloads LR from slot word; slot 0 is mepc and is
@@ -130,7 +281,7 @@ def _riscv_verify_context_switch(elf: ElfImage) -> bool:
             not offsets.issubset(restored.get(register, set()))
             for register, offsets in restored_expected.items()
         ):
-            return False
+            return None
         # The restore path reads mepc from slot 0, then restores x1 from slot 8.
         pc_load = next(
             (
@@ -140,7 +291,7 @@ def _riscv_verify_context_switch(elf: ElfImage) -> bool:
             ),
             None,
         )
-        return (
+        proven = (
             pc_load is not None
             and any(
                 op[0] == "csrw" and op[1] == 0x341 and op[2] == pc_load
@@ -149,17 +300,20 @@ def _riscv_verify_context_switch(elf: ElfImage) -> bool:
             and any(op[0] == "mret" for op in restore.values())
             and any(op == ("addi", 2, 2, 32 * word) for op in restore.values())
         )
+        return switch_fpu_reg_size if proven else None
     except (EvidenceError, StopIteration, ValueError, TypeError):
-        return False
+        return None
 
 
 def analyze_riscv_trap_profile(elf: ElfImage) -> RiscvTrapSpan | None:
     """Extract a verified M-mode ``trap_entry`` span and epc policy for RT-Thread."""
     if elf.pointer_size not in (4, 8):
         return None
-    if not _riscv_verify_context_switch(elf):
+    switch_fpu_reg_size = _riscv_verify_context_switch(elf)
+    if switch_fpu_reg_size is None:
         return None
     word = elf.pointer_size
+    switch_fpu_bytes = _RISCV_FRAME_WORDS * switch_fpu_reg_size
     trap_start = elf.symbol_address("trap_entry")
     if trap_start is None:
         return None
@@ -193,9 +347,20 @@ def analyze_riscv_trap_profile(elf: ElfImage) -> RiscvTrapSpan | None:
         return None
 
     pre_s0 = {pc: op for pc, op in insns.items() if pc <= mv_s0_pc}
-    frame_size = riscv_stack_frame_size(pre_s0)
-    if frame_size is None or frame_size < 32 * word or frame_size % 16 != 0:
+    prologue = riscv_fpu_save_prologue(pre_s0, word=word)
+    if prologue is None:
         return None
+    trap_fpu_reg_size, _trap_int_alloc_pc = prologue
+    trap_fpu_bytes = _RISCV_FRAME_WORDS * trap_fpu_reg_size
+    if trap_fpu_bytes != switch_fpu_bytes:
+        return None
+    if trap_fpu_reg_size > 0:
+        total_frame_bytes = 32 * word + trap_fpu_bytes
+    else:
+        frame_size = riscv_stack_frame_size(pre_s0)
+        if frame_size is None or frame_size < 32 * word or frame_size % 16 != 0:
+            return None
+        total_frame_bytes = frame_size
     saves = riscv_slot_map(riscv_frame_accesses(pre_s0, "store", 2))
     expected_gprs: dict[int, int] = {
         1: word,
@@ -257,7 +422,7 @@ def analyze_riscv_trap_profile(elf: ElfImage) -> RiscvTrapSpan | None:
 
     layout = RiscvTrapFrameLayout(
         frame_bytes=32 * word,
-        total_frame_bytes=frame_size,
+        total_frame_bytes=total_frame_bytes,
         reg_offsets=expected_gprs,
         epc_offset=epc_offset,
         mstatus_offset=mstatus_offset,

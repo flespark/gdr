@@ -217,7 +217,7 @@
         "tests/unit/freertos/test_backtrace_gdb.py"
       ]
     },
-    "src/freertos/backtrace/scheduler_seed.py": {
+    "src/freertos/backtrace/scheduler_seed_arm.py": {
       "tests": [
         "tests/unit/freertos/test_scheduler_switch.py",
         "tests/unit/freertos/test_scheduler_switch_fpu.py",
@@ -270,9 +270,14 @@
         "tests/unit/rtthread/test_riscv_scheduler_seed.py"
       ]
     },
-    "src/rtthread/backtrace/scheduler_seed.py": {
+    "src/rtthread/backtrace/scheduler_seed_arm.py": {
       "tests": [
         "tests/unit/rtthread/test_scheduler_switch.py",
+        "tests/unit/rtthread/test_backtrace_gdb.py"
+      ]
+    },
+    "src/rtthread/backtrace/scheduler_seed_riscv.py": {
+      "tests": [
         "tests/unit/rtthread/test_riscv_scheduler_seed.py",
         "tests/unit/rtthread/test_backtrace_gdb.py"
       ]

@@ -1,0 +1,111 @@
+diff --git a/bsp/qemu-virt64-riscv/rtconfig.h b/bsp/qemu-virt64-riscv/rtconfig.h
+index a737d41b..8ebb1732 100644
+--- a/bsp/qemu-virt64-riscv/rtconfig.h
++++ b/bsp/qemu-virt64-riscv/rtconfig.h
+@@ -51,6 +51,8 @@
+ #define ARCH_CPU_64BIT
+ #define ARCH_RISCV
+ #define ARCH_RISCV64
++#define ARCH_RISCV_FPU
++#define ARCH_RISCV_FPU_D
+ 
+ /* RT-Thread Components */
+ 
+diff --git a/libcpu/risc-v/virt64/cpuport.h b/libcpu/risc-v/virt64/cpuport.h
+index fa0776b5..9d516640 100644
+--- a/libcpu/risc-v/virt64/cpuport.h
++++ b/libcpu/risc-v/virt64/cpuport.h
+@@ -22,6 +22,21 @@
+ // error here, not portable
+ #endif
+ 
++#ifdef ARCH_RISCV_FPU
++#ifdef ARCH_RISCV_FPU_D
++#define FSTORE                  fsd
++#define FLOAD                   fld
++#define FREGBYTES               8
++#define rv_floatreg_t           rt_int64_t
++#endif
++#ifdef ARCH_RISCV_FPU_S
++#define FSTORE                  fsw
++#define FLOAD                   flw
++#define FREGBYTES               4
++#define rv_floatreg_t           rt_int32_t
++#endif
++#endif
++
+ #ifdef RISCV_U_MODE
+ #define RISCV_USER_ENTRY 0xFFFFFFE000000000ULL
+ #endif
+diff --git a/libcpu/risc-v/virt64/stack.h b/libcpu/risc-v/virt64/stack.h
+index 09179238..be891291 100644
+--- a/libcpu/risc-v/virt64/stack.h
++++ b/libcpu/risc-v/virt64/stack.h
+@@ -12,6 +12,7 @@
+ #define __STACK_H__
+ 
+ #include <rtthread.h>
++#include "cpuport.h"
+ struct rt_hw_stack_frame
+ {
+     rt_ubase_t epc;        /* epc - epc    - program counter                     */
+@@ -46,6 +47,40 @@ struct rt_hw_stack_frame
+     rt_ubase_t t4;         /* x29 - t4     - temporary register 4                */
+     rt_ubase_t t5;         /* x30 - t5     - temporary register 5                */
+     rt_ubase_t t6;         /* x31 - t6     - temporary register 6                */
++#ifdef ARCH_RISCV_FPU
++    rv_floatreg_t f0;
++    rv_floatreg_t f1;
++    rv_floatreg_t f2;
++    rv_floatreg_t f3;
++    rv_floatreg_t f4;
++    rv_floatreg_t f5;
++    rv_floatreg_t f6;
++    rv_floatreg_t f7;
++    rv_floatreg_t f8;
++    rv_floatreg_t f9;
++    rv_floatreg_t f10;
++    rv_floatreg_t f11;
++    rv_floatreg_t f12;
++    rv_floatreg_t f13;
++    rv_floatreg_t f14;
++    rv_floatreg_t f15;
++    rv_floatreg_t f16;
++    rv_floatreg_t f17;
++    rv_floatreg_t f18;
++    rv_floatreg_t f19;
++    rv_floatreg_t f20;
++    rv_floatreg_t f21;
++    rv_floatreg_t f22;
++    rv_floatreg_t f23;
++    rv_floatreg_t f24;
++    rv_floatreg_t f25;
++    rv_floatreg_t f26;
++    rv_floatreg_t f27;
++    rv_floatreg_t f28;
++    rv_floatreg_t f29;
++    rv_floatreg_t f30;
++    rv_floatreg_t f31;
++#endif
+     rt_ubase_t user_sp_exc_stack;    /* sscratch - user mode sp/exception stack  */
+ };
+ 
+diff --git a/libcpu/risc-v/virt64/startup_gcc.S b/libcpu/risc-v/virt64/startup_gcc.S
+--- a/libcpu/risc-v/virt64/startup_gcc.S
++++ b/libcpu/risc-v/virt64/startup_gcc.S
+@@ -41,9 +41,15 @@
+   la t0, trap_entry
+   csrw SRC_XTVEC, t0                # set Trap Vector Base Address Register
+ 
++#ifdef ARCH_RISCV_FPU
++  /* set to enable FPU */
++  li t0, XSTATUS_FS
++  csrs SRC_XSTATUS, t0
++#else
+   /* set to disable FPU */
+   li t0, XSTATUS_FS                 # close fpu
+   csrc SRC_XSTATUS, t0
++#endif
+ #ifdef RISCV_S_MODE
+   li t0, XSTATUS_PUM                # PUM has no effect
+   csrs SRC_XSTATUS, t0

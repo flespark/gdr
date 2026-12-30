@@ -532,8 +532,18 @@ def test_cached_firmware_fpu_verifier_matches_only_fpu_lanes(path):
     assert image is not None
     parsed = parse_cached_fixture_path(path)
     variant = parsed[3] if parsed is not None else path.parts[-2]
+    isa = cpu_of(image).isa
+    if isa in {"riscv32", "riscv64"}:
+        selected = select_context(image)
+        assert selected.reason == "ok"
+        assert selected.context is not None
+        if variant == "fpu":
+            assert selected.context.profile_id == f"rtthread/{isa}/fpu-d"
+            assert selected.context.fpu
+        else:
+            assert not selected.context.fpu
+        return
     if variant in {"fpu", "softfp"}:
-        isa = cpu_of(image).isa
         verifier = _FPU_VERIFIERS.get(isa or "")
         assert verifier is not None, isa
         assert verifier(image), isa
@@ -1745,3 +1755,539 @@ def test_port_instructions_refuse_other_undecodable_and_excess_instruction_spans
         == 256
     )
     assert _port_instructions(limited_elf, "over_257", None, decode_thumb) is None
+
+
+def _rv_fpu_save_insns(width: int, word: int) -> dict[int, tuple]:
+    insns: dict[int, tuple] = {0x1000: ("addi", 2, 2, -32 * width)}
+    pc = 0x1004
+    for index in range(32):
+        insns[pc] = ("fsw" if width == 4 else "fsd", index, 2, index * width)
+        pc += 4
+    insns[pc] = ("addi", 2, 2, -32 * word)
+    pc += 4
+    insns[pc] = ("sw" if word == 4 else "sd", 1, 2, word)
+    return insns
+
+
+def _rv_fpu_restore_insns(width: int, word: int) -> dict[int, tuple]:
+    insns: dict[int, tuple] = {0x1000: ("addi", 2, 2, 32 * word)}
+    pc = 0x1004
+    for index in range(32):
+        insns[pc] = ("flw" if width == 4 else "fld", index, 2, index * width)
+        pc += 4
+    insns[pc] = ("addi", 2, 2, 32 * width)
+    pc += 4
+    insns[pc] = ("mret",)
+    return insns
+
+
+@pytest.mark.parametrize(("width", "word"), [(4, 4), (4, 8), (8, 4), (8, 8)])
+def test_riscv_fpu_block_helpers_accept_both_widths(width: int, word: int) -> None:
+    from rtthread.stack_frame_profile import (
+        riscv_fpu_restore_epilogue,
+        riscv_fpu_save_prologue,
+    )
+
+    save = _rv_fpu_save_insns(width, word)
+    save_result = riscv_fpu_save_prologue(save, word=word)
+    assert save_result == (width, 0x1004 + 32 * 4)
+    assert save_result is not None and isinstance(save_result[0], int)
+    restore = _rv_fpu_restore_insns(width, word)
+    int_pop_pc = 0x1000
+    fpu_pop_pc = 0x1004 + 32 * 4
+    restore_result = riscv_fpu_restore_epilogue(restore, word=word)
+    assert restore_result == (width, int_pop_pc, fpu_pop_pc)
+    assert restore_result is not None and isinstance(restore_result[0], int)
+
+
+def test_riscv_fpu_save_prologue_rejects_malformed_blocks() -> None:
+    from rtthread.stack_frame_profile import riscv_fpu_save_prologue
+
+    assert riscv_fpu_save_prologue({}, word=8) is None
+    assert riscv_fpu_save_prologue({0x1000: ("nop",)}, word=8) is None
+    assert riscv_fpu_save_prologue({0x1000: ("addi", 2, 0, -128)}, word=8) is None
+    assert riscv_fpu_save_prologue({0x1000: ("addi", 2, 2, 0)}, word=8) is None
+    assert riscv_fpu_save_prologue(
+        {0x1000: ("addi", 2, 2, -128), 0x1004: ("sd", 1, 2, 8)}, word=8
+    ) == (0, 0x1000)
+
+    assert (
+        riscv_fpu_save_prologue(
+            {0x1000: ("addi", 2, 2, -100), 0x1004: ("fsd", 1, 2, 0)}, word=8
+        )
+        is None
+    )
+    assert (
+        riscv_fpu_save_prologue(
+            {0x1000: ("addi", 2, 2, -64), 0x1004: ("fsd", 1, 2, 0)}, word=8
+        )
+        is None
+    )
+
+    missing_alloc = {
+        pc: op
+        for pc, op in _rv_fpu_save_insns(8, 8).items()
+        if op[0] != "addi" or op[3] != -256 or pc == 0x1000
+    }
+    assert riscv_fpu_save_prologue(missing_alloc, word=8) is None
+
+    base = _rv_fpu_save_insns(8, 8)
+    truncated = dict(base)
+    truncated.pop(0x1004 + 4 * 31)
+    assert riscv_fpu_save_prologue(truncated, word=8) is None
+
+    wrong_mnemonic = dict(base)
+    wrong_mnemonic[0x1004] = ("fld", 0, 2, 0)
+    assert riscv_fpu_save_prologue(wrong_mnemonic, word=8) is None
+
+    wrong_base = dict(base)
+    wrong_base[0x1004] = ("fsd", 0, 10, 0)
+    assert riscv_fpu_save_prologue(wrong_base, word=8) is None
+
+    wrong_offset = dict(base)
+    wrong_offset[0x1004] = ("fsd", 0, 2, 8)
+    assert riscv_fpu_save_prologue(wrong_offset, word=8) is None
+
+    extra_store = dict(base)
+    extra_store[0x1004 + 32 * 4 + 4] = ("fsd", 0, 2, 0)
+    assert riscv_fpu_save_prologue(extra_store, word=8) is None
+
+    extra_adjust = dict(base)
+    extra_adjust[0x1004 + 32 * 4 + 4] = ("addi", 2, 2, -8)
+    assert riscv_fpu_save_prologue(extra_adjust, word=8) is None
+
+    zero_adjust = dict(base)
+    zero_adjust[0x1004 + 32 * 4 + 4] = ("addi", 2, 2, 0)
+    assert riscv_fpu_save_prologue(zero_adjust, word=8) is None
+
+    duplicate = dict(base)
+    duplicate.pop(0x1004 + 32 * 4)
+    duplicate[0x1004 + 32 * 4 + 4] = ("addi", 2, 2, -256)
+    duplicate[0x1004 + 32 * 4] = ("fsd", 0, 2, 0)
+    assert riscv_fpu_save_prologue(duplicate, word=8) is None
+
+    out_of_order = {0x1000: ("addi", 2, 2, -256)}
+    out_of_order[0x1004] = ("addi", 2, 2, -256)
+    for index in range(32):
+        out_of_order[0x1008 + index * 4] = ("fsd", index, 2, index * 8)
+    out_of_order[0x1008 + 32 * 4] = ("addi", 2, 2, -256)
+    assert riscv_fpu_save_prologue(out_of_order, word=8) is None
+
+
+def test_riscv_fpu_restore_epilogue_rejects_malformed_blocks() -> None:
+    from rtthread.stack_frame_profile import riscv_fpu_restore_epilogue
+
+    assert riscv_fpu_restore_epilogue({}, word=8) is None
+    assert riscv_fpu_restore_epilogue({0x1000: ("mret",)}, word=8) == (
+        0,
+        None,
+        None,
+    )
+    assert riscv_fpu_restore_epilogue({0x1000: ("fld", 1, 2, 0)}, word=8) is None
+
+    base = _rv_fpu_restore_insns(8, 8)
+    not_mret = dict(base)
+    not_mret[max(base)] = ("ret",)
+    assert riscv_fpu_restore_epilogue(not_mret, word=8) is None
+
+    not_addi = dict(base)
+    not_addi[max(base) - 4] = ("nop",)
+    assert riscv_fpu_restore_epilogue(not_addi, word=8) is None
+
+    bad_pop_regs = dict(base)
+    bad_pop_regs[max(base) - 4] = ("addi", 2, 0, 256)
+    assert riscv_fpu_restore_epilogue(bad_pop_regs, word=8) is None
+
+    zero_pop = dict(base)
+    zero_pop[max(base) - 4] = ("addi", 2, 2, 0)
+    assert riscv_fpu_restore_epilogue(zero_pop, word=8) is None
+
+    negative_pop = dict(base)
+    negative_pop[max(base) - 4] = ("addi", 2, 2, -256)
+    assert riscv_fpu_restore_epilogue(negative_pop, word=8) is None
+
+    bad_multiple = dict(base)
+    bad_multiple[max(base) - 4] = ("addi", 2, 2, 100)
+    assert riscv_fpu_restore_epilogue(bad_multiple, word=8) is None
+
+    bad_width = dict(base)
+    bad_width[max(base) - 4] = ("addi", 2, 2, 64)
+    assert riscv_fpu_restore_epilogue(bad_width, word=8) is None
+
+    bad_int_pop = dict(base)
+    bad_int_pop[0x1000] = ("nop",)
+    assert riscv_fpu_restore_epilogue(bad_int_pop, word=8) is None
+
+    truncated = dict(base)
+    truncated.pop(0x1004 + 4 * 31)
+    assert riscv_fpu_restore_epilogue(truncated, word=8) is None
+
+    wrong_mnemonic = dict(base)
+    wrong_mnemonic[0x1004] = ("fsd", 0, 2, 0)
+    assert riscv_fpu_restore_epilogue(wrong_mnemonic, word=8) is None
+
+    wrong_base = dict(base)
+    wrong_base[0x1004] = ("fld", 0, 10, 0)
+    assert riscv_fpu_restore_epilogue(wrong_base, word=8) is None
+
+    wrong_offset = dict(base)
+    wrong_offset[0x1004] = ("fld", 0, 2, 8)
+    assert riscv_fpu_restore_epilogue(wrong_offset, word=8) is None
+
+    early_load = {pc + 4: op for pc, op in base.items()}
+    early_load[0x1000] = ("fld", 1, 2, 0)
+    assert riscv_fpu_restore_epilogue(early_load, word=8) is None
+
+    extra_adjust = {pc + 4: op for pc, op in base.items()}
+    extra_adjust[0x1000] = ("addi", 2, 2, 0)
+    assert riscv_fpu_restore_epilogue(extra_adjust, word=8) is None
+
+
+def _fill_rv_nops(elf: ElfImage) -> ElfImage:
+    buf = bytearray(elf.sections[0].data)
+    for off in range(0, len(buf), 4):
+        if int.from_bytes(buf[off : off + 4], "little") == 0:
+            buf[off : off + 4] = (0x13).to_bytes(4, "little")
+    return replace(
+        elf,
+        sections=(replace(elf.sections[0], data=bytes(buf)), *elf.sections[1:]),
+    )
+
+
+def test_riscv_fpu_profile_selection_gates_and_trap_layout() -> None:
+    from rtthread.backtrace.unwind import (
+        RISCV32_FPU_D,
+        RISCV32_FPU_S,
+        RISCV64_FPU_D,
+        RISCV64_FPU_S,
+    )
+    from rtthread.stack_frame_profile import (
+        _riscv_verify_context_switch,
+        analyze_riscv_trap_profile,
+    )
+    from tests.unit.rtthread.test_riscv_scheduler_switch import (
+        _synthetic_rtthread_elf,
+    )
+
+    fpu64 = _fill_rv_nops(
+        _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc", switch_fpu_reg_size=8)
+    )
+    assert _riscv_verify_context_switch(fpu64) == 8
+    selected = select_context(fpu64)
+    assert selected.reason == "ok" and selected.context == RISCV64_FPU_D
+    assert selected.context.verified is True
+    assert selected.context.sp_offset == 512
+    assert selected.context.context_span == (0, 512)
+    assert selected.context.fpu is True
+    assert selected.evidence == (
+        ".riscv.attributes",
+        "ELF e_flags",
+        "compiled libcpu FPU save/restore",
+    )
+
+    span = analyze_riscv_trap_profile(fpu64)
+    assert span is not None
+    assert span.layout.frame_bytes == 256
+    assert span.layout.total_frame_bytes == 512
+    assert span.layout.epc_offset == 0
+    assert span.layout.mstatus_offset == 16
+    assert span.layout.reg_offsets == {1: 8, **{r: r * 8 for r in range(4, 32)}}
+
+    integer64 = _fill_rv_nops(_synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc"))
+    assert _riscv_verify_context_switch(integer64) == 0
+    assert (
+        select_context(integer64).context
+        == __import__(
+            "rtthread.backtrace.unwind", fromlist=["RISCV64_INTEGER"]
+        ).RISCV64_INTEGER
+    )
+
+    fpu32s = _fill_rv_nops(
+        _synthetic_rtthread_elf(xlen=32, epc_mode="stacked-epc", switch_fpu_reg_size=4)
+    )
+    assert _riscv_verify_context_switch(fpu32s) == 4
+    assert select_context(fpu32s).reason == "unverified-port"
+    assert RISCV32_FPU_S.verified is False and RISCV32_FPU_D.verified is False
+    assert RISCV64_FPU_S.verified is False
+
+    fpu32d = _fill_rv_nops(
+        _synthetic_rtthread_elf(xlen=32, epc_mode="stacked-epc", switch_fpu_reg_size=8)
+    )
+    assert select_context(fpu32d).reason == "unverified-port"
+    fpu64s = _fill_rv_nops(
+        _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc", switch_fpu_reg_size=4)
+    )
+    assert select_context(fpu64s).reason == "unverified-port"
+
+    no_ext_d = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=8,
+            attributes_extensions="",
+        )
+    )
+    assert select_context(no_ext_d).reason == "unsupported-extension-context"
+    no_ext_s = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=4,
+            attributes_extensions="",
+        )
+    )
+    assert select_context(no_ext_s).reason == "unsupported-extension-context"
+    no_ext_32 = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=32,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=4,
+            attributes_extensions="",
+        )
+    )
+    assert select_context(no_ext_32).reason == "unsupported-extension-context"
+
+    wrong_exit = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=8,
+            exit_fpu_reg_size=4,
+        )
+    )
+    assert _riscv_verify_context_switch(wrong_exit) is None
+    assert select_context(wrong_exit).reason == "unrecognizable-stack-frame-layout"
+    integer_exit = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=8,
+            exit_fpu_reg_size=0,
+        )
+    )
+    assert _riscv_verify_context_switch(integer_exit) is None
+
+    trap_mismatch = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=8,
+            trap_fpu_reg_size=0,
+        )
+    )
+    assert _riscv_verify_context_switch(trap_mismatch) == 8
+    assert analyze_riscv_trap_profile(trap_mismatch) is None
+    trap_width = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=8,
+            trap_fpu_reg_size=4,
+        )
+    )
+    assert analyze_riscv_trap_profile(trap_width) is None
+    switch_integer_trap_fpu = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=0,
+            trap_fpu_reg_size=8,
+        )
+    )
+    assert analyze_riscv_trap_profile(switch_integer_trap_fpu) is None
+
+
+def test_cached_rtthread_fpu_elf_selects_live_fpu_profile() -> None:
+    from pathlib import Path
+
+    from rtthread.stack_frame_profile import analyze_riscv_trap_profile
+
+    path = Path("ci/.cache/fixtures/rtthread/rv64/4.1.1/fpu/rtthread.elf")
+    if not path.is_file():
+        pytest.skip("rv64 4.1.1 fpu fixture not cached")
+    elf = ElfImage.from_bytes(path.read_bytes())
+    assert elf is not None
+    selection = select_context(elf)
+    assert selection.reason == "ok"
+    assert selection.context is not None
+    assert selection.context.profile_id == "rtthread/riscv64/fpu-d"
+    span = analyze_riscv_trap_profile(elf)
+    assert span is not None
+    assert span.layout.frame_bytes == 256
+    assert span.layout.total_frame_bytes == 512
+
+
+def test_riscv_verify_context_switch_and_trap_reject_malformed_blocks() -> None:
+    from rtthread.stack_frame_profile import (
+        _riscv_verify_context_switch,
+        analyze_riscv_trap_profile,
+    )
+    from tests.unit.rtthread.test_riscv_scheduler_switch import (
+        _encode_i,
+        _synthetic_rtthread_elf,
+    )
+
+    def _patch_words(elf: ElfImage, offset: int, words: list[int]) -> ElfImage:
+        text_sec = elf.sections[0]
+        buf = bytearray(text_sec.data)
+        for index, word in enumerate(words):
+            buf[offset + index * 4 : offset + (index + 1) * 4] = (
+                word & 0xFFFFFFFF
+            ).to_bytes(4, "little")
+        return replace(
+            elf,
+            sections=(replace(text_sec, data=bytes(buf)), *elf.sections[1:]),
+        )
+
+    nop = _encode_i(19, 0, 0, 0, 0)
+    integer = _fill_rv_nops(_synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc"))
+    wrong_frame = _patch_words(integer, 0x84, [_encode_i(19, 2, 0, 2, -4)])
+    assert _riscv_verify_context_switch(wrong_frame) is None
+
+    fpu = _fill_rv_nops(
+        _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc", switch_fpu_reg_size=8)
+    )
+    assert _riscv_verify_context_switch(fpu) == 8
+    assert analyze_riscv_trap_profile(fpu) is not None
+
+    bad_exit = _patch_words(fpu, 0x288, [nop])
+    assert _riscv_verify_context_switch(bad_exit) is None
+
+    bad_trap_entry = _patch_words(fpu, 0x404, [nop])
+    assert _riscv_verify_context_switch(bad_trap_entry) == 8
+    assert analyze_riscv_trap_profile(bad_trap_entry) is None
+
+
+def test_riscv_fpu_profile_lookup_and_selection_extension_gate(monkeypatch) -> None:
+    from rtthread import stack_frame_profile as profiles
+    from rtthread.backtrace.unwind import (
+        RISCV32_FPU_D,
+        RISCV32_FPU_S,
+        RISCV64_FPU_D,
+        RISCV64_FPU_S,
+        RISCV64_INTEGER,
+    )
+    from tests.unit.rtthread.test_riscv_scheduler_switch import (
+        _synthetic_rtthread_elf,
+    )
+
+    assert profiles._riscv_fpu_profile("riscv32", 4) == RISCV32_FPU_S
+    assert profiles._riscv_fpu_profile("riscv32", 8) == RISCV32_FPU_D
+    assert profiles._riscv_fpu_profile("riscv64", 4) == RISCV64_FPU_S
+    assert profiles._riscv_fpu_profile("riscv64", 8) == RISCV64_FPU_D
+    assert profiles._riscv_fpu_profile("riscv32", 2) is None
+    assert profiles._riscv_fpu_profile("riscv64", 16) is None
+    assert profiles._riscv_fpu_profile(None, 8) is None
+    assert profiles._riscv_fpu_profile("armv7-m", 4) is None
+
+    # A D-extension-only attribute string must satisfy the FPU_D requirement;
+    # the F-only string must satisfy FPU_S and reject FPU_D.
+    d_only = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=8,
+            attributes_extensions="_d2p2",
+        )
+    )
+    selected = select_context(d_only)
+    assert selected.reason == "ok" and selected.context == RISCV64_FPU_D
+    f_only = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=4,
+            attributes_extensions="_f2p2",
+        )
+    )
+    assert select_context(f_only).reason == "unverified-port"
+    f_only_d_code = _fill_rv_nops(
+        _synthetic_rtthread_elf(
+            xlen=64,
+            epc_mode="stacked-epc",
+            switch_fpu_reg_size=8,
+            attributes_extensions="_f2p2",
+        )
+    )
+    assert select_context(f_only_d_code).reason == "unsupported-extension-context"
+
+    # A non-zero unexpected width still enters the FPU branch and fails closed.
+    monkeypatch.setattr(profiles, "_riscv_verify_context_switch", lambda _elf: 1)
+    from core.elf import Cpu
+
+    cpu = Cpu(
+        "riscv64", "riscv", "ok", "lp64", frozenset({"i", "m", "a", "f", "d", "zicsr"})
+    )
+    image = replace(d_only, anchors=())
+    fpu_selection = profiles._select_riscv_context(image, cpu)
+    assert fpu_selection.reason in {"unverified-port", "unsupported-extension-context"}
+    assert fpu_selection.context is None
+    integer_context = profiles._riscv_profile("riscv64")
+    assert integer_context == RISCV64_INTEGER
+
+
+def test_riscv_verify_context_switch_malformed_control_flow() -> None:
+    from core.insn_riscv import RiscvCodeParser
+    from rtthread.stack_frame_profile import _riscv_verify_context_switch
+    from tests.unit.rtthread.test_riscv_scheduler_switch import (
+        _TEXT_BASE,
+        _encode_i,
+        _synthetic_rtthread_elf,
+    )
+
+    def _patch_words(elf: ElfImage, offset: int, words: list[int]) -> ElfImage:
+        text_sec = elf.sections[0]
+        buf = bytearray(text_sec.data)
+        for index, word in enumerate(words):
+            buf[offset + index * 4 : offset + (index + 1) * 4] = (
+                word & 0xFFFFFFFF
+            ).to_bytes(4, "little")
+        return replace(
+            elf,
+            sections=(replace(text_sec, data=bytes(buf)), *elf.sections[1:]),
+        )
+
+    nop = _encode_i(19, 0, 0, 0, 0)
+    integer = _fill_rv_nops(_synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc"))
+    assert _riscv_verify_context_switch(integer) == 0
+
+    extra_sp_alloc = _patch_words(integer, 0x90, [_encode_i(19, 2, 0, 2, -4)])
+    assert _riscv_verify_context_switch(extra_sp_alloc) is None
+
+    fpu = _fill_rv_nops(
+        _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc", switch_fpu_reg_size=8)
+    )
+    assert _riscv_verify_context_switch(fpu) == 8
+
+    exit_address = fpu.symbol_address("rt_hw_context_switch_exit")
+    assert exit_address is not None
+    switch = RiscvCodeParser(
+        fpu, "rt_hw_context_switch", "rt_hw_context_switch_exit"
+    ).instructions(terminal=("jal",))
+    switch_pcs = sorted(switch)
+    tail_pc = switch_pcs[-1] - _TEXT_BASE
+    exit_base = exit_address - _TEXT_BASE
+    non_tail = _patch_words(
+        fpu, tail_pc, [_encode_j_ra(exit_address - (_TEXT_BASE + tail_pc))]
+    )
+    assert _riscv_verify_context_switch(non_tail) is None
+
+    bad_new_sp = _patch_words(
+        fpu, switch_pcs[-2] - _TEXT_BASE, [_encode_i(3, 10, 3, 11, 0)]
+    )
+    assert _riscv_verify_context_switch(bad_new_sp) is None
+
+    assert exit_base > 0
+    missing_x4 = _patch_words(fpu, 0x214, [nop])
+    assert _riscv_verify_context_switch(missing_x4) is None
+
+
+def _encode_j_ra(offset: int) -> int:
+    return (
+        (((offset >> 20) & 1) << 31)
+        | (((offset >> 1) & 0x3FF) << 21)
+        | (((offset >> 11) & 1) << 20)
+        | (((offset >> 12) & 0xFF) << 12)
+        | (1 << 7)
+        | 111
+    )

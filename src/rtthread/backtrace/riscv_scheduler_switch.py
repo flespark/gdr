@@ -3,8 +3,9 @@
 The module verifies ``rt_hw_context_switch_to``, ``rt_hw_context_switch``,
 ``rt_hw_context_switch_exit``, ``trap_entry``, and ``spurious_interrupt`` from
 the loaded ELF via :mod:`core.insn_riscv`, distinguishing ``virt64``
-(``stacked-epc``) from ``e310`` (``deferred-mepc``) and refusing SMP, FPU, or
-signal-stack variants.
+(``stacked-epc``) from ``e310`` (``deferred-mepc``), proving the optional
+``ARCH_RISCV_FPU`` two-segment FPU stacking, and refusing SMP or signal-stack
+variants.
 """
 
 from __future__ import annotations
@@ -26,7 +27,11 @@ from core.insn_riscv import (
     riscv_written_register,
 )
 
-from ..stack_frame_profile import analyze_riscv_trap_profile
+from ..stack_frame_profile import (
+    analyze_riscv_trap_profile,
+    riscv_fpu_restore_epilogue,
+    riscv_fpu_save_prologue,
+)
 
 RV32_PROFILE_ID = "rtthread/rv32/riscv-mtvec-v1"
 RV64_PROFILE_ID = "rtthread/rv64/riscv-mtvec-v1"
@@ -102,6 +107,11 @@ class RiscvSchedulerProfile:
     switch_saved_slots: tuple[tuple[int, int, int], ...]
     trap_saved_slots: tuple[tuple[int, int, int], ...]
     stages: dict[int, RiscvSchedulerStage]
+    fpu_bytes: int = 0
+    switch_int_alloc_pc: int | None = None
+    trap_int_alloc_pc: int | None = None
+    exit_int_pop_pc: int | None = None
+    exit_fpu_pop_pc: int | None = None
 
 
 def _expected_gpr_slots(word: int) -> dict[int, int]:
@@ -158,7 +168,18 @@ def _verify_switch_to(
 
 def _verify_context_switch(
     elf: ElfImage, word: int, exit_start: int
-) -> tuple[dict[int, tuple], int, int, int, tuple[tuple[int, int, int], ...]] | str:
+) -> (
+    tuple[
+        dict[int, tuple],
+        int,
+        int,
+        int,
+        tuple[tuple[int, int, int], ...],
+        int,
+        int,
+    ]
+    | str
+):
     try:
         insns = RiscvCodeParser(
             elf, "rt_hw_context_switch", "rt_hw_context_switch_exit"
@@ -170,10 +191,18 @@ def _verify_context_switch(
         return "scheduler-profile-mismatch:rt_hw_context_switch:length"
     load_op = "ld" if word == 8 else "lw"
     store_op = "sd" if word == 8 else "sw"
-    if insns[pcs[0]] != ("addi", 2, 2, -_FRAME_WORDS * word):
+    first = insns[pcs[0]]
+    if first[0] != "addi" or first[1:3] != (2, 2) or first[3] >= 0:
         return "scheduler-profile-mismatch:rt_hw_context_switch:entry"
-    if riscv_stack_frame_size(insns) != _FRAME_WORDS * word:
-        return "scheduler-profile-mismatch:rt_hw_context_switch:frame-size"
+    prologue = riscv_fpu_save_prologue(insns, word=word)
+    if prologue is None:
+        return "scheduler-profile-mismatch:rt_hw_context_switch:fpu-stacking"
+    fpu_reg_size, int_alloc_pc = prologue
+    if fpu_reg_size == 0:
+        if first != ("addi", 2, 2, -_FRAME_WORDS * word):
+            return "scheduler-profile-mismatch:rt_hw_context_switch:entry"
+        if riscv_stack_frame_size(insns) != _FRAME_WORDS * word:
+            return "scheduler-profile-mismatch:rt_hw_context_switch:frame-size"
     if any(op[0] == "jal" and op[1] == 1 for op in insns.values()):
         return "scheduler-profile-mismatch:rt_hw_context_switch:call"
 
@@ -218,12 +247,20 @@ def _verify_context_switch(
     )
     if saved_slots is None:
         return "scheduler-profile-mismatch:rt_hw_context_switch:preserved-slots"
-    return insns, store_from_pc, a0_clobber_pc, load_to_pc, saved_slots
+    return (
+        insns,
+        store_from_pc,
+        a0_clobber_pc,
+        load_to_pc,
+        saved_slots,
+        fpu_reg_size,
+        int_alloc_pc,
+    )
 
 
 def _verify_context_switch_exit(
     elf: ElfImage, word: int
-) -> tuple[dict[int, tuple], int, int] | str:
+) -> tuple[dict[int, tuple], int, int, int, int | None, int | None] | str:
     try:
         insns = RiscvCodeParser(elf, "rt_hw_context_switch_exit").instructions(
             terminal=("mret",)
@@ -233,9 +270,17 @@ def _verify_context_switch_exit(
     pcs = sorted(insns)
     if len(pcs) < 10 or insns[pcs[-1]] != ("mret",):
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:terminal"
-    pop_pc = pcs[-2]
-    if insns[pop_pc] != ("addi", 2, 2, _FRAME_WORDS * word):
-        return "scheduler-profile-mismatch:rt_hw_context_switch_exit:sp-pop"
+    epilogue = riscv_fpu_restore_epilogue(insns, word=word)
+    if epilogue is None:
+        return "scheduler-profile-mismatch:rt_hw_context_switch_exit:fpu-stacking"
+    fpu_reg_size, int_pop_pc, fpu_pop_pc = epilogue
+    if fpu_reg_size == 0:
+        pop_pc = pcs[-2]
+        if insns[pop_pc] != ("addi", 2, 2, _FRAME_WORDS * word):
+            return "scheduler-profile-mismatch:rt_hw_context_switch_exit:sp-pop"
+    else:
+        assert int_pop_pc is not None and fpu_pop_pc is not None
+        pop_pc = int_pop_pc
     if any(op[0] == "jal" for op in insns.values()):
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:call"
     load_op = "ld" if word == 8 else "lw"
@@ -259,7 +304,14 @@ def _verify_context_switch_exit(
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:mepc"
     if 2 * word not in loads:
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:mstatus"
-    return insns, pop_pc, pcs[-1]
+    return (
+        insns,
+        pop_pc,
+        pcs[-1],
+        fpu_reg_size,
+        int_pop_pc if fpu_reg_size else None,
+        fpu_pop_pc if fpu_reg_size else None,
+    )
 
 
 def _verify_trap_and_spurious(
@@ -290,7 +342,8 @@ def _verify_trap_and_spurious(
     if len(trap_pcs) < 12 or not spurious_pcs:
         return "scheduler-profile-mismatch:trap_entry:length"
     store_op = "sd" if word == 8 else "sw"
-    if trap_insns[trap_pcs[0]] != ("addi", 2, 2, -_FRAME_WORDS * word):
+    first_trap = trap_insns[trap_pcs[0]]
+    if first_trap[0] != "addi" or first_trap[1:3] != (2, 2) or first_trap[3] >= 0:
         return "scheduler-profile-mismatch:trap_entry:entry"
 
     mv_s0_pc = next(
@@ -323,8 +376,15 @@ def _verify_trap_and_spurious(
     call_end = mv_sp_pc
 
     pre_s0 = {pc: trap_insns[pc] for pc in trap_pcs if pc <= mv_s0_pc}
-    if riscv_stack_frame_size(pre_s0) != _FRAME_WORDS * word:
-        return "scheduler-profile-mismatch:trap_entry:frame-size"
+    prologue = riscv_fpu_save_prologue(pre_s0, word=word)
+    if prologue is None:
+        return "scheduler-profile-mismatch:trap_entry:fpu-stacking"
+    trap_fpu_reg_size, trap_int_alloc_pc = prologue
+    if trap_fpu_reg_size == 0:
+        if first_trap != ("addi", 2, 2, -_FRAME_WORDS * word):
+            return "scheduler-profile-mismatch:trap_entry:entry"
+        if riscv_stack_frame_size(pre_s0) != _FRAME_WORDS * word:
+            return "scheduler-profile-mismatch:trap_entry:frame-size"
     pre_saves = riscv_slot_map(riscv_frame_accesses(pre_s0, "store", 2))
     for reg, offset in _expected_gpr_slots(word).items():
         if offset not in pre_saves.get(reg, set()):
@@ -446,13 +506,31 @@ def _verify_trap_and_spurious(
 
     # Verify spurious_interrupt matches stacked-epc tail or deferred-mepc restore.
     spurious_mret_pc: int | None = None
+    spurious_fpu_reg_size = 0
+    spurious_int_pop_pc: int | None = None
+    spurious_fpu_pop_pc: int | None = None
     if epc_mode == "stacked-epc":
         if spurious_insns[spurious_pcs[-1]] != ("jal", 0, exit_start):
             return "scheduler-profile-mismatch:spurious_interrupt:tail"
     else:
         if len(spurious_pcs) < 6 or spurious_insns[spurious_pcs[-1]] != ("mret",):
             return "scheduler-profile-mismatch:spurious_interrupt:terminal"
-        if spurious_insns[spurious_pcs[-2]] != ("addi", 2, 2, _FRAME_WORDS * word):
+        spurious_epilogue = riscv_fpu_restore_epilogue(spurious_insns, word=word)
+        if spurious_epilogue is None:
+            return "scheduler-profile-mismatch:spurious_interrupt:fpu-stacking"
+        (
+            spurious_fpu_reg_size,
+            spurious_int_pop_pc,
+            spurious_fpu_pop_pc,
+        ) = spurious_epilogue
+        if spurious_fpu_reg_size != trap_fpu_reg_size:
+            return "scheduler-profile-mismatch:spurious_interrupt:fpu-stacking"
+        if spurious_fpu_reg_size == 0 and spurious_insns[spurious_pcs[-2]] != (
+            "addi",
+            2,
+            2,
+            _FRAME_WORDS * word,
+        ):
             return "scheduler-profile-mismatch:spurious_interrupt:sp-pop"
         spurious_loads = riscv_frame_accesses(spurious_insns, "load", 2)
         spurious_restored = riscv_slot_map(spurious_loads)
@@ -479,9 +557,14 @@ def _verify_trap_and_spurious(
         "spurious_pc": spurious_pc,
         "spurious_end": _insn_end(elf, spurious_pcs[-1]),
         "spurious_mret_pc": spurious_mret_pc,
+        "spurious_fpu_reg_size": spurious_fpu_reg_size,
+        "spurious_int_pop_pc": spurious_int_pop_pc,
+        "spurious_fpu_pop_pc": spurious_fpu_pop_pc,
         "trap_pcs": trap_pcs,
         "spurious_pcs": spurious_pcs,
         "saved_slots": saved_slots,
+        "trap_fpu_reg_size": trap_fpu_reg_size,
+        "trap_int_alloc_pc": trap_int_alloc_pc,
     }
     return info, tuple(trap_pcs + spurious_pcs)
 
@@ -492,8 +575,10 @@ def _build_stage_map(
     switch_to_entry_pc: int,
     switch_insns: dict[int, tuple],
     switch_load_to_pc: int,
+    switch_fpu_limit: int | None,
     exit_insns: dict[int, tuple],
     exit_pop_pc: int,
+    exit_fpu_window: tuple[int, int] | None,
     trap_info: dict[str, object],
 ) -> dict[int, RiscvSchedulerStage]:
     stages: dict[int, RiscvSchedulerStage] = {}
@@ -529,6 +614,15 @@ def _build_stage_map(
                 function="rt_hw_context_switch",
                 detail="rt_hw_context_switch entry on outgoing thread stack (rt_current_thread already updated)",
             )
+        elif switch_fpu_limit is not None and pc <= switch_fpu_limit:
+            stages[pc] = RiscvSchedulerStage(
+                name="context-switch-fpu-saving",
+                owner="old",
+                seed="live-prologue",
+                pc=pc,
+                function="rt_hw_context_switch",
+                detail="rt_hw_context_switch saving outgoing FPU registers prior to integer GPR save",
+            )
         elif pc <= switch_load_to_pc:
             stages[pc] = RiscvSchedulerStage(
                 name="context-switch-saving",
@@ -549,7 +643,19 @@ def _build_stage_map(
             )
 
     for pc in sorted(exit_insns):
-        if pc <= exit_pop_pc:
+        if (
+            exit_fpu_window is not None
+            and exit_fpu_window[0] < pc <= exit_fpu_window[1]
+        ):
+            stages[pc] = RiscvSchedulerStage(
+                name="restore-fpu-window",
+                owner="new",
+                seed="restore-frame",
+                pc=pc,
+                function="rt_hw_context_switch_exit",
+                detail="rt_hw_context_switch_exit restoring FPU context after integer GPR pop",
+            )
+        elif pc <= exit_pop_pc:
             stages[pc] = RiscvSchedulerStage(
                 name="restore-window",
                 owner="new",
@@ -573,6 +679,11 @@ def _build_stage_map(
     mv_sp_pc: int = trap_info["mv_sp_pc"]  # type: ignore[assignment]
     store_from_pc: int = trap_info["store_from_pc"]  # type: ignore[assignment]
     load_to_pc: int = trap_info["load_to_pc"]  # type: ignore[assignment]
+    trap_fpu_limit: int | None = (
+        trap_info["trap_int_alloc_pc"]  # type: ignore[assignment]
+        if trap_info["trap_fpu_reg_size"]
+        else None
+    )
     for pc in trap_pcs:
         if pc == trap_pcs[0]:
             stages[pc] = RiscvSchedulerStage(
@@ -582,6 +693,15 @@ def _build_stage_map(
                 pc=pc,
                 function="trap_entry",
                 detail="trap_entry before saving context or decrementing sp",
+            )
+        elif trap_fpu_limit is not None and pc <= trap_fpu_limit:
+            stages[pc] = RiscvSchedulerStage(
+                name="trap-prologue-fpu-saving",
+                owner="old",
+                seed="live-prologue",
+                pc=pc,
+                function="trap_entry",
+                detail="trap_entry saving FPU registers prior to integer GPR save",
             )
         elif pc < call_start:
             stages[pc] = RiscvSchedulerStage(
@@ -631,6 +751,14 @@ def _build_stage_map(
 
     spurious_mret_pc: int | None = trap_info["spurious_mret_pc"]  # type: ignore[assignment]
     epc_mode: str = trap_info["epc_mode"]  # type: ignore[assignment]
+    spurious_fpu_window: tuple[int, int] | None = (
+        (
+            trap_info["spurious_int_pop_pc"],  # type: ignore[assignment]
+            trap_info["spurious_fpu_pop_pc"],  # type: ignore[assignment]
+        )
+        if trap_info["spurious_fpu_reg_size"]
+        else None
+    )
     for pc in trap_info["spurious_pcs"]:  # type: ignore[attr-defined]
         if spurious_mret_pc is not None and pc == spurious_mret_pc:
             stages[pc] = RiscvSchedulerStage(
@@ -640,6 +768,18 @@ def _build_stage_map(
                 pc=pc,
                 function="spurious_interrupt",
                 detail="spurious_interrupt at mret with GPRs and mepc restored",
+            )
+        elif (
+            spurious_fpu_window is not None
+            and spurious_fpu_window[0] < pc <= spurious_fpu_window[1]
+        ):
+            stages[pc] = RiscvSchedulerStage(
+                name="restore-fpu-window",
+                owner="new",
+                seed="restore-frame",
+                pc=pc,
+                function="spurious_interrupt",
+                detail="spurious_interrupt restoring FPU context after integer GPR pop",
             )
         else:
             stages[pc] = RiscvSchedulerStage(
@@ -696,14 +836,27 @@ def build_riscv_profile(
     switch_res = _verify_context_switch(elf, word, exit_start)
     if isinstance(switch_res, str):
         return None, switch_res
-    switch_insns, store_from_pc, a0_clobber_pc, load_to_pc, switch_saved_slots = (
-        switch_res
-    )
+    (
+        switch_insns,
+        store_from_pc,
+        a0_clobber_pc,
+        load_to_pc,
+        switch_saved_slots,
+        switch_fpu_reg_size,
+        switch_int_alloc_pc,
+    ) = switch_res
 
     exit_res = _verify_context_switch_exit(elf, word)
     if isinstance(exit_res, str):
         return None, exit_res
-    exit_insns, exit_pop_pc, exit_mret_pc = exit_res
+    (
+        exit_insns,
+        exit_pop_pc,
+        exit_mret_pc,
+        exit_fpu_reg_size,
+        exit_int_pop_pc,
+        exit_fpu_pop_pc,
+    ) = exit_res
 
     trap_res = _verify_trap_and_spurious(
         elf,
@@ -716,6 +869,14 @@ def build_riscv_profile(
     if isinstance(trap_res, str):
         return None, trap_res
     trap_info, trap_all_pcs = trap_res
+    trap_fpu_reg_size: int = trap_info["trap_fpu_reg_size"]  # type: ignore[assignment]
+    trap_int_alloc_pc: int = trap_info["trap_int_alloc_pc"]  # type: ignore[assignment]
+    if not (switch_fpu_reg_size == exit_fpu_reg_size == trap_fpu_reg_size):
+        return None, "scheduler-profile-mismatch:fpu-stacking"
+    exit_fpu_window: tuple[int, int] | None = None
+    if exit_fpu_reg_size:
+        assert exit_int_pop_pc is not None and exit_fpu_pop_pc is not None
+        exit_fpu_window = (exit_int_pop_pc, exit_fpu_pop_pc)
 
     switch_to_start = min(switch_to_insns)
     switch_to_end = _insn_end(elf, max(switch_to_insns))
@@ -745,8 +906,10 @@ def build_riscv_profile(
         switch_to_entry_pc=switch_to_entry_pc,
         switch_insns=switch_insns,
         switch_load_to_pc=load_to_pc,
+        switch_fpu_limit=switch_int_alloc_pc if switch_fpu_reg_size else None,
         exit_insns=exit_insns,
         exit_pop_pc=exit_pop_pc,
+        exit_fpu_window=exit_fpu_window,
         trap_info=trap_info,
     )
 
@@ -755,6 +918,7 @@ def build_riscv_profile(
         f"switch:{len(switch_insns)}",
         f"exit:{len(exit_insns)}",
         f"trap:{len(trap_all_pcs)}:{trap_info['epc_mode']}",
+        f"fpu:{switch_fpu_reg_size}",
     ]
     fingerprint = hashlib.sha256("\n".join(tokens).encode("utf-8")).hexdigest()[:16]
 
@@ -764,7 +928,8 @@ def build_riscv_profile(
             fingerprint=fingerprint,
             xlen=xlen,
             word_size=word,
-            frame_bytes=_FRAME_WORDS * word,
+            frame_bytes=_FRAME_WORDS * word + _FRAME_WORDS * switch_fpu_reg_size,
+            fpu_bytes=_FRAME_WORDS * switch_fpu_reg_size,
             epc_mode=trap_info["epc_mode"],  # type: ignore[arg-type]
             flag_symbol=flag_addr,
             from_symbol=from_addr,
@@ -796,6 +961,10 @@ def build_riscv_profile(
             switch_saved_slots=switch_saved_slots,
             trap_saved_slots=trap_info["saved_slots"],  # type: ignore[arg-type]
             stages=stages,
+            switch_int_alloc_pc=(switch_int_alloc_pc if switch_fpu_reg_size else None),
+            trap_int_alloc_pc=trap_int_alloc_pc if switch_fpu_reg_size else None,
+            exit_int_pop_pc=exit_int_pop_pc,
+            exit_fpu_pop_pc=exit_fpu_pop_pc,
         ),
         "ok",
     )

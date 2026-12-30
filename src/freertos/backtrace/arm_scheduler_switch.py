@@ -5,7 +5,7 @@ supported FreeRTOS GCC ports (``ARM_CM0``, ``ARM_CM3``, ``ARM_CM4F``, and
 ``ARM_CM33_NTZ`` basic, FPU, SMP, and MPU wrappers v2 profiles) from the loaded
 ELF and classifies a live stop inside them.  A symbol-relative decoder keeps
 this independent of any one fixture's link address.  Owner-consistent seeds
-for classified stages live in :mod:`freertos.backtrace.scheduler_seed`.
+for classified stages live in :mod:`freertos.backtrace.scheduler_seed_arm`.
 """
 
 from __future__ import annotations

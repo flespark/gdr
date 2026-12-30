@@ -10,6 +10,7 @@ All notable changes to GDR are documented in this file.
 
 - `-h` and `--help` open structured help at GDR command roots and subcommands.
 - FreeRTOS RISC-V `V11.3.1` `configENABLE_FPU == 1` firmware (`rv32-fpu`, `rv64-fpu`) supports clean and dirty FPU saved contexts, M-mode trap frames, and scheduler stages.
+- RT-Thread RISC-V `4.1.1` `ARCH_RISCV_FPU` firmware (`rv64` `fpu`) supports two-segment FPU saved contexts, M-mode trap frames, and scheduler stages.
 - GCC `-Os`, `-O2`, and `-O3` firmware builds (with `-fno-lto -g3 -gdwarf-4 -funwind-tables`) are supported for RTOS inspection, diagnostics, saved task `PC`, and backtraces.
 - FreeRTOS `frt check` adds the `streambuffer` (`sb`) scope, reporting `BoundsCheck` for stream, message, and batching buffers.
 - CLI detail, list, and `check` subcommands add symmetric aliases across RT-Thread (`task`, `sem`, `mtx`, `mbox`, `msgqueue`/`mq`/`msg`, `mqs`/`msgqueues`, `mp`/`mps`, `checks`) and FreeRTOS (`thread`, plus `check` aliases `thread`/`q`/`sem`/`mtx`/`eg`).

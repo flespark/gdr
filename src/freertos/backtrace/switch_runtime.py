@@ -14,7 +14,7 @@ from core.stack_frame_parser import SavedStackContext, read_slot
 
 from .arm_scheduler_switch import SchedulerProfile, SchedulerStage
 from .riscv_scheduler_switch import RiscvSchedulerProfile, RiscvSchedulerStage
-from .scheduler_seed import (
+from .scheduler_seed_arm import (
     _EXTENDED_HARDWARE_FRAME_SIZE,
     _HARDWARE_FRAME_SIZE,
     _HARDWARE_XPSR_OFFSET,

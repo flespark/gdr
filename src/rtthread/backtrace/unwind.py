@@ -153,6 +153,33 @@ def _riscv(isa: Isa, word: int, *, validation: ValidationLevel) -> SavedStackCon
     )
 
 
+def _riscv_fpu(
+    isa: Isa,
+    word: int,
+    reg_bytes: int,
+    *,
+    validation: ValidationLevel,
+) -> SavedStackContext:
+    registers: list[tuple[int, int]] = [(1, word)]
+    registers.append((4, 4 * word))
+    registers.extend((register, register * word) for register in range(5, 32))
+    frame_bytes = 32 * word + 32 * reg_bytes
+    return SavedStackContext(
+        profile_id=f"rtthread/{isa}/fpu-{'s' if reg_bytes == 4 else 'd'}",
+        pointer_size=word,
+        registers=tuple(registers),
+        pc_offset=0,
+        lr_offset=word,
+        status_offset=None,
+        sp_offset=frame_bytes,
+        context_span=(0, frame_bytes),
+        slot_aliases=(("r1", "lr"),),
+        fill_word=0xDEADBEEF,
+        validation=validation,
+        fpu=True,
+    )
+
+
 ARMV6M_INTEGER = _arm_integer("armv6-m", validation="live")
 ARMV7M_INTEGER = _arm_integer("armv7-m", validation="live")
 ARMV7EM_INTEGER = _armv7em(validation="live")
@@ -163,6 +190,10 @@ ARMV7A_INTEGER = _armv7a(lwp=False)
 ARMV7A_LWP_INTEGER = _armv7a(lwp=True)
 RISCV32_INTEGER = _riscv("riscv32", 4, validation="live")
 RISCV64_INTEGER = _riscv("riscv64", 8, validation="live")
+RISCV32_FPU_S = _riscv_fpu("riscv32", 4, 4, validation="synthetic")
+RISCV32_FPU_D = _riscv_fpu("riscv32", 4, 8, validation="synthetic")
+RISCV64_FPU_S = _riscv_fpu("riscv64", 8, 4, validation="synthetic")
+RISCV64_FPU_D = _riscv_fpu("riscv64", 8, 8, validation="live")
 
 
 ARMV7EM_EXC_RETURN_SLOT = 0

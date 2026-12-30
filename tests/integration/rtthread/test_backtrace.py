@@ -141,6 +141,15 @@ def _riscv_skip():
     )
 
 
+def _rv_fpu_skip():
+    return pytest.mark.skipif(
+        SPEC.target != "rv64"
+        or SPEC.version != "4.1.1"
+        or SPEC.config_variant != "fpu",
+        reason="requires the RT-Thread rv64 4.1.1 fpu fixture",
+    )
+
+
 def _json_line(output: str) -> dict:
     for line in output.splitlines():
         candidate = line.strip()
@@ -1577,11 +1586,12 @@ def test_riscv_trap_prologue_and_epilogue_stages(gdb_session):
         # 1. trap-prologue-saving before and after `mv s0, sp` + ISR stack switch.
         _rv_hold_and_break(gdb_session, f"*{prof.trap_start:#x}")
         gdb_session.run("stepi 2")
+        pre_stage = (
+            "trap-prologue-fpu-saving" if prof.fpu_bytes else "trap-prologue-saving"
+        )
         for req in (None, "worker3"):
             d_pre = _backtrace(gdb_session, req)
-            _assert_completed_owner(
-                d_pre, stage="trap-prologue-saving", sources={"current"}
-            )
+            _assert_completed_owner(d_pre, stage=pre_stage, sources={"current"})
             assert any(
                 "gdr_bt_live_leaf" in (f["symbol"] or "") for f in d_pre["frames"]
             ), d_pre
@@ -1831,6 +1841,199 @@ def test_riscv_live_synchronous_faults_unwind_to_faulting_thread(gdb_session):
             assert any("gdr_rv_fault_handle" in sym for sym in symbols), symbols
             assert any(expected_leaf in sym for sym in symbols), symbols
             assert any("gdr_fault_entry" in sym for sym in symbols), symbols
+
+
+@_rv_fpu_skip()
+def test_riscv64_fpu_saved_thread_unwinds_and_tasks_pc_matches(gdb_session):
+    from rtthread.stack_frame_profile import analyze_riscv_trap_profile
+
+    prof = _rv_profile()
+    assert prof.fpu_bytes == 256 and prof.frame_bytes == 512
+    assert {stage.name for stage in prof.stages.values()} >= {
+        "context-switch-fpu-saving",
+        "trap-prologue-fpu-saving",
+        "restore-fpu-window",
+    }
+    elf = ElfImage.from_path(SPEC.elf_path())
+    assert elf is not None
+    span = analyze_riscv_trap_profile(elf)
+    assert span is not None
+    assert span.layout.frame_bytes == 256 and span.layout.total_frame_bytes == 512
+
+    data = _backtrace(gdb_session, "worker_fpu")
+    assert data["architecture"] == _ISA, data
+    assert data["source"] == "saved", data
+    assert data["complete"] is True and data["stop_reason"] == "task-exit", data
+    functions = [frame["symbol"] or "" for frame in data["frames"]]
+    assert any("worker_fpu_entry" in name for name in functions), functions
+    assert any(
+        "rt_thread_mdelay" in name or "rt_thread_sleep" in name for name in functions
+    ), functions
+
+    top = _task_sp(gdb_session, "worker_fpu")
+    saved_pc = int(
+        gdb_session.run_python(
+            f"import gdb\nprint(int(gdb.Value(int.from_bytes(bytes(gdb.selected_inferior().read_memory({top:#x}, 8)), 'little'))))"
+        ).strip()
+    )
+    assert saved_pc == data["frames"][0]["pc"], (hex(saved_pc), data)
+
+    tasks_data = _response(gdb_session.run("gdr api tasks --json", timeout=30))
+    headers = tasks_data["headers"]
+    pc_idx = headers.index("PC")
+    name_idx = headers.index("Name")
+    row = next(
+        i for i, r in enumerate(tasks_data["rows"]) if r[name_idx] == "worker_fpu"
+    )
+    assert tasks_data["rows"][row][pc_idx] != "N/A", tasks_data["rows"][row]
+    assert tasks_data["value_rows"][row][pc_idx] == data["frames"][0]["pc"]
+
+
+@_rv_fpu_skip()
+def test_riscv64_fpu_unstarted_thread_classifies_without_saved_pc_reads(gdb_session):
+    data = _backtrace(gdb_session, "gdr_unstarted")
+    assert data["source"] == "unstarted", data
+    assert data["complete"] is True and data["stop_reason"] == "task-entry", data
+    assert len(data["frames"]) == 1, data
+    assert "gdr_unstarted_entry" in (data["frames"][0]["symbol"] or ""), data
+
+
+@_rv_fpu_skip()
+def test_riscv64_fpu_mmode_irq_crosses_512_byte_frame(gdb_session):
+    try:
+        _rv_hold_and_break(gdb_session, "rt_tick_increase")
+        gdb_session.run("stepi 4")
+        raw = _json_line(
+            gdb_session.run_python(
+                """
+import gdb, json
+frame = gdb.newest_frame()
+mask = (1 << 64) - 1
+print(json.dumps({
+    "mcause": int(frame.read_register("mcause")) & mask,
+    "mepc": int(frame.read_register("mepc")) & mask,
+    "thread": int(gdb.parse_and_eval("&worker3_thread")),
+}))
+"""
+            )
+        )
+        data = _backtrace(gdb_session, "worker3")
+        assert data["architecture"] == "riscv64", data
+        assert data["source"] == "current", data
+        assert data["complete"] is True and data["stop_reason"] == "task-exit", data
+        transitions = _transitions(data)
+        assert len(transitions) == 1, data
+        assert transitions[0]["pc"] == raw["mepc"], (transitions, raw)
+        assert "gdr_bt_live_leaf" in (transitions[0]["symbol"] or ""), transitions
+        assert f"exception:{raw['mcause']:#x} -> task:{raw['thread']:#x}" in " ".join(
+            data["messages"]
+        ), data
+    finally:
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_irq_hold = 0")
+
+
+@_rv_fpu_skip()
+def test_riscv64_fpu_precise_synchronous_faults_unwind(gdb_session):
+    with _fault_gate(gdb_session):
+        for stop_sym, expected_cause, expected_exc, expected_leaf in (
+            (
+                "gdr_fault_illegal_stop",
+                2,
+                "Exception:IllegalInstruction",
+                "gdr_fault_illegal_leaf",
+            ),
+            (
+                "gdr_fault_load_stop",
+                5,
+                "Exception:LoadAccessFault",
+                "gdr_fault_load_leaf",
+            ),
+        ):
+            _stop_symbol(gdb_session, stop_sym)
+            _stop_symbol(gdb_session, "gdr_rv_fault_handler_stop")
+            mcause = int(gdb_session.run("p/u $mcause").split("=")[1].strip())
+            mepc = int(gdb_session.run("p/x $mepc").split("=")[1].strip(), 16)
+            assert mcause == expected_cause, (stop_sym, mcause)
+            fp_value = float(gdb_session.run("p gdr_fault_fp").split("=")[1].strip())
+            assert fp_value > 0.0, (stop_sym, fp_value)
+            data = _backtrace(gdb_session, "gdr_fault")
+            assert data["task"] == "gdr_fault" and data["source"] == "current", data
+            assert data["architecture"] == "riscv64", data
+            assert data["complete"] is True, (stop_sym, data)
+            assert data["stop_reason"] == "synchronous-fault", (stop_sym, data)
+            assert any(expected_exc in message for message in data["messages"]), (
+                stop_sym,
+                data,
+            )
+            transitions = _transitions(data)
+            assert len(transitions) == 1 and transitions[0]["pc"] == mepc, (
+                stop_sym,
+                hex(mepc),
+                data,
+            )
+            symbols = [frame["symbol"] or "" for frame in data["frames"]]
+            assert any("gdr_rv_fault_handle" in sym for sym in symbols), symbols
+            assert any(expected_leaf in sym for sym in symbols), symbols
+            assert any("gdr_fault_entry" in sym for sym in symbols), symbols
+
+
+@_rv_fpu_skip()
+def test_riscv64_fpu_live_scheduler_stages(gdb_session):
+    prof = _rv_profile()
+    assert prof.switch_int_alloc_pc is not None
+    assert prof.trap_int_alloc_pc is not None
+    assert prof.exit_fpu_pop_pc is not None
+    switch_pc = prof.switch_int_alloc_pc
+    trap_pc = prof.trap_int_alloc_pc
+    restore_pc = prof.exit_fpu_pop_pc
+    try:
+        # context-switch-fpu-saving: SP decremented by 256B only, GPRs still live.
+        _stop_at_address(gdb_session, switch_pc)
+        from_name = _json_line(
+            gdb_session.run_python(
+                """
+import gdb, json
+from core.gdb_layout import member_offset
+frame = gdb.newest_frame()
+a0 = int(frame.read_register("a0")) & ((1 << 64) - 1)
+off = member_offset("struct rt_thread", ("sp",))
+thread = gdb.Value(a0 - off).cast(gdb.lookup_type("struct rt_thread").pointer())
+print(json.dumps({"name": thread["name"].string().rstrip("\\x00"), "a0": a0}))
+"""
+            )
+        )
+        d_switch = _backtrace(gdb_session)
+        _assert_rv_owner(
+            d_switch, stage="context-switch-fpu-saving", sources={"current"}
+        )
+        assert d_switch["task"] == from_name["name"], (d_switch, from_name)
+
+        # trap-prologue-fpu-saving: SP decremented by 256B only, GPRs still live.
+        _clear_breakpoints(gdb_session)
+        _rv_hold_and_break(gdb_session, f"*{trap_pc:#x}")
+        d_trap = _backtrace(gdb_session, "worker3")
+        _assert_rv_owner(d_trap, stage="trap-prologue-fpu-saving", sources={"current"})
+        assert d_trap["task"] == "worker3", d_trap
+        assert any(
+            "gdr_bt_live_leaf" in (frame["symbol"] or "") for frame in d_trap["frames"]
+        ), d_trap
+
+        # restore-fpu-window: integer GPRs/mepc/mstatus restored, SP still -256B.
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_irq_hold = 0")
+        _stop_at_address(gdb_session, restore_pc)
+        current_name = _rv_thread_name(gdb_session, "rt_current_thread")
+        d_restore = _backtrace(gdb_session)
+        _assert_rv_owner(
+            d_restore,
+            stage="restore-fpu-window",
+            sources={"current", "unstarted"},
+        )
+        assert d_restore["task"] == current_name, (d_restore, current_name)
+    finally:
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_irq_hold = 0")
 
 
 @pytest.mark.skipif(

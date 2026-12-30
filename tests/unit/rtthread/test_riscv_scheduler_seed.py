@@ -29,10 +29,15 @@ from rtthread.backtrace.riscv_scheduler_switch import (
     build_riscv_profile,
     classify_riscv_stage,
 )
-from rtthread.backtrace.scheduler_seed import (
+from rtthread.backtrace.scheduler_seed_riscv import (
     build_riscv_stage_seed,
 )
-from rtthread.backtrace.unwind import RISCV32_INTEGER, RISCV64_INTEGER
+from rtthread.backtrace.unwind import (
+    RISCV32_FPU_S,
+    RISCV32_INTEGER,
+    RISCV64_FPU_D,
+    RISCV64_INTEGER,
+)
 from rtthread.layout import RT_THREAD_STACK_FILL, RtConfig, build_layouts
 from tests.unit.core.oracle_support import attributes_blob
 
@@ -148,7 +153,31 @@ def _asm_la(words: list[int], base: int, reg: int, target: int) -> None:
     words.append(_enc_i(19, reg, 0, reg, lo))
 
 
-def _build_rtt_elf(*, xlen: int, epc_mode: str) -> ElfImage:
+def _fpu_save_words(width: int) -> list[int]:
+    if not width:
+        return []
+    return [
+        _enc_i(19, 2, 0, 2, -32 * width),
+        *(
+            _enc_s(39, 3 if width == 8 else 2, 2, index, index * width)
+            for index in range(32)
+        ),
+    ]
+
+
+def _fpu_restore_words(width: int) -> list[int]:
+    if not width:
+        return []
+    return [
+        *(
+            _enc_i(7, index, 3 if width == 8 else 2, 2, index * width)
+            for index in range(32)
+        ),
+        _enc_i(19, 2, 0, 2, 32 * width),
+    ]
+
+
+def _build_rtt_elf(*, xlen: int, epc_mode: str, fpu_reg_size: int = 0) -> ElfImage:
     word = xlen // 8
     load_fn = 3 if word == 8 else 2
     store_fn = 3 if word == 8 else 2
@@ -164,6 +193,7 @@ def _build_rtt_elf(*, xlen: int, epc_mode: str) -> ElfImage:
     sw_off = 0x080
     sw_base = _TEXT_BASE + sw_off
     sw = [
+        *_fpu_save_words(fpu_reg_size),
         _enc_i(19, 2, 0, 2, -frame_bytes),
         _enc_s(35, store_fn, 10, 2, 0),
         _enc_s(35, store_fn, 2, 1, 0),
@@ -203,12 +233,17 @@ def _build_rtt_elf(*, xlen: int, epc_mode: str) -> ElfImage:
     ]
     ex.extend(_enc_i(3, reg, load_fn, 2, reg * word) for reg in range(4, 32))
     ex.append(_enc_i(19, 2, 0, 2, frame_bytes))
+    ex.extend(_fpu_restore_words(fpu_reg_size))
     ex.append(0x30200073)
     _emit(exit_off, ex)
 
     tr_off = 0x400
     tr_base = _TEXT_BASE + tr_off
-    tr = [_enc_i(19, 2, 0, 2, -frame_bytes), _enc_s(35, store_fn, 2, 1, word)]
+    tr = [
+        *_fpu_save_words(fpu_reg_size),
+        _enc_i(19, 2, 0, 2, -frame_bytes),
+        _enc_s(35, store_fn, 2, 1, word),
+    ]
     if epc_mode == "stacked-epc":
         tr.extend(
             (
@@ -260,6 +295,7 @@ def _build_rtt_elf(*, xlen: int, epc_mode: str) -> ElfImage:
         tr.append(_enc_i(115, 0, 2, 5, 0x300))
         tr.extend(_enc_i(3, reg, load_fn, 2, reg * word) for reg in range(4, 32))
         tr.append(_enc_i(19, 2, 0, 2, frame_bytes))
+        tr.extend(_fpu_restore_words(fpu_reg_size))
         tr.append(0x30200073)
     _emit(tr_off, tr)
 
@@ -273,7 +309,20 @@ def _build_rtt_elf(*, xlen: int, epc_mode: str) -> ElfImage:
                 ".riscv.attributes",
                 0,
                 attributes_blob(
-                    b"riscv", ((4, 16), (5, f"rv{xlen}i2p1_m2p0_a2p1_zicsr2p0"))
+                    b"riscv",
+                    (
+                        (4, 16),
+                        (
+                            5,
+                            f"rv{xlen}i2p1_m2p0_a2p1"
+                            + (
+                                "_f2p2" + ("_d2p2" if fpu_reg_size == 8 else "")
+                                if fpu_reg_size
+                                else ""
+                            )
+                            + "_zicsr2p0",
+                        ),
+                    ),
                 ),
                 0,
                 0x70000003,
@@ -3065,3 +3114,1034 @@ def test_build_riscv_stage_seed_covers_all_fail_closed_and_edge_paths():
         )
         == "scheduler-frame-outside-task-stack"
     )
+
+
+def test_build_riscv_stage_seed_supports_riscv64_fpu_stages():
+    elf = _build_rtt_elf(xlen=64, epc_mode="stacked-epc", fpu_reg_size=8)
+    profile, reason = build_riscv_profile(elf)
+    assert reason == "ok" and profile is not None
+    assert profile.frame_bytes == 512 and profile.fpu_bytes == 256
+    assert profile.switch_int_alloc_pc is not None
+    assert profile.trap_int_alloc_pc is not None
+    assert profile.exit_int_pop_pc is not None
+    assert profile.exit_fpu_pop_pc is not None
+    switch_int_alloc_pc = profile.switch_int_alloc_pc
+    trap_int_alloc_pc = profile.trap_int_alloc_pc
+    exit_int_pop_pc = profile.exit_int_pop_pc
+    exit_fpu_pop_pc = profile.exit_fpu_pop_pc
+    sel = StackContextSelection("riscv64", "riscv", RISCV64_FPU_D, "ok")
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    mem.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word)
+    mem.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx.fill_word, unstarted=True
+    )
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+
+    def _seed(pc, **overrides):
+        stage = classify_riscv_stage(profile, pc)
+        assert not isinstance(stage, str) and stage is not None
+        args = {
+            "flag_value": 0,
+            "from_ptr": 0,
+            "to_ptr": 0,
+            "sp_offset": _SP_OFFSET,
+            "thread_addr": _OLD_ADDR,
+            "thread_sp": _OLD_SP,
+            "thread_entry": _OLD_ENTRY,
+            "current_addr": _NEW_ADDR,
+            "low": _OLD_LOW,
+            "high": _OLD_HIGH,
+            "endian": "little",
+            "read": mem.read,
+            "snapshot": _snap(profile, pc, sp=_OLD_SP),
+            "nest_count": 0,
+        }
+        args.update(overrides)
+        return stage, build_riscv_stage_seed(profile, sel, stage, **args)
+
+    old_caller_sp = _OLD_SP + profile.frame_bytes
+    fpu_live_sp = old_caller_sp - profile.fpu_bytes
+
+    # switch-to-entry / switch-to-sp-loaded
+    for pc, sp_val in (
+        (profile.switch_to_start, _IRQ_SP),
+        (profile.switch_to_start + 4, _NEW_SP),
+    ):
+        _stage, out = _seed(
+            pc,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            thread_entry=_NEW_ENTRY,
+            current_addr=_NEW_ADDR,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snapshot=_snap(
+                profile,
+                pc,
+                sp=sp_val,
+                regs={10: _NEW_ADDR + _SP_OFFSET},
+            ),
+        )
+        assert isinstance(out, SchedulerSeed), out
+        assert out.owner == "new" and out.seed.source == "unstarted"
+        assert out.stage == _stage.name
+        assert out.seed.pc == _NEW_ENTRY
+        assert out.seed.sp == _NEW_SP + profile.frame_bytes
+        assert out.seed.root_pc == _NEW_ENTRY
+
+    # context-switch-entry and context-switch-fpu-saving
+    entry_regs = {
+        1: _OLD_LEAF + 8,
+        10: _OLD_ADDR + _SP_OFFSET,
+        11: _NEW_ADDR + _SP_OFFSET,
+    }
+    stage, res_entry = _seed(
+        profile.switch_start,
+        snapshot=_snap(
+            profile, profile.switch_start, sp=old_caller_sp, regs=entry_regs
+        ),
+        thread_sp=old_caller_sp,
+    )
+    assert stage.name == "context-switch-entry"
+    assert isinstance(res_entry, SchedulerSeed), res_entry
+    assert res_entry.owner == "old" and res_entry.seed.pc == _OLD_LEAF + 8
+    assert res_entry.seed.sp == old_caller_sp
+    assert res_entry.stage == "context-switch-entry"
+    assert res_entry.seed.root_pc == _OLD_ENTRY
+
+    fpu_old_snap = _snap(
+        profile, profile.switch_start + 4, sp=fpu_live_sp, regs=entry_regs
+    )
+    for pc in (profile.switch_start + 4, switch_int_alloc_pc):
+        stage, res_fpu_old = _seed(
+            pc,
+            snapshot=fpu_old_snap,
+            thread_sp=old_caller_sp,
+        )
+        assert stage.name == "context-switch-fpu-saving"
+        assert isinstance(res_fpu_old, SchedulerSeed), res_fpu_old
+        assert res_fpu_old.owner == "old"
+        assert res_fpu_old.stage == "context-switch-fpu-saving"
+        assert res_fpu_old.seed.pc == _OLD_LEAF + 8
+        assert res_fpu_old.seed.sp == old_caller_sp
+        assert res_fpu_old.seed.regs[2] == old_caller_sp
+        assert res_fpu_old.seed.regs[5] == fpu_old_snap.registers[5]
+        assert res_fpu_old.seed.root_pc == _OLD_ENTRY
+        assert res_fpu_old.seed.source == "current"
+
+    _stage, res_fpu_no_entry = _seed(
+        profile.switch_start + 4,
+        thread_entry=None,
+        snapshot=fpu_old_snap,
+        thread_sp=old_caller_sp,
+    )
+    assert isinstance(res_fpu_no_entry, SchedulerSeed)
+    assert res_fpu_no_entry.seed.root_pc is None
+
+    _stage, res_fpu_odd_entry = _seed(
+        profile.switch_start + 4,
+        thread_entry=_OLD_ENTRY + 2,
+        snapshot=fpu_old_snap,
+        thread_sp=old_caller_sp,
+    )
+    assert isinstance(res_fpu_odd_entry, SchedulerSeed)
+    assert res_fpu_odd_entry.seed.root_pc == _OLD_ENTRY + 2
+
+    stage_new, res_fpu_new = _seed(
+        profile.switch_start + 4,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snapshot=_snap(
+            profile,
+            profile.switch_start + 4,
+            sp=fpu_live_sp,
+            regs=entry_regs,
+        ),
+    )
+    assert stage_new.name == "context-switch-fpu-saving"
+    assert isinstance(res_fpu_new, SchedulerSeed)
+    assert res_fpu_new.owner == "new" and res_fpu_new.seed.source == "unstarted"
+    assert res_fpu_new.seed.pc == _NEW_ENTRY
+    assert res_fpu_new.seed.sp == _NEW_SP + profile.frame_bytes
+
+    stage_other, res_fpu_other = _seed(
+        profile.switch_start + 4,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        thread_entry=_OTHER_ENTRY,
+        current_addr=_NEW_ADDR,
+        low=_OTHER_LOW,
+        high=_OTHER_HIGH,
+        snapshot=_snap(
+            profile,
+            profile.switch_start + 4,
+            sp=fpu_live_sp,
+            regs=entry_regs,
+        ),
+    )
+    assert stage_other.name == "context-switch-fpu-saving"
+    assert isinstance(res_fpu_other, SchedulerSeed)
+    assert res_fpu_other.owner == "other"
+    assert res_fpu_other.stage == "context-switch-fpu-saving"
+    assert res_fpu_other.seed.pc == _OTHER_ENTRY + 8
+    assert res_fpu_other.seed.sp == _OTHER_SP + profile.frame_bytes
+
+    # context-switch-saving and context-switch-sp-loaded
+    stage_sav, res_sav = _seed(
+        profile.switch_load_to_pc,
+        thread_sp=_OLD_SP,
+        snapshot=_snap(
+            profile, profile.switch_load_to_pc, sp=_OLD_SP, subset_only=True
+        ),
+        live_a0=0x80,
+        live_a1=_NEW_ADDR + _SP_OFFSET,
+    )
+    assert stage_sav.name == "context-switch-saving"
+    assert isinstance(res_sav, SchedulerSeed), res_sav
+    assert res_sav.owner == "old" and res_sav.seed.pc == _OLD_ENTRY + 12
+    assert res_sav.seed.sp == old_caller_sp
+
+    stage_loaded, res_loaded = _seed(
+        profile.switch_load_to_pc + 4,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snapshot=_snap(profile, profile.switch_load_to_pc + 4, sp=_NEW_SP),
+    )
+    assert stage_loaded.name == "context-switch-sp-loaded"
+    assert isinstance(res_loaded, SchedulerSeed)
+    assert res_loaded.owner == "new" and res_loaded.seed.source == "unstarted"
+    assert res_loaded.seed.sp == _NEW_SP + profile.frame_bytes
+
+    # trap-prologue-fpu-saving and trap-prologue-saving
+    fpu_mepc = _OLD_LEAF + 0xA
+    trap_fpu_snap = _snap(
+        profile,
+        profile.trap_start + 4,
+        sp=fpu_live_sp,
+        mepc=fpu_mepc,
+    )
+    for pc in (profile.trap_start + 4, trap_int_alloc_pc):
+        stage_tr, res_tr = _seed(
+            pc,
+            current_addr=_OLD_ADDR,
+            snapshot=trap_fpu_snap,
+        )
+        assert stage_tr.name == "trap-prologue-fpu-saving"
+        assert isinstance(res_tr, SchedulerSeed), res_tr
+        assert res_tr.owner == "old" and res_tr.stage == "trap-prologue-fpu-saving"
+        assert res_tr.seed.pc == fpu_mepc
+        assert res_tr.seed.sp == old_caller_sp
+        assert res_tr.seed.regs[2] == old_caller_sp
+        assert res_tr.seed.regs[5] == trap_fpu_snap.registers[5]
+        assert res_tr.seed.root_pc == _OLD_ENTRY
+        assert res_tr.seed.source == "current"
+        assert "stage=trap-prologue-fpu-saving" in res_tr.evidence
+        assert res_tr.fault is None
+
+    _stage, res_tr_no_entry = _seed(
+        profile.trap_start + 4,
+        current_addr=_OLD_ADDR,
+        thread_entry=None,
+        snapshot=trap_fpu_snap,
+    )
+    assert isinstance(res_tr_no_entry, SchedulerSeed)
+    assert res_tr_no_entry.seed.root_pc is None
+    _stage, res_tr_odd_entry = _seed(
+        profile.trap_start + 4,
+        current_addr=_OLD_ADDR,
+        thread_entry=_OLD_ENTRY + 2,
+        snapshot=trap_fpu_snap,
+    )
+    assert isinstance(res_tr_odd_entry, SchedulerSeed)
+    assert res_tr_odd_entry.seed.root_pc == _OLD_ENTRY + 2
+
+    sync_snap = replace(
+        _snap(
+            profile,
+            profile.trap_start + 4,
+            sp=fpu_live_sp,
+            mepc=fpu_mepc,
+            mcause=2,
+        ),
+        mtval=0x1234,
+    )
+    sync_stage, sync_seed = _seed(
+        profile.trap_start + 4,
+        current_addr=_OLD_ADDR,
+        snapshot=sync_snap,
+    )
+    assert sync_stage.name == "trap-prologue-fpu-saving"
+    assert isinstance(sync_seed, SchedulerSeed), sync_seed
+    assert sync_seed.fault is not None
+    assert sync_seed.fault.fault == "Exception:IllegalInstruction"
+    assert f"mepc={fpu_mepc & ((1 << 64) - 1):#x}" in sync_seed.fault.evidence
+    assert "mtval=0x1234" in sync_seed.fault.evidence
+
+    # 64-bit interrupt cause code >= 16 requires xlen=64 in the guard call.
+    stage_xlen, res_xlen = _seed(
+        profile.trap_start + 4,
+        current_addr=_OLD_ADDR,
+        snapshot=_snap(
+            profile,
+            profile.trap_start + 4,
+            sp=fpu_live_sp,
+            mepc=fpu_mepc,
+            mcause=(1 << 63) | 24,
+        ),
+    )
+    assert stage_xlen.name == "trap-prologue-fpu-saving"
+    assert isinstance(res_xlen, SchedulerSeed), res_xlen
+
+    stage_tr_entry, res_tr_entry = _seed(
+        profile.trap_start,
+        current_addr=_OLD_ADDR,
+        snapshot=_snap(
+            profile,
+            profile.trap_start,
+            sp=_OLD_SP,
+            mepc=fpu_mepc,
+            mcause=(1 << 63) | 24,
+        ),
+    )
+    assert stage_tr_entry.name == "trap-entry"
+    assert isinstance(res_tr_entry, SchedulerSeed), res_tr_entry
+
+    stage_sav_tr, res_sav_tr = _seed(
+        trap_int_alloc_pc + 4,
+        current_addr=_OLD_ADDR,
+        snapshot=_snap(
+            profile,
+            trap_int_alloc_pc + 4,
+            sp=_OLD_SP,
+            mepc=_OLD_LEAF + 8,
+            mcause=(1 << 63) | 24,
+        ),
+    )
+    assert stage_sav_tr.name == "trap-prologue-saving"
+    assert isinstance(res_sav_tr, SchedulerSeed), res_sav_tr
+    assert res_sav_tr.owner == "old" and res_sav_tr.seed.sp == old_caller_sp
+    assert res_sav_tr.seed.pc == _OLD_LEAF + 8
+    assert res_sav_tr.stage == "trap-prologue-saving"
+
+    # trap epilogue restore and restore-window
+    stage_ep, res_ep = _seed(
+        profile.trap_mv_sp_pc,
+        current_addr=_OLD_ADDR,
+        snapshot=_snap(
+            profile,
+            profile.trap_mv_sp_pc,
+            sp=_IRQ_SP,
+            mepc=_OLD_LEAF + 8,
+            regs={8: _OLD_SP},
+        ),
+    )
+    assert stage_ep.name == "trap-epilogue-before-switch-store"
+    assert isinstance(res_ep, SchedulerSeed), res_ep
+    assert res_ep.owner == "old" and res_ep.seed.pc == _OLD_LEAF + 8
+    assert res_ep.seed.sp == old_caller_sp
+
+    stage_win, res_win = _seed(
+        profile.exit_start + 4,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snapshot=_snap(
+            profile,
+            profile.exit_start + 4,
+            sp=_NEW_SP,
+            mepc=_NEW_ENTRY,
+        ),
+    )
+    assert stage_win.name == "restore-window"
+    assert isinstance(res_win, SchedulerSeed), res_win
+    assert res_win.owner == "new" and res_win.seed.source == "unstarted"
+    assert res_win.seed.sp == _NEW_SP + profile.frame_bytes
+
+    # restore-fpu-window (unstarted, current, and entry-less roots)
+    restored_sp = _NEW_SP + profile.frame_bytes
+    fpu_restore_sp = restored_sp - profile.fpu_bytes
+    fill_regs = dict.fromkeys((5, 6, 7, 8, 9, *range(18, 28)), ctx.fill_word)
+    restore_mepc = _NEW_ENTRY + 0xA
+    for pc in (exit_int_pop_pc + 4, exit_fpu_pop_pc):
+        stage_rf, res_rf = _seed(
+            pc,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            thread_entry=restore_mepc,
+            current_addr=_NEW_ADDR,
+            low=_NEW_LOW,
+            high=_NEW_HIGH,
+            snapshot=_snap(
+                profile,
+                pc,
+                sp=fpu_restore_sp,
+                mepc=restore_mepc,
+                regs=fill_regs,
+            ),
+        )
+        assert stage_rf.name == "restore-fpu-window"
+        assert isinstance(res_rf, SchedulerSeed), res_rf
+        assert res_rf.owner == "new" and res_rf.stage == "restore-fpu-window"
+        assert res_rf.seed.source == "unstarted"
+        assert res_rf.seed.pc == restore_mepc
+        assert res_rf.seed.sp == restored_sp
+        assert res_rf.seed.regs[2] == restored_sp
+        assert res_rf.seed.root_pc == restore_mepc
+        assert "stage=restore-fpu-window" in res_rf.evidence
+
+    # Entry with a set bit 1 must not be cleared by the alignment mask.
+    stage_rf_bit1, res_rf_bit1 = _seed(
+        exit_fpu_pop_pc,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY + 2,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snapshot=_snap(
+            profile,
+            exit_fpu_pop_pc,
+            sp=fpu_restore_sp,
+            mepc=_NEW_ENTRY,
+            regs=fill_regs,
+        ),
+    )
+    assert stage_rf_bit1.name == "restore-fpu-window"
+    assert isinstance(res_rf_bit1, SchedulerSeed)
+    assert res_rf_bit1.seed.source == "current"
+    assert res_rf_bit1.seed.root_pc == _NEW_ENTRY + 2
+
+    stage_rf_cur, res_rf_cur = _seed(
+        exit_fpu_pop_pc,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snapshot=_snap(
+            profile,
+            exit_fpu_pop_pc,
+            sp=fpu_restore_sp,
+            mepc=_NEW_LEAF + 8,
+        ),
+    )
+    assert stage_rf_cur.name == "restore-fpu-window"
+    assert isinstance(res_rf_cur, SchedulerSeed)
+    assert res_rf_cur.seed.source == "current"
+    assert res_rf_cur.seed.pc == _NEW_LEAF + 8
+    assert res_rf_cur.seed.root_pc == _NEW_ENTRY
+
+    stage_no_entry, res_no_entry = _seed(
+        exit_fpu_pop_pc,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=None,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snapshot=_snap(
+            profile,
+            exit_fpu_pop_pc,
+            sp=fpu_restore_sp,
+            mepc=_NEW_LEAF + 8,
+        ),
+    )
+    assert stage_no_entry.name == "restore-fpu-window"
+    assert isinstance(res_no_entry, SchedulerSeed)
+    assert res_no_entry.seed.source == "current"
+    assert res_no_entry.seed.root_pc is None
+
+    # restore-sp-popped on the FPU profile
+    stage_pop, res_pop = _seed(
+        profile.exit_mret_pc,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        snapshot=_snap(
+            profile,
+            profile.exit_mret_pc,
+            sp=restored_sp,
+            mepc=_NEW_ENTRY,
+            regs=fill_regs,
+        ),
+    )
+    assert stage_pop.name == "restore-sp-popped"
+    assert isinstance(res_pop, SchedulerSeed)
+    assert res_pop.owner == "new" and res_pop.seed.source == "unstarted"
+    assert res_pop.seed.pc == _NEW_ENTRY and res_pop.seed.sp == restored_sp
+
+    # Fine-grained fail-closed branches for the new FPU stages.
+    fpu_pc = profile.switch_start + 4
+    assert _seed(fpu_pc, flag_value=1)[1] == "scheduler-transition-unproven"
+    assert _seed(fpu_pc, current_addr=None)[1] == "scheduler-owner-inconsistent"
+    assert (
+        _seed(
+            fpu_pc,
+            snapshot=_snap(
+                profile,
+                fpu_pc,
+                sp=fpu_live_sp,
+                regs={**entry_regs, 10: _OLD_ADDR + _SP_OFFSET, 11: _OLD_ADDR},
+            ),
+        )[1]
+        == "scheduler-owner-inconsistent"
+    )
+    same_ptrs = {**entry_regs, 10: _NEW_ADDR + _SP_OFFSET}
+    assert (
+        _seed(
+            fpu_pc,
+            snapshot=_snap(profile, fpu_pc, sp=fpu_live_sp, regs=same_ptrs),
+        )[1]
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        _seed(
+            fpu_pc,
+            snapshot=_snap(
+                profile,
+                fpu_pc,
+                sp=_OLD_HIGH,
+                regs=entry_regs,
+            ),
+        )[1]
+        == "scheduler-frame-outside-task-stack"
+    )
+    missing_regs = _snap(profile, fpu_pc, sp=fpu_live_sp, regs=entry_regs)
+    missing_regs.registers.pop(18)
+    assert _seed(fpu_pc, snapshot=missing_regs)[1] == "live-registers-unavailable"
+    zero_ra = _snap(profile, fpu_pc, sp=fpu_live_sp, regs={**entry_regs, 1: 0})
+    assert _seed(fpu_pc, snapshot=zero_ra)[1] == "scheduler-save-window-inconsistent"
+    no_a0 = _snap(
+        profile,
+        fpu_pc,
+        sp=fpu_live_sp,
+        regs={1: _OLD_LEAF + 8, 11: _NEW_ADDR + _SP_OFFSET},
+    )
+    no_a0.registers.pop(10)
+    assert _seed(fpu_pc, snapshot=no_a0)[1] == "live-registers-unavailable"
+
+    tr_pc = profile.trap_start + 4
+    assert _seed(tr_pc, flag_value=1)[1] == "scheduler-transition-unproven"
+    assert _seed(tr_pc, current_addr=None)[1] == "scheduler-owner-inconsistent"
+    _stage, other_tr = _seed(
+        tr_pc,
+        current_addr=_NEW_ADDR,
+        thread_sp=_OLD_SP,
+        snapshot=_snap(profile, tr_pc, sp=fpu_live_sp, mepc=_OLD_LEAF + 8),
+    )
+    assert isinstance(other_tr, SchedulerSeed) and other_tr.owner == "other"
+    assert other_tr.seed.pc == _OLD_LEAF + 8
+    assert (
+        _seed(
+            tr_pc,
+            current_addr=_OLD_ADDR,
+            snapshot=_snap(profile, tr_pc, sp=_OLD_HIGH, mepc=_OLD_LEAF + 8),
+        )[1]
+        == "scheduler-frame-outside-task-stack"
+    )
+    assert (
+        _seed(
+            tr_pc,
+            current_addr=_OLD_ADDR,
+            snapshot=_snap(profile, tr_pc, sp=fpu_live_sp, mepc=0),
+        )[1]
+        == "exception-context-unproven"
+    )
+    assert (
+        _seed(
+            tr_pc,
+            current_addr=_OLD_ADDR,
+            snapshot=_snap(profile, tr_pc, sp=fpu_live_sp, mepc=_OLD_LEAF + 9),
+        )[1]
+        == "exception-context-unproven"
+    )
+    assert (
+        _seed(
+            tr_pc,
+            current_addr=_OLD_ADDR,
+            snapshot=_snap(
+                profile,
+                tr_pc,
+                sp=fpu_live_sp,
+                mepc=_OLD_LEAF + 8,
+                mcause=11,
+            ),
+        )[1]
+        == "scheduler-transition-unproven"
+    )
+    tr_missing = _snap(profile, tr_pc, sp=fpu_live_sp, mepc=_OLD_LEAF + 8)
+    tr_missing.registers.pop(18)
+    assert (
+        _seed(tr_pc, current_addr=_OLD_ADDR, snapshot=tr_missing)[1]
+        == "live-registers-unavailable"
+    )
+
+    rf_pc = exit_fpu_pop_pc
+    rf_defaults = {
+        "thread_addr": _NEW_ADDR,
+        "thread_sp": _NEW_SP,
+        "thread_entry": _NEW_ENTRY,
+        "current_addr": _NEW_ADDR,
+        "low": _NEW_LOW,
+        "high": _NEW_HIGH,
+    }
+    assert (
+        _seed(
+            rf_pc,
+            **{**rf_defaults, "current_addr": None},
+            snapshot=_snap(profile, rf_pc, sp=fpu_restore_sp, mepc=_NEW_ENTRY),
+        )[1]
+        == "scheduler-owner-inconsistent"
+    )
+    _stage, rf_other = _seed(
+        rf_pc,
+        **{
+            **rf_defaults,
+            "thread_addr": _OTHER_ADDR,
+            "thread_sp": _OTHER_SP,
+            "low": _OTHER_LOW,
+            "high": _OTHER_HIGH,
+        },
+        snapshot=_snap(
+            profile,
+            rf_pc,
+            sp=_OTHER_SP,
+            mepc=_OTHER_ENTRY + 8,
+            mstatus=MSTATUS_MPP_MACHINE,
+        ),
+    )
+    assert isinstance(rf_other, SchedulerSeed) and rf_other.owner == "other"
+    assert rf_other.seed.pc == _OTHER_ENTRY + 8
+    assert (
+        _seed(
+            rf_pc,
+            **rf_defaults,
+            snapshot=_snap(
+                profile, rf_pc, sp=fpu_restore_sp, mepc=_NEW_ENTRY, mstatus=0
+            ),
+        )[1]
+        == "unsupported-exception-model"
+    )
+    assert (
+        _seed(
+            rf_pc,
+            **rf_defaults,
+            snapshot=_snap(profile, rf_pc, sp=_NEW_HIGH, mepc=_NEW_ENTRY),
+        )[1]
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        _seed(
+            rf_pc,
+            **rf_defaults,
+            snapshot=_snap(profile, rf_pc, sp=fpu_restore_sp, mepc=0),
+        )[1]
+        == "exception-context-unproven"
+    )
+    assert (
+        _seed(
+            rf_pc,
+            **rf_defaults,
+            snapshot=_snap(profile, rf_pc, sp=fpu_restore_sp, mepc=_NEW_ENTRY + 1),
+        )[1]
+        == "exception-context-unproven"
+    )
+    rf_missing = _snap(profile, rf_pc, sp=fpu_restore_sp, mepc=_NEW_ENTRY)
+    rf_missing.registers.pop(18)
+    assert (
+        _seed(rf_pc, **rf_defaults, snapshot=rf_missing)[1]
+        == "live-registers-unavailable"
+    )
+
+    # Trap epilogue with flag=1 requires nonzero from_ptr matching the current thread.
+    ep_stage = classify_riscv_stage(profile, profile.trap_mv_sp_pc)
+    assert isinstance(ep_stage, RiscvSchedulerStage)
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            sel,
+            ep_stage,
+            flag_value=1,
+            from_ptr=0,
+            to_ptr=_NEW_ADDR + _SP_OFFSET,
+            sp_offset=_SP_OFFSET,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            thread_entry=_OLD_ENTRY,
+            current_addr=_OLD_ADDR,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            read=mem.read,
+            snapshot=_snap(profile, profile.trap_mv_sp_pc, sp=_IRQ_SP),
+            nest_count=0,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+
+    # FPU profile and context must agree.
+    assert (
+        _seed(
+            fpu_pc,
+            snapshot=_snap(profile, fpu_pc, sp=fpu_live_sp, regs=entry_regs),
+        )[0].name
+        == "context-switch-fpu-saving"
+    )
+    integer_stage = classify_riscv_stage(profile, fpu_pc)
+    assert isinstance(integer_stage, RiscvSchedulerStage)
+    integer_sel = StackContextSelection("riscv64", "riscv", RISCV64_INTEGER, "ok")
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            integer_sel,
+            integer_stage,
+            flag_value=0,
+            from_ptr=0,
+            to_ptr=0,
+            sp_offset=_SP_OFFSET,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            thread_entry=_OLD_ENTRY,
+            current_addr=_OLD_ADDR,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            read=mem.read,
+            snapshot=_snap(profile, fpu_pc, sp=fpu_live_sp, regs=entry_regs),
+        )
+        == "scheduler-profile-unsupported-image"
+    )
+
+
+def test_build_riscv_stage_seed_deferred_mepc_fpu_nest_limits():
+    elf = _build_rtt_elf(xlen=32, epc_mode="deferred-mepc", fpu_reg_size=4)
+    profile, reason = build_riscv_profile(elf)
+    assert reason == "ok" and profile is not None
+    assert profile.frame_bytes == 256 and profile.fpu_bytes == 128
+    live_context = replace(RISCV32_FPU_S, validation="live")
+    sel = StackContextSelection("riscv32", "riscv", live_context, "ok")
+    mem = _Mem(4)
+    mem.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=live_context.fill_word
+    )
+    mem.write_frame(
+        _NEW_SP,
+        epc=_NEW_ENTRY,
+        ra=_THREAD_EXIT,
+        fill=live_context.fill_word,
+        unstarted=True,
+    )
+
+    trap_pc = profile.trap_start + 4
+    trap_stage = classify_riscv_stage(profile, trap_pc)
+    assert not isinstance(trap_stage, str) and trap_stage is not None
+    assert trap_stage.name == "trap-prologue-fpu-saving"
+    old_caller = _OLD_SP + profile.frame_bytes
+    trap_snap = _snap(
+        profile, trap_pc, sp=old_caller - profile.fpu_bytes, mepc=_OLD_LEAF + 8
+    )
+    common = {
+        "flag_value": 0,
+        "from_ptr": 0,
+        "to_ptr": 0,
+        "sp_offset": _SP_OFFSET,
+        "thread_addr": _OLD_ADDR,
+        "thread_sp": old_caller,
+        "thread_entry": _OLD_ENTRY,
+        "current_addr": _OLD_ADDR,
+        "low": _OLD_LOW,
+        "high": _OLD_HIGH,
+        "endian": "little",
+        "read": mem.read,
+        "snapshot": trap_snap,
+    }
+    assert (
+        build_riscv_stage_seed(profile, sel, trap_stage, **common, nest_count=None)
+        == "exception-context-unproven"
+    )
+    assert (
+        build_riscv_stage_seed(profile, sel, trap_stage, **common, nest_count=1)
+        == "nested-trap-epc-unproven"
+    )
+    nested_ok = build_riscv_stage_seed(profile, sel, trap_stage, **common, nest_count=0)
+    assert isinstance(nested_ok, SchedulerSeed)
+    assert nested_ok.seed.sp == old_caller and nested_ok.seed.pc == _OLD_LEAF + 8
+
+    spurious_pcs = sorted(
+        pc
+        for pc, stage in profile.stages.items()
+        if stage.name == "restore-fpu-window" and stage.function == "spurious_interrupt"
+    )
+    assert spurious_pcs
+    spurious_pc = spurious_pcs[0]
+    spurious_stage = classify_riscv_stage(profile, spurious_pc)
+    assert not isinstance(spurious_stage, str) and spurious_stage is not None
+    restored_sp = _NEW_SP + profile.frame_bytes
+    spurious_snap = _snap(
+        profile,
+        spurious_pc,
+        sp=restored_sp - profile.fpu_bytes,
+        mepc=_NEW_ENTRY,
+        regs=dict.fromkeys((5, 6, 7, 8, 9, *range(18, 28)), live_context.fill_word),
+    )
+    spurious_common = {
+        "flag_value": 0,
+        "from_ptr": 0,
+        "to_ptr": 0,
+        "sp_offset": _SP_OFFSET,
+        "thread_addr": _NEW_ADDR,
+        "thread_sp": _NEW_SP,
+        "thread_entry": _NEW_ENTRY,
+        "current_addr": _NEW_ADDR,
+        "low": _NEW_LOW,
+        "high": _NEW_HIGH,
+        "endian": "little",
+        "read": mem.read,
+        "snapshot": spurious_snap,
+    }
+    assert (
+        build_riscv_stage_seed(
+            profile, sel, spurious_stage, **spurious_common, nest_count=None
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        build_riscv_stage_seed(
+            profile, sel, spurious_stage, **spurious_common, nest_count=1
+        )
+        == "nested-trap-epc-unproven"
+    )
+    spurious_seed = build_riscv_stage_seed(
+        profile, sel, spurious_stage, **spurious_common, nest_count=0
+    )
+    assert isinstance(spurious_seed, SchedulerSeed)
+    assert spurious_seed.owner == "new"
+    assert spurious_seed.seed.source == "unstarted"
+    assert spurious_seed.seed.sp == restored_sp
+    assert spurious_seed.seed.pc == _NEW_ENTRY
+
+    # trap-entry/dispatch nest handling and xlen64 guard
+    trap_entry_stage = classify_riscv_stage(profile, profile.trap_start)
+    assert not isinstance(trap_entry_stage, str) and trap_entry_stage is not None
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            sel,
+            trap_entry_stage,
+            **{**common, "current_addr": _OLD_ADDR},
+            nest_count=1,
+        )
+        == "nested-trap-epc-unproven"
+    )
+    dispatch_pc = profile.trap_call_start
+    dispatch_stage = classify_riscv_stage(profile, dispatch_pc)
+    assert not isinstance(dispatch_stage, str) and dispatch_stage is not None
+    dispatch_seed = build_riscv_stage_seed(
+        profile,
+        sel,
+        dispatch_stage,
+        flag_value=0,
+        from_ptr=0,
+        to_ptr=0,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=old_caller,
+        thread_entry=_OLD_ENTRY,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem.read,
+        snapshot=_snap(profile, dispatch_pc, sp=_IRQ_SP, mepc=_OLD_LEAF + 8),
+        nest_count=1,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+    )
+    assert isinstance(dispatch_seed, SchedulerSeed), dispatch_seed
+
+    # epc_override wins over the frame's saved epc; zero override fails closed.
+    epilogue_pc = profile.trap_mv_sp_pc
+    epilogue_stage = classify_riscv_stage(profile, epilogue_pc)
+    assert not isinstance(epilogue_stage, str) and epilogue_stage is not None
+    override_mepc = _OLD_LEAF + 0x24
+    epilogue_seed = build_riscv_stage_seed(
+        profile,
+        sel,
+        epilogue_stage,
+        flag_value=0,
+        from_ptr=0,
+        to_ptr=0,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=old_caller,
+        thread_entry=_OLD_ENTRY,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem.read,
+        snapshot=_snap(
+            profile,
+            epilogue_pc,
+            sp=_IRQ_SP,
+            mepc=override_mepc,
+            regs={8: _OLD_SP},
+        ),
+        nest_count=0,
+    )
+    assert isinstance(epilogue_seed, SchedulerSeed), epilogue_seed
+    assert epilogue_seed.seed.pc == override_mepc
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            sel,
+            epilogue_stage,
+            flag_value=0,
+            from_ptr=0,
+            to_ptr=0,
+            sp_offset=_SP_OFFSET,
+            thread_addr=_OLD_ADDR,
+            thread_sp=old_caller,
+            thread_entry=_OLD_ENTRY,
+            current_addr=_OLD_ADDR,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            read=mem.read,
+            snapshot=_snap(
+                profile,
+                epilogue_pc,
+                sp=_IRQ_SP,
+                mepc=0,
+                regs={8: _OLD_SP},
+            ),
+            nest_count=0,
+        )
+        == "exception-context-unproven"
+    )
+
+    # Optionally-1-bit-mismatched epc must not be classified as unstarted.
+    bit1_frame = _OLD_SP + 0x80
+    mem.write_frame(
+        bit1_frame,
+        epc=_OLD_ENTRY + 2,
+        ra=_THREAD_EXIT,
+        fill=live_context.fill_word,
+        unstarted=True,
+    )
+    bit1_seed = build_riscv_stage_seed(
+        profile,
+        sel,
+        epilogue_stage,
+        flag_value=0,
+        from_ptr=0,
+        to_ptr=0,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=old_caller,
+        thread_entry=_OLD_ENTRY,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem.read,
+        snapshot=_snap(
+            profile,
+            epilogue_pc,
+            sp=_IRQ_SP,
+            mepc=_OLD_ENTRY + 2,
+            regs={8: bit1_frame},
+        ),
+        nest_count=0,
+    )
+    assert isinstance(bit1_seed, SchedulerSeed), bit1_seed
+    assert bit1_seed.seed.source == "saved"
+    assert bit1_seed.seed.pc == _OLD_ENTRY + 2
+
+    # Unstarted match with a set bit 1 entry keeps its aligned root PC.
+    bit1_entry = _OLD_ENTRY + 2
+    mem.write_frame(
+        bit1_frame,
+        epc=bit1_entry,
+        ra=_THREAD_EXIT,
+        fill=live_context.fill_word,
+        unstarted=True,
+    )
+    bit1_unstarted = build_riscv_stage_seed(
+        profile,
+        sel,
+        epilogue_stage,
+        flag_value=0,
+        from_ptr=0,
+        to_ptr=0,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_OLD_ADDR,
+        thread_sp=old_caller,
+        thread_entry=bit1_entry,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        read=mem.read,
+        snapshot=_snap(
+            profile,
+            epilogue_pc,
+            sp=_IRQ_SP,
+            mepc=bit1_entry,
+            regs={8: bit1_frame},
+        ),
+        nest_count=0,
+    )
+    assert isinstance(bit1_unstarted, SchedulerSeed)
+    assert bit1_unstarted.seed.source == "unstarted"
+    assert bit1_unstarted.seed.root_pc == bit1_entry
+
+    assert profile.spurious_mret_pc is not None
+    mret_stage = classify_riscv_stage(profile, profile.spurious_mret_pc)
+    assert not isinstance(mret_stage, str) and mret_stage is not None
+    mret_seed = build_riscv_stage_seed(
+        profile,
+        sel,
+        mret_stage,
+        flag_value=0,
+        from_ptr=0,
+        to_ptr=0,
+        sp_offset=_SP_OFFSET,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_NEW_ADDR,
+        low=_NEW_LOW,
+        high=_NEW_HIGH,
+        endian="little",
+        read=mem.read,
+        snapshot=_snap(
+            profile,
+            profile.spurious_mret_pc,
+            sp=restored_sp,
+            mepc=_NEW_ENTRY,
+            regs=dict.fromkeys((5, 6, 7, 8, 9, *range(18, 28)), live_context.fill_word),
+        ),
+        nest_count=0,
+    )
+    assert isinstance(mret_seed, SchedulerSeed)
+    assert mret_seed.owner == "new" and mret_seed.seed.source == "unstarted"
+    assert mret_seed.seed.sp == restored_sp

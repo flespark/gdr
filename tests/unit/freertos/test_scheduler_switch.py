@@ -28,7 +28,7 @@ from freertos.backtrace.arm_scheduler_switch import (
     build_profile,
     classify_stage,
 )
-from freertos.backtrace.scheduler_seed import build_stage_seed
+from freertos.backtrace.scheduler_seed_arm import build_stage_seed
 from freertos.backtrace.unwind import ARMV7M_INTEGER
 from tests.support.loader import (
     cached_elfs,
@@ -2127,7 +2127,7 @@ def test_arm_switch_static_dataflow_movw_mov_calls_and_cfg_partition():
 
 
 def test_exception_return_helpers_use_zero_for_absent_registers():
-    from freertos.backtrace.scheduler_seed import (
+    from freertos.backtrace.scheduler_seed_arm import (
         _check_pendsv_exc_return,
         _check_svc_exc_return,
     )
@@ -2161,7 +2161,7 @@ def test_exception_return_helpers_use_zero_for_absent_registers():
 
 
 def test_pendsv_restore_stages_validate_the_thread_process_return():
-    from freertos.backtrace.scheduler_seed import _check_pendsv_exc_return
+    from freertos.backtrace.scheduler_seed_arm import _check_pendsv_exc_return
 
     read = _saved_memory().read
     for stage_name in ("pendsv-restored-pending-psp", "pendsv-psp-written"):
@@ -2185,7 +2185,7 @@ def test_pendsv_restore_stages_validate_the_thread_process_return():
 
 
 def test_svc_restore_stages_require_the_process_stack_before_the_orr():
-    from freertos.backtrace.scheduler_seed import _check_svc_exc_return
+    from freertos.backtrace.scheduler_seed_arm import _check_svc_exc_return
 
     for stage_name in ("svc-restored-pending-psp", "svc-psp-written"):
         assert _check_svc_exc_return("arm-cm4f", stage_name, {14: 0xFFFFFFFD}) is None
@@ -2211,7 +2211,7 @@ def test_svc_restore_stages_require_the_process_stack_before_the_orr():
 
 
 def test_initial_pattern_derives_absent_core_registers_from_the_fill_word():
-    from freertos.backtrace.scheduler_seed import _initial_pattern
+    from freertos.backtrace.scheduler_seed_arm import _initial_pattern
 
     core_regs = tuple(range(4, 12))
     seed = SeedFrame(
@@ -2247,7 +2247,7 @@ def test_initial_pattern_derives_absent_core_registers_from_the_fill_word():
 
 
 def test_decode_frame_defaults_skip_the_initial_scan():
-    from freertos.backtrace.scheduler_seed import _decode_frame
+    from freertos.backtrace.scheduler_seed_arm import _decode_frame
 
     memory = _Memory()
     _write_context(memory, TASK_TOP, core=(0xA5A5A5A5,) * 8, pc=ENTRY_PC, lr=EXIT_PC)
@@ -2573,7 +2573,7 @@ def test_saved_core_matches_bounds_every_checked_register(
 
 
 def test_saved_seed_bounds_the_status_slot_before_layout_proof():
-    from freertos.backtrace.scheduler_seed import _saved_seed
+    from freertos.backtrace.scheduler_seed_arm import _saved_seed
 
     assert _saved_seed(
         context=ARMV7M_INTEGER,
@@ -2589,7 +2589,7 @@ def test_saved_seed_bounds_the_status_slot_before_layout_proof():
 
 
 def test_pendsv_cm0_exc_return_slot_read_is_bounded():
-    from freertos.backtrace.scheduler_seed import _check_pendsv_exc_return
+    from freertos.backtrace.scheduler_seed_arm import _check_pendsv_exc_return
 
     read = _FillMemory(0xFFFFFFFD).read
     assert (

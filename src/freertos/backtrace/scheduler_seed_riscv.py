@@ -1,6 +1,6 @@
 """RISC-V owner-consistent scheduler and trap seeds (pure).
 
-The Arm seed builder lives in :mod:`freertos.backtrace.scheduler_seed`; this
+The Arm seed builder lives in :mod:`freertos.backtrace.scheduler_seed_arm`; this
 sibling module owns the RISC-V trap-stage decoding.
 """
 

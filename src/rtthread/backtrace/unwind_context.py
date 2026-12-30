@@ -76,10 +76,8 @@ from rtthread.backtrace.riscv_scheduler_switch import (
     classify_riscv_stage,
     riscv_pc_in_scheduler_symbol,
 )
-from rtthread.backtrace.scheduler_seed import (
-    build_riscv_stage_seed,
-    build_stage_seed,
-)
+from rtthread.backtrace.scheduler_seed_arm import build_stage_seed
+from rtthread.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
 from rtthread.backtrace.unwind import (
     apply_hardfault_trampoline,
     decode_armv7em_saved_context,

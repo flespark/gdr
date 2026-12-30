@@ -621,3 +621,36 @@ def test_decode_verified_saved_pc_fail_closed_and_unreadable_paths():
         dec_thumb_entry.pc,
         dec_thumb_entry.how,
     ) == (pc, "started")
+
+
+def test_riscv64_fpu_profile_uses_offset_zero_pc_and_pointer_width():
+    """RISCV64_FPU_D keeps mepc at offset 0 and 8-byte slots for layout and decoding."""
+    from core.stack_frame_parser import StackContextSelection
+    from rtthread.backtrace.unwind import RISCV64_FPU_D
+    from rtthread.stackpc import decode_verified_saved_pc, selected_saved_pc_layout
+
+    selection = StackContextSelection("riscv64", "riscv", RISCV64_FPU_D, "ok")
+    assert RISCV64_FPU_D.pc_offset == 0 and RISCV64_FPU_D.pointer_size == 8
+    assert selected_saved_pc_layout(
+        selection, (4, 1, 1), 8, 0x8000_0060, has_exit_path=False
+    ) == (SavedPcLayout(0, 8, "rv64_jal"), 0x8000_0060)
+
+    sp = 0x8001_1700
+    pc = 0x8000_1230
+    decoded = decode_verified_saved_pc(
+        sp,
+        0,
+        selection,
+        read=_Memory({sp: struct.pack("<Q", pc)}),
+        symbolised=_symbolised({pc}),
+    )
+    assert decoded is not None and (decoded.pc, decoded.how) == (pc, "interrupt")
+
+    started = decode_verified_saved_pc(
+        sp,
+        pc,
+        selection,
+        read=_Memory({sp: struct.pack("<Q", pc)}),
+        symbolised=_symbolised(set()),
+    )
+    assert started is not None and (started.pc, started.how) == (pc, "started")

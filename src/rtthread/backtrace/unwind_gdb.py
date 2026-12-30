@@ -328,7 +328,11 @@ def _current_pc_backtrace(adapter, max_depth: int) -> BacktraceReport:
                     not isinstance(rv_stage, str)
                     and rv_stage is not None
                     and rv_stage.name
-                    in ("context-switch-entry", "context-switch-saving")
+                    in (
+                        "context-switch-entry",
+                        "context-switch-fpu-saving",
+                        "context-switch-saving",
+                    )
                     and sp_offset is not None
                 ):
                     live_a0 = rv_snapshot.registers.get(10)

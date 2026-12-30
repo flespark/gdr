@@ -6,7 +6,7 @@ from freertos.backtrace.arm_scheduler_switch import (
     SchedulerProfile,
     SchedulerStage,
 )
-from freertos.backtrace.scheduler_seed import build_stage_seed
+from freertos.backtrace.scheduler_seed_arm import build_stage_seed
 from freertos.backtrace.unwind import (
     ARMV7M_CM4F_BASIC,
     ARMV7M_CM4F_FPU,
@@ -607,7 +607,7 @@ def _mpu_fpu_build(
     live_psplim=_MPU_TASK_LOW,
     xpsr: int = 0x0100000E,
 ):
-    from freertos.backtrace.scheduler_seed import build_stage_seed
+    from freertos.backtrace.scheduler_seed_arm import build_stage_seed
 
     return build_stage_seed(
         profile,

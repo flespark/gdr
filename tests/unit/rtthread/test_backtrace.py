@@ -14,7 +14,11 @@ from rtthread.backtrace.unwind import (
     ARMV7M_INTEGER,
     ARMV8M_MAINLINE_FPU,
     ARMV8M_MAINLINE_INTEGER,
+    RISCV32_FPU_D,
+    RISCV32_FPU_S,
     RISCV32_INTEGER,
+    RISCV64_FPU_D,
+    RISCV64_FPU_S,
     RISCV64_INTEGER,
     decode_armv7em_saved_context,
     decode_armv8m_mainline_saved_context,
@@ -769,6 +773,22 @@ def test_context_profile_factories_match_exported_constants():
     assert (
         rt_unwind._riscv("riscv64", 8, validation="live") == rt_unwind.RISCV64_INTEGER
     )
+    assert (
+        rt_unwind._riscv_fpu("riscv32", 4, 4, validation="synthetic")
+        == rt_unwind.RISCV32_FPU_S
+    )
+    assert (
+        rt_unwind._riscv_fpu("riscv32", 4, 8, validation="synthetic")
+        == rt_unwind.RISCV32_FPU_D
+    )
+    assert (
+        rt_unwind._riscv_fpu("riscv64", 8, 4, validation="synthetic")
+        == rt_unwind.RISCV64_FPU_S
+    )
+    assert (
+        rt_unwind._riscv_fpu("riscv64", 8, 8, validation="live")
+        == rt_unwind.RISCV64_FPU_D
+    )
 
 
 def test_apply_hardfault_trampoline_and_switch_return_exact_contracts():
@@ -1246,3 +1266,75 @@ def test_decode_saved_context_bounds_system_mode_and_unstarted_registers():
             stack_high=top + 0x200,
         )
         assert rrv_bad == "ok" and srv_bad is not None and srv_bad.source == "saved"
+
+
+@pytest.mark.parametrize(
+    ("context", "profile_id", "pointer_size", "sp_offset", "validation"),
+    [
+        (RISCV32_FPU_S, "rtthread/riscv32/fpu-s", 4, 256, "synthetic"),
+        (RISCV32_FPU_D, "rtthread/riscv32/fpu-d", 4, 384, "synthetic"),
+        (RISCV64_FPU_S, "rtthread/riscv64/fpu-s", 8, 384, "synthetic"),
+        (RISCV64_FPU_D, "rtthread/riscv64/fpu-d", 8, 512, "live"),
+    ],
+)
+def test_riscv_fpu_profiles_cover_two_segment_layout_and_unstarted_root(
+    context, profile_id, pointer_size, sp_offset, validation
+):
+    assert context.profile_id == profile_id
+    assert context.pointer_size == pointer_size
+    assert context.pc_offset == 0
+    assert context.lr_offset == pointer_size
+    assert context.status_offset is None
+    assert context.sp_offset == sp_offset
+    assert context.context_span == (0, sp_offset)
+    assert context.fpu is True
+    assert context.validation == validation
+    assert context.verified is (validation == "live")
+    assert dict(context.registers) == {
+        1: pointer_size,
+        4: 4 * pointer_size,
+        **{register: register * pointer_size for register in range(5, 32)},
+    }
+
+    top = 0x5000
+    memory = _Memory()
+    for register, offset in context.registers:
+        memory.word(top + offset, 0x100 + register, size=pointer_size)
+    memory.word(top, 0x80001000, size=pointer_size)
+    seed, reason = decode_saved_context(
+        context,
+        top,
+        memory,
+        endian="little",
+        entry=0x80002000,
+        stack_low=top,
+        stack_high=top + sp_offset,
+    )
+    assert reason == "ok" and seed is not None
+    assert seed.pc == 0x80001000
+    assert seed.sp == top + sp_offset
+    assert seed.regs[2] == top + sp_offset
+    assert seed.source == "saved"
+    assert seed.root_pc == 0x80002000
+
+    fill_memory = _Memory()
+    for register, offset in context.registers:
+        value = (
+            context.fill_word
+            if register in (5, 6, 7, 8, 9, *range(18, 28))
+            else 0x100 + register
+        )
+        fill_memory.word(top + offset, value, size=pointer_size)
+    fill_memory.word(top, 0x80002000, size=pointer_size)
+    unstarted, reason = decode_saved_context(
+        context,
+        top,
+        fill_memory,
+        endian="little",
+        entry=0x80002000,
+        stack_low=top,
+        stack_high=top + sp_offset,
+    )
+    assert reason == "ok" and unstarted is not None
+    assert unstarted.source == "unstarted"
+    assert unstarted.root_pc == 0x80002000

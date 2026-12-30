@@ -13,7 +13,7 @@ from rtthread.backtrace.arm_scheduler_switch import (
     build_profile,
     classify_stage,
 )
-from rtthread.backtrace.scheduler_seed import build_stage_seed
+from rtthread.backtrace.scheduler_seed_arm import build_stage_seed
 from rtthread.backtrace.unwind import (
     ARMV6M_INTEGER,
     ARMV7EM_FPU,

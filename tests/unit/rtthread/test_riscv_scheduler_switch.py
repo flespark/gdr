@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -98,8 +99,35 @@ def _asm_la(words: list[int], base: int, reg: int, target: int) -> None:
     words.append(_encode_i(19, reg, 0, reg, lo))
 
 
-def _riscv_attributes(xlen: int) -> bytes:
-    return attributes_blob(b"riscv", ((4, 16), (5, f"rv{xlen}i2p1_m2p0_a2p1_zicsr2p0")))
+def _riscv_attributes(xlen: int, extensions: str = "") -> bytes:
+    return attributes_blob(
+        b"riscv",
+        ((4, 16), (5, f"rv{xlen}i2p1_m2p0_a2p1{extensions}_zicsr2p0")),
+    )
+
+
+def _fpu_save_words(width: int) -> list[int]:
+    if not width:
+        return []
+    return [
+        _encode_i(19, 2, 0, 2, -32 * width),
+        *(
+            _encode_s(39, 3 if width == 8 else 2, 2, index, index * width)
+            for index in range(32)
+        ),
+    ]
+
+
+def _fpu_restore_words(width: int) -> list[int]:
+    if not width:
+        return []
+    return [
+        *(
+            _encode_i(7, index, 3 if width == 8 else 2, 2, index * width)
+            for index in range(32)
+        ),
+        _encode_i(19, 2, 0, 2, 32 * width),
+    ]
 
 
 def _synthetic_rtthread_elf(
@@ -113,11 +141,28 @@ def _synthetic_rtthread_elf(
     missing_flag_clear: bool = False,
     bad_spurious_tail: bool = False,
     bad_opcode: bool = False,
+    switch_fpu_reg_size: int = 0,
+    exit_fpu_reg_size: int | None = None,
+    trap_fpu_reg_size: int | None = None,
+    spurious_fpu_reg_size: int | None = None,
+    attributes_extensions: str | None = None,
 ) -> ElfImage:
     word = xlen // 8
     load_fn = 3 if word == 8 else 2
     store_fn = 3 if word == 8 else 2
+    exit_fpu = switch_fpu_reg_size if exit_fpu_reg_size is None else exit_fpu_reg_size
+    trap_fpu = switch_fpu_reg_size if trap_fpu_reg_size is None else trap_fpu_reg_size
+    spurious_fpu = trap_fpu if spurious_fpu_reg_size is None else spurious_fpu_reg_size
     frame_bytes = 32 * word
+    if attributes_extensions is None:
+        widths = (switch_fpu_reg_size, exit_fpu, trap_fpu, spurious_fpu)
+        features = (
+            "_f2p2" + ("_d2p2" if 8 in widths else "")
+            if 4 in widths or 8 in widths
+            else ""
+        )
+    else:
+        features = attributes_extensions
 
     text = bytearray(0x2000)
 
@@ -148,13 +193,11 @@ def _synthetic_rtthread_elf(
     sw_off = 0x080
     sw_base = _TEXT_BASE + sw_off
     sw: list[int] = [
+        *_fpu_save_words(switch_fpu_reg_size),
         _encode_i(19, 2, 0, 2, -frame_bytes),
-        _encode_s(
-            35, store_fn, 2, 10, 0
-        ),  # STORE sp, (a0) -- wait: base=a0(10), src=sp(2)!
+        _encode_s(35, store_fn, 10, 2, 0),  # STORE sp, (a0)
+        _encode_s(35, store_fn, 2, 1, 0),
     ]
-    sw[1] = _encode_s(35, store_fn, 10, 2, 0)
-    sw.append(_encode_s(35, store_fn, 2, 1, 0))
     sw.append(_encode_s(35, store_fn, 2, 1, word))
     sw.append(_encode_i(115, 10, 2, 0, 0x300))  # csrr a0, mstatus
     sw.append(_encode_i(19, 10, 7, 10, 8))  # andi a0, a0, 8
@@ -179,13 +222,17 @@ def _synthetic_rtthread_elf(
     ]
     ex.extend(_encode_i(3, reg, load_fn, 2, reg * word) for reg in range(4, 32))
     ex.append(_encode_i(19, 2, 0, 2, frame_bytes))
+    ex.extend(_fpu_restore_words(exit_fpu))
     ex.append(0x30200073)  # mret
     _emit(exit_off, ex)
 
     # 4. trap_entry at +0x400
     tr_off = 0x400
     tr_base = _TEXT_BASE + tr_off
-    tr: list[int] = [_encode_i(19, 2, 0, 2, -frame_bytes)]
+    tr: list[int] = [
+        *_fpu_save_words(trap_fpu),
+        _encode_i(19, 2, 0, 2, -frame_bytes),
+    ]
     if bad_opcode:
         tr.append(0x00000000)
     if clobber_s1_before_save:
@@ -237,6 +284,7 @@ def _synthetic_rtthread_elf(
         tr.append(_encode_i(115, 0, 2, 5, 0x300))
         tr.extend(_encode_i(3, reg, load_fn, 2, reg * word) for reg in range(4, 32))
         tr.append(_encode_i(19, 2, 0, 2, frame_bytes))
+        tr.extend(_fpu_restore_words(spurious_fpu))
         tr.append(0x30200073)  # mret
     _emit(tr_off, tr)
 
@@ -261,7 +309,9 @@ def _synthetic_rtthread_elf(
         machine=EM_RISCV,
         sections=(
             ElfSection(".text", _TEXT_BASE, bytes(text), SHF_EXECINSTR, 1),
-            ElfSection(".riscv.attributes", 0, _riscv_attributes(xlen), 0, 0x70000003),
+            ElfSection(
+                ".riscv.attributes", 0, _riscv_attributes(xlen, features), 0, 0x70000003
+            ),
         ),
         symbols=(),
         anchors=tuple(anchors),
@@ -401,6 +451,11 @@ def test_synthetic_rtthread_riscv_profile_classifies_all_stages(
     # Verify every stage dataclass field (owner, seed, pc, function, detail) and profile fields.
     assert profile.xlen == xlen and profile.word_size == xlen // 8
     assert profile.frame_bytes == 32 * (xlen // 8)
+    assert profile.fpu_bytes == 0
+    assert profile.switch_int_alloc_pc is None
+    assert profile.trap_int_alloc_pc is None
+    assert profile.exit_int_pop_pc is None
+    assert profile.exit_fpu_pop_pc is None
     assert (
         profile.flag_symbol,
         profile.from_symbol,
@@ -1198,3 +1253,264 @@ def test_cached_rtthread_riscv_elfs_build_scheduler_profile(path):
     assert profile.trap_start < profile.trap_call_start < profile.trap_load_to_pc
     assert len(profile.switch_saved_slots) == 14
     assert len(profile.trap_saved_slots) == 14
+
+
+@pytest.mark.parametrize(
+    ("xlen", "epc_mode", "fpu_reg_size"),
+    [
+        (32, "deferred-mepc", 4),
+        (32, "stacked-epc", 8),
+        (64, "deferred-mepc", 4),
+        (64, "stacked-epc", 8),
+    ],
+)
+def test_rtthread_riscv_fpu_profile_classifies_fpu_stages(
+    xlen: int, epc_mode: str, fpu_reg_size: int
+) -> None:
+    elf = _synthetic_rtthread_elf(
+        xlen=xlen, epc_mode=epc_mode, switch_fpu_reg_size=fpu_reg_size
+    )
+    profile, reason = build_riscv_profile(elf)
+    assert reason == "ok" and profile is not None
+    word = xlen // 8
+    assert profile.frame_bytes == 32 * word + 32 * fpu_reg_size
+    assert profile.fpu_bytes == 32 * fpu_reg_size
+    assert profile.switch_int_alloc_pc is not None
+    assert profile.trap_int_alloc_pc is not None
+    assert profile.exit_int_pop_pc is not None
+    assert profile.exit_fpu_pop_pc is not None
+
+    switch_fpu = [
+        pc
+        for pc, stage in profile.stages.items()
+        if stage.name == "context-switch-fpu-saving"
+    ]
+    assert min(switch_fpu) == profile.switch_start + 4
+    assert max(switch_fpu) == profile.switch_int_alloc_pc
+    assert len(switch_fpu) == 33
+    assert profile.stages[profile.switch_start].name == "context-switch-entry"
+    assert (
+        profile.stages[profile.switch_int_alloc_pc].name == "context-switch-fpu-saving"
+    )
+    assert (
+        profile.stages[profile.switch_int_alloc_pc + 4].name == "context-switch-saving"
+    )
+    fpu_switch_stage = profile.stages[profile.switch_start + 4]
+    assert (
+        fpu_switch_stage.name,
+        fpu_switch_stage.pc,
+        fpu_switch_stage.owner,
+        fpu_switch_stage.seed,
+        fpu_switch_stage.function,
+        fpu_switch_stage.detail,
+    ) == (
+        "context-switch-fpu-saving",
+        profile.switch_start + 4,
+        "old",
+        "live-prologue",
+        "rt_hw_context_switch",
+        "rt_hw_context_switch saving outgoing FPU registers prior to integer GPR save",
+    )
+
+    trap_fpu = [
+        pc
+        for pc, stage in profile.stages.items()
+        if stage.name == "trap-prologue-fpu-saving"
+    ]
+    assert min(trap_fpu) == profile.trap_start + 4
+    assert max(trap_fpu) == profile.trap_int_alloc_pc
+    assert len(trap_fpu) == 33
+    assert profile.stages[profile.trap_start].name == "trap-entry"
+    assert profile.stages[profile.trap_int_alloc_pc].name == "trap-prologue-fpu-saving"
+    assert profile.stages[profile.trap_int_alloc_pc + 4].name == "trap-prologue-saving"
+    fpu_trap_stage = profile.stages[profile.trap_start + 4]
+    assert (
+        fpu_trap_stage.name,
+        fpu_trap_stage.pc,
+        fpu_trap_stage.owner,
+        fpu_trap_stage.seed,
+        fpu_trap_stage.function,
+        fpu_trap_stage.detail,
+    ) == (
+        "trap-prologue-fpu-saving",
+        profile.trap_start + 4,
+        "old",
+        "live-prologue",
+        "trap_entry",
+        "trap_entry saving FPU registers prior to integer GPR save",
+    )
+
+    exit_fpu = [
+        pc
+        for pc, stage in profile.stages.items()
+        if stage.name == "restore-fpu-window"
+        and stage.function == "rt_hw_context_switch_exit"
+    ]
+    assert min(exit_fpu) == profile.exit_int_pop_pc + 4
+    assert max(exit_fpu) == profile.exit_fpu_pop_pc
+    assert len(exit_fpu) == 33
+    assert profile.stages[profile.exit_start].name == "restore-window"
+    assert profile.stages[profile.exit_int_pop_pc].name == "restore-window"
+    assert profile.stages[profile.exit_fpu_pop_pc].name == "restore-fpu-window"
+    assert profile.stages[profile.exit_mret_pc].name == "restore-sp-popped"
+    fpu_exit_stage = profile.stages[profile.exit_fpu_pop_pc]
+    assert (
+        fpu_exit_stage.name,
+        fpu_exit_stage.pc,
+        fpu_exit_stage.owner,
+        fpu_exit_stage.seed,
+        fpu_exit_stage.function,
+        fpu_exit_stage.detail,
+    ) == (
+        "restore-fpu-window",
+        profile.exit_fpu_pop_pc,
+        "new",
+        "restore-frame",
+        "rt_hw_context_switch_exit",
+        "rt_hw_context_switch_exit restoring FPU context after integer GPR pop",
+    )
+
+    if epc_mode == "deferred-mepc":
+        spurious_fpu = [
+            pc
+            for pc, stage in profile.stages.items()
+            if stage.name == "restore-fpu-window"
+            and stage.function == "spurious_interrupt"
+        ]
+        assert len(spurious_fpu) == 33
+        assert profile.stages[profile.spurious_start].name == "restore-window"
+        assert profile.stages[min(spurious_fpu)].name == "restore-fpu-window"
+        assert profile.spurious_mret_pc is not None
+        assert profile.stages[profile.spurious_mret_pc].name == "restore-sp-popped"
+        spurious_stage = profile.stages[min(spurious_fpu)]
+        assert (
+            spurious_stage.name,
+            spurious_stage.owner,
+            spurious_stage.seed,
+            spurious_stage.pc,
+            spurious_stage.function,
+            spurious_stage.detail,
+        ) == (
+            "restore-fpu-window",
+            "new",
+            "restore-frame",
+            min(spurious_fpu),
+            "spurious_interrupt",
+            "spurious_interrupt restoring FPU context after integer GPR pop",
+        )
+    else:
+        assert profile.spurious_mret_pc is None
+
+
+def test_rtthread_riscv_fpu_stacking_mismatch_and_mutations_fail_closed() -> None:
+    def _patch_text(elf: ElfImage, offset: int, words: list[int]) -> ElfImage:
+        text_sec = elf.sections[0]
+        buf = bytearray(text_sec.data)
+        for index, insn in enumerate(words):
+            buf[offset + index * 4 : offset + (index + 1) * 4] = (
+                insn & 0xFFFFFFFF
+            ).to_bytes(4, "little")
+        return replace(
+            elf,
+            sections=(replace(text_sec, data=bytes(buf)), *elf.sections[1:]),
+        )
+
+    nop = _encode_i(19, 0, 0, 0, 0)
+    mismatch_cases: tuple[dict[str, Any], ...] = (
+        {"switch_fpu_reg_size": 8, "exit_fpu_reg_size": 0},
+        {"switch_fpu_reg_size": 0, "exit_fpu_reg_size": 8, "trap_fpu_reg_size": 8},
+        {"switch_fpu_reg_size": 4, "exit_fpu_reg_size": 8},
+        {"switch_fpu_reg_size": 8, "trap_fpu_reg_size": 4},
+        {"switch_fpu_reg_size": 8, "trap_fpu_reg_size": 0},
+    )
+    for kwargs in mismatch_cases:
+        elf = _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc", **kwargs)
+        assert build_riscv_profile(elf) == (
+            None,
+            "scheduler-profile-mismatch:fpu-stacking",
+        ), kwargs
+
+    fpu = _synthetic_rtthread_elf(
+        xlen=64, epc_mode="stacked-epc", switch_fpu_reg_size=8
+    )
+    assert build_riscv_profile(_patch_text(fpu, 0x80, [nop])) == (
+        None,
+        "scheduler-profile-mismatch:rt_hw_context_switch:entry",
+    )
+    assert build_riscv_profile(
+        _patch_text(fpu, 0x80, [_encode_i(19, 2, 0, 0, -256)])
+    ) == (None, "scheduler-profile-mismatch:rt_hw_context_switch:entry")
+    assert build_riscv_profile(
+        _patch_text(fpu, 0x80, [_encode_i(19, 2, 0, 2, 256)])
+    ) == (None, "scheduler-profile-mismatch:rt_hw_context_switch:entry")
+    assert build_riscv_profile(_patch_text(fpu, 0x80, [_encode_i(19, 2, 0, 2, 0)])) == (
+        None,
+        "scheduler-profile-mismatch:rt_hw_context_switch:entry",
+    )
+    integer_only = _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc")
+    assert build_riscv_profile(
+        _patch_text(integer_only, 0x80, [_encode_i(19, 2, 0, 2, -64)])
+    ) == (None, "scheduler-profile-mismatch:rt_hw_context_switch:entry")
+    assert build_riscv_profile(_patch_text(fpu, 0x84, [nop])) == (
+        None,
+        "scheduler-profile-mismatch:rt_hw_context_switch:fpu-stacking",
+    )
+
+    assert build_riscv_profile(_patch_text(fpu, 0x288, [nop])) == (
+        None,
+        "scheduler-profile-mismatch:rt_hw_context_switch_exit:fpu-stacking",
+    )
+
+    assert build_riscv_profile(_patch_text(fpu, 0x400, [nop])) == (
+        None,
+        "scheduler-profile-mismatch:trap_entry:entry",
+    )
+    assert build_riscv_profile(
+        _patch_text(fpu, 0x400, [_encode_i(19, 2, 0, 0, -256)])
+    ) == (None, "scheduler-profile-mismatch:trap_entry:entry")
+    assert build_riscv_profile(
+        _patch_text(fpu, 0x400, [_encode_i(19, 2, 0, 2, 256)])
+    ) == (None, "scheduler-profile-mismatch:trap_entry:entry")
+    assert build_riscv_profile(
+        _patch_text(fpu, 0x400, [_encode_i(19, 2, 0, 2, 0)])
+    ) == (None, "scheduler-profile-mismatch:trap_entry:entry")
+    assert build_riscv_profile(
+        _patch_text(integer_only, 0x400, [_encode_i(19, 2, 0, 2, -64)])
+    ) == (None, "scheduler-profile-mismatch:trap_entry:entry")
+    assert build_riscv_profile(_patch_text(fpu, 0x404, [nop])) == (
+        None,
+        "scheduler-profile-mismatch:trap_entry:fpu-stacking",
+    )
+
+    unsupported_cpu = _synthetic_rtthread_elf(
+        xlen=64, epc_mode="stacked-epc", attributes_extensions="_v2p1"
+    )
+    assert build_riscv_profile(unsupported_cpu) == (
+        None,
+        "scheduler-profile-unsupported-image",
+    )
+
+    deferred_fpu = _synthetic_rtthread_elf(
+        xlen=32, epc_mode="deferred-mepc", switch_fpu_reg_size=4
+    )
+    deferred_profile, reason = build_riscv_profile(deferred_fpu)
+    assert reason == "ok" and deferred_profile is not None
+    spurious_fpu_pcs = [
+        pc
+        for pc, stage in deferred_profile.stages.items()
+        if stage.name == "restore-fpu-window" and stage.function == "spurious_interrupt"
+    ]
+    assert build_riscv_profile(
+        _patch_text(deferred_fpu, min(spurious_fpu_pcs) - _TEXT_BASE, [nop])
+    ) == (None, "scheduler-profile-mismatch:spurious_interrupt:fpu-stacking")
+
+    spurious_mismatch = _synthetic_rtthread_elf(
+        xlen=32,
+        epc_mode="deferred-mepc",
+        switch_fpu_reg_size=4,
+        spurious_fpu_reg_size=0,
+    )
+    assert build_riscv_profile(spurious_mismatch) == (
+        None,
+        "scheduler-profile-mismatch:spurious_interrupt:fpu-stacking",
+    )
