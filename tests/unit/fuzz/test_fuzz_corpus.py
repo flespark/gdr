@@ -12,6 +12,7 @@ import pytest
 
 from core.elf import ElfImage, cpu_of
 from freertos import stack_frame_profile as freertos_profiles
+from freertos.backtrace import riscv_trap_profile as freertos_trap_profile
 from rtthread import stack_frame_profile as rtthread_profiles
 from tests.fuzz.corpus import build
 from tests.fuzz.corpus.rtos_slices import build as slices
@@ -339,7 +340,7 @@ def test_build_rtos_slices_with_real_toolchains(tmp_path, arch):
         if item.rtos == "rtthread":
             selection = rtthread_profiles.select_context(elf)
         elif arch == "riscv" and item.variant == "c":
-            trap = freertos_profiles.analyze_riscv_trap_blocks(elf)
+            trap = freertos_trap_profile.analyze_riscv_trap_blocks(elf)
             assert not isinstance(trap, str), (item.slice_id, trap)
             assert trap.prologue.frame_bytes == 31 * elf.pointer_size
             continue

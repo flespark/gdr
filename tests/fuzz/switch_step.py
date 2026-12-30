@@ -55,6 +55,7 @@ from core.stack_frame_parser import (
 from freertos import stack_frame_profile as freertos_profiles
 from freertos.backtrace import arm_scheduler_switch as freertos_arm
 from freertos.backtrace import riscv_scheduler_switch as freertos_riscv
+from freertos.backtrace import riscv_trap_profile as freertos_trap_profile
 from freertos.backtrace import scheduler_seed_arm as freertos_seed
 from freertos.backtrace import scheduler_seed_riscv as freertos_riscv_seed
 from freertos.backtrace import switch_runtime
@@ -281,7 +282,7 @@ class _Fixture:
     metadata: UnwindMetadata
     context: SavedStackContext
     fpu_context: SavedStackContext | None
-    riscv_trap: freertos_profiles.RiscvTrapAnalysis | None
+    riscv_trap: freertos_trap_profile.RiscvTrapAnalysis | None
 
     def address(self, name: str) -> int:
         address = self.absolutes.get(name, self.elf.resolve_static_symbol(name))
@@ -312,7 +313,7 @@ def _load_fixture(target: InitSliceTarget) -> _Fixture:
         raise ValueError(f"missing saved profile ({selection.reason})")
     riscv_trap = None
     if target.rtos == "freertos" and target.arch == "riscv":
-        riscv_trap = freertos_profiles.analyze_riscv_trap_blocks(elf)
+        riscv_trap = freertos_trap_profile.analyze_riscv_trap_blocks(elf)
         if isinstance(riscv_trap, str):
             raise ValueError(f"missing FreeRTOS trap slots ({riscv_trap})")
     objects, layouts, absolutes = _dwarf_layouts(data, target.rtos)
@@ -1731,8 +1732,9 @@ class _SwitchOracle:
     def _trap_span(self) -> RiscvTrapSpan | None:
         if self.trace.target.arch != "riscv":
             return None
-        profiles = rtthread_profiles if self.rtt else freertos_profiles
-        return profiles.analyze_riscv_trap_profile(self.elf)
+        if self.rtt:
+            return rtthread_profiles.analyze_riscv_trap_profile(self.elf)
+        return freertos_trap_profile.analyze_riscv_trap_profile(self.elf)
 
     def classify(self, pc: int) -> _Stage | str | None:
         profile = self.profile

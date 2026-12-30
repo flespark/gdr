@@ -35,8 +35,6 @@ try:
 except ImportError:  # pragma: no cover -- exercised under unit mocks
     gdb = None
 
-MSTATUS_MIE = 1 << 3
-MSTATUS_MPIE = 1 << 7
 MSTATUS_MPP_MASK = 0x3 << 11
 MSTATUS_MPP_MACHINE = 0x3 << 11
 MSTATUS_FS_MASK = 0x3 << 13
@@ -47,7 +45,6 @@ MTVEC_MODE_MASK = 0x3
 MTVEC_MODE_DIRECT = 0
 MTVEC_MODE_VECTORED = 1
 
-MCAUSE_EXC_INST_MISALIGNED = 0
 MCAUSE_EXC_ECALL_M = 11
 
 _RISCV_LIVE_REGISTERS: dict[int, str] = dict(RISCV_CONVENTION.live_registers)

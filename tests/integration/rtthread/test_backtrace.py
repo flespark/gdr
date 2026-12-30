@@ -1970,16 +1970,12 @@ from core.adapter import active
 import rtthread.backtrace.unwind_context as ctx
 import rtthread.backtrace.unwind_gdb as bt
 
-orig_eval = ctx.eval_identifier
-orig_read = ctx.read_int
-nest_token = object()
-ctx.eval_identifier = lambda name: nest_token if name == "rt_interrupt_nest" else orig_eval(name)
-ctx.read_int = lambda val: 1 if val is nest_token else orig_read(val)
+orig_nest = ctx.read_irq_nest
+ctx.read_irq_nest = lambda: 1
 try:
     report = bt.backtrace(active(), "worker3")
 finally:
-    ctx.eval_identifier = orig_eval
-    ctx.read_int = orig_read
+    ctx.read_irq_nest = orig_nest
 print(json.dumps({"complete": report.complete, "stop_reason": report.stop_reason}))
 """
                 )

@@ -23,9 +23,12 @@ from core.backtrace.unwind_riscv import (
 from core.elf import CodeSymbol, ElfImage, ElfSection
 from core.stack_frame_parser import StackContextSelection
 from freertos.adapter import FreeRtosTask
+from freertos.backtrace.riscv_trap_profile import (
+    RiscvTrapPrologue,
+    analyze_riscv_trap_profile,
+)
 from freertos.backtrace.unwind import RISCV32_INTEGER
 from freertos.layout import FreeRtosConfig, build_layout
-from freertos.stack_frame_profile import RiscvTrapPrologue, analyze_riscv_trap_profile
 
 
 def _patch_gdb_read(monkeypatch, name, value):
@@ -875,7 +878,9 @@ def test_riscv_initial_stack_requires_the_adjacent_function_boundary() -> None:
 
 
 def test_riscv_find_prologue_branch_matches_shifted_mcause_forms() -> None:
-    from freertos.stack_frame_profile import _find_prologue_branch
+    from freertos.backtrace.riscv_trap_profile import (
+        _find_prologue_branch,
+    )
 
     assert _find_prologue_branch(
         {0x1000: ("blt", 10, 0, 0x1040)}, mcause_reg=10, xlen=32
@@ -953,7 +958,9 @@ def _prologue_slots(
     gp_addr: int | None = _GP,
     tcb_ptr: int | None = _TCB,
 ) -> RiscvTrapPrologue | str:
-    from freertos.stack_frame_profile import _derive_prologue_slots
+    from freertos.backtrace.riscv_trap_profile import (
+        _derive_prologue_slots,
+    )
 
     return _derive_prologue_slots(
         code,
@@ -1108,7 +1115,9 @@ def _prologue_pre_proc(*, crit=False):
 
 
 def _trap_prologue(code, *, crit=False, **overrides):
-    from freertos.stack_frame_profile import _analyze_trap_prologue
+    from freertos.backtrace.riscv_trap_profile import (
+        _analyze_trap_prologue,
+    )
 
     kwargs = {
         "trap_start": _PROLOGUE_BASE,
@@ -1233,7 +1242,9 @@ def _restore_code():
 def _trap_restore(
     code, *, prologue=None, tcb_ptr: int | None = _TCB, gp_addr: int | None = _GP
 ):
-    from freertos.stack_frame_profile import _analyze_trap_restore
+    from freertos.backtrace.riscv_trap_profile import (
+        _analyze_trap_restore,
+    )
 
     return _analyze_trap_restore(
         code,
@@ -1247,7 +1258,9 @@ def _trap_restore(
 
 
 def test_riscv_analyze_trap_restore_reports_exact_epilogue_bounds() -> None:
-    from freertos.stack_frame_profile import RiscvTrapRestore
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapRestore,
+    )
 
     assert _trap_restore(_restore_code()) == RiscvTrapRestore(
         proc_pc=0x1000,
@@ -1314,7 +1327,9 @@ def test_riscv_analyze_trap_restore_requires_a_proven_sp_reload() -> None:
 
 
 def test_riscv_analyze_trap_restore_resolves_pc_relative_tcb_bases() -> None:
-    from freertos.stack_frame_profile import RiscvTrapRestore
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapRestore,
+    )
 
     pc_relative = {
         0x100: ("auipc", 8, 0),
@@ -1365,7 +1380,9 @@ def _dispatch(
     isr_top_ptr: int | None = 0x80002008,
     elf=None,
 ):
-    from freertos.stack_frame_profile import _analyze_trap_dispatch
+    from freertos.backtrace.riscv_trap_profile import (
+        _analyze_trap_dispatch,
+    )
 
     return _analyze_trap_dispatch(
         _dispatch_elf() if elf is None else elf,
@@ -1408,7 +1425,9 @@ def _split_pre_proc(*, trailing=False, app_gap=False, last_switch=False):
 
 
 def test_riscv_analyze_trap_dispatch_partitions_split_symbol_blocks() -> None:
-    from freertos.stack_frame_profile import RiscvTrapDispatch
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapDispatch,
+    )
 
     split = (0x80001020, 0x80001040, 0x80001060, 0x80001080)
     result = _dispatch(_split_pre_proc(), split_syms=split)
@@ -1495,7 +1514,9 @@ def _unsplit_pre_proc(*, switch_before_sp=False, proc_pc=0x800010A0):
 
 
 def test_riscv_analyze_trap_dispatch_proves_isr_stack_partition() -> None:
-    from freertos.stack_frame_profile import RiscvTrapDispatch
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapDispatch,
+    )
 
     result = _dispatch(_unsplit_pre_proc())
     assert isinstance(result, tuple)

@@ -95,8 +95,8 @@ Matrix groups are partitioned by architecture in `ci/testing/matrix.py`:
 
 | Family | Groups | Scope |
 | --- | --- | --- |
-| RT-Thread | `rtthread-arm-ports`, `rtthread-a9`, `rtthread-rv32`, `rtthread-rv64`, `rtthread-riscv`, `rtthread-opt`, `rtthread-ports`, `rtthread` | Cortex-M ports (`microbit`, `mps2-an385`, `mps2-an386` `soft`/`softfp`/`fpu`, `mps2-an505` default/`fpu`), Cortex-A9 (`3.1.0–4.1.1`), RV32/RV64, and cross-ISA `-Os`/`-O2`/`-Ofast` optimization lanes. |
-| FreeRTOS | `freertos-snapshot`, `freertos-config`, `freertos-arm-version`, `freertos-arm-m0`, `freertos-arm-m4`, `freertos-arm-m33`, `freertos-arm-smp-mpu`, `freertos-rv32`, `freertos-rv64`, `freertos-opt`, `freertos-version`, `freertos-ports`, `freertos` | File-only snapshot, M3 10.3.1 config matrix and 10.4.6–11.1.0 sweep, M0/M4/M33/SMP+MPU ports, RV32/RV64, and cross-ISA `-Os`/`-O2`/`-Ofast` optimization lanes. |
+| RT-Thread | `rtthread-arm-ports`, `rtthread-a9`, `rtthread-rv32`, `rtthread-rv64`, `rtthread-riscv`, `rtthread-opt`, `rtthread-ports`, `rtthread` | Cortex-M ports (`microbit`, `mps2-an385`, `mps2-an386` `soft`/`softfp`/`fpu`, `mps2-an505` default/`fpu`), Cortex-A9 (`3.1.0–4.1.1`), RV32/RV64 (including `rv64` `4.1.1` `fpu` and `smp` lanes), and cross-ISA `-Os`/`-O2`/`-Ofast` optimization lanes. |
+| FreeRTOS | `freertos-snapshot`, `freertos-config`, `freertos-arm-version`, `freertos-arm-m0`, `freertos-arm-m4`, `freertos-arm-m33`, `freertos-arm-smp-mpu`, `freertos-rv32`, `freertos-rv64`, `freertos-opt`, `freertos-version`, `freertos-ports`, `freertos` | File-only snapshot, M3 10.3.1 config matrix and 10.4.6–11.1.0 sweep, M0/M4/M33/SMP+MPU ports, RV32/RV64 (including `11.3.1` `rv32-fpu` and `rv64-fpu` lanes), and cross-ISA `-Os`/`-O2`/`-Ofast` optimization lanes. |
 | Shared / compat | `bare`, `opt`, `gdb12`, `gdb-latest`, `smoke`, `all` | Isolated RV64 `.eh_frame`, cross-RTOS `-Os`/`-O2`/`-Ofast` optimization lanes, GDB 12/latest Cortex-A9 baselines, quick smoke set, and full catalog. |
 
 The `rtthread-a9` matrix compiles `3.1.1`, `3.1.2`, and `3.1.4` without running

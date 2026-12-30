@@ -9,8 +9,6 @@ from typing import Literal, cast
 from core.backtrace.unwind_riscv import (
     MSTATUS_FS_CLEAN,
     MSTATUS_FS_MASK,
-    RiscvTrapFrameLayout,
-    RiscvTrapSpan,
 )
 from core.backtrace.unwind_types import MAX_FRAME_READ
 from core.elf import EM_RISCV, Cpu, ElfImage, Isa, cpu_of
@@ -33,30 +31,8 @@ from core.stack_frame_parser import (
 
 from .backtrace.riscv_trap_profile import (
     RiscvTrapAnalysis,
-    RiscvTrapDispatch,
-    RiscvTrapPrologue,
-    RiscvTrapRestore,
     _riscv_slots_include,
     analyze_riscv_trap_blocks,
-    analyze_riscv_trap_profile,
-)
-from .backtrace.riscv_trap_profile import (
-    _analyze_trap_dispatch as _analyze_trap_dispatch,
-)
-from .backtrace.riscv_trap_profile import (
-    _analyze_trap_prologue as _analyze_trap_prologue,
-)
-from .backtrace.riscv_trap_profile import (
-    _analyze_trap_restore as _analyze_trap_restore,
-)
-from .backtrace.riscv_trap_profile import (
-    _decode_trap_sections as _decode_trap_sections,
-)
-from .backtrace.riscv_trap_profile import (
-    _derive_prologue_slots as _derive_prologue_slots,
-)
-from .backtrace.riscv_trap_profile import (
-    _find_prologue_branch as _find_prologue_branch,
 )
 from .backtrace.unwind import (
     ARMV6M_INTEGER,
@@ -691,15 +667,3 @@ def _arm_configuration_evidence(
     ):
         return "port-configuration-conflict"
     return None
-
-
-__all__ = [
-    "RiscvTrapAnalysis",
-    "RiscvTrapDispatch",
-    "RiscvTrapFrameLayout",
-    "RiscvTrapPrologue",
-    "RiscvTrapRestore",
-    "RiscvTrapSpan",
-    "analyze_riscv_trap_blocks",
-    "analyze_riscv_trap_profile",
-]

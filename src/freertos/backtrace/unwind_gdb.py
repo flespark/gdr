@@ -57,6 +57,9 @@ from freertos.backtrace.riscv_scheduler_switch import (
 from freertos.backtrace.riscv_scheduler_switch import (
     build_riscv_profile as build_riscv_scheduler_profile,
 )
+from freertos.backtrace.riscv_trap_profile import (
+    analyze_riscv_trap_profile,
+)
 from freertos.backtrace.scheduler_seed_riscv import (
     riscv_interrupted_frame_matches,
 )
@@ -65,9 +68,6 @@ from freertos.navigation import (
     iter_tasks,
     mpu_syscall_context,
     task_state,
-)
-from freertos.stack_frame_profile import (
-    analyze_riscv_trap_profile,
 )
 
 try:

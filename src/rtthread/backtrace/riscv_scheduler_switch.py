@@ -20,7 +20,6 @@ from core.insn_riscv import (
     RiscvCodeParser,
     riscv_frame_accesses,
     riscv_initial_const_addrs,
-    riscv_instruction_size,
     riscv_slot_map,
     riscv_stack_frame_size,
     riscv_store_completion_slots,
@@ -37,6 +36,9 @@ from .riscv_smp_verify import (
     RiscvSchedulerStage,
     _build_smp_stage_map,
     _call_sites,
+    _expected_gpr_slots,
+    _insn_end,
+    _preserved_gpr_slots,
     _verify_context_switch_smp,
     _verify_signal_preamble,
     _verify_switch_interrupt_smp,
@@ -51,9 +53,6 @@ RV64_PROFILE_ID = "rtthread/rv64/riscv-mtvec-v1"
 _FRAME_WORDS = 32
 _CSR_MSTATUS = 0x300
 _CSR_MEPC = 0x341
-_CSR_MCAUSE = 0x342
-_CSR_MTVAL = 0x343
-_CSR_MHARTID = 0xF14
 _UP_GLOBAL_SYMBOLS = (
     "rt_current_thread",
     "rt_thread_switch_interrupt_flag",
@@ -145,30 +144,6 @@ class RiscvSchedulerProfile:
     irq_switch_span: tuple[int, int] | None = None
     signal_check_span: tuple[int, int] | None = None
     cpus_lock_return_pcs: tuple[int, ...] = ()
-
-
-def _expected_gpr_slots(word: int) -> dict[int, int]:
-    return {
-        1: word,
-        **{reg: reg * word for reg in range(4, 32)},
-    }
-
-
-def _preserved_gpr_slots(word: int) -> dict[int, int]:
-    """Return ABI callee-saved + link/thread slots that must not be clobbered before save."""
-    return {
-        1: word,
-        4: 4 * word,
-        8: 8 * word,
-        9: 9 * word,
-        **{reg: reg * word for reg in range(18, 28)},
-    }
-
-
-def _insn_end(elf: ElfImage, last_pc: int) -> int:
-    raw = elf.read_at(last_pc, 2)
-    size = riscv_instruction_size(raw) if raw is not None else 2
-    return last_pc + size
 
 
 def _verify_switch_to(

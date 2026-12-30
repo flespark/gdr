@@ -102,6 +102,7 @@ from freertos.backtrace.riscv_scheduler_switch import (
     classify_riscv_stage,
     riscv_pc_in_scheduler_symbol,
 )
+from freertos.backtrace.riscv_trap_profile import analyze_riscv_trap_profile
 from freertos.backtrace.scheduler_seed_arm import build_stage_seed
 from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
 from freertos.backtrace.switch_runtime import (
@@ -125,7 +126,6 @@ from freertos.navigation import (
     saved_context_bounds,
 )
 from freertos.stack_frame_profile import (
-    analyze_riscv_trap_profile,
     riscv_zero_lr_sentinel,
 )
 

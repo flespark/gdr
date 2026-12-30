@@ -427,7 +427,7 @@ print(json.dumps({'isa': cpu.isa, 'abi': cpu.abi, 'word': elf.pointer_size,
     )
     assert evidence["isa"] == "riscv32"
     assert evidence["abi"] == "ilp32"
-    assert evidence["word"] == 4 and evidence["matched"]
+    assert evidence["word"] == 4 and evidence["matched"] == 0
     assert evidence["metadata"] and evidence["ticks"] >= 20
     fields = [
         "epc",

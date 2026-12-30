@@ -29,9 +29,6 @@ class SavedPcLayout:
     status_offset: int | None
 
 
-Port = Literal["armv6-m", "armv7-m", "armv8-m.mainline", "riscv32", "riscv64"]
-
-
 def pc_layout(context: SavedStackContext) -> SavedPcLayout:
     """Project the PC-only view without another save-layout registry."""
     return SavedPcLayout(context.pc_offset, context.pointer_size, context.status_offset)

@@ -1512,8 +1512,10 @@ def _synthetic_freertos_riscv_fpu_elf(
 
 @pytest.mark.parametrize("xlen", [32, 64])
 def test_synthetic_freertos_riscv_11_3_swapped_header_profile_and_context(xlen):
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         analyze_riscv_trap_profile,
+    )
+    from freertos.stack_frame_profile import (
         riscv_zero_lr_sentinel,
         select_context,
     )
@@ -1543,8 +1545,10 @@ def test_synthetic_freertos_riscv_11_3_swapped_header_profile_and_context(xlen):
 
 @pytest.mark.parametrize("xlen", [32, 64])
 def test_synthetic_freertos_riscv_historical_10_3_30w_profile_and_context(xlen):
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         analyze_riscv_trap_profile,
+    )
+    from freertos.stack_frame_profile import (
         riscv_zero_lr_sentinel,
         select_context,
     )
@@ -2566,7 +2570,7 @@ def _prologue_kwargs(elf: ElfImage) -> dict[str, object]:
 
 
 def test_riscv_derive_prologue_slots_refusal_paths() -> None:
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         RiscvTrapAnalysis,
         RiscvTrapPrologue,
         _derive_prologue_slots,
@@ -2667,7 +2671,9 @@ def test_riscv_derive_prologue_slots_refusal_paths() -> None:
 
 
 def test_riscv_analyze_trap_prologue_refusal_paths() -> None:
-    from freertos.stack_frame_profile import _analyze_trap_prologue
+    from freertos.backtrace.riscv_trap_profile import (
+        _analyze_trap_prologue,
+    )
 
     elf = _synthetic_freertos_elf(xlen=32)
     pre_proc = _trap_pre_proc(elf)
@@ -2738,7 +2744,9 @@ def _dispatch(
     split_syms: tuple[int | None, ...] = (None, None, None, None),
     isr_top: int | None = _DISP_ISR_TOP,
 ) -> object:
-    from freertos.stack_frame_profile import _analyze_trap_dispatch
+    from freertos.backtrace.riscv_trap_profile import (
+        _analyze_trap_dispatch,
+    )
 
     elf = replace(
         _synthetic_freertos_elf(xlen=32),
@@ -2764,7 +2772,9 @@ def _dispatch(
 
 
 def test_riscv_analyze_trap_dispatch_refusal_paths() -> None:
-    from freertos.stack_frame_profile import RiscvTrapDispatch
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapDispatch,
+    )
 
     base = _dispatch_code()
     resolved = _dispatch(base)
@@ -2880,7 +2890,7 @@ def test_riscv_analyze_trap_dispatch_refusal_paths() -> None:
 
 
 def test_riscv_analyze_trap_restore_refusal_paths() -> None:
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         RiscvTrapAnalysis,
         RiscvTrapRestore,
         _analyze_trap_restore,
@@ -2942,11 +2952,13 @@ def test_riscv_analyze_trap_restore_refusal_paths() -> None:
 
 
 def test_riscv_analyze_trap_blocks_and_switch_verification_edges() -> None:
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         RiscvTrapAnalysis,
+        analyze_riscv_trap_blocks,
+    )
+    from freertos.stack_frame_profile import (
         _riscv_verify_context_switch,
         _riscv_verify_switch_parts,
-        analyze_riscv_trap_blocks,
         riscv_zero_lr_sentinel,
     )
 
@@ -3053,10 +3065,12 @@ def test_riscv_analyze_trap_blocks_and_switch_verification_edges() -> None:
 
 def test_riscv_decode_trap_sections_and_selection_edges() -> None:
     from core.elf import Cpu
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         _decode_trap_sections,
-        _select_riscv_context,
         analyze_riscv_trap_blocks,
+    )
+    from freertos.stack_frame_profile import (
+        _select_riscv_context,
         select_context,
     )
 
@@ -3116,7 +3130,9 @@ def test_riscv_initial_stack_accepts_compressed_nop() -> None:
 
 
 def test_riscv_derive_prologue_slots_store_classification() -> None:
-    from freertos.stack_frame_profile import _derive_prologue_slots
+    from freertos.backtrace.riscv_trap_profile import (
+        _derive_prologue_slots,
+    )
 
     elf = _synthetic_freertos_elf(xlen=32)
     async_pc = dict(elf.anchors)["asynchronous_interrupt"]
@@ -3132,7 +3148,9 @@ def test_riscv_derive_prologue_slots_store_classification() -> None:
             has_crit_globals=True,
         )
 
-    from freertos.stack_frame_profile import RiscvTrapPrologue
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapPrologue,
+    )
 
     # Stores outside the frame, of non-saved registers, and duplicates are ignored.
     extra = dict(trap)
@@ -3148,10 +3166,12 @@ def test_riscv_derive_prologue_slots_store_classification() -> None:
 
 def test_riscv_verify_switch_parts_start_first_refusals() -> None:
     from core.insn_riscv import RiscvCodeParser
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         RiscvTrapAnalysis,
-        _riscv_verify_switch_parts,
         analyze_riscv_trap_blocks,
+    )
+    from freertos.stack_frame_profile import (
+        _riscv_verify_switch_parts,
     )
 
     elf = _compiled_initializer_elf(32, _COMPILED_INITIALIZERS[32, "optimized"])
@@ -3204,7 +3224,9 @@ def test_riscv_verify_switch_parts_start_first_refusals() -> None:
 
 
 def test_riscv_dispatch_follows_other_app_exception_calls() -> None:
-    from freertos.stack_frame_profile import RiscvTrapDispatch
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapDispatch,
+    )
 
     code = {
         0x1000: ("lui", 6, 0x2000),
@@ -3231,10 +3253,12 @@ def test_riscv_dispatch_follows_other_app_exception_calls() -> None:
 
 
 def test_riscv_analyze_trap_profile_exact_span() -> None:
-    from freertos.stack_frame_profile import (
-        RiscvTrapAnalysis,
+    from core.backtrace.unwind_riscv import (
         RiscvTrapFrameLayout,
         RiscvTrapSpan,
+    )
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapAnalysis,
         analyze_riscv_trap_blocks,
         analyze_riscv_trap_profile,
     )
@@ -3280,7 +3304,9 @@ def test_riscv_select_context_exact_evidence() -> None:
 
 
 def test_riscv_trap_sections_symbol_boundaries() -> None:
-    from freertos.stack_frame_profile import _decode_trap_sections
+    from freertos.backtrace.riscv_trap_profile import (
+        _decode_trap_sections,
+    )
 
     elf = _synthetic_freertos_elf(xlen=32)
     anchors = dict(elf.anchors)
@@ -3434,7 +3460,9 @@ def test_riscv_unique_port_span_size_boundaries() -> None:
 
 
 def test_riscv_trap_blocks_kernel_global_evidence() -> None:
-    from freertos.stack_frame_profile import analyze_riscv_trap_blocks
+    from freertos.backtrace.riscv_trap_profile import (
+        analyze_riscv_trap_blocks,
+    )
 
     elf = _synthetic_freertos_elf(xlen=32)
     # An explicit static switch entry bypasses the vTaskSwitchContext symbol lookup.
@@ -3847,8 +3875,10 @@ def _fpu_trap_code(elf: ElfImage) -> dict[int, tuple]:
 def test_synthetic_freertos_riscv_fpu_profiles_and_stages(
     xlen, fpu_reg_size, fpu_bytes
 ):
-    from freertos.stack_frame_profile import (
+    from freertos.backtrace.riscv_trap_profile import (
         analyze_riscv_trap_profile,
+    )
+    from freertos.stack_frame_profile import (
         select_context,
     )
 
@@ -4427,8 +4457,8 @@ def test_riscv_fpu_prologue_derivation_rejects_invalid_code() -> None:
     from freertos.backtrace.riscv_trap_profile import (
         RiscvTrapPrologue,
         _derive_prologue_slots,
+        analyze_riscv_trap_blocks,
     )
-    from freertos.stack_frame_profile import analyze_riscv_trap_blocks
 
     elf = _synthetic_freertos_riscv_fpu_elf(xlen=32, fpu_reg_size=4)
     word = 4
@@ -4476,8 +4506,8 @@ def test_riscv_fpu_restore_analysis_rejects_invalid_code() -> None:
     from freertos.backtrace.riscv_trap_profile import (
         RiscvTrapRestore,
         _analyze_trap_restore,
+        analyze_riscv_trap_blocks,
     )
-    from freertos.stack_frame_profile import analyze_riscv_trap_blocks
 
     elf = _synthetic_freertos_riscv_fpu_elf(xlen=32, fpu_reg_size=4)
     word = 4
@@ -4527,9 +4557,11 @@ def test_riscv_fpu_restore_analysis_rejects_invalid_code() -> None:
 
 def test_riscv_fpu_verify_switch_parts_rejects_wrong_initializer_size(monkeypatch):
     import freertos.stack_frame_profile as ports
+    from freertos.backtrace.riscv_trap_profile import (
+        analyze_riscv_trap_blocks,
+    )
     from freertos.stack_frame_profile import (
         _riscv_verify_switch_parts,
-        analyze_riscv_trap_blocks,
     )
 
     elf = _synthetic_freertos_riscv_fpu_elf(xlen=32, fpu_reg_size=4)

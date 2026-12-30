@@ -26,7 +26,7 @@ from core.insn_riscv import (
     riscv_written_register,
 )
 
-from ..stack_frame_profile import (
+from .riscv_trap_profile import (
     RiscvTrapAnalysis,
     _riscv_slots_include,
     analyze_riscv_trap_blocks,

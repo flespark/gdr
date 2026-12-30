@@ -27,8 +27,8 @@
 
 ## 5. End-to-End Verification and Gate Parity
 
-- [ ] 5.1 Run full unit suite with two-tier branch coverage (`uv run pytest tests/unit --cov=src --cov-branch --cov-report=json:coverage.json && python3 ci/checks/coverage_gate.py --coverage-json coverage.json`), Tier 1 incremental mutation gate (`python3 ci/test.py mutation --changed`), static checks (`uv run ruff check . && uv run ruff format --check . && uv run pyright`), and `gdr-arch-audit` across all touched modules.
-- [ ] 5.2 Run RISC-V regression QEMU verification across existing integer baselines (`freertos/qemu-virt-rv32/11.3.1/base`, `freertos/qemu-virt-rv64/11.3.1/rv64`, `rtthread/rv32/4.0.5`, `rtthread/rv64/4.1.1`) alongside all four new Phase 3 lanes (`rv32-fpu`, `rv64-fpu`, `rv64/4.1.1/fpu`, `rv64/4.1.1/smp`) to confirm zero regressions.
+- [x] 5.1 Run full unit suite with two-tier branch coverage (`uv run pytest tests/unit --cov=src --cov-branch --cov-report=json:coverage.json && python3 ci/checks/coverage_gate.py --coverage-json coverage.json`), Tier 1 incremental mutation gate (`python3 ci/test.py mutation --changed`), static checks (`uv run ruff check . && uv run ruff format --check . && uv run pyright`), and `gdr-arch-audit` across all touched modules.
+- [x] 5.2 Run RISC-V regression QEMU verification across existing integer baselines (`freertos/qemu-virt-rv32/11.3.1/base`, `freertos/qemu-virt-rv64/11.3.1/rv64`, `rtthread/rv32/4.0.5`, `rtthread/rv64/4.1.1`) alongside all four new Phase 3 lanes (`rv32-fpu`, `rv64-fpu`, `rv64/4.1.1/fpu`, `rv64/4.1.1/smp`) to confirm zero regressions.
 
 ## Workflow follow-up
 

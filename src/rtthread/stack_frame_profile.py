@@ -63,8 +63,6 @@ def select_context(elf: ElfImage) -> StackContextSelection:
 _RISCV_FRAME_WORDS = 32
 _RISCV_FPU_WIDTHS = (4, 8)
 _CSR_MHARTID = 0xF14
-_CSR_MSTATUS = 0x300
-_CSR_MEPC = 0x341
 
 
 def _riscv_smp_build(elf: ElfImage) -> bool | None:

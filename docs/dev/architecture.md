@@ -54,10 +54,12 @@ pure abstractions without duplicating implementations (enforced by
              thumb,riscv},               backtrace/{unwind,unwind_gdb,
              stack_frame_parser,         unwind_context,scheduler_seed_arm,
              backtrace/{unwind_segments, scheduler_seed_riscv,
-             unwind_expr,unwind_cfi,     arm_scheduler_switch,
-             unwind_ehabi,unwind_leaf,   arm_scheduler_specs,
-             unwind_epilogue,unwind}     riscv_scheduler_switch,
-                                         riscv_smp_verify}.py
+             unwind_expr,unwind_cfi,     riscv_trap_profile,
+             unwind_ehabi,unwind_leaf,   arm_scheduler_switch,
+             unwind_epilogue,unwind}     arm_scheduler_specs,
+                                         riscv_scheduler_switch,
+                                         riscv_smp_verify,
+                                         riscv_smp_seed}.py
   [Contracts presentation, heapmap,
    & Bridge] gdb_bridge, gdb_macros,
              gdb_layout
