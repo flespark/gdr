@@ -88,17 +88,35 @@ board_flags() {
         esac
         ;;
     qemu-virt-rv32)
-        # NOTE: RV32 uses the same integer-only RISC-V port with 4-byte words.
-        echo "-march=rv32imac_zicsr -mabi=ilp32 -mcmodel=medany"
+        case "$CONFIG_VARIANT" in
+        rv32-fpu)
+            # NOTE: ilp32f exercises F=4 FPU save/restore (flw/fsw plus
+            # compressed c.flwsp/c.fswsp) in portContext.h's 132-byte block.
+            echo "-march=rv32imafc_zicsr -mabi=ilp32f -mcmodel=medany"
+            ;;
+        *)
+            # NOTE: RV32 uses the same integer-only RISC-V port with 4-byte words.
+            echo "-march=rv32imac_zicsr -mabi=ilp32 -mcmodel=medany"
+            ;;
+        esac
         ;;
     qemu-virt-rv64)
-        # NOTE: integer-only rv64imac keeps portContext.h's FPU sections out
-        # (configENABLE_FPU 0); medany makes every RAM address reachable from
-        # the 0x80000000 load base.  The explicit _zicsr suffix is required by
-        # the xPack 15.2 assembler, which splits the I extension and rejects
-        # CSR opcodes (port.c/portASM.S use csrr/csrs heavily) under plain
-        # rv64imac.
-        echo "-march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany"
+        case "$CONFIG_VARIANT" in
+        rv64-fpu)
+            # NOTE: lp64d exercises F=8 FPU save/restore (fld/fsd plus
+            # compressed c.fldsp/c.fsdsp) in portContext.h's 264-byte block.
+            echo "-march=rv64imafdc_zicsr -mabi=lp64d -mcmodel=medany"
+            ;;
+        *)
+            # NOTE: integer-only rv64imac keeps portContext.h's FPU sections out
+            # (configENABLE_FPU 0); medany makes every RAM address reachable from
+            # the 0x80000000 load base.  The explicit _zicsr suffix is required by
+            # the xPack 15.2 assembler, which splits the I extension and rejects
+            # CSR opcodes (port.c/portASM.S use csrr/csrs heavily) under plain
+            # rv64imac.
+            echo "-march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany"
+            ;;
+        esac
         ;;
     *)
         die "unsupported kernel-direct target: $TARGET"
@@ -203,6 +221,13 @@ compile_fixture() {
         softfp) cflags+=(-mfloat-abi=softfp -mfpu=fpv4-sp-d16) ;;
         *) cflags+=(-mfloat-abi=hard -mfpu=fpv4-sp-d16) ;;
         esac
+    fi
+    # NOTE: portASM.S includes portContext.h directly without FreeRTOSConfig.h,
+    # so the assembler only sees configENABLE_FPU through the command line;
+    # without this the V11.3.1 FPU save/restore blocks vanish silently.
+    if [[ "$TARGET" == "qemu-virt-rv32" && "$CONFIG_VARIANT" == "rv32-fpu" ]] ||
+        [[ "$TARGET" == "qemu-virt-rv64" && "$CONFIG_VARIANT" == "rv64-fpu" ]]; then
+        cflags+=(-DconfigENABLE_FPU=1)
     fi
     # The M3/M33/M0 lanes carry real EHABI tables so the fallback and
     # compact personalities are exercised against compiler output, not

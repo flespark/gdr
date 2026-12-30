@@ -324,6 +324,9 @@ static void gdr_timer_callback(TimerHandle_t timer)
     (void)timer;
 }
 
+/* Reason: on RISC-V configENABLE_FPU==1 lanes this task performs zero FP
+ * operations and stays blocked in a clean (mstatus.FS == Clean) saved frame,
+ * pairing with gdr_fpu_task's dirty frame in the same fixture snapshot. */
 static void gdr_delay_task(void *argument)
 {
     (void)argument;
@@ -334,21 +337,43 @@ static void gdr_delay_task(void *argument)
 
 #if (configSUPPORT_DYNAMIC_ALLOCATION == 1) && \
     defined(configENABLE_FPU) && (configENABLE_FPU == 1)
+#if defined(__riscv)
+/* Reason: a live IRQ-priority test needs a dirty-FPU task to keep executing
+ * FP instructions on demand; gdr_fpu_gate holds gdr_fpu in this FP loop. */
+GDR_USED volatile uint32_t gdr_fpu_gate;
+
+static __attribute__((noinline)) void gdr_fpu_loop(volatile float *accumulator)
+{
+    uint32_t iteration;
+    for (iteration = 1; iteration < 100; iteration++) {
+        *accumulator += (float)iteration * 1.5f;
+    }
+    __asm__ volatile("" ::: "memory");
+}
+#endif /* __riscv */
+
 /* Reason: the FPU backtrace lane needs a task whose saved frame is
- * FPU-shaped whenever halted.  Float work sets CONTROL.FPCA, and the
- * following delay blocks inside PendSV with the extended frame stacked;
- * the loop is microseconds per 1000 ms delay, so a halted snapshot
- * deterministically catches the blocked extended frame (the same
- * duty-cycle reasoning as the delay-loop tasks). */
+ * FPU-shaped whenever halted.  Float work sets CONTROL.FPCA on Arm and
+ * mstatus.FS to Dirty on RISC-V, and the following delay blocks with the
+ * extended FPU frame stacked; the loop is microseconds per 1000 ms delay,
+ * so a halted snapshot deterministically catches the blocked extended frame
+ * (the same duty-cycle reasoning as the delay-loop tasks). */
 static void gdr_fpu_task(void *argument)
 {
     volatile float accumulator = 0.0f;
-    uint32_t iteration;
     (void)argument;
     for (;;) {
+#if defined(__riscv)
+        gdr_fpu_loop(&accumulator);
+        while (gdr_fpu_gate != 0U) {
+            gdr_fpu_loop(&accumulator);
+        }
+#else
+        uint32_t iteration;
         for (iteration = 1; iteration < 100; iteration++) {
             accumulator += (float)iteration * 1.5f;
         }
+#endif
         (void)accumulator;
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

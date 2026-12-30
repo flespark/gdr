@@ -13,6 +13,8 @@ from core.backtrace.scheduler_seed import SchedulerSeed, frame_in_bounds
 from core.backtrace.unwind import SeedFrame
 from core.backtrace.unwind_riscv import (
     MCAUSE_EXC_ECALL_M,
+    MSTATUS_FS_DIRTY,
+    MSTATUS_FS_MASK,
     MSTATUS_MPP_MACHINE,
     MSTATUS_MPP_MASK,
     RiscvSnapshot,
@@ -26,7 +28,7 @@ from core.elf import RISCV_CONVENTION, ElfImage, Endian, Reader
 from core.stack_frame_parser import SavedStackContext, read_slot
 
 from .riscv_scheduler_switch import RiscvSchedulerProfile, RiscvSchedulerStage
-from .unwind import decode_saved_context
+from .unwind import decode_riscv_saved_context, decode_saved_context
 
 _REQUIRED_RISCV_LIVE_REGS = frozenset(
     reg for reg, _name in RISCV_CONVENTION.live_registers
@@ -50,6 +52,30 @@ def _riscv_entry_candidate(
     return code_pc if code_pc > 0 and is_entry(code_pc) else None
 
 
+def _riscv_dirty_at(
+    read: Reader,
+    base: int,
+    mstatus_offset: int,
+    *,
+    word: int,
+    endian: Endian,
+    low: int,
+    high: int,
+) -> bool | None:
+    """Read one stacked mstatus word and return whether mstatus.FS is Dirty."""
+    mstatus = read_slot(
+        read,
+        base + mstatus_offset,
+        word,
+        endian,
+        stack_low=low,
+        stack_high=high,
+    )
+    if mstatus is None:
+        return None
+    return (mstatus & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY
+
+
 def _riscv_decode_task_frame(
     context: SavedStackContext,
     *,
@@ -61,6 +87,8 @@ def _riscv_decode_task_frame(
     exit_pc: int | None,
     is_entry: Callable[[int], bool] | None,
     allow_unstarted: bool,
+    fpu_context: SavedStackContext | None = None,
+    mstatus_offset: int = 0,
 ) -> tuple[SeedFrame | None, str]:
     entry_pc = (
         _riscv_entry_candidate(
@@ -75,16 +103,30 @@ def _riscv_decode_task_frame(
         if allow_unstarted
         else None
     )
-    seed, reason = decode_saved_context(
-        context,
-        top,
-        read,
-        endian=endian,
-        stack_low=low,
-        stack_high=high,
-        exit_pc=exit_pc,
-        entry_pc=entry_pc,
-    )
+    if fpu_context is not None:
+        seed, reason = decode_riscv_saved_context(
+            top,
+            read,
+            basic=context,
+            fpu=fpu_context,
+            mstatus_offset=mstatus_offset,
+            endian=endian,
+            stack_low=low,
+            stack_high=high,
+            exit_pc=exit_pc,
+            entry_pc=entry_pc,
+        )
+    else:
+        seed, reason = decode_saved_context(
+            context,
+            top,
+            read,
+            endian=endian,
+            stack_low=low,
+            stack_high=high,
+            exit_pc=exit_pc,
+            entry_pc=entry_pc,
+        )
     if seed is None:
         return None, reason
     return seed, "ok"
@@ -125,6 +167,7 @@ def _riscv_trap_csrs_ok(
             "switch-before-update",
             "switch-after-update",
             "restore-sp-loaded",
+            "restore-fpu-popped",
             "restore-sp-popped",
         )
         and not is_interrupt
@@ -178,6 +221,7 @@ def build_riscv_stage_seed(
     is_entry: Callable[[int], bool] | None,
     irq_bounds: tuple[int, int] | None = None,
     elf: ElfImage | None = None,
+    fpu_context: SavedStackContext | None = None,
 ) -> SchedulerSeed | str:
     """Build one owner-consistent RISC-V seed from a classified scheduler/trap stage."""
     if snapshot.xlen != profile.xlen or context.pointer_size != profile.word_size:
@@ -189,6 +233,7 @@ def build_riscv_stage_seed(
 
     word = profile.word_size
     mask = u_xlen_mask(profile.xlen)
+    fpu_bytes = profile.fpu_context_bytes
     evidence = (
         f"stage={stage.name} seed={stage.seed} pc={stage.pc:#x}"
         f" profile={profile.profile_id}@{profile.fingerprint}"
@@ -208,16 +253,30 @@ def build_riscv_stage_seed(
         )
         if entry_pc is None:
             return "scheduler-first-start-entry-unproven"
-        seed, reason = decode_saved_context(
-            context,
-            task_top,
-            read,
-            endian=endian,
-            stack_low=task_low,
-            stack_high=task_high,
-            exit_pc=exit_pc,
-            entry_pc=entry_pc,
-        )
+        if fpu_context is not None:
+            seed, reason = decode_riscv_saved_context(
+                task_top,
+                read,
+                basic=context,
+                fpu=fpu_context,
+                mstatus_offset=profile.mstatus_offset,
+                endian=endian,
+                stack_low=task_low,
+                stack_high=task_high,
+                exit_pc=exit_pc,
+                entry_pc=entry_pc,
+            )
+        else:
+            seed, reason = decode_saved_context(
+                context,
+                task_top,
+                read,
+                endian=endian,
+                stack_low=task_low,
+                stack_high=task_high,
+                exit_pc=exit_pc,
+                entry_pc=entry_pc,
+            )
         if seed is None:
             return reason
         if seed.source != "unstarted":
@@ -273,12 +332,89 @@ def build_riscv_stage_seed(
             fault=fault,
         )
 
+    if stage.name == "trap-prologue-fpu-saving":
+        live_sp = snapshot.sp & mask
+        active_bytes = profile.frame_bytes + fpu_bytes
+        if not frame_in_bounds(task_low, task_high, live_sp, active_bytes):
+            return "scheduler-frame-outside-task-stack"
+        restored_sp = (live_sp + active_bytes) & mask
+        regs: dict[int, int] = {}
+        for reg, offset, _done_pc in profile.trap_saved_slots:
+            val = read_slot(
+                read,
+                live_sp + fpu_bytes + offset,
+                word,
+                endian,
+                stack_low=task_low,
+                stack_high=task_high,
+            )
+            if val is None:
+                return "scheduler-context-unreadable"
+            regs[reg] = val
+        regs[2] = restored_sp
+        return SchedulerSeed(
+            SeedFrame(pc=resume_pc, sp=restored_sp, regs=regs, source="current"),
+            stage.name,
+            stage.owner,
+            evidence,
+            fault=fault,
+        )
+
     if stage.name == "trap-prologue-saving":
         live_sp = snapshot.sp & mask
+        if (
+            fpu_bytes > 0
+            and profile.fpu_join_pc is not None
+            and stage.pc >= profile.fpu_join_pc
+        ):
+            if (
+                profile.mstatus_store_pc is not None
+                and stage.pc <= profile.mstatus_store_pc
+            ):
+                dirty = (snapshot.mstatus & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY
+            else:
+                stacked_dirty = _riscv_dirty_at(
+                    read,
+                    live_sp,
+                    profile.mstatus_offset,
+                    word=word,
+                    endian=endian,
+                    low=task_low,
+                    high=task_high,
+                )
+                if stacked_dirty is None:
+                    return "scheduler-context-unreadable"
+                dirty = stacked_dirty
+            shift = fpu_bytes if dirty else 0
+            active_bytes = profile.frame_bytes + shift
+            if not frame_in_bounds(task_low, task_high, live_sp, active_bytes):
+                return "scheduler-frame-outside-task-stack"
+            restored_sp = (live_sp + active_bytes) & mask
+            regs = {}
+            for reg, offset, _done_pc in profile.trap_saved_slots:
+                val = read_slot(
+                    read,
+                    live_sp + shift + offset,
+                    word,
+                    endian,
+                    stack_low=task_low,
+                    stack_high=task_high,
+                )
+                if val is None:
+                    return "scheduler-context-unreadable"
+                regs[reg] = val
+            regs[2] = restored_sp
+            return SchedulerSeed(
+                SeedFrame(pc=resume_pc, sp=restored_sp, regs=regs, source="current"),
+                stage.name,
+                stage.owner,
+                evidence,
+                fault=fault,
+            )
         if not frame_in_bounds(task_low, task_high, live_sp, profile.frame_bytes):
             return "scheduler-frame-outside-task-stack"
         restored_sp = (live_sp + profile.frame_bytes) & mask
-        regs: dict[int, int] = {}
+        regs = {}
         for reg, offset, done_pc in profile.trap_saved_slots:
             if stage.pc >= done_pc:
                 val = read_slot(
@@ -308,13 +444,29 @@ def build_riscv_stage_seed(
     if stage.name == "trap-prologue-tcb-written":
         if snapshot.sp != task_top:
             return "scheduler-saved-sp-inconsistent"
-        if not frame_in_bounds(task_low, task_high, task_top, profile.frame_bytes):
+        dirty = False
+        if fpu_bytes > 0:
+            dirty_state = _riscv_dirty_at(
+                read,
+                task_top,
+                profile.mstatus_offset,
+                word=word,
+                endian=endian,
+                low=task_low,
+                high=task_high,
+            )
+            if dirty_state is None:
+                return "scheduler-context-unreadable"
+            dirty = dirty_state
+        shift = fpu_bytes if dirty else 0
+        active_bytes = profile.frame_bytes + shift
+        if not frame_in_bounds(task_low, task_high, task_top, active_bytes):
             return "scheduler-frame-outside-task-stack"
         regs = {}
         for reg, offset, _done_pc in profile.trap_saved_slots:
             val = read_slot(
                 read,
-                task_top + offset,
+                task_top + shift + offset,
                 word,
                 endian,
                 stack_low=task_low,
@@ -323,7 +475,7 @@ def build_riscv_stage_seed(
             if val is None:
                 return "scheduler-context-unreadable"
             regs[reg] = val
-        restored_sp = (task_top + profile.frame_bytes) & mask
+        restored_sp = (task_top + active_bytes) & mask
         regs[2] = restored_sp
         return SchedulerSeed(
             SeedFrame(pc=resume_pc, sp=restored_sp, regs=regs, source="current"),
@@ -354,6 +506,8 @@ def build_riscv_stage_seed(
             exit_pc=exit_pc,
             is_entry=is_entry,
             allow_unstarted=False,
+            fpu_context=fpu_context,
+            mstatus_offset=profile.mstatus_offset,
         )
         if seed is None:
             return reason
@@ -382,6 +536,8 @@ def build_riscv_stage_seed(
             exit_pc=exit_pc,
             is_entry=is_entry,
             allow_unstarted=False,
+            fpu_context=fpu_context,
+            mstatus_offset=profile.mstatus_offset,
         )
         if seed is None:
             return reason
@@ -406,6 +562,8 @@ def build_riscv_stage_seed(
             exit_pc=exit_pc,
             is_entry=is_entry,
             allow_unstarted=True,
+            fpu_context=fpu_context,
+            mstatus_offset=profile.mstatus_offset,
         )
         if seed is None:
             return reason
@@ -424,6 +582,50 @@ def build_riscv_stage_seed(
             exit_pc=exit_pc,
             is_entry=is_entry,
             allow_unstarted=True,
+            fpu_context=fpu_context,
+            mstatus_offset=profile.mstatus_offset,
+        )
+        if seed is None:
+            return reason
+        if seed.source == "unstarted":
+            return SchedulerSeed(seed, stage.name, stage.owner, evidence)
+        return SchedulerSeed(
+            SeedFrame(pc=seed.pc, sp=seed.sp, regs=seed.regs, source="current"),
+            stage.name,
+            stage.owner,
+            evidence,
+        )
+
+    if stage.name == "restore-fpu-popped":
+        dirty = False
+        if fpu_bytes > 0:
+            dirty_state = _riscv_dirty_at(
+                read,
+                task_top,
+                profile.mstatus_offset,
+                word=word,
+                endian=endian,
+                low=task_low,
+                high=task_high,
+            )
+            if dirty_state is None:
+                return "scheduler-context-unreadable"
+            dirty = dirty_state
+        shift = fpu_bytes if dirty else 0
+        if snapshot.sp != ((task_top + shift) & mask):
+            return "scheduler-psp-inconsistent"
+        seed, reason = _riscv_decode_task_frame(
+            context,
+            top=task_top,
+            read=read,
+            endian=endian,
+            low=task_low,
+            high=task_high,
+            exit_pc=exit_pc,
+            is_entry=is_entry,
+            allow_unstarted=True,
+            fpu_context=fpu_context,
+            mstatus_offset=profile.mstatus_offset,
         )
         if seed is None:
             return reason
@@ -437,7 +639,23 @@ def build_riscv_stage_seed(
         )
 
     if stage.name == "restore-sp-popped":
-        expected_sp = (task_top + profile.frame_bytes) & mask
+        dirty = False
+        if fpu_bytes > 0:
+            dirty_state = _riscv_dirty_at(
+                read,
+                task_top,
+                profile.mstatus_offset,
+                word=word,
+                endian=endian,
+                low=task_low,
+                high=task_high,
+            )
+            if dirty_state is None:
+                return "scheduler-context-unreadable"
+            dirty = dirty_state
+        expected_sp = (
+            task_top + profile.frame_bytes + (fpu_bytes if dirty else 0)
+        ) & mask
         if snapshot.sp != expected_sp:
             return "scheduler-psp-inconsistent"
         seed, reason = _riscv_decode_task_frame(
@@ -450,6 +668,8 @@ def build_riscv_stage_seed(
             exit_pc=exit_pc,
             is_entry=is_entry,
             allow_unstarted=True,
+            fpu_context=fpu_context,
+            mstatus_offset=profile.mstatus_offset,
         )
         if seed is None:
             return reason
@@ -493,20 +713,38 @@ def riscv_interrupted_frame_matches(
     expected_epc: int,
     mstatus_offset: int | None = None,
     exit_pc: int | None = None,
+    fpu_context: SavedStackContext | None = None,
 ) -> bool:
     """Return whether one saved RISC-V task frame matches the interrupted CSR state."""
     word = snap.xlen // 8
     frame_size = context.sp_offset
     status_off = frame_size - word if mstatus_offset is None else mstatus_offset
-    if (
-        low is None
-        or high is None
-        or top_of_stack <= 0
-        or top_of_stack % word != 0
-        or not low <= top_of_stack <= high - frame_size
-        or not 0 <= status_off <= frame_size - word
-    ):
+    if low is None or high is None or top_of_stack <= 0 or top_of_stack % word != 0:
         return False
+    effective = context
+    if fpu_context is None:
+        if not low <= top_of_stack <= high - frame_size or not (
+            0 <= status_off <= frame_size - word
+        ):
+            return False
+    else:
+        if not 0 <= status_off <= fpu_context.sp_offset - word:
+            return False
+        header = read_slot(
+            read,
+            top_of_stack + status_off,
+            word,
+            endian,
+            stack_low=low,
+            stack_high=high,
+        )
+        if header is None:
+            return False
+        if (header & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY:
+            effective = fpu_context
+        frame_size = effective.sp_offset
+        if not low <= top_of_stack <= high - frame_size:
+            return False
     mask = u_xlen_mask(snap.xlen)
     byteorder = "little" if endian == "little" else "big"
     raw = read(top_of_stack, frame_size)
@@ -521,7 +759,7 @@ def riscv_interrupted_frame_matches(
     if (stored_mstatus & MSTATUS_MPP_MASK) != MSTATUS_MPP_MACHINE:
         return False
     seed, _reason = decode_saved_context(
-        context,
+        effective,
         top_of_stack,
         read,
         endian=endian,

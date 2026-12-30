@@ -2003,7 +2003,7 @@ class _SwitchOracle:
             endian=self.elf.endian,
             irq_bounds=self.irq_bounds,
             elf=self.elf,
-            find_interrupted_task=lambda snap, context, offset, exit_pc: (
+            find_interrupted_task=lambda snap, context, _fpu, offset, exit_pc: (
                 self._interrupted_task(step, snap, context, offset, exit_pc)
             ),
         )

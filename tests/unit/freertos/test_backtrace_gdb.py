@@ -2211,11 +2211,13 @@ def _interrupted_frames(monkeypatch, *, tops, current_tcb, tasks):
         expected_epc,
         mstatus_offset=None,
         exit_pc=None,
+        fpu_context=None,
     ):
         seen.append((top, expected_epc, endian))
         assert read is bridge.read_bytes
         assert mstatus_offset is None
         assert exit_pc == 0x1200
+        assert fpu_context is None
         return top in tops
 
     monkeypatch.setattr(bridge, "riscv_interrupted_frame_matches", frame_matches)

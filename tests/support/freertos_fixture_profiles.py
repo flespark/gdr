@@ -32,6 +32,8 @@ _SUPPORTED_VARIANTS = (
     "soft",
     "softfp",
     "rv64",
+    "rv32-fpu",
+    "rv64-fpu",
     "smp",
     "smp-fpu",
     "snapshot",
@@ -130,7 +132,11 @@ def get_freertos_test_profile(
         # 64, so the kernel's control-bit placement matches); both widths are
         # written here independently and compared against detect_config()'s
         # sizeof(TickType_t) probe, never backfilled from freertos.layout.
-        tick_bits=16 if variant == "tick16" else 64 if variant == "rv64" else 32,
+        tick_bits=16
+        if variant == "tick16"
+        else 64
+        if variant in {"rv64", "rv64-fpu"}
+        else 32,
         heap_kind=_heap_kind_for(variant),
         trace_facility=variant != "trace-off",
         static_allocation=variant in {"static-only", "static-dynamic", "streams"},
@@ -159,6 +165,7 @@ def get_freertos_test_profile(
                 "soft",
                 "softfp",
                 "rv64",
+                "rv64-fpu",
             }
             or target == "qemu-virt-rv32"
             else "scan"

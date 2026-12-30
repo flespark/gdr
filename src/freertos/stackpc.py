@@ -48,6 +48,8 @@ def saved_pc_layout_for_task(
     context = selection.context
     if context is None or not context.verified or top_of_stack == 0:
         return None
+    if selection.family == "riscv":
+        return pc_layout(context)
     if selection.alt_context is not None and selection.alt_context.verified:
         exc_slot = (
             CM33_MPU_EXC_RETURN_SLOT

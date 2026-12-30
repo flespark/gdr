@@ -142,6 +142,24 @@ def test_riscv_proves_by_symbol_alone_in_its_first_slot():
     assert (decoded.pc, decoded.how) == (pc, "switched")
 
 
+def test_riscv_fpu_selection_never_reads_an_arm_exc_return_slot():
+    from freertos.backtrace.unwind import build_riscv_saved_context
+
+    basic = RISCV64_INTEGER
+    fpu = build_riscv_saved_context("riscv64", 8, fpu=True, fpu_context_bytes=264)
+    selection = StackContextSelection("riscv64", "riscv", basic, "ok", alt_context=fpu)
+    reads: list[tuple[int, int]] = []
+
+    def read(address: int, size: int):
+        reads.append((address, size))
+        return
+
+    layout = saved_pc_layout_for_task(0x8002_1000, selection, read=read)
+    assert layout == pc_layout(basic)
+    assert layout == SavedPcLayout(0, 8, None)
+    assert reads == []
+
+
 def test_the_unstarted_proof_admits_a_slot_equal_to_the_entry():
     """A slot that equals a known entry proves an unstarted task, without a code lookup."""
     top = 0x2000_2000

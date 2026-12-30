@@ -22,6 +22,7 @@ from freertos.backtrace.unwind import (
     build_riscv_saved_context,
     decode_cm4f_saved_context,
     decode_cm33_saved_context,
+    decode_riscv_saved_context,
     decode_saved_context,
     initial_context,
     raw_context_words,
@@ -204,6 +205,117 @@ def test_riscv32_context_uses_four_byte_words():
     assert reason == "ok"
     assert seed is not None
     assert seed.sp == top + 31 * 4
+
+
+def test_riscv_fpu_saved_context_builds_shifted_dirty_layout():
+    for xlen, fpu_bytes in ((32, 132), (64, 264)):
+        word = xlen // 8
+        basic = build_riscv_saved_context(
+            "riscv32" if xlen == 32 else "riscv64",
+            word,
+            gpr_offsets={1: 2 * word, 5: 3 * word, 31: 29 * word},
+            frame_bytes=31 * word,
+        )
+        fpu = build_riscv_saved_context(
+            "riscv32" if xlen == 32 else "riscv64",
+            word,
+            gpr_offsets={1: 2 * word, 5: 3 * word, 31: 29 * word},
+            frame_bytes=31 * word,
+            fpu=True,
+            fpu_context_bytes=fpu_bytes,
+        )
+        assert fpu.profile_id == basic.profile_id.replace("integer-gpr", "fpu-dirty")
+        assert fpu.fpu is True and basic.fpu is False
+        assert fpu.pointer_size == word
+        assert fpu.registers == (
+            (1, 2 * word + fpu_bytes),
+            (5, 3 * word + fpu_bytes),
+            (31, 29 * word + fpu_bytes),
+        )
+        assert fpu.lr_offset == 2 * word + fpu_bytes
+        assert fpu.sp_offset == 31 * word + fpu_bytes
+        assert fpu.context_span == (0, 31 * word + fpu_bytes)
+        assert fpu.pc_offset == 0 and fpu.status_offset is None
+        assert fpu.verified is True
+
+
+def test_decode_riscv_saved_context_selects_clean_and_dirty_frames():
+    word = 4
+    top = 0x6000
+    fpu_bytes = 132
+    basic = RISCV32_INTEGER
+    fpu = build_riscv_saved_context(
+        "riscv32", word, fpu=True, fpu_context_bytes=fpu_bytes
+    )
+    memory = _Memory()
+    memory.word(top, 0x80000123)
+    memory.word(top + 4, 0x4000)  # mstatus.FS == Clean
+    for register, offset in basic.registers:
+        memory.word(top + offset, 0x100 + register)
+    seed, reason = decode_riscv_saved_context(
+        top,
+        memory,
+        basic=basic,
+        fpu=fpu,
+        mstatus_offset=4,
+        endian="little",
+        stack_low=0x5000,
+        stack_high=0x7000,
+    )
+    assert reason == "ok" and seed is not None
+    assert seed.sp == top + 31 * word
+    assert seed.regs[5] == 0x105
+
+    dirty_memory = _Memory()
+    dirty_memory.word(top, 0x80000123)
+    dirty_memory.word(top + 4, 0x6000)  # mstatus.FS == Dirty
+    for register, offset in fpu.registers:
+        dirty_memory.word(top + offset, 0x200 + register)
+    dirty_seed, dirty_reason = decode_riscv_saved_context(
+        top,
+        dirty_memory,
+        basic=basic,
+        fpu=fpu,
+        mstatus_offset=4,
+        endian="little",
+        stack_low=0x5000,
+        stack_high=0x7000,
+    )
+    assert dirty_reason == "ok" and dirty_seed is not None
+    assert dirty_seed.sp == top + 31 * word + fpu_bytes
+    assert dirty_seed.regs[5] == 0x205
+    assert dirty_seed.regs[1] == 0x201
+
+    # Unreadable and bounded-out mstatus slots fail closed.
+    assert decode_riscv_saved_context(
+        top,
+        _Memory(),
+        basic=basic,
+        fpu=fpu,
+        mstatus_offset=4,
+        endian="little",
+    ) == (None, "saved-context-unreadable")
+    bounded = _Memory()
+    bounded.word(top, 0x80000123)
+    assert decode_riscv_saved_context(
+        top,
+        bounded,
+        basic=basic,
+        fpu=fpu,
+        mstatus_offset=4,
+        endian="little",
+        stack_low=top + 5,
+        stack_high=0x7000,
+    ) == (None, "saved-context-unreadable")
+    # A dirty saved frame without an FPU profile is refused.
+    assert decode_riscv_saved_context(
+        top,
+        dirty_memory,
+        basic=basic,
+        fpu=None,
+        mstatus_offset=4,
+        endian="little",
+    ) == (None, "unsupported-extension-context")
 
 
 def test_missing_or_non_thumb_saved_context_is_not_a_frame():

@@ -377,7 +377,8 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
         ),
     ):
         stage = classify_riscv_stage(profile, pc)
-        assert not isinstance(stage, str) and stage is not None
+        assert not isinstance(stage, str)
+        assert stage is not None
         out = build_riscv_stage_seed(
             profile,
             stage,
@@ -393,14 +394,14 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
             exit_pc=_EXIT_PC,
             is_entry=_is_entry,
         )
-        assert isinstance(out, SchedulerSeed), out
-        assert out.seed.source == "unstarted"
+        out = _assert_seed_common(out, stage, "unstarted")
         assert out.seed.pc == _TASK_ENTRY_PC
         assert out.seed.root_reason == "task-entry"
 
     # 2. trap-entry with ecall -> mepc + 4
     ecall_stage = classify_riscv_stage(profile, profile.trap_start)
-    assert not isinstance(ecall_stage, str) and ecall_stage is not None
+    assert not isinstance(ecall_stage, str)
+    assert ecall_stage is not None
     ecall_seed = build_riscv_stage_seed(
         profile,
         ecall_stage,
@@ -422,14 +423,15 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
         exit_pc=_EXIT_PC,
         is_entry=_is_entry,
     )
-    assert isinstance(ecall_seed, SchedulerSeed)
-    assert ecall_seed.seed.pc == _TASK_LEAF_PC + 4
-    assert ecall_seed.seed.source == "current"
+    ecall_seed = _assert_seed_common(
+        ecall_seed, ecall_stage, "current", pc=_TASK_LEAF_PC + 4
+    )
 
     # 3. trap-prologue-saving: t0 (reg 5) read from stack once saved, even if live t0 is clobbered
     t0_done_pc = next(done for reg, _off, done in profile.trap_saved_slots if reg == 5)
     saving_stage = classify_riscv_stage(profile, t0_done_pc)
-    assert not isinstance(saving_stage, str) and saving_stage is not None
+    assert not isinstance(saving_stage, str)
+    assert saving_stage is not None
     assert saving_stage.name == "trap-prologue-saving"
     saving_out = build_riscv_stage_seed(
         profile,
@@ -453,13 +455,14 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
         exit_pc=_EXIT_PC,
         is_entry=_is_entry,
     )
-    assert isinstance(saving_out, SchedulerSeed)
+    saving_out = _assert_seed_common(saving_out, saving_stage, "current")
     assert saving_out.seed.regs[5] == 0x1005  # stacked, not clobbered 0xDEAD
     assert saving_out.seed.regs[8] == 0xBEEF  # not yet saved, read from live GPR
 
     # 4. trap-prologue-tcb-written (sync branch with ecall)
     tcb_written = classify_riscv_stage(profile, profile.sync_epc_store_pc)
-    assert not isinstance(tcb_written, str) and tcb_written is not None
+    assert not isinstance(tcb_written, str)
+    assert tcb_written is not None
     assert tcb_written.name == "trap-prologue-tcb-written"
     written_out = build_riscv_stage_seed(
         profile,
@@ -482,8 +485,9 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
         exit_pc=_EXIT_PC,
         is_entry=_is_entry,
     )
-    assert isinstance(written_out, SchedulerSeed)
-    assert written_out.seed.pc == _TASK_LEAF_PC + 4
+    written_out = _assert_seed_common(
+        written_out, tcb_written, "current", pc=_TASK_LEAF_PC + 4
+    )
 
     assert (
         profile.switch_update_pc is not None
@@ -495,7 +499,8 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
         (profile.switch_update_pc, "switch-before-update"),
     ):
         st = classify_riscv_stage(profile, pc)
-        assert not isinstance(st, str) and st is not None
+        assert not isinstance(st, str)
+        assert st is not None
         assert st.name == expected_name
         res = build_riscv_stage_seed(
             profile,
@@ -513,10 +518,8 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
             is_entry=_is_entry,
             irq_bounds=(_ISR_LOW, _ISR_HIGH),
         )
-        assert isinstance(res, SchedulerSeed)
+        res = _assert_seed_common(res, st, "saved", pc=_TASK_LEAF_PC)
         assert res.owner == "old"
-        assert res.seed.source == "saved"
-        assert res.seed.pc == _TASK_LEAF_PC
 
     # 6. switch-after-update, restore-sp-loaded, restore-sp-popped (unstarted incoming task)
     for pc, sp_val, extra in (
@@ -530,7 +533,8 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
         ),
     ):
         st = classify_riscv_stage(profile, pc)
-        assert not isinstance(st, str) and st is not None
+        assert not isinstance(st, str)
+        assert st is not None
         res = build_riscv_stage_seed(
             profile,
             st,
@@ -547,10 +551,8 @@ def test_build_riscv_stage_seed_covers_all_stages(xlen):
             is_entry=_is_entry,
             irq_bounds=(_ISR_LOW, _ISR_HIGH),
         )
-        assert isinstance(res, SchedulerSeed), res
+        res = _assert_seed_common(res, st, "unstarted", pc=_TASK_ENTRY_PC)
         assert res.owner == "new"
-        assert res.seed.source == "unstarted"
-        assert res.seed.pc == _TASK_ENTRY_PC
 
 
 def test_build_riscv_stage_seed_fails_closed_on_conflicts():
@@ -562,7 +564,8 @@ def test_build_riscv_stage_seed_fails_closed_on_conflicts():
     mem.write_frame(_OLD_TOP, epc=_TASK_LEAF_PC, ra=_TASK_ENTRY_PC + 8, fill=0xA5A5A5A5)
 
     st_switch = classify_riscv_stage(profile, profile.switch_update_pc)
-    assert not isinstance(st_switch, str) and st_switch is not None
+    assert not isinstance(st_switch, str)
+    assert st_switch is not None
 
     # Non-ecall synchronous exception is refused.
     assert (
@@ -913,7 +916,8 @@ def test_riscv_prologue_saving_live_reg_subset_and_popped_strict_top():
         for reg, _name in RISCV_CONVENTION.live_registers
     }
     saving_stage = classify_riscv_stage(profile, profile.trap_start + 8)
-    assert not isinstance(saving_stage, str) and saving_stage is not None
+    assert not isinstance(saving_stage, str)
+    assert saving_stage is not None
     assert saving_stage.name == "trap-prologue-saving"
     # All 31 integer GPRs are captured in live RISC-V snapshots.
     snap_subset = RiscvSnapshot(
@@ -986,7 +990,8 @@ def test_riscv_prologue_saving_live_reg_subset_and_popped_strict_top():
         fill=0xA5A5A5A5,
     )
     popped_stage = classify_riscv_stage(profile, profile.start_first_ret_pc)
-    assert not isinstance(popped_stage, str) and popped_stage is not None
+    assert not isinstance(popped_stage, str)
+    assert popped_stage is not None
     assert (
         build_riscv_stage_seed(
             profile,
@@ -1051,7 +1056,8 @@ def test_riscv_sync_fault_stages_recover_mepc_and_attach_fault():
     ]
     for stage_name, stage_pc, live_sp in sync_stage_pcs:
         st = classify_riscv_stage(profile, stage_pc)
-        assert not isinstance(st, str) and st is not None
+        assert not isinstance(st, str)
+        assert st is not None
         assert st.name == stage_name
         snap = _snap(profile, stage_pc, sp=live_sp, mcause=2, mepc=fault_pc)
         res = build_riscv_stage_seed(
@@ -1079,7 +1085,8 @@ def test_riscv_sync_fault_stages_recover_mepc_and_attach_fault():
     # Unmodeled sync causes (ebreak=3, reserved=24) still fail closed.
     sync_disp_pc = sync_stage_pcs[4][1]
     sync_disp = classify_riscv_stage(profile, sync_disp_pc)
-    assert not isinstance(sync_disp, str) and sync_disp is not None
+    assert not isinstance(sync_disp, str)
+    assert sync_disp is not None
     for bad_mcause in (3, 24):
         bad_res = build_riscv_stage_seed(
             profile,
@@ -1133,7 +1140,8 @@ def test_riscv_historical_unhandled_sync_fault_uses_saved_tcb_frame():
         pc for pc, st in profile.stages.items() if st.name == "trap-sync-unhandled"
     )
     unhandled = classify_riscv_stage(profile, unhandled_pc)
-    assert not isinstance(unhandled, str) and unhandled is not None
+    assert not isinstance(unhandled, str)
+    assert unhandled is not None
     assert unhandled.seed == "saved-tcb"
 
     snap = _snap(profile, unhandled_pc, sp=_OLD_TOP, mcause=2, mepc=fault_pc)
@@ -1222,7 +1230,8 @@ def test_riscv_11_3_swapped_header_seed_and_frame_match():
 
     epc_saved_pc = profile.async_epc_store_pc + 4
     epc_stage = classify_riscv_stage(profile, epc_saved_pc)
-    assert not isinstance(epc_stage, str) and epc_stage is not None
+    assert not isinstance(epc_stage, str)
+    assert epc_stage is not None
     snap = _snap(
         profile,
         epc_saved_pc,
@@ -1285,7 +1294,8 @@ def test_riscv_runtime_switch_classification():
     )
     ctx = RISCV32_INTEGER
     pending = classify_riscv_stage(runtime_profile, runtime_profile.switch_start + 4)
-    assert not isinstance(pending, str) and pending is not None
+    assert not isinstance(pending, str)
+    assert pending is not None
     assert pending.name == "switch-runtime-pending"
 
     mem = _Mem(4)
@@ -1565,8 +1575,8 @@ def test_riscv_runtime_switch_classification():
     )
     seen_args: list[tuple[object, ...]] = []
 
-    def _check_find_args(s, c, mo, ep):
-        seen_args.append((s, c, mo, ep))
+    def _check_find_args(s, c, fc, mo, ep):
+        seen_args.append((s, c, fc, mo, ep))
         return (_OLD_TCB, _OLD_TOP)
 
     assert (
@@ -1590,7 +1600,9 @@ def test_riscv_runtime_switch_classification():
         )
         == after_res
     )
-    assert seen_args == [(snap_ecall, ctx, runtime_profile.mstatus_offset, _EXIT_PC)]
+    assert seen_args == [
+        (snap_ecall, ctx, None, runtime_profile.mstatus_offset, _EXIT_PC)
+    ]
     assert (
         resolve_riscv_switch_runtime_stage(
             runtime_profile,
@@ -2873,3 +2885,1879 @@ def test_riscv_decode_task_frame_returns_ok_reason() -> None:
     assert reason == "ok"
     assert seed is not None
     assert seed.pc == _TASK_LEAF_PC
+
+
+def _classified_fpu(profile, pc: int):
+    stage = classify_riscv_stage(profile, pc)
+    assert not isinstance(stage, str)
+    assert stage is not None
+    return stage
+
+
+def _int_attr_fpu(value: int | None) -> int:
+    assert value is not None
+    return value
+
+
+# --- RISC-V FPU clean/dirty stage seeds and runtime switch -------------------
+
+
+def _riscv_fpu_fixture(xlen: int = 32):
+    from freertos.stack_frame_profile import select_context
+    from tests.unit.freertos.test_riscv_scheduler_switch import (
+        _synthetic_freertos_riscv_fpu_elf,
+    )
+
+    word = xlen // 8
+    fpu_size = 8 if word == 8 else 4
+    fpu_bytes = 33 * fpu_size
+    elf = _synthetic_freertos_riscv_fpu_elf(xlen=xlen, fpu_reg_size=fpu_size)
+    profile, reason = build_riscv_profile(elf)
+    assert reason == "ok" and profile is not None
+    selection = select_context(elf)
+    assert selection.reason == "ok"
+    assert selection.context is not None and selection.alt_context is not None
+    return (
+        elf,
+        profile,
+        selection.context,
+        selection.alt_context,
+        word,
+        fpu_bytes,
+    )
+
+
+def _write_riscv_fpu_frame(
+    mem: _Mem,
+    word: int,
+    fpu_bytes: int,
+    top: int,
+    *,
+    epc: int,
+    ra: int,
+    dirty: bool,
+    fill: int,
+    unstarted: bool = False,
+    gpr_values: dict[int, int] | None = None,
+) -> None:
+    mstatus = MSTATUS_MPP_MACHINE | 0x80 | (0x6000 if dirty else 0x4000)
+    total = 31 * word + (fpu_bytes if dirty else 0)
+    for offset in range(0, total, word):
+        mem.words[top + offset] = fill
+    mem.words[top] = epc
+    mem.words[top + word] = mstatus
+    shift = fpu_bytes if dirty else 0
+    mem.words[top + shift + 2 * word] = ra
+    for reg in range(5, 32):
+        if unstarted:
+            value = fill
+        elif gpr_values is not None and reg in gpr_values:
+            value = gpr_values[reg]
+        else:
+            value = 0x1000 + reg
+        mem.words[top + shift + (reg - 2) * word] = value
+    mem.words[top + shift + 30 * word] = 0
+
+
+def _assert_seed_common(
+    out: SchedulerSeed | str,
+    stage,
+    source,
+    *,
+    sp=None,
+    pc=None,
+) -> SchedulerSeed:
+    assert isinstance(out, SchedulerSeed), out
+    assert out.stage == stage.name
+    assert out.owner == stage.owner
+    assert isinstance(out.evidence, str) and out.evidence.startswith(
+        f"stage={stage.name} seed={stage.seed} pc={stage.pc:#x} "
+    )
+    assert out.seed.source == source
+    assert out.seed.regs[2] == out.seed.sp
+    if sp is not None:
+        assert out.seed.sp == sp
+    if pc is not None:
+        assert out.seed.pc == pc
+    return out
+
+
+def test_riscv_fpu_prologue_saving_stages_clean_and_dirty():
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
+
+    _elf, profile, basic, fpu, word, fpu_bytes = _riscv_fpu_fixture(32)
+    assert (
+        _int_attr_fpu(profile.fpu_alloc_pc) is not None
+        and _int_attr_fpu(profile.fpu_join_pc) is not None
+    )
+    assert _int_attr_fpu(profile.mstatus_store_pc) is not None
+    mask = 0xFFFFFFFF
+    mem = _Mem(word)
+    gpr_values = {reg: 0x3000 + reg for reg in range(5, 32)}
+    # Basic prologue before any FPU allocation: sp shifted by 31 * W only.
+    live_sp = _OLD_TOP
+    _write_riscv_fpu_frame(
+        mem,
+        word,
+        fpu_bytes,
+        live_sp,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=False,
+        fill=0xA5A5A5A5,
+        gpr_values=gpr_values,
+    )
+    stage_before = _classified_fpu(profile, _int_attr_fpu(profile.fpu_alloc_pc))
+    assert not isinstance(stage_before, str) and stage_before.name == (
+        "trap-prologue-saving"
+    )
+    snap = _snap(
+        profile,
+        _int_attr_fpu(profile.fpu_alloc_pc),
+        sp=live_sp,
+        mcause=(1 << 31) | 7,
+        mepc=_TASK_LEAF_PC,
+        mstatus=MSTATUS_MPP_MACHINE | 0x80,
+    )
+    out = build_riscv_stage_seed(
+        profile,
+        stage_before,
+        snapshot=snap,
+        read=mem.read,
+        context=basic,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=live_sp,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+        fpu_context=fpu,
+    )
+    out = _assert_seed_common(out, stage_before, "current", sp=live_sp + 31 * word)
+    assert 3 not in out.seed.regs
+    assert out.seed.regs[5] == gpr_values[5]
+
+    # Interior FPU save block: sp already decremented by 31 * W + 33 * F.
+    fpu_pc = next(
+        pc for pc, st in profile.stages.items() if st.name == "trap-prologue-fpu-saving"
+    )
+    stage_fpu = _classified_fpu(profile, fpu_pc)
+    assert not isinstance(stage_fpu, str)
+    assert stage_fpu is not None
+    fpu_live = _OLD_TOP
+    fpu_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        fpu_mem,
+        word,
+        fpu_bytes,
+        fpu_live + fpu_bytes,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=False,
+        fill=0xA5A5A5A5,
+        gpr_values=gpr_values,
+    )
+    snap_fpu = _snap(
+        profile,
+        fpu_pc,
+        sp=fpu_live,
+        mcause=(1 << 31) | 7,
+        mepc=_TASK_LEAF_PC,
+    )
+    out_fpu = build_riscv_stage_seed(
+        profile,
+        stage_fpu,
+        snapshot=snap_fpu,
+        read=fpu_mem.read,
+        context=basic,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=fpu_live,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+        fpu_context=fpu,
+    )
+    out_fpu = _assert_seed_common(
+        out_fpu,
+        stage_fpu,
+        "current",
+        sp=(fpu_live + 31 * word + fpu_bytes) & mask,
+    )
+    assert 3 not in out_fpu.seed.regs
+    assert out_fpu.seed.regs[5] == gpr_values[5]
+    assert out_fpu.seed.regs[8] == 0x3008
+    # Bounds and unreadable stack failures in the FPU save stage.
+    bad_bounds = build_riscv_stage_seed(
+        profile,
+        stage_fpu,
+        snapshot=_snap(profile, fpu_pc, sp=_OLD_HIGH - 10, mepc=_TASK_LEAF_PC),
+        read=fpu_mem.read,
+        context=basic,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=_OLD_TOP,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=None,
+        fpu_context=fpu,
+    )
+    assert bad_bounds == "scheduler-frame-outside-task-stack"
+    unreadable = build_riscv_stage_seed(
+        profile,
+        stage_fpu,
+        snapshot=_snap(profile, fpu_pc, sp=fpu_live, mepc=_TASK_LEAF_PC),
+        read=_Mem(word).read,
+        context=basic,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=fpu_live,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=None,
+        fpu_context=fpu,
+    )
+    assert unreadable == "scheduler-context-unreadable"
+
+    # At fpu_join_pc (before mstatus store): live mstatus.FS selects layout.
+    stage_join = _classified_fpu(profile, _int_attr_fpu(profile.fpu_join_pc))
+    assert not isinstance(stage_join, str) and stage_join.name == (
+        "trap-prologue-saving"
+    )
+    for dirty, live_sp in ((True, _OLD_TOP), (False, _OLD_TOP)):
+        join_mem = _Mem(word)
+        _write_riscv_fpu_frame(
+            join_mem,
+            word,
+            fpu_bytes,
+            live_sp + (fpu_bytes if dirty else 0),
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=False,
+            fill=0xA5A5A5A5,
+            gpr_values=gpr_values,
+        )
+        live_mstatus = MSTATUS_MPP_MACHINE | 0x80 | (0x6000 if dirty else 0x4000)
+        res = build_riscv_stage_seed(
+            profile,
+            stage_join,
+            snapshot=_snap(
+                profile,
+                _int_attr_fpu(profile.fpu_join_pc),
+                sp=live_sp,
+                mepc=_TASK_LEAF_PC,
+                mstatus=live_mstatus,
+            ),
+            read=join_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=live_sp,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(
+            res,
+            stage_join,
+            "current",
+            sp=live_sp + 31 * word + (fpu_bytes if dirty else 0),
+        )
+        assert res.seed.regs[5] == gpr_values[5]
+
+    # After the mstatus store: stacked mstatus.FS selects the layout, not live FS.
+    post_store_pc = _int_attr_fpu(profile.mstatus_store_pc) + 4
+    stage_post = _classified_fpu(profile, post_store_pc)
+    assert not isinstance(stage_post, str) and stage_post.name == (
+        "trap-prologue-saving"
+    )
+    for dirty in (True, False):
+        stacked_mem = _Mem(word)
+        live_sp = _OLD_TOP
+        _write_riscv_fpu_frame(
+            stacked_mem,
+            word,
+            fpu_bytes,
+            live_sp + (fpu_bytes if dirty else 0),
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=False,
+            fill=0xA5A5A5A5,
+            gpr_values=gpr_values,
+        )
+        stacked_mstatus = MSTATUS_MPP_MACHINE | 0x80 | (0x6000 if dirty else 0x4000)
+        stacked_mem.words[live_sp + word] = stacked_mstatus
+        live_mstatus = MSTATUS_MPP_MACHINE | 0x80 | (0x4000 if dirty else 0x6000)
+        res = build_riscv_stage_seed(
+            profile,
+            stage_post,
+            snapshot=_snap(
+                profile,
+                post_store_pc,
+                sp=live_sp,
+                mepc=_TASK_LEAF_PC,
+                mstatus=live_mstatus,
+            ),
+            read=stacked_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=live_sp,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(
+            res,
+            stage_post,
+            "current",
+            sp=live_sp + 31 * word + (fpu_bytes if dirty else 0),
+        )
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_post,
+            snapshot=_snap(
+                profile,
+                post_store_pc,
+                sp=_OLD_TOP,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=_Mem(word).read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-context-unreadable"
+    )
+    slotless_mem = _Mem(word)
+    slotless_mem.words[_OLD_TOP + word] = MSTATUS_MPP_MACHINE | 0x80 | 0x4000
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_post,
+            snapshot=_snap(
+                profile,
+                post_store_pc,
+                sp=_OLD_TOP,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=slotless_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-context-unreadable"
+    )
+    bounds_mem = _Mem(word)
+    bounds_sp = _OLD_HIGH - 8
+    bounds_mem.words[bounds_sp + word] = MSTATUS_MPP_MACHINE | 0x80 | 0x4000
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_post,
+            snapshot=_snap(
+                profile,
+                post_store_pc,
+                sp=bounds_sp,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=bounds_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+
+
+def test_riscv_fpu_tcb_written_and_saved_decode_stages():
+    from freertos.backtrace.riscv_scheduler_switch import RiscvSchedulerStage
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
+
+    _elf, profile, basic, fpu, word, fpu_bytes = _riscv_fpu_fixture(32)
+    mask = 0xFFFFFFFF
+    gpr_values = {reg: 0x4000 + reg for reg in range(5, 32)}
+    written_pc = profile.trap_tcb_store_pc + 4
+    stage_written = _classified_fpu(profile, written_pc)
+    assert not isinstance(stage_written, str) and stage_written.name == (
+        "trap-prologue-tcb-written"
+    )
+    for dirty, top in ((True, _OLD_TOP), (False, _OLD_TOP)):
+        mem = _Mem(word)
+        _write_riscv_fpu_frame(
+            mem,
+            word,
+            fpu_bytes,
+            top,
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=dirty,
+            fill=0xA5A5A5A5,
+            gpr_values=gpr_values,
+        )
+        res = build_riscv_stage_seed(
+            profile,
+            stage_written,
+            snapshot=_snap(
+                profile,
+                written_pc,
+                sp=top,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=top,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(
+            res,
+            stage_written,
+            "current",
+            sp=(top + 31 * word + (fpu_bytes if dirty else 0)) & mask,
+        )
+        assert 3 not in res.seed.regs
+        assert res.seed.regs[5] == gpr_values[5]
+        assert res.seed.regs[8] == 0x4008
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_written,
+            snapshot=_snap(profile, written_pc, sp=_OLD_TOP, mepc=_TASK_LEAF_PC),
+            read=_Mem(word).read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-context-unreadable"
+    )
+    # A dirty frame overflowing the recorded task stack fails bounds.
+    tight_top = _OLD_HIGH - 31 * word
+    tight_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        tight_mem,
+        word,
+        fpu_bytes,
+        tight_top,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=True,
+        fill=0xA5A5A5A5,
+    )
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_written,
+            snapshot=_snap(
+                profile,
+                written_pc,
+                sp=tight_top,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=tight_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=tight_top,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+
+    # Saved-tcb decode selects dirty FPU vs clean basic layouts.
+    epc_pc = profile.async_epc_store_pc + 4
+    stage_epc = _classified_fpu(profile, epc_pc)
+    assert not isinstance(stage_epc, str) and stage_epc.name == (
+        "trap-prologue-epc-saved"
+    )
+    for dirty in (True, False):
+        mem = _Mem(word)
+        _write_riscv_fpu_frame(
+            mem,
+            word,
+            fpu_bytes,
+            _OLD_TOP,
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=dirty,
+            fill=0xA5A5A5A5,
+        )
+        res = build_riscv_stage_seed(
+            profile,
+            stage_epc,
+            snapshot=_snap(
+                profile,
+                epc_pc,
+                sp=_ISR_SP,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(
+            res,
+            stage_epc,
+            "saved",
+            sp=(_OLD_TOP + 31 * word + (fpu_bytes if dirty else 0)) & mask,
+            pc=_TASK_LEAF_PC,
+        )
+        assert res.seed.regs[5] == 0x1005
+
+    # start-first stages decode clean initial frames through the FPU selection.
+    unstarted_start_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        unstarted_start_mem,
+        word,
+        fpu_bytes,
+        _NEW_TOP,
+        epc=_TASK_ENTRY_PC,
+        ra=_EXIT_PC,
+        dirty=False,
+        fill=basic.fill_word,
+        unstarted=True,
+    )
+    for pc, sp_value, extra_regs in (
+        (profile.start_first_start, _ISR_SP, None),
+        (profile.start_first_sp_load_pc + 4, _NEW_TOP, None),
+        (
+            profile.start_first_ret_pc,
+            _NEW_TOP + profile.frame_bytes,
+            {1: _TASK_ENTRY_PC},
+        ),
+    ):
+        stage_start = _classified_fpu(profile, pc)
+        assert not isinstance(stage_start, str)
+        assert stage_start is not None
+        res = build_riscv_stage_seed(
+            profile,
+            stage_start,
+            snapshot=_snap(profile, pc, sp=sp_value, regs=extra_regs),
+            read=unstarted_start_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_NEW_TCB,
+            task_top=_NEW_TOP,
+            task_low=_NEW_LOW,
+            task_high=_NEW_HIGH,
+            current_tcb=_NEW_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(res, stage_start, "unstarted")
+        assert res.seed.root_reason == "task-entry"
+
+    # switch-before-update decodes the dirty saved frame with the FPU context.
+    pending = _classified_fpu(profile, _int_attr_fpu(profile.switch_update_pc))
+    assert not isinstance(pending, str) and pending.name == "switch-before-update"
+    dirty_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        dirty_mem,
+        word,
+        fpu_bytes,
+        _OLD_TOP,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=True,
+        fill=0xA5A5A5A5,
+    )
+    switch_out = build_riscv_stage_seed(
+        profile,
+        pending,
+        snapshot=_snap(
+            profile,
+            _int_attr_fpu(profile.switch_update_pc),
+            sp=_ISR_SP,
+            mcause=(1 << 31) | 7,
+            mepc=_TASK_LEAF_PC,
+        ),
+        read=dirty_mem.read,
+        context=basic,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=_OLD_TOP,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=None,
+        irq_bounds=(_ISR_LOW, _ISR_HIGH),
+        fpu_context=fpu,
+    )
+    switch_out = _assert_seed_common(
+        switch_out, pending, "saved", sp=_OLD_TOP + 31 * word + fpu_bytes
+    )
+
+    # restore-sp-loaded decodes clean/dirty frames and rejects sp mismatches.
+    stage_loaded = _classified_fpu(profile, profile.restore_load_sp_pc + 4)
+    assert not isinstance(stage_loaded, str)
+    assert stage_loaded.name == "restore-sp-loaded"
+    for dirty in (True, False):
+        mem = _Mem(word)
+        _write_riscv_fpu_frame(
+            mem,
+            word,
+            fpu_bytes,
+            _OLD_TOP,
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=dirty,
+            fill=0xA5A5A5A5,
+        )
+        res = build_riscv_stage_seed(
+            profile,
+            stage_loaded,
+            snapshot=_snap(
+                profile,
+                stage_loaded.pc,
+                sp=_OLD_TOP,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(
+            res,
+            stage_loaded,
+            "current",
+            sp=(_OLD_TOP + 31 * word + (fpu_bytes if dirty else 0)) & mask,
+            pc=_TASK_LEAF_PC,
+        )
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_loaded,
+            snapshot=_snap(
+                profile,
+                stage_loaded.pc,
+                sp=_OLD_TOP + 4,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=dirty_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    # restore-fpu-popped handles dirty/clean frames and unstarted tasks.
+    stage_popped_fpu = _classified_fpu(
+        profile, _int_attr_fpu(profile.restore_fpu_join_pc)
+    )
+    assert not isinstance(stage_popped_fpu, str)
+    assert stage_popped_fpu.name == "restore-fpu-popped"
+    for dirty in (True, False):
+        mem = _Mem(word)
+        _write_riscv_fpu_frame(
+            mem,
+            word,
+            fpu_bytes,
+            _OLD_TOP,
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=dirty,
+            fill=0xA5A5A5A5,
+        )
+        expected_sp = _OLD_TOP + (fpu_bytes if dirty else 0)
+        res = build_riscv_stage_seed(
+            profile,
+            stage_popped_fpu,
+            snapshot=_snap(
+                profile,
+                stage_popped_fpu.pc,
+                sp=expected_sp,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(
+            res,
+            stage_popped_fpu,
+            "current",
+            sp=(_OLD_TOP + 31 * word + (fpu_bytes if dirty else 0)) & mask,
+            pc=_TASK_LEAF_PC,
+        )
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_popped_fpu,
+            snapshot=_snap(
+                profile,
+                stage_popped_fpu.pc,
+                sp=_OLD_TOP + 4,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=dirty_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_popped_fpu,
+            snapshot=_snap(
+                profile,
+                stage_popped_fpu.pc,
+                sp=_OLD_TOP + fpu_bytes,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=_Mem(word).read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-context-unreadable"
+    )
+    unstarted_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        unstarted_mem,
+        word,
+        fpu_bytes,
+        _NEW_TOP,
+        epc=_TASK_ENTRY_PC,
+        ra=_EXIT_PC,
+        dirty=False,
+        fill=basic.fill_word,
+        unstarted=True,
+    )
+    unstarted = build_riscv_stage_seed(
+        profile,
+        stage_popped_fpu,
+        snapshot=_snap(
+            profile,
+            stage_popped_fpu.pc,
+            sp=_NEW_TOP,
+            mcause=(1 << 31) | 7,
+            mepc=_TASK_ENTRY_PC,
+        ),
+        read=unstarted_mem.read,
+        context=basic,
+        endian="little",
+        task_tcb=_NEW_TCB,
+        task_top=_NEW_TOP,
+        task_low=_NEW_LOW,
+        task_high=_NEW_HIGH,
+        current_tcb=_NEW_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+        fpu_context=fpu,
+    )
+    unstarted = _assert_seed_common(
+        unstarted, stage_popped_fpu, "unstarted", pc=_TASK_ENTRY_PC
+    )
+    assert unstarted.seed.root_reason == "task-entry"
+
+    # Restore-fpu-popped decode failure returns the decoder reason.
+    header_only = _Mem(word)
+    header_only.words[_OLD_TOP + word] = MSTATUS_MPP_MACHINE | 0x80 | 0x4000
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_popped_fpu,
+            snapshot=_snap(
+                profile,
+                stage_popped_fpu.pc,
+                sp=_OLD_TOP,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=header_only.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "no-saved-context"
+    )
+    # A stage classification without an FPU block uses the basic frame.
+    base_elf = _build_rv_elf(32)
+    base_profile, base_reason = build_riscv_profile(base_elf)
+    assert base_reason == "ok" and base_profile is not None
+    base_mem = _Mem(4)
+    base_mem.write_frame(
+        _OLD_TOP,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        fill=RISCV32_INTEGER.fill_word,
+    )
+    plain_stage = RiscvSchedulerStage(
+        "restore-fpu-popped",
+        "new",
+        "restore-frame",
+        base_profile.restore_mret_pc,
+        "processed_source",
+        "detail",
+    )
+    plain = build_riscv_stage_seed(
+        base_profile,
+        plain_stage,
+        snapshot=_snap(
+            base_profile,
+            base_profile.restore_mret_pc,
+            sp=_OLD_TOP,
+            mcause=(1 << 31) | 7,
+            mepc=_TASK_LEAF_PC,
+        ),
+        read=base_mem.read,
+        context=RISCV32_INTEGER,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=_OLD_TOP,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+    )
+    plain = _assert_seed_common(
+        plain, plain_stage, "current", sp=_OLD_TOP + base_profile.frame_bytes
+    )
+
+    # restore-sp-popped enforces exact clean/dirty frame sizes and unstarted roots.
+    stage_mret = _classified_fpu(profile, profile.restore_mret_pc)
+    assert not isinstance(stage_mret, str)
+    assert stage_mret.name == "restore-sp-popped"
+    for dirty in (True, False):
+        mem = _Mem(word)
+        _write_riscv_fpu_frame(
+            mem,
+            word,
+            fpu_bytes,
+            _OLD_TOP,
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=dirty,
+            fill=0xA5A5A5A5,
+        )
+        expected_sp = _OLD_TOP + 31 * word + (fpu_bytes if dirty else 0)
+        res = build_riscv_stage_seed(
+            profile,
+            stage_mret,
+            snapshot=_snap(
+                profile,
+                profile.restore_mret_pc,
+                sp=expected_sp,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+            fpu_context=fpu,
+        )
+        res = _assert_seed_common(
+            res, stage_mret, "current", sp=expected_sp & mask, pc=_TASK_LEAF_PC
+        )
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_mret,
+            snapshot=_snap(
+                profile,
+                profile.restore_mret_pc,
+                sp=_OLD_TOP + 4,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=dirty_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            stage_mret,
+            snapshot=_snap(
+                profile,
+                profile.restore_mret_pc,
+                sp=_OLD_TOP + 31 * word + fpu_bytes,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=_Mem(word).read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-context-unreadable"
+    )
+    unstarted = build_riscv_stage_seed(
+        profile,
+        stage_mret,
+        snapshot=_snap(
+            profile,
+            profile.restore_mret_pc,
+            sp=_NEW_TOP + 31 * word,
+            mcause=(1 << 31) | 7,
+            mepc=_TASK_ENTRY_PC,
+        ),
+        read=unstarted_mem.read,
+        context=basic,
+        endian="little",
+        task_tcb=_NEW_TCB,
+        task_top=_NEW_TOP,
+        task_low=_NEW_LOW,
+        task_high=_NEW_HIGH,
+        current_tcb=_NEW_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+        fpu_context=fpu,
+    )
+    unstarted = _assert_seed_common(unstarted, stage_mret, "unstarted")
+    assert unstarted.seed.root_pc == _TASK_ENTRY_PC
+
+
+def test_riscv_fpu_trap_csr_and_interrupted_frame_matching():
+    from freertos.backtrace.riscv_scheduler_switch import RiscvSchedulerStage
+    from freertos.backtrace.scheduler_seed_riscv import (
+        _riscv_dirty_at,
+        _riscv_trap_csrs_ok,
+        riscv_interrupted_frame_matches,
+    )
+
+    _elf, profile, basic, fpu, word, fpu_bytes = _riscv_fpu_fixture(32)
+    mem = _Mem(word)
+    gpr_mstatus = MSTATUS_MPP_MACHINE | 0x80
+    snap = _snap(
+        profile,
+        profile.trap_start,
+        sp=_OLD_TOP,
+        mcause=2,
+        mepc=_TASK_LEAF_PC,
+    )
+    stage = RiscvSchedulerStage(
+        "restore-fpu-popped",
+        "new",
+        "restore-frame",
+        _int_attr_fpu(profile.restore_fpu_join_pc),
+        "processed_source",
+        "detail",
+    )
+    assert _riscv_trap_csrs_ok(profile, stage, snap) == (
+        "exception-frame-type-unproven"
+    )
+    assert (
+        _riscv_trap_csrs_ok(
+            profile,
+            stage,
+            _snap(
+                profile,
+                profile.trap_start,
+                sp=_OLD_TOP,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+        )[0]
+        is True
+    )
+    assert (
+        _riscv_dirty_at(
+            mem.read,
+            _OLD_TOP,
+            profile.mstatus_offset,
+            word=word,
+            endian="little",
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+        )
+        is None
+    )
+    for dirty in (True, False):
+        frame_mem = _Mem(word)
+        _write_riscv_fpu_frame(
+            frame_mem,
+            word,
+            fpu_bytes,
+            _OLD_TOP,
+            epc=_TASK_LEAF_PC,
+            ra=_TASK_ENTRY_PC + 8,
+            dirty=dirty,
+            fill=0xA5A5A5A5,
+        )
+        assert riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            _OLD_LOW,
+            _OLD_HIGH,
+            snap,
+            basic,
+            read=frame_mem.read,
+            endian="little",
+            expected_epc=_TASK_LEAF_PC,
+            mstatus_offset=profile.mstatus_offset,
+            exit_pc=_EXIT_PC,
+            fpu_context=fpu,
+        )
+        assert not riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            _OLD_LOW,
+            _OLD_HIGH,
+            snap,
+            basic,
+            read=frame_mem.read,
+            endian="little",
+            expected_epc=_TASK_LEAF_PC + 4,
+            mstatus_offset=profile.mstatus_offset,
+            exit_pc=_EXIT_PC,
+            fpu_context=fpu,
+        )
+        # Out-of-range status offset, bounds overflow, and unreadable raw frame.
+        assert not riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            _OLD_LOW,
+            _OLD_HIGH,
+            snap,
+            basic,
+            read=frame_mem.read,
+            endian="little",
+            expected_epc=_TASK_LEAF_PC,
+            mstatus_offset=fpu.sp_offset,
+            fpu_context=fpu,
+        )
+        assert not riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            _OLD_LOW,
+            _OLD_TOP + 31 * word - word,
+            snap,
+            basic,
+            read=frame_mem.read,
+            endian="little",
+            expected_epc=_TASK_LEAF_PC,
+            mstatus_offset=profile.mstatus_offset,
+            fpu_context=fpu,
+        )
+        assert not riscv_interrupted_frame_matches(
+            _OLD_TOP,
+            _OLD_LOW,
+            _OLD_HIGH,
+            snap,
+            basic,
+            read=_Mem(word).read,
+            endian="little",
+            expected_epc=_TASK_LEAF_PC,
+            mstatus_offset=profile.mstatus_offset,
+            fpu_context=fpu,
+        )
+    # Non-Machine MPP, null bounds, short header, and unstarted frames fail.
+    bad_mpp = _Mem(word)
+    _write_riscv_fpu_frame(
+        bad_mpp,
+        word,
+        fpu_bytes,
+        _OLD_TOP,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=False,
+        fill=0xA5A5A5A5,
+    )
+    bad_mpp.words[_OLD_TOP + word] = 0x80
+    assert not riscv_interrupted_frame_matches(
+        _OLD_TOP,
+        _OLD_LOW,
+        _OLD_HIGH,
+        snap,
+        basic,
+        read=bad_mpp.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=profile.mstatus_offset,
+        fpu_context=fpu,
+    )
+    assert not riscv_interrupted_frame_matches(
+        _OLD_TOP,
+        None,
+        _OLD_HIGH,
+        snap,
+        basic,
+        read=bad_mpp.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=profile.mstatus_offset,
+        fpu_context=fpu,
+    )
+    header_only = _Mem(word)
+    header_only.words[_OLD_TOP + word] = gpr_mstatus | 0x4000
+    assert not riscv_interrupted_frame_matches(
+        _OLD_TOP,
+        _OLD_LOW,
+        _OLD_HIGH,
+        snap,
+        basic,
+        read=header_only.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=profile.mstatus_offset,
+        fpu_context=fpu,
+    )
+
+
+def test_riscv_fpu_runtime_switch_classification_with_fpu_context():
+    from dataclasses import replace
+
+    from freertos.backtrace.riscv_scheduler_switch import RiscvSchedulerStage
+    from freertos.backtrace.switch_runtime import (
+        resolve_riscv_switch_runtime_stage,
+    )
+
+    elf, profile, basic, fpu, word, fpu_bytes = _riscv_fpu_fixture(32)
+    runtime_profile = replace(
+        profile,
+        switch_update_pc=None,
+        switch_after_update_pc=None,
+        switch_static_reason="scheduler-profile-mismatch:vTaskSwitchContext:update-count",
+        stages={
+            pc: st
+            for pc, st in profile.stages.items()
+            if st.function != "vTaskSwitchContext"
+        },
+    )
+    pending = _classified_fpu(runtime_profile, runtime_profile.switch_start + 4)
+    assert not isinstance(pending, str) and pending.name == "switch-runtime-pending"
+    dirty_old = _Mem(word)
+    _write_riscv_fpu_frame(
+        dirty_old,
+        word,
+        fpu_bytes,
+        _OLD_TOP,
+        epc=_TASK_LEAF_PC + 8,
+        ra=_TASK_ENTRY_PC + 12,
+        dirty=True,
+        fill=0xA5A5A5A5,
+    )
+    snap_irq = _snap(
+        runtime_profile,
+        pending.pc,
+        sp=_ISR_SP,
+        mcause=(1 << 31) | 7,
+        mepc=_TASK_LEAF_PC + 8,
+    )
+    before = resolve_riscv_switch_runtime_stage(
+        runtime_profile,
+        pending,
+        snapshot=snap_irq,
+        read=dirty_old.read,
+        context=basic,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=_OLD_TOP,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda a: a == _TASK_ENTRY_PC,
+        irq_bounds=(_ISR_LOW, _ISR_HIGH),
+        elf=elf,
+        find_interrupted_task=lambda *_a: (_OLD_TCB, _OLD_TOP),
+        fpu_context=fpu,
+    )
+    assert before == RiscvSchedulerStage(
+        "switch-before-update",
+        "old",
+        "saved-tcb",
+        pending.pc,
+        "vTaskSwitchContext",
+        "vTaskSwitchContext before pxCurrentTCB update (runtime CSR/frame match)",
+    )
+    dirty_new = _Mem(word)
+    _write_riscv_fpu_frame(
+        dirty_new,
+        word,
+        fpu_bytes,
+        _NEW_TOP,
+        epc=_TASK_LEAF_PC + 16,
+        ra=_TASK_ENTRY_PC + 20,
+        dirty=True,
+        fill=0xA5A5A5A5,
+    )
+    seen_args: list[tuple[object, ...]] = []
+
+    def _finder(snp, ctx, fpu_ctx, mstatus_off, exit_pc):
+        seen_args.append((snp, ctx, fpu_ctx, mstatus_off, exit_pc))
+        return (_OLD_TCB, _OLD_TOP)
+
+    snap_ecall = _snap(
+        runtime_profile,
+        pending.pc,
+        sp=_ISR_SP,
+        mcause=11,
+        mepc=_TASK_LEAF_PC + 4,
+    )
+    after = resolve_riscv_switch_runtime_stage(
+        runtime_profile,
+        pending,
+        snapshot=snap_ecall,
+        read=dirty_new.read,
+        context=basic,
+        endian="little",
+        task_tcb=_NEW_TCB,
+        task_top=_NEW_TOP,
+        task_low=_NEW_LOW,
+        task_high=_NEW_HIGH,
+        current_tcb=_NEW_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=lambda a: a == _TASK_ENTRY_PC,
+        irq_bounds=(_ISR_LOW, _ISR_HIGH),
+        elf=elf,
+        find_interrupted_task=_finder,
+        fpu_context=fpu,
+    )
+    assert after == RiscvSchedulerStage(
+        "switch-after-update",
+        "new",
+        "saved-tcb",
+        pending.pc,
+        "vTaskSwitchContext",
+        "vTaskSwitchContext after pxCurrentTCB update (distinct outgoing task matched)",
+    )
+    assert seen_args == [
+        (snap_ecall, basic, fpu, runtime_profile.mstatus_offset, _EXIT_PC)
+    ]
+    # A dirty target frame without a matching finder fails closed.
+    assert (
+        resolve_riscv_switch_runtime_stage(
+            runtime_profile,
+            pending,
+            snapshot=snap_ecall,
+            read=dirty_new.read,
+            context=basic,
+            endian="little",
+            task_tcb=_NEW_TCB,
+            task_top=_NEW_TOP,
+            task_low=_NEW_LOW,
+            task_high=_NEW_HIGH,
+            current_tcb=_NEW_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda a: a == _TASK_ENTRY_PC,
+            irq_bounds=(_ISR_LOW, _ISR_HIGH),
+            elf=elf,
+            find_interrupted_task=None,
+            fpu_context=fpu,
+        )
+        == "scheduler-stage-ambiguous:vTaskSwitchContext"
+    )
+
+
+def test_riscv_seed_helpers_forward_stack_bounds(monkeypatch):
+    import freertos.backtrace.scheduler_seed_riscv as seeds
+
+    orig_read_slot = seeds.read_slot
+
+    def checked_read_slot(
+        read, address, width, endian, *, stack_low=None, stack_high=None
+    ):
+        assert stack_low is not None and stack_high is not None
+        return orig_read_slot(
+            read,
+            address,
+            width,
+            endian,
+            stack_low=stack_low,
+            stack_high=stack_high,
+        )
+
+    def checked_decode(func):
+        def _wrapped(*args, **kwargs):
+            assert kwargs.get("stack_low") is not None
+            assert kwargs.get("stack_high") is not None
+            return func(*args, **kwargs)
+
+        return _wrapped
+
+    orig_entry = seeds._riscv_entry_candidate
+
+    def checked_entry(read, **kwargs):
+        assert kwargs.get("low") is not None
+        assert kwargs.get("high") is not None
+        return orig_entry(read, **kwargs)
+
+    monkeypatch.setattr(seeds, "read_slot", checked_read_slot)
+    monkeypatch.setattr(
+        seeds, "decode_saved_context", checked_decode(seeds.decode_saved_context)
+    )
+    monkeypatch.setattr(
+        seeds,
+        "decode_riscv_saved_context",
+        checked_decode(seeds.decode_riscv_saved_context),
+    )
+    monkeypatch.setattr(seeds, "_riscv_entry_candidate", checked_entry)
+
+    test_riscv_fpu_prologue_saving_stages_clean_and_dirty()
+    test_riscv_fpu_tcb_written_and_saved_decode_stages()
+    test_riscv_fpu_trap_csr_and_interrupted_frame_matching()
+    test_riscv_fpu_runtime_switch_classification_with_fpu_context()
+    test_build_riscv_stage_seed_covers_all_stages(32)
+    test_build_riscv_stage_seed_covers_all_stages(64)
+    test_riscv_scheduler_seed_edge_guards_and_all_branches()
+
+
+def test_riscv_interrupted_frame_boundaries_and_selection_edge():
+    from freertos.backtrace.scheduler_seed_riscv import (
+        _riscv_decode_task_frame,
+        _riscv_dirty_at,
+        _riscv_trap_csrs_ok,
+        build_riscv_stage_seed,
+        riscv_interrupted_frame_matches,
+    )
+
+    _elf, profile, basic, fpu, word, fpu_bytes = _riscv_fpu_fixture(32)
+    total = 31 * word + fpu_bytes
+    top = _OLD_TOP
+    frame_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        frame_mem,
+        word,
+        fpu_bytes,
+        top,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=True,
+        fill=0xA5A5A5A5,
+        unstarted=True,
+    )
+    # Make the basic-layout view look unstarted while the dirty FPU frame is saved.
+    frame_mem.words[top + 2 * word] = 0
+    snap = _snap(
+        profile,
+        _int_attr_fpu(profile.switch_update_pc),
+        sp=_ISR_SP,
+        mcause=(1 << 31) | 7,
+        mepc=_TASK_LEAF_PC,
+    )
+    assert riscv_interrupted_frame_matches(
+        top,
+        top,
+        top + total,
+        snap,
+        basic,
+        read=frame_mem.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=profile.mstatus_offset,
+        exit_pc=_EXIT_PC,
+        fpu_context=fpu,
+    )
+    assert not riscv_interrupted_frame_matches(
+        top,
+        top,
+        top + total,
+        snap,
+        basic,
+        read=frame_mem.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=profile.mstatus_offset,
+        exit_pc=_EXIT_PC,
+        fpu_context=None,
+    )
+    # The dirty branch must use the FS mask rather than OR-ing it into the header.
+    clean_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        clean_mem,
+        word,
+        fpu_bytes,
+        top,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=False,
+        fill=0xA5A5A5A5,
+    )
+    assert riscv_interrupted_frame_matches(
+        top,
+        top,
+        top + 31 * word,
+        snap,
+        basic,
+        read=clean_mem.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=profile.mstatus_offset,
+        exit_pc=_EXIT_PC,
+        fpu_context=fpu,
+    )
+    # Header at status offset zero exercises the inclusive lower status bound.
+    zero_mem = _Mem(word)
+    header = 0x80007810
+    _write_riscv_fpu_frame(
+        zero_mem,
+        word,
+        fpu_bytes,
+        top,
+        epc=header,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=True,
+        fill=0xA5A5A5A5,
+    )
+    assert riscv_interrupted_frame_matches(
+        top,
+        top,
+        top + total,
+        snap,
+        basic,
+        read=zero_mem.read,
+        endian="little",
+        expected_epc=header,
+        mstatus_offset=0,
+        exit_pc=_EXIT_PC,
+        fpu_context=fpu,
+    )
+    # Header at the inclusive upper status bound (last frame word).
+    upper_mem = _Mem(word)
+    _write_riscv_fpu_frame(
+        upper_mem,
+        word,
+        fpu_bytes,
+        top,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=True,
+        fill=0xA5A5A5A5,
+    )
+    upper_status_off = total - word
+    upper_mem.words[top + upper_status_off] = header
+    assert riscv_interrupted_frame_matches(
+        top,
+        top,
+        top + total,
+        snap,
+        basic,
+        read=upper_mem.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=upper_status_off,
+        exit_pc=_EXIT_PC,
+        fpu_context=fpu,
+    )
+    # A status offset past the frame is refused when the header read is bounded.
+    assert not riscv_interrupted_frame_matches(
+        top,
+        top,
+        top + total + word,
+        snap,
+        basic,
+        read=frame_mem.read,
+        endian="little",
+        expected_epc=_TASK_LEAF_PC,
+        mstatus_offset=total - word + 1,
+        exit_pc=_EXIT_PC,
+        fpu_context=fpu,
+    )
+    # _riscv_dirty_at rejects reads outside the explicit stack span.
+    assert (
+        _riscv_dirty_at(
+            frame_mem.read,
+            top,
+            profile.mstatus_offset,
+            word=word,
+            endian="little",
+            low=top + 2 * word,
+            high=top + total,
+        )
+        is None
+    )
+    assert (
+        _riscv_dirty_at(
+            frame_mem.read,
+            top,
+            profile.mstatus_offset,
+            word=word,
+            endian="little",
+            low=top,
+            high=top + word,
+        )
+        is None
+    )
+    assert (
+        _riscv_dirty_at(
+            frame_mem.read,
+            top,
+            profile.mstatus_offset,
+            word=word,
+            endian="little",
+            low=top,
+            high=top + total,
+        )
+        is True
+    )
+
+    # Sync trap-entry status and CSR guards.
+    from freertos.backtrace.riscv_scheduler_switch import RiscvSchedulerStage
+
+    entry_stage = RiscvSchedulerStage(
+        "trap-entry",
+        "old",
+        "trap-entry-live",
+        profile.trap_start,
+        "freertos_risc_v_trap_handler",
+        "detail",
+    )
+    sync_snap = _snap(
+        profile, profile.trap_start, sp=_OLD_TOP, mcause=2, mepc=_TASK_LEAF_PC
+    )
+    assert _riscv_trap_csrs_ok(profile, entry_stage, sync_snap) == (False, 2)
+    # Zero/odd mepc and interrupt cause 11 resume edge cases.
+    snapshot_zero = _snap(profile, profile.trap_start, sp=_OLD_TOP, mcause=11, mepc=0)
+    assert (
+        build_riscv_stage_seed(
+            profile,
+            entry_stage,
+            snapshot=snapshot_zero,
+            read=frame_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=top,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        )
+        == "exception-context-unproven"
+    )
+    interrupt_seed = _assert_seed_common(
+        build_riscv_stage_seed(
+            profile,
+            entry_stage,
+            snapshot=_snap(
+                profile,
+                profile.trap_start,
+                sp=_OLD_TOP,
+                mcause=(1 << 31) | 11,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=frame_mem.read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=top,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+        ),
+        entry_stage,
+        "current",
+    )
+    assert interrupt_seed.seed.pc == _TASK_LEAF_PC
+    # Default mstatus offset zero decodes a word that carries both PC and Dirty bits.
+    default_mem = _Mem(word)
+    default_code = 0x80006010
+    for register, offset in fpu.registers:
+        default_mem.words[top + offset] = 0x500 + register
+    default_mem.words[top] = default_code
+    seed, reason = _riscv_decode_task_frame(
+        basic,
+        top=top,
+        read=default_mem.read,
+        endian="little",
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        exit_pc=_EXIT_PC,
+        is_entry=None,
+        allow_unstarted=False,
+        fpu_context=fpu,
+    )
+    assert reason == "ok" and seed is not None
+    assert seed.pc == default_code
+    assert seed.sp == top + fpu.sp_offset
+    # A non-FPU profile stage without an mstatus slot still succeeds on basic decode.
+    base_elf = _build_rv_elf(32)
+    base_profile, base_reason = build_riscv_profile(base_elf)
+    assert base_reason == "ok" and base_profile is not None
+    base_mem = _Mem(4)
+    base_mem.write_frame(
+        _OLD_TOP,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        fill=RISCV32_INTEGER.fill_word,
+    )
+    base_mem.words.pop(_OLD_TOP + base_profile.mstatus_offset)
+    plain_stage = RiscvSchedulerStage(
+        "restore-fpu-popped",
+        "new",
+        "restore-frame",
+        base_profile.restore_mret_pc,
+        "processed_source",
+        "detail",
+    )
+    assert isinstance(
+        build_riscv_stage_seed(
+            base_profile,
+            plain_stage,
+            snapshot=_snap(
+                base_profile,
+                base_profile.restore_mret_pc,
+                sp=_OLD_TOP,
+                mcause=(1 << 31) | 7,
+                mepc=_TASK_LEAF_PC,
+            ),
+            read=base_mem.read,
+            context=RISCV32_INTEGER,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=lambda addr: addr == _TASK_ENTRY_PC,
+        ),
+        SchedulerSeed,
+    )
+
+
+def test_riscv_fpu_saving_stage_mstatus_store_boundary_and_vectored_seed():
+    from freertos.backtrace.scheduler_seed_riscv import build_riscv_stage_seed
+
+    elf, profile, basic, fpu, word, fpu_bytes = _riscv_fpu_fixture(32)
+    assert _int_attr_fpu(profile.mstatus_store_pc) is not None
+    mem = _Mem(word)
+    gpr_values = {reg: 0x6000 + reg for reg in range(5, 32)}
+    # At pc == mstatus_store_pc, live mstatus.FS still decides the layout.
+    _write_riscv_fpu_frame(
+        mem,
+        word,
+        fpu_bytes,
+        _OLD_TOP + fpu_bytes,
+        epc=_TASK_LEAF_PC,
+        ra=_TASK_ENTRY_PC + 8,
+        dirty=False,
+        fill=0xA5A5A5A5,
+        gpr_values=gpr_values,
+    )
+    # Stacked mstatus slot deliberately says Clean while live mstatus says Dirty.
+    mem.words[_OLD_TOP + word] = MSTATUS_MPP_MACHINE | 0x80 | 0x4000
+    stage = _classified_fpu(profile, _int_attr_fpu(profile.mstatus_store_pc))
+    assert not isinstance(stage, str) and stage.name == "trap-prologue-saving"
+    live_dirty = _snap(
+        profile,
+        _int_attr_fpu(profile.mstatus_store_pc),
+        sp=_OLD_TOP,
+        mepc=_TASK_LEAF_PC,
+        mstatus=MSTATUS_MPP_MACHINE | 0x80 | 0x6000,
+    )
+    res = build_riscv_stage_seed(
+        profile,
+        stage,
+        snapshot=live_dirty,
+        read=mem.read,
+        context=basic,
+        endian="little",
+        task_tcb=_OLD_TCB,
+        task_top=_OLD_TOP,
+        task_low=_OLD_LOW,
+        task_high=_OLD_HIGH,
+        current_tcb=_OLD_TCB,
+        exit_pc=_EXIT_PC,
+        is_entry=None,
+        fpu_context=fpu,
+    )
+    res = _assert_seed_common(
+        res,
+        stage,
+        "current",
+        sp=_OLD_TOP + 31 * word + fpu_bytes,
+    )
+    assert res.seed.regs[5] == gpr_values[5]
+
+    # A vectored mtvec slot resolves through the ELF passed to stage seeding.
+    vec_base = 0x80040000
+    slot_pc = vec_base + 4 * 7
+    from tests.support.freertos_backtrace_oracles import encode_riscv_jal
+
+    vec_elf = ElfImage(
+        pointer_size=elf.pointer_size,
+        endian=elf.endian,
+        machine=elf.machine,
+        sections=(
+            *elf.sections,
+            ElfSection(
+                ".vec",
+                vec_base,
+                (
+                    b"\x00" * (4 * 7) + encode_riscv_jal(slot_pc, profile.trap_start)
+                ).ljust(4 * 8, b"\x00"),
+                SHF_EXECINSTR,
+                1,
+            ),
+        ),
+        symbols=elf.symbols,
+        anchors=elf.anchors,
+    )
+    vectored_snap = _snap(
+        profile,
+        profile.trap_start,
+        sp=_OLD_TOP,
+        mcause=(1 << 31) | 7,
+        mepc=_TASK_LEAF_PC,
+        mtvec=vec_base | 1,
+    )
+    entry_stage = _classified_fpu(profile, profile.trap_start)
+    assert not isinstance(entry_stage, str)
+    assert entry_stage is not None
+    assert isinstance(
+        build_riscv_stage_seed(
+            profile,
+            entry_stage,
+            snapshot=vectored_snap,
+            read=_Mem(word).read,
+            context=basic,
+            endian="little",
+            task_tcb=_OLD_TCB,
+            task_top=_OLD_TOP,
+            task_low=_OLD_LOW,
+            task_high=_OLD_HIGH,
+            current_tcb=_OLD_TCB,
+            exit_pc=_EXIT_PC,
+            is_entry=None,
+            fpu_context=fpu,
+            elf=vec_elf,
+        ),
+        SchedulerSeed,
+    )

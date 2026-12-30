@@ -86,7 +86,7 @@ from core.gdb_bridge import (
     value_address,
 )
 from core.presentation import BacktraceReport
-from core.stack_frame_parser import read_slot
+from core.stack_frame_parser import SavedStackContext, read_slot
 from freertos.adapter import FreeRtosTask
 from freertos.backtrace.arm_scheduler_switch import (
     ARM_SCHEDULER_SYMBOLS,
@@ -113,6 +113,7 @@ from freertos.backtrace.unwind import (
     compose_mpu_syscall_bridge,
     decode_cm4f_saved_context,
     decode_cm33_saved_context,
+    decode_riscv_saved_context,
     mpu_syscall_active,
     validate_armv8m_live_registers,
     validate_saved_mpu_syscall_seed,
@@ -324,9 +325,11 @@ def _riscv_scheduler_live_decision(
     *,
     isa: str | None = "riscv32",
     interrupted_task_finder: Callable[
-        [_RiscvSnapshot, Any, int | None, int | None], tuple[int, int] | str
+        [_RiscvSnapshot, Any, SavedStackContext | None, int | None, int | None],
+        tuple[int, int] | str,
     ]
     | None = None,
+    fpu_context: SavedStackContext | None = None,
 ) -> _SchedulerDecision | None:
     """Classify a live RISC-V stop across verified scheduler and trap stages."""
     xlen = 64 if isa == "riscv64" else 32
@@ -421,6 +424,7 @@ def _riscv_scheduler_live_decision(
             irq_bounds=irq_span,
             elf=elf,
             find_interrupted_task=interrupted_task_finder,
+            fpu_context=fpu_context,
         )
         if isinstance(resolved_stage, str):
             return _SchedulerDecision(
@@ -448,6 +452,7 @@ def _riscv_scheduler_live_decision(
         is_entry=_is_entry,
         irq_bounds=irq_span,
         elf=elf,
+        fpu_context=fpu_context,
     )
     if isinstance(outcome, str):
         return _SchedulerDecision(
@@ -681,7 +686,10 @@ class TargetContext(TaskUnwindContext[FreeRtosTask]):
     live_owner: bool = False
     trap_top_override: int | None = None
     interrupted_task_finder: (
-        Callable[[_RiscvSnapshot, Any, int | None, int | None], tuple[int, int] | str]
+        Callable[
+            [_RiscvSnapshot, Any, SavedStackContext | None, int | None, int | None],
+            tuple[int, int] | str,
+        ]
         | None
     ) = None
     syscall: MpuSyscallContext | None = None
@@ -782,6 +790,7 @@ def _resolve_live_seed(
             ctx.high,
             isa=ctx.architecture,
             interrupted_task_finder=ctx.interrupted_task_finder,
+            fpu_context=ctx.selection.alt_context,
         )
     scheduler_handler: SchedulerHandlerContext | None = None
     if decision is not None:
@@ -887,6 +896,28 @@ def _resolve_saved_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
                 context_low=context_low,
                 context_high=context_high,
                 exit_pc=exit_pc(),
+            )
+        elif ctx.selection.family == "riscv":
+            elf_image = ctx.metadata.elf if ctx.metadata is not None else None
+            span = (
+                analyze_riscv_trap_profile(elf_image) if elf_image is not None else None
+            )
+            if span is None or span.layout.mstatus_offset is None:
+                return ctx.stop(
+                    "exception-model-unverified",
+                    "the compiled RISC-V trap layout is unavailable for FPU saved-context selection",
+                    source="saved",
+                )
+            seed, reason = decode_riscv_saved_context(
+                ctx.task.top_of_stack,
+                read_bytes,
+                basic=context,
+                fpu=ctx.selection.alt_context,
+                mstatus_offset=span.layout.mstatus_offset,
+                endian=arch_or_default()[1],
+                stack_low=active_low,
+                stack_high=active_high,
+                exit_pc=target_exit_pc(elf_image),
             )
         else:
             seed, reason = decode_cm4f_saved_context(

@@ -241,11 +241,13 @@ FREERTOS_RV32 = (
     Lane("freertos", "qemu-virt-rv32", "10.4.6", "base"),
     Lane("freertos", "qemu-virt-rv32", "11.1.0", "base"),
     Lane("freertos", "qemu-virt-rv32", "11.3.1", "base"),
+    Lane("freertos", "qemu-virt-rv32", "11.3.1", "rv32-fpu"),
 )
 FREERTOS_RV64 = (
     Lane("freertos", "qemu-virt-rv64", "10.4.6", "rv64"),
     Lane("freertos", "qemu-virt-rv64", "11.1.0", "rv64"),
     Lane("freertos", "qemu-virt-rv64", "11.3.1", "rv64"),
+    Lane("freertos", "qemu-virt-rv64", "11.3.1", "rv64-fpu"),
 )
 FREERTOS_VERSION = (
     *FREERTOS_ARM_VERSION[:2],

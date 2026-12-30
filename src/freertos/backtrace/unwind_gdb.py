@@ -94,6 +94,7 @@ def _resolve_riscv_interrupted_task(
     context,
     *,
     known_task: FreeRtosTask | None = None,
+    fpu_context=None,
     mstatus_offset: int | None = None,
     exit_pc: int | None = None,
 ) -> tuple[int, int] | str:
@@ -145,6 +146,7 @@ def _resolve_riscv_interrupted_task(
                 expected_epc=expected_epc,
                 mstatus_offset=mstatus_offset,
                 exit_pc=resolved_exit,
+                fpu_context=fpu_context,
             ):
                 matches.append((cur_task.address, cur_task.top_of_stack))
 
@@ -170,6 +172,7 @@ def _resolve_riscv_interrupted_task(
             expected_epc=expected_epc,
             mstatus_offset=mstatus_offset,
             exit_pc=resolved_exit,
+            fpu_context=fpu_context,
         ):
             matches.append((cand.address, cand.top_of_stack))
             if len(matches) > 1:
@@ -226,6 +229,7 @@ def _riscv_active_isr_owner(
         snap,
         selection.context,
         known_task=known_task,
+        fpu_context=selection.alt_context,
         mstatus_offset=profile.mstatus_offset
         if profile is not None
         else (span.layout.mstatus_offset if span is not None else None),
@@ -431,12 +435,13 @@ def _backtrace_task_value(
         live_owner=live_owner,
         trap_top_override=trap_top_override,
         syscall=syscall,
-        interrupted_task_finder=lambda snap, ctx_obj, mstatus_off, ext_pc: (
+        interrupted_task_finder=lambda snap, ctx_obj, fpu_ctx, mstatus_off, ext_pc: (
             _resolve_riscv_interrupted_task(
                 adapter,
                 snap,
                 ctx_obj,
                 known_task=task,
+                fpu_context=fpu_ctx,
                 mstatus_offset=mstatus_off,
                 exit_pc=ext_pc,
             )

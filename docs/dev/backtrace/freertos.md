@@ -19,7 +19,7 @@ fixtures live in
 | Armv8-M Mainline (`mps2-an505`, `ARM_CM33_NTZ`) | Integer & FPU (single-Secure NTZ, `full`/`fpu`/`mpu-fpu`, lazy FP, live/saved stack limit & control checks, VFP callee-saves, `leaf`/`epilogue` recovery; live QEMU `-Og`/`-Os`) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick (`full`/`fpu`/`mpu-fpu`), lazy FPU stacking (`fpu`/`mpu-fpu`) | Precise `UsageFault`/`BusFault`/`MemManage` (`full`/`fpu`/`mpu-fpu`) | `ARM_CM33_NTZ` basic & FPU PendSV/SVC assembly transitions and static/runtime `vTaskSwitchContext` (including shared-epilogue PCs; `full`/`fpu`/`mpu-fpu`) | FPU (`fpu`), MPU+FPU (`mpu-fpu`) | Dual-world TZ, `SecureFault`, MVE/PACBTI excluded |
 | Armv8-M Mainline SMP (`mps2-an521`, `smp`/`smp-fpu`) | Integer on selected core; `smp-fpu` CPU1 extended FPU saved frames (`EHABI`/`CFI`/`leaf`/`epilogue`; live QEMU `-Og`/`-Os`, per-core MSP bounds, `pxCurrentTCBs[selected_core]`, stack limit & control checks) | `first-start` SVC + incoming PendSV target (`unstarted`); saved-only refused | Single, nested, SysTick on selected core (CPU0); live CPU0 lazy-FPU IRQ excluded (SSE-200 CPU0 lacks FPU hardware) | Precise `UsageFault`/`BusFault`/`MemManage` on selected core | `arm-cm33-smp`/`arm-cm33-smp-fpu` basic & FPU PendSV/SVC transitions and static/runtime `vTaskSwitchContext` (out-of-line select call and inlined indexed array store) | SMP, SMP+FPU (`smp-fpu`), per-core MSP bounds, CPU1 extended FPU saved frames | CPU0 FPU absent (board/fixture limit for live lazy-FPU IRQs); other cores -> `smp-no-context`; combined SMP+MPU / SMP+TrustZone excluded (upstream `#error`) |
 | Armv8-M Mainline MPU v2 (`mps2-an521` `mpu`, `mps2-an505` `mpu-fpu`) | Integer & FPU saved/live on halted core (`EHABI`/`CFI`/`leaf`/`epilogue`; TCB `ulContext[]` negative-offset frames, stack limit & control checks) | `first-start` SVC + incoming PendSV target (`unstarted`) including MPU restore stages; saved-only refused | Single, nested, SysTick, lazy FPU stacking (`fpu`/`mpu-fpu`), and IRQ inside a system-call stack (`task-syscall` dual segment) | Precise `UsageFault`/`BusFault`/`MemManage` from the unprivileged task while kernel regions `0..3` stay intact | `arm-cm33-mpu`/`arm-cm33-mpu-fpu` 8/16-region PendSV/SVC transitions, save-copy partial `ulContext[]`, `restore_context_done`, first-start/incoming stages, static/runtime `vTaskSwitchContext`, `vRequestSystemCallExit` bridge | MPU wrappers v2 (`context_in_tcb`), MPU+FPU (`mpu-fpu`) | Combined SMP+MPU excluded (upstream `#error`); MPU v1 unverified; dual-world TZ/MVE/PACBTI excluded |
-| RV32 / RV64 (`qemu-virt-rv32`, `qemu-virt-rv64`, `10.3.x–11.3.x`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-Og`, `rv32` `-Os`, `rv64` `-O2`; `pxPortInitialiseStack` recognizer verified `-O0`–`-Ofast`) | `xPortStartFirstTask` + incoming switch target (`unstarted`); saved-only refused | M-mode direct or vectored trap IRQ + yield trap | Precise M-mode sync faults (`mcause` 0/1/2/4/5/6/7; live QEMU `IllegalInstruction` & `LoadAccessFault`); unmodeled causes -> `exception-frame-type-unproven` | `xPortStartFirstTask`/trap assembly transitions and static/runtime `vTaskSwitchContext`, `processed_source` (`10.3.x`–`11.3.1` layouts) | — | Vendor IRQs/faults, SMP, RV FPU saved contexts, preempted first-start exit refused |
+| RV32 / RV64 (`qemu-virt-rv32`, `qemu-virt-rv64`, `10.3.x–11.3.x`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-Og`, `rv32` `-Os`, `rv64` `-O2`; `pxPortInitialiseStack` recognizer verified `-O0`–`-Ofast`); `V11.3.1` `configENABLE_FPU == 1` adds basic (clean) and extended (dirty) FPU saved contexts (`rv32-fpu` `ilp32f`, `rv64-fpu` `lp64d`) | `xPortStartFirstTask` + incoming switch target (`unstarted`); saved-only refused | M-mode direct or vectored trap IRQ + yield trap, including clean and dirty FPU trap frames (`mstatus.FS`) | Precise M-mode sync faults (`mcause` 0/1/2/4/5/6/7; live QEMU `IllegalInstruction` & `LoadAccessFault`, including dirty FPU task frames); unmodeled causes -> `exception-frame-type-unproven` | `xPortStartFirstTask`/trap assembly transitions and static/runtime `vTaskSwitchContext`, `processed_source` (`10.3.x`–`11.3.1` layouts), including V11.3.1 `trap-prologue-fpu-saving` and `restore-fpu-popped` stages | FPU (`V11.3.1` `rv32-fpu`/`rv64-fpu` only) | Vendor IRQs/faults, SMP, pre-`V11.3.1` FPU, `rv64if` (`F < W`), `configENABLE_VPU == 1`, and preempted first-start exit refused |
 
 ## Unstarted Tasks and Scheduler Partitioning Rules
 
@@ -68,7 +68,14 @@ On RISC-V, identical-EPC runtime collisions across multiple halted tasks fail
 closed, a started first task terminates cleanly rather than treating its entry
 link as a caller (other tasks reach `xTaskReturnAddress`), and preemption inside
 the final first-start exit window fails closed
-(`scheduler-first-start-entry-unproven`).
+(`scheduler-first-start-entry-unproven`). On FreeRTOS `V11.3.1`
+`configENABLE_FPU == 1` images, clean tasks keep the basic saved layout and
+dirty tasks extend the saved frame across the conditional FPU save block;
+`mepc` stays at offset zero in both, so saved-PC projection never reads an Arm
+`EXC_RETURN` slot. Trap and scheduler verification follows the live or stacked
+`mstatus.FS` status per stage, treats FPU-save and FPU-pop windows as explicit
+compensated intervals, and fails closed on `rv64if` (`F < W`), unsupported FP
+widths, extra stack adjustments, and `configENABLE_VPU == 1`.
 
 ## Unfillable Limits and Evidence
 
@@ -101,9 +108,13 @@ contract, or verification-platform limits rather than deferred implementation:
 - **Armv8-M MPU v1 and combined SMP+MPU — upstream/verification scope**:
   MPU wrappers v1 transition sequences are unverified and fail closed, and the
   upstream port rejects combined SMP+MPU at compile time.
-- **RV32 / RV64 SMP — upstream port absence**: Upstream FreeRTOS
-  `10.3.x–11.3.x` `portable/GCC/RISC-V` implements single-core scheduling only
-  and defines neither `portVALIDATED_FOR_SMP` nor multi-core `pxCurrentTCBs`.
+- **RV32 / RV64 SMP, pre-`V11.3.1` FPU, `rv64if`, and VPU — upstream port limits**:
+  Upstream FreeRTOS `10.3.x–11.3.x` `portable/GCC/RISC-V` implements
+  single-core scheduling only and defines neither `portVALIDATED_FOR_SMP` nor
+  multi-core `pxCurrentTCBs`. `configENABLE_FPU` appears only in `V11.3.1`;
+  earlier tags fail closed. `V11.3.1` `rv64if` (`F < W`) stores an 8-byte `fcsr`
+  overlapping saved register slots, so verification rejects it, and
+  `configENABLE_VPU == 1` images fail closed.
 - **RV32 / RV64 preempted first-start exit and identical-EPC collisions — port ABI limits**:
   `xPortStartFirstTask` enables global Machine interrupts before returning to the
   first task; preemption in that exit window overwrites

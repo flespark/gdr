@@ -34,6 +34,7 @@ from .unwind import (
     CM33_EXC_RETURN_SLOT,
     CM33_MPU_EXC_RETURN_SLOT,
     MpuSyscallContext,
+    decode_riscv_saved_context,
     decode_saved_context,
     mpu_syscall_active,
 )
@@ -255,10 +256,17 @@ def resolve_riscv_switch_runtime_stage(
     irq_bounds: tuple[int, int] | None,
     elf: ElfImage | None,
     find_interrupted_task: Callable[
-        [RiscvSnapshot, SavedStackContext, int | None, int | None],
+        [
+            RiscvSnapshot,
+            SavedStackContext,
+            SavedStackContext | None,
+            int | None,
+            int | None,
+        ],
         tuple[int, int] | str,
     ]
     | None,
+    fpu_context: SavedStackContext | None = None,
 ) -> RiscvSchedulerStage | str:
     """Classify a RISC-V ``vTaskSwitchContext`` stop from trap CSRs and TCB frames."""
     if snapshot.xlen != profile.xlen or context.pointer_size != profile.word_size:
@@ -295,6 +303,7 @@ def resolve_riscv_switch_runtime_stage(
         endian=endian,
         expected_epc=expected_epc,
         mstatus_offset=profile.mstatus_offset,
+        fpu_context=fpu_context,
     ):
         return RiscvSchedulerStage(
             "switch-before-update",
@@ -305,17 +314,33 @@ def resolve_riscv_switch_runtime_stage(
             "vTaskSwitchContext before pxCurrentTCB update (runtime CSR/frame match)",
         )
 
-    seed, _reason = decode_saved_context(
-        context,
-        task_top,
-        read,
-        endian=endian,
-        stack_low=task_low,
-        stack_high=task_high,
-    )
+    if fpu_context is not None:
+        seed, _reason = decode_riscv_saved_context(
+            task_top,
+            read,
+            basic=context,
+            fpu=fpu_context,
+            mstatus_offset=profile.mstatus_offset,
+            endian=endian,
+            stack_low=task_low,
+            stack_high=task_high,
+        )
+    else:
+        seed, _reason = decode_saved_context(
+            context,
+            task_top,
+            read,
+            endian=endian,
+            stack_low=task_low,
+            stack_high=task_high,
+        )
     if seed is not None and find_interrupted_task is not None:
         owner = find_interrupted_task(
-            snapshot, context, profile.mstatus_offset, exit_pc
+            snapshot,
+            context,
+            fpu_context,
+            profile.mstatus_offset,
+            exit_pc,
         )
         if isinstance(owner, tuple) and owner[0] != current_tcb:
             return RiscvSchedulerStage(

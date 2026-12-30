@@ -49,6 +49,7 @@ RISCV_SWITCH_RESTORE_STAGES = frozenset(
         "switch-before-update",
         "switch-after-update",
         "restore-sp-loaded",
+        "restore-fpu-popped",
         "restore-sp-popped",
         "start-first-entry",
         "start-first-sp-loaded",
@@ -106,6 +107,12 @@ class RiscvSchedulerProfile:
     switch_static_reason: str = "ok"
     switch_shared_pcs: frozenset[int] = frozenset()
     switch_spans: tuple[tuple[int, int], ...] = ()
+    fpu_context_bytes: int = 0
+    fpu_alloc_pc: int | None = None
+    fpu_join_pc: int | None = None
+    mstatus_store_pc: int | None = None
+    restore_fpu_pop_pc: int | None = None
+    restore_fpu_join_pc: int | None = None
 
     @property
     def all_switch_spans(self) -> tuple[tuple[int, int], ...]:
@@ -546,6 +553,19 @@ def _build_stage_map(
                 function="freertos_risc_v_trap_handler",
                 detail="trap entry before saving context or decrementing sp",
             )
+        elif (
+            prologue.fpu_alloc_pc is not None
+            and prologue.fpu_join_pc is not None
+            and prologue.fpu_alloc_pc < pc < prologue.fpu_join_pc
+        ):
+            stages[pc] = RiscvSchedulerStage(
+                name="trap-prologue-fpu-saving",
+                owner="old",
+                seed="live-prologue",
+                pc=pc,
+                function="freertos_risc_v_trap_handler",
+                detail="trap prologue saving interrupted task FPU state prior to TCB writeback",
+            )
         elif pc <= prologue.tcb_store_pc:
             stages[pc] = RiscvSchedulerStage(
                 name="trap-prologue-saving",
@@ -670,6 +690,19 @@ def _build_stage_map(
                 pc=pc,
                 function="processed_source",
                 detail="processed_source prior to loading incoming task sp",
+            )
+        elif (
+            restore.fpu_pop_pc is not None
+            and restore.fpu_join_pc is not None
+            and restore.fpu_pop_pc < pc <= restore.pop_pc
+        ):
+            stages[pc] = RiscvSchedulerStage(
+                name="restore-fpu-popped",
+                owner="new",
+                seed="restore-frame",
+                pc=pc,
+                function="processed_source",
+                detail="processed_source restoring incoming FPU task context after conditional FPU pop",
             )
         elif pc <= restore.pop_pc:
             stages[pc] = RiscvSchedulerStage(
@@ -858,6 +891,12 @@ def build_riscv_profile(
             switch_static_reason=switch_static_reason,
             switch_shared_pcs=switch_shared_pcs,
             switch_spans=switch_spans,
+            fpu_context_bytes=prologue.fpu_context_bytes,
+            fpu_alloc_pc=prologue.fpu_alloc_pc,
+            fpu_join_pc=prologue.fpu_join_pc,
+            mstatus_store_pc=prologue.mstatus_store_pc,
+            restore_fpu_pop_pc=restore.fpu_pop_pc,
+            restore_fpu_join_pc=restore.fpu_join_pc,
         ),
         "ok",
     )

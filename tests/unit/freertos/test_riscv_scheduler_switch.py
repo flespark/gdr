@@ -105,10 +105,14 @@ def _asm_la(words: list[int], base: int, reg: int, target: int) -> None:
     words.append(_encode_i(19, reg, 0, reg, lo))
 
 
-def _riscv_attributes(xlen: int, *, compressed: bool = False) -> bytes:
+def _riscv_attributes(
+    xlen: int, *, compressed: bool = False, extensions: tuple[str, ...] = ()
+) -> bytes:
     extension = "_c2p0" if compressed else ""
+    extra = "".join(f"_{name}2p2" for name in extensions)
     return attributes_blob(
-        b"riscv", ((4, 16), (5, f"rv{xlen}i2p1_m2p0_a2p1{extension}_zicsr2p0"))
+        b"riscv",
+        ((4, 16), (5, f"rv{xlen}i2p1_m2p0_a2p1{extension}{extra}_zicsr2p0")),
     )
 
 
@@ -1245,6 +1249,264 @@ def _synthetic_variant_freertos_elf(
         ),
         symbols=tuple(symbols),
         anchors=tuple(anchors),
+    )
+
+
+def _encode_r(fn3: int, fn7: int, rd: int, rs1: int, rs2: int) -> int:
+    return (
+        ((fn7 & 0x7F) << 25)
+        | ((rs2 & 31) << 20)
+        | ((rs1 & 31) << 15)
+        | ((fn3 & 7) << 12)
+        | ((rd & 31) << 7)
+        | 51
+    )
+
+
+def _synthetic_freertos_riscv_fpu_elf(
+    *, xlen: int = 32, fpu_reg_size: int | None = None
+) -> ElfImage:
+    """Build a V11.3.1-style synthetic RISC-V ELF with configENABLE_FPU 1."""
+    word = xlen // 8
+    fpu_size = fpu_reg_size if fpu_reg_size is not None else (8 if word == 8 else 4)
+    fpu_bytes = 33 * fpu_size
+    frame_bytes = 31 * word
+    load_fn = 3 if word == 8 else 2
+    store_fn = 3 if word == 8 else 2
+    fp_load_fn = 3 if fpu_size == 8 else 2
+    fp_store_fn = 3 if fpu_size == 8 else 2
+    text = bytearray(0x2400)
+
+    def _emit(offset: int, words: list[int]) -> int:
+        for idx, insn in enumerate(words):
+            text[offset + idx * 4 : offset + (idx + 1) * 4] = (
+                insn & 0xFFFFFFFF
+            ).to_bytes(4, "little")
+        return offset + len(words) * 4
+
+    ret_stub_addr = _TEXT_BASE + 0x080
+    text[0x080:0x084] = _encode_i(103, 0, 0, 1, 0).to_bytes(4, "little")
+
+    # pxPortInitialiseStack
+    init_off = 0x100
+    init_base = _TEXT_BASE + init_off
+    init: list[int] = [
+        _encode_i(19, 10, 0, 10, -frame_bytes),
+        _encode_s(35, store_fn, 10, 11, 0),
+        _encode_s(35, store_fn, 10, 12, (10 - 2) * word),
+        _encode_i(115, 5, 2, 0, 0x300),  # csrr t0, mstatus
+        _encode_i(19, 5, 7, 5, -9),  # andi t0, t0, ~MIE
+        _encode_i(19, 6, 0, 0, 392),
+        _encode_i(19, 6, 1, 6, 4),  # slli t1, t1, 4 -> 0x1880
+        _encode_r(6, 0, 5, 5, 6),  # or t0, t0, t1
+        _encode_u(55, 6, 0xFFFFA000),  # lui t1, ~MSTATUS_FS_MASK >> 12
+        _encode_i(19, 6, 0, 6, -1),  # addi t1, t1, -1
+        _encode_r(7, 0, 5, 5, 6),  # and t0, t0, t1
+        _encode_u(55, 6, 0x4000),  # lui t1, MSTATUS_FS_CLEAN
+        _encode_r(6, 0, 5, 5, 6),  # or t0, t0, t1
+        _encode_s(35, store_fn, 10, 5, word),  # mstatus at 1 * W
+    ]
+    _asm_load_sym(init, init_base, 5, ret_stub_addr, load_fn)
+    init.append(_encode_s(35, store_fn, 10, 5, 2 * word))
+    init.append(_encode_s(35, store_fn, 10, 0, 30 * word))
+    init.append(_encode_i(103, 0, 0, 1, 0))  # ret
+    init_end = _emit(init_off, init)
+
+    # xPortStartFirstTask
+    sf_off = init_end
+    sf_base = _TEXT_BASE + sf_off
+    sf: list[int] = []
+    _asm_load_sym(sf, sf_base, 2, _TCB_PTR, load_fn)
+    sf.append(_encode_i(3, 2, load_fn, 2, 0))
+    sf.append(_encode_i(3, 1, load_fn, 2, 0))
+    sf.extend(_encode_i(3, reg, load_fn, 2, (reg - 2) * word) for reg in range(7, 32))
+    sf.append(_encode_i(3, 5, load_fn, 2, 30 * word))
+    _asm_load_sym(sf, sf_base, 6, _CRIT_PTR, load_fn)
+    sf.append(_encode_s(35, store_fn, 6, 5, 0))
+    sf.append(_encode_i(3, 5, load_fn, 2, word))
+    sf.append(_encode_i(19, 5, 0, 5, 8))
+    sf.append(_encode_i(115, 0, 1, 5, 0x300))
+    sf.append(_encode_i(3, 5, load_fn, 2, 3 * word))
+    sf.append(_encode_i(3, 6, load_fn, 2, 4 * word))
+    sf.append(_encode_i(19, 2, 0, 2, frame_bytes))
+    sf.append(_encode_i(103, 0, 0, 1, 0))
+    _emit(sf_off, sf)
+
+    # vTaskSwitchContext
+    sw_off = 0x400
+    sw_base = _TEXT_BASE + sw_off
+    sw: list[int] = [
+        _encode_i(19, 2, 0, 2, -16),
+        _encode_s(35, store_fn, 2, 1, 8),
+    ]
+    _asm_la(sw, sw_base, 14, _READY_LISTS)
+    sw.append(_encode_i(3, 15, load_fn, 14, 8))
+    sw.append(_encode_i(3, 14, load_fn, 15, 24))
+    _asm_la(sw, sw_base, 15, _TCB_PTR)
+    sw.append(_encode_s(35, store_fn, 15, 14, 0))
+    sw.append(_encode_i(3, 1, load_fn, 2, 8))
+    sw.append(_encode_i(19, 2, 0, 2, 16))
+    sw.append(_encode_i(103, 0, 0, 1, 0))
+    sw_end_off = _emit(sw_off, sw)
+
+    # freertos_risc_v_trap_handler
+    tr_off = 0x800
+    tr_base = _TEXT_BASE + tr_off
+    tr: list[int] = [_encode_i(19, 2, 0, 2, -frame_bytes)]
+    tr.append(_encode_s(35, store_fn, 2, 1, 2 * word))
+    tr.extend(_encode_s(35, store_fn, 2, reg, (reg - 2) * word) for reg in range(5, 32))
+    _asm_load_sym(tr, tr_base, 5, _CRIT_VAL, load_fn)
+    tr.append(_encode_s(35, store_fn, 2, 5, 30 * word))
+    # Conditional FPU save branch.
+    tr.append(_encode_i(115, 5, 2, 0, 0x300))  # csrr t0, mstatus
+    tr.append(_encode_i(19, 6, 5, 5, 13))  # srli t1, t0, 13
+    tr.append(_encode_i(19, 6, 7, 6, 3))  # andi t1, t1, 3
+    tr.append(_encode_i(19, 7, 0, 0, 3))  # addi t2, x0, 3
+    fpu_branch_idx = len(tr)
+    tr.append(0)
+    tr.append(_encode_i(19, 2, 0, 2, -fpu_bytes))
+    tr.extend(
+        _encode_s(39, fp_store_fn, 2, reg, 2 * word + reg * fpu_size)
+        for reg in range(32)
+    )
+    tr.append(_encode_i(115, 5, 2, 0, 0x003))  # csrr t0, fcsr
+    tr.append(_encode_s(35, store_fn, 2, 5, 2 * word + 32 * fpu_size))
+    fpu_join_pc = tr_base + len(tr) * 4
+    tr[fpu_branch_idx] = _encode_b(
+        1, 6, 7, fpu_join_pc - (tr_base + fpu_branch_idx * 4)
+    )
+    tr.append(_encode_i(115, 5, 2, 0, 0x300))  # csrr t0, mstatus
+    tr.append(_encode_s(35, store_fn, 2, 5, word))
+    # Mark live mstatus.FS clean when it was dirty.
+    tr.append(_encode_i(19, 6, 5, 5, 13))
+    tr.append(_encode_i(19, 6, 7, 6, 3))
+    tr.append(_encode_i(19, 7, 0, 0, 3))
+    clean_branch_idx = len(tr)
+    tr.append(0)
+    tr.append(_encode_u(55, 6, 0xFFFFA000))
+    tr.append(_encode_i(19, 6, 0, 6, -1))
+    tr.append(_encode_r(7, 0, 5, 5, 6))
+    tr.append(_encode_u(55, 6, 0x4000))
+    tr.append(_encode_r(6, 0, 5, 5, 6))
+    tr.append(_encode_i(115, 0, 1, 5, 0x300))
+    clean_join_pc = tr_base + len(tr) * 4
+    tr[clean_branch_idx] = _encode_b(
+        1, 6, 7, clean_join_pc - (tr_base + clean_branch_idx * 4)
+    )
+    _asm_load_sym(tr, tr_base, 5, _TCB_PTR, load_fn)
+    tr.append(_encode_s(35, store_fn, 5, 2, 0))
+    tr.append(_encode_i(115, 10, 2, 0, 0x342))  # csrr a0, mcause
+    tr.append(_encode_i(115, 11, 2, 0, 0x341))  # csrr a1, mepc
+    bge_idx = len(tr)
+    tr.append(0)
+    async_pc = tr_base + len(tr) * 4
+    tr.append(_encode_s(35, store_fn, 2, 11, 0))
+    _asm_load_sym(tr, tr_base, 2, _ISR_TOP, load_fn)
+    j_int_idx = len(tr)
+    tr.append(0)
+    sync_pc = tr_base + len(tr) * 4
+    tr[bge_idx] = _encode_b(5, 10, 0, sync_pc - (tr_base + bge_idx * 4))
+    tr.append(_encode_i(19, 11, 0, 11, 4))
+    tr.append(_encode_s(35, store_fn, 2, 11, 0))
+    _asm_load_sym(tr, tr_base, 2, _ISR_TOP, load_fn)
+    j_exc_idx = len(tr)
+    tr.append(0)
+    idle_pc = tr_base + len(tr) * 4
+    tr[j_int_idx] = _encode_j(0, idle_pc - (tr_base + j_int_idx * 4))
+    tr.append(_encode_j(1, sw_base - (tr_base + len(tr) * 4)))
+    j_proc1 = len(tr)
+    tr.append(0)
+    exc_pc = tr_base + len(tr) * 4
+    tr[j_exc_idx] = _encode_j(0, exc_pc - (tr_base + j_exc_idx * 4))
+    tr.append(_encode_i(19, 5, 0, 0, 11))
+    bne_app = len(tr)
+    tr.append(0)
+    tr.append(_encode_j(1, sw_base - (tr_base + len(tr) * 4)))
+    j_proc2 = len(tr)
+    tr.append(0)
+    app_pc = tr_base + len(tr) * 4
+    tr[bne_app] = _encode_b(1, 10, 5, app_pc - (tr_base + bne_app * 4))
+    tr.append(_encode_j(1, _APP_EXC_ADDR - (tr_base + len(tr) * 4)))
+    j_proc3 = len(tr)
+    tr.append(0)
+    proc_pc = tr_base + len(tr) * 4
+    for idx in (j_proc1, j_proc2, j_proc3):
+        tr[idx] = _encode_j(0, proc_pc - (tr_base + idx * 4))
+    _asm_load_sym(tr, tr_base, 6, _TCB_PTR, load_fn)
+    tr.append(_encode_i(3, 2, load_fn, 6, 0))
+    tr.append(_encode_i(3, 5, load_fn, 2, 0))
+    tr.append(_encode_i(115, 0, 1, 5, 0x341))
+    tr.append(_encode_i(3, 28, load_fn, 2, word))
+    tr.append(_encode_i(115, 0, 1, 28, 0x300))
+    tr.append(_encode_i(19, 6, 5, 28, 13))
+    tr.append(_encode_i(19, 6, 7, 6, 3))
+    tr.append(_encode_i(19, 7, 0, 0, 3))
+    restore_branch_idx = len(tr)
+    tr.append(0)
+    tr.extend(
+        _encode_i(7, reg, fp_load_fn, 2, 2 * word + reg * fpu_size) for reg in range(32)
+    )
+    tr.append(_encode_i(3, 5, load_fn, 2, 2 * word + 32 * fpu_size))
+    tr.append(_encode_i(115, 0, 1, 5, 0x003))
+    tr.append(_encode_i(19, 2, 0, 2, fpu_bytes))
+    restore_join_pc = tr_base + len(tr) * 4
+    tr[restore_branch_idx] = _encode_b(
+        1, 6, 7, restore_join_pc - (tr_base + restore_branch_idx * 4)
+    )
+    tr.append(_encode_i(3, 5, load_fn, 2, 30 * word))
+    _asm_load_sym(tr, tr_base, 6, _CRIT_PTR, load_fn)
+    tr.append(_encode_s(35, store_fn, 6, 5, 0))
+    tr.append(_encode_i(3, 1, load_fn, 2, 2 * word))
+    tr.extend(_encode_i(3, reg, load_fn, 2, (reg - 2) * word) for reg in range(5, 32))
+    tr.append(_encode_i(19, 2, 0, 2, frame_bytes))
+    tr.append(0x30200073)
+    _emit(tr_off, tr)
+
+    extensions = (
+        ("f",)
+        if fpu_size == 4 and word == 8
+        else (("f", "d") if fpu_size == 8 else ("f",))
+    )
+    flags = 1 | (2 if fpu_size == 4 and word == 8 else 4 if fpu_size == 8 else 2)
+    return ElfImage(
+        pointer_size=word,
+        endian="little",
+        machine=EM_RISCV,
+        flags=flags,
+        sections=(
+            ElfSection(".text", _TEXT_BASE, bytes(text), SHF_EXECINSTR, 1),
+            ElfSection(
+                ".riscv.attributes",
+                0,
+                _riscv_attributes(xlen, compressed=True, extensions=extensions),
+                0,
+                0x70000003,
+            ),
+        ),
+        symbols=(
+            CodeSymbol(
+                "freertos_risc_v_application_exception_handler", _APP_EXC_ADDR, 16
+            ),
+            CodeSymbol("vTaskSwitchContext", sw_base, sw_end_off - sw_off),
+        ),
+        anchors=(
+            ("xPortStartFirstTask", sf_base),
+            ("pxPortInitialiseStack", init_base),
+            ("vTaskSwitchContext", sw_base),
+            ("freertos_risc_v_trap_handler", tr_base),
+            ("asynchronous_interrupt", async_pc),
+            ("synchronous_exception", sync_pc),
+            ("handle_interrupt", idle_pc),
+            ("handle_exception", exc_pc),
+            ("application_exception_handler", app_pc),
+            ("processed_source", proc_pc),
+            ("pxCurrentTCB", _TCB_PTR),
+            ("pxCriticalNesting", _CRIT_PTR),
+            ("xCriticalNesting", _CRIT_VAL),
+            ("xISRStackTop", _ISR_TOP),
+            ("pxReadyTasksLists", _READY_LISTS),
+            ("xTaskReturnAddress", ret_stub_addr),
+        ),
     )
 
 
@@ -3556,3 +3818,724 @@ def test_riscv_split_vtask_switch_clones_tail_call_and_discovery() -> None:
     assert len(capped) == _MAX_SWITCH_PARTS
     assert any(name == "vTaskSwitchContext.part.bad" for name, _, _ in capped)
     assert not any(s == 0x80004000 for _, s, _ in capped)
+
+
+def _classified_switch(profile, pc: int):
+    stage = classify_riscv_stage(profile, pc)
+    assert not isinstance(stage, str)
+    assert stage is not None
+    return stage
+
+
+# --- RISC-V FPU profiles, stage boundaries, and refusal paths ----------------
+
+
+def _fpu_trap_code(elf: ElfImage) -> dict[int, tuple]:
+    from core.insn_riscv import RiscvCodeParser
+
+    pre = RiscvCodeParser(
+        elf, "freertos_risc_v_trap_handler", "processed_source"
+    ).instructions()
+    async_pc = dict(elf.anchors)["asynchronous_interrupt"]
+    return {pc: op for pc, op in pre.items() if pc < async_pc}
+
+
+@pytest.mark.parametrize(
+    ("xlen", "fpu_reg_size", "fpu_bytes"),
+    [(32, 4, 132), (32, 8, 264), (64, 8, 264)],
+)
+def test_synthetic_freertos_riscv_fpu_profiles_and_stages(
+    xlen, fpu_reg_size, fpu_bytes
+):
+    from freertos.stack_frame_profile import (
+        analyze_riscv_trap_profile,
+        select_context,
+    )
+
+    elf = _synthetic_freertos_riscv_fpu_elf(xlen=xlen, fpu_reg_size=fpu_reg_size)
+    word = xlen // 8
+    profile, reason = build_riscv_profile(elf)
+    assert reason == "ok" and profile is not None
+    assert profile.fpu_context_bytes == fpu_bytes
+    assert profile.fpu_alloc_pc is not None
+    assert profile.fpu_join_pc is not None
+    assert profile.mstatus_store_pc is not None
+    assert profile.restore_fpu_pop_pc is not None
+    assert profile.restore_fpu_join_pc is not None
+    assert profile.fpu_alloc_pc < profile.fpu_join_pc < profile.mstatus_store_pc
+    assert profile.restore_fpu_pop_pc < profile.restore_fpu_join_pc
+    assert _classified_switch(profile, profile.fpu_alloc_pc) == RiscvSchedulerStage(
+        "trap-prologue-saving",
+        "old",
+        "live-prologue",
+        profile.fpu_alloc_pc,
+        "freertos_risc_v_trap_handler",
+        "trap prologue saving interrupted task GPRs prior to TCB writeback",
+    )
+    interior = next(
+        pc
+        for pc, stage in profile.stages.items()
+        if stage.name == "trap-prologue-fpu-saving"
+    )
+    assert profile.fpu_alloc_pc < interior < profile.fpu_join_pc
+    assert _classified_switch(profile, interior) == RiscvSchedulerStage(
+        "trap-prologue-fpu-saving",
+        "old",
+        "live-prologue",
+        interior,
+        "freertos_risc_v_trap_handler",
+        "trap prologue saving interrupted task FPU state prior to TCB writeback",
+    )
+    assert _classified_switch(profile, profile.fpu_join_pc).name == (
+        "trap-prologue-saving"
+    )
+    assert _classified_switch(profile, profile.mstatus_store_pc).name == (
+        "trap-prologue-saving"
+    )
+    assert _classified_switch(profile, profile.restore_fpu_pop_pc).name == (
+        "restore-sp-loaded"
+    )
+    assert _classified_switch(profile, profile.restore_fpu_join_pc) == (
+        RiscvSchedulerStage(
+            "restore-fpu-popped",
+            "new",
+            "restore-frame",
+            profile.restore_fpu_join_pc,
+            "processed_source",
+            "processed_source restoring incoming FPU task context after conditional FPU pop",
+        )
+    )
+    assert _classified_switch(profile, profile.restore_pop_sp_pc).name == (
+        "restore-fpu-popped"
+    )
+    assert _classified_switch(profile, profile.restore_mret_pc).name == (
+        "restore-sp-popped"
+    )
+
+    selection = select_context(elf)
+    assert selection.reason == "ok"
+    assert selection.context is not None and selection.alt_context is not None
+    basic, fpu = selection.context, selection.alt_context
+    assert basic.fpu is False and fpu.fpu is True
+    assert basic.profile_id == f"freertos/{selection.isa}/integer-gpr"
+    assert fpu.profile_id == f"freertos/{selection.isa}/fpu-dirty"
+    assert basic.sp_offset == 31 * word
+    assert fpu.sp_offset == 31 * word + fpu_bytes
+    assert fpu.context_span == (0, 31 * word + fpu_bytes)
+    assert fpu.pc_offset == 0
+    for reg, offset in basic.registers:
+        assert dict(fpu.registers)[reg] == offset + fpu_bytes
+    assert fpu.lr_offset == basic.lr_offset + fpu_bytes
+
+    span = analyze_riscv_trap_profile(elf)
+    assert span is not None and span.layout.fpu_layout is not None
+    fpu_layout = span.layout.fpu_layout
+    assert fpu_layout.frame_bytes == 31 * word + fpu_bytes
+    assert fpu_layout.total_frame_bytes == 31 * word + fpu_bytes
+    assert fpu_layout.reg_offsets == {
+        reg: offset + fpu_bytes for reg, offset in basic.registers
+    }
+    assert fpu_layout.epc_offset == 0
+    assert fpu_layout.mstatus_offset == word
+    assert fpu_layout.epc_sync_addend == 4
+    assert span.layout.frame_bytes == 31 * word
+    assert span.layout.total_frame_bytes == 31 * word
+
+
+def test_riscv_fpu_selection_refuses_vpu_conflicts_and_missing_extensions():
+    from freertos.stack_frame_profile import select_context
+
+    elf = _synthetic_freertos_riscv_fpu_elf(xlen=32, fpu_reg_size=4)
+    assert (
+        select_context(
+            elf, macros={"configENABLE_FPU": "1", "configENABLE_VPU": "0"}
+        ).alt_context
+        is not None
+    )
+    vpu = select_context(elf, macros={"configENABLE_VPU": "1"})
+    assert vpu.reason == "unsupported-extension-context"
+    assert vpu.context is None
+    disabled = select_context(elf, macros={"configENABLE_FPU": "0"})
+    assert disabled.reason == "port-configuration-conflict"
+    assert disabled.context is None
+
+    text, attrs = elf.sections
+    no_f = replace(
+        elf,
+        flags=1,
+        sections=(
+            text,
+            replace(attrs, data=_riscv_attributes(32, compressed=True)),
+        ),
+    )
+    missing_f = select_context(no_f)
+    assert missing_f.reason == "unsupported-extension-context"
+    assert missing_f.alt_context is None
+
+    rv64 = _synthetic_freertos_riscv_fpu_elf(xlen=64, fpu_reg_size=8)
+    text64, attrs64 = rv64.sections
+    only_f = replace(
+        rv64,
+        flags=3,
+        sections=(
+            text64,
+            replace(
+                attrs64,
+                data=_riscv_attributes(64, compressed=True, extensions=("f",)),
+            ),
+        ),
+    )
+    missing_d = select_context(only_f)
+    assert missing_d.reason == "unsupported-extension-context"
+
+    rv64if = _synthetic_freertos_riscv_fpu_elf(xlen=64, fpu_reg_size=4)
+    assert build_riscv_profile(rv64if) == (
+        None,
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:fpu-context",
+    )
+    assert select_context(rv64if).reason == "unrecognizable-stack-frame-layout"
+
+
+def test_riscv_prologue_sp_layout_and_special_instruction_guards():
+    from freertos.backtrace.riscv_trap_profile import (
+        _FPU_CONTEXT_REASON,
+        _check_prologue_special_instructions,
+        _prologue_sp_layout,
+    )
+
+    def _trap(*ops):
+        return {
+            0x1000 + 4 * index: op for index, op in enumerate(ops) if op is not None
+        }
+
+    assert _check_prologue_special_instructions(_trap(("nop",)), [0x1000]) is None
+    assert (
+        _check_prologue_special_instructions(_trap(("vsetvl", 5, 6, 7)), [0x1000])
+        == _FPU_CONTEXT_REASON
+    )
+    for bad in (
+        ("csrr", 5, 0xC22),
+        ("csrw", 0x008, 5),
+        ("csrs", 0xC20, 5),
+    ):
+        assert (
+            _check_prologue_special_instructions(_trap(bad), [0x1000])
+            == _FPU_CONTEXT_REASON
+        )
+    assert (
+        _check_prologue_special_instructions(
+            _trap(("csrr", 5, 0x342), ("csrw", 0x300, 5), ("csrw", 0x003, 5)),
+            [0x1000, 0x1004, 0x1008],
+        )
+        is None
+    )
+
+    frame_size = "scheduler-profile-mismatch:freertos_risc_v_trap_handler:frame-size"
+    entry = "scheduler-profile-mismatch:freertos_risc_v_trap_handler:entry"
+    assert _prologue_sp_layout({}, [], 4) == frame_size
+    assert (
+        _prologue_sp_layout(
+            _trap(
+                ("addi", 2, 2, -124),
+                ("addi", 2, 2, -132),
+                ("addi", 2, 2, 124),
+            ),
+            [0x1000, 0x1004, 0x1008],
+            4,
+        )
+        == frame_size
+    )
+    assert (
+        _prologue_sp_layout(
+            _trap(("nop",), ("addi", 2, 2, -124)),
+            [0x1000, 0x1004],
+            4,
+        )
+        == entry
+    )
+    assert _prologue_sp_layout(_trap(("addi", 2, 2, -112)), [0x1000], 4) == frame_size
+    assert (
+        _prologue_sp_layout(
+            _trap(("addi", 2, 2, -120), ("addi", 2, 2, -132)),
+            [0x1000, 0x1004],
+            4,
+        )
+        == frame_size
+    )
+    for second in (132, -100, -33 * 16):
+        assert (
+            _prologue_sp_layout(
+                _trap(("addi", 2, 2, -124), ("addi", 2, 2, second)),
+                [0x1000, 0x1004],
+                4,
+            )
+            == _FPU_CONTEXT_REASON
+        )
+    assert (
+        _prologue_sp_layout(
+            _trap(("addi", 2, 2, -248), ("addi", 2, 2, -132)),
+            [0x1000, 0x1004],
+            8,
+        )
+        == _FPU_CONTEXT_REASON
+    )
+    assert _prologue_sp_layout(
+        _trap(("addi", 2, 2, -124), ("addi", 2, 2, -132)),
+        [0x1000, 0x1004],
+        4,
+    ) == (124, 4, 0x1004)
+    assert _prologue_sp_layout(
+        _trap(("addi", 2, 2, -248), ("addi", 2, 2, -264)),
+        [0x1000, 0x1004],
+        8,
+    ) == (248, 8, 0x1004)
+
+
+def _unit_fpu_prologue(
+    word: int, fpu_reg_size: int
+) -> tuple[dict[int, tuple], list[int], int, int]:
+    code: dict[int, tuple] = {}
+    pcs: list[int] = []
+
+    def emit(op: tuple) -> int:
+        pc = 0x2000 + 4 * len(pcs)
+        pcs.append(pc)
+        code[pc] = op
+        return pc
+
+    emit(("csrr", 5, 0x300))
+    emit(("srli", 6, 5, 13))
+    emit(("andi", 6, 6, 3))
+    emit(("addi", 7, 0, 3))
+    branch_pc = emit(("bne", 6, 7, 0))
+    alloc_pc = emit(("addi", 2, 2, -33 * fpu_reg_size))
+    for index in range(32):
+        emit(
+            (
+                "fsw" if fpu_reg_size == 4 else "fsd",
+                index,
+                2,
+                2 * word + index * fpu_reg_size,
+            )
+        )
+    emit(("csrr", 5, 0x003))
+    emit(
+        (
+            "sd" if word == 8 else "sw",
+            5,
+            2,
+            2 * word + 32 * fpu_reg_size,
+        )
+    )
+    join_pc = emit(("nop",))
+    code[branch_pc] = ("bne", 6, 7, join_pc)
+    return code, pcs, alloc_pc, join_pc
+
+
+def test_riscv_fpu_prologue_verifier_positive_and_refusals():
+    from freertos.backtrace.riscv_trap_profile import (
+        _FPU_CONTEXT_REASON,
+        _verify_fpu_prologue,
+    )
+
+    valid, pcs, alloc, join = _unit_fpu_prologue(4, 4)
+    assert (
+        _verify_fpu_prologue(valid, pcs, word=4, fpu_reg_size=4, fpu_alloc_pc=alloc)
+        == join
+    )
+
+    def _check(code: dict[int, tuple], *, word: int = 4, size: int = 4):
+        ordered = sorted(code)
+        return _verify_fpu_prologue(
+            code,
+            ordered,
+            word=word,
+            fpu_reg_size=size,
+            fpu_alloc_pc=alloc,
+        )
+
+    # Too few instructions before the FPU allocation.
+    assert _check({alloc: ("addi", 2, 2, -132)}) == _FPU_CONTEXT_REASON
+    # Every operand of the mstatus.FS == Dirty branch must match.
+    mutations = [
+        (0, ("csrr", 5, 0x342)),
+        (0, ("nop",)),
+        (1, ("srli", 6, 7, 13)),
+        (1, ("srli", 6, 5, 12)),
+        (1, ("slli", 6, 5, 13)),
+        (2, ("andi", 5, 6, 3)),
+        (2, ("andi", 6, 5, 3)),
+        (2, ("andi", 6, 6, 2)),
+        (2, ("nop",)),
+        (3, ("addi", 7, 0, 2)),
+        (3, ("nop",)),
+        (4, ("beq", 6, 7, join)),
+        (4, ("bne", 5, 7, join)),
+        (4, ("bne", 6, 5, join)),
+    ]
+    for index, replacement in mutations:
+        mutated = dict(valid)
+        mutated[pcs[index]] = replacement
+        assert _check(mutated) == _FPU_CONTEXT_REASON
+    # The branch target must exist and lie after the allocation.
+    for target in (0xDEAD, pcs[5]):
+        mutated = dict(valid)
+        mutated[pcs[4]] = ("bne", 6, 7, target)
+        assert _check(mutated) == _FPU_CONTEXT_REASON
+    # Missing or mis-offset FP stores fail the frame access proof.
+    missing = dict(valid)
+    missing.pop(pcs[6])
+    assert _check(missing) == _FPU_CONTEXT_REASON
+    wrong_offset = dict(valid)
+    wrong_offset[pcs[6]] = ("fsw", 0, 2, 12)
+    assert _check(wrong_offset) == _FPU_CONTEXT_REASON
+    # A wrong FP store mnemonic, duplicate store, and unexpected op all fail.
+    wrong_op = dict(valid)
+    wrong_op[pcs[6]] = ("fsd", 0, 2, 8)
+    assert _check(wrong_op) == _FPU_CONTEXT_REASON
+    duplicate = dict(valid)
+    duplicate[pcs[39] + 2] = ("fsw", 0, 2, 8)
+    assert _check(duplicate) == _FPU_CONTEXT_REASON
+    extra = dict(valid)
+    extra[pcs[39] + 2] = ("nop",)
+    assert _check(extra) == _FPU_CONTEXT_REASON
+    # fcsr read/store order, register, offset, and base are verified.
+    wrong_fcsr_csr = dict(valid)
+    wrong_fcsr_csr[pcs[38]] = ("csrr", 5, 0x004)
+    assert _check(wrong_fcsr_csr) == _FPU_CONTEXT_REASON
+    early_fcsr = dict(valid)
+    early_fcsr[pcs[6] - 1] = ("csrr", 5, 0x003)
+    assert _check(early_fcsr) == _FPU_CONTEXT_REASON
+    double_fcsr = dict(valid)
+    double_fcsr[pcs[39] + 2] = ("csrr", 5, 0x003)
+    assert _check(double_fcsr) == _FPU_CONTEXT_REASON
+    for replacement in (
+        ("sd", 5, 2, 136),
+        ("sw", 6, 2, 136),
+        ("sw", 5, 3, 136),
+        ("sw", 5, 2, 140),
+    ):
+        mutated = dict(valid)
+        mutated[pcs[39]] = replacement
+        assert _check(mutated) == _FPU_CONTEXT_REASON
+    double_store = dict(valid)
+    double_store[pcs[39] + 2] = ("sw", 5, 2, 136)
+    assert _check(double_store) == _FPU_CONTEXT_REASON
+    # A complete register block with no fcsr read or store is refused.
+    no_fcsr = {pc: op for pc, op in valid.items() if pc not in (pcs[38], pcs[39])}
+    assert _check(no_fcsr) == _FPU_CONTEXT_REASON
+    no_fcsr_store = {pc: op for pc, op in valid.items() if pc != pcs[39]}
+    assert _check(no_fcsr_store) == _FPU_CONTEXT_REASON
+    # Word 8 uses fsd/sd; word 4 uses fsw/sw.
+    valid64, pcs64, alloc64, join64 = _unit_fpu_prologue(8, 8)
+    assert (
+        _verify_fpu_prologue(
+            valid64, pcs64, word=8, fpu_reg_size=8, fpu_alloc_pc=alloc64
+        )
+        == join64
+    )
+
+
+def _unit_fpu_restore(
+    word: int, fpu_reg_size: int
+) -> tuple[dict[int, tuple], list[int], int, int]:
+    code: dict[int, tuple] = {}
+    pcs: list[int] = []
+
+    def emit(op: tuple) -> int:
+        pc = 0x3000 + 4 * len(pcs)
+        pcs.append(pc)
+        code[pc] = op
+        return pc
+
+    emit(("csrw", 0x300, 28))
+    emit(("srli", 6, 28, 13))
+    emit(("andi", 6, 6, 3))
+    emit(("addi", 7, 0, 3))
+    branch_pc = emit(("bne", 6, 7, 0))
+    for index in range(32):
+        emit(
+            (
+                "flw" if fpu_reg_size == 4 else "fld",
+                index,
+                2,
+                2 * word + index * fpu_reg_size,
+            )
+        )
+    emit(
+        (
+            "ld" if word == 8 else "lw",
+            5,
+            2,
+            2 * word + 32 * fpu_reg_size,
+        )
+    )
+    emit(("csrw", 0x003, 5))
+    emit(("addi", 2, 2, 33 * fpu_reg_size))
+    join_pc = emit(("nop",))
+    emit(("nop",))
+    pop_pc = emit(("addi", 2, 2, 31 * word))
+    emit(("mret",))
+    code[branch_pc] = ("bne", 6, 7, join_pc)
+    return code, pcs, join_pc, pop_pc
+
+
+def test_riscv_fpu_restore_verifier_positive_and_refusals():
+    from freertos.backtrace.riscv_trap_profile import (
+        _FPU_CONTEXT_REASON,
+        _verify_fpu_restore,
+    )
+
+    valid, pcs, join, pop = _unit_fpu_restore(4, 4)
+    assert _verify_fpu_restore(
+        valid,
+        pcs,
+        word=4,
+        fpu_reg_size=4,
+        mstatus_restore_regs={28},
+        restore_pop_pc=pop,
+    ) == (pcs[39], join)
+
+    def _check(
+        code: dict[int, tuple],
+        *,
+        word: int = 4,
+        size: int = 4,
+        regs: set[int] | None = None,
+        pop_pc: int | None = None,
+    ):
+        return _verify_fpu_restore(
+            code,
+            sorted(code),
+            word=word,
+            fpu_reg_size=size,
+            mstatus_restore_regs={28} if regs is None else regs,
+            restore_pop_pc=pop if pop_pc is None else pop_pc,
+        )
+
+    # Wrong number of SP adjustments or a non-context pop delta is refused.
+    missing_pop = {pc: op for pc, op in valid.items() if pc != pcs[42]}
+    assert _check(missing_pop, pop_pc=pcs[40]) == _FPU_CONTEXT_REASON
+    wrong_delta = dict(valid)
+    wrong_delta[pcs[39]] = ("addi", 2, 2, 132 + 4)
+    assert _check(wrong_delta) == _FPU_CONTEXT_REASON
+    # A compact restore where the FPU pop precedes the final pop directly.
+    compact: dict[int, tuple] = {}
+    compact_pcs: list[int] = []
+
+    def _emit(op: tuple) -> int:
+        addr = 0x4000 + 4 * len(compact_pcs)
+        compact_pcs.append(addr)
+        compact[addr] = op
+        return addr
+
+    _emit(("csrw", 0x300, 28))
+    _emit(("srli", 6, 28, 13))
+    _emit(("andi", 6, 6, 3))
+    _emit(("addi", 7, 0, 3))
+    cbranch = _emit(("bne", 6, 7, 0))
+    for index in range(32):
+        _emit(("flw", index, 2, 8 + index * 4))
+    _emit(("lw", 5, 2, 136))
+    _emit(("csrw", 0x003, 5))
+    _emit(("addi", 2, 2, 132))
+    cjoin = _emit(("addi", 2, 2, 124))
+    compact[cbranch] = ("bne", 6, 7, cjoin)
+    assert _check(compact, pop_pc=cjoin) == _FPU_CONTEXT_REASON
+
+    # Missing or duplicated branch to the join PC is refused.
+    no_branch = dict(valid)
+    no_branch[pcs[4]] = ("nop",)
+    assert _check(no_branch) == _FPU_CONTEXT_REASON
+    double_branch = dict(valid)
+    double_branch[pcs[4] + 1] = ("bne", 6, 7, join)
+    assert _check(double_branch) == _FPU_CONTEXT_REASON
+    early_branch = {pc: op for pc, op in valid.items() if pc not in pcs[:4]}
+    assert _check(early_branch) == _FPU_CONTEXT_REASON
+    # Branch operand and CSR mutations.
+    mutations = [
+        (0, ("csrw", 0x341, 28)),
+        (0, ("csrw", 0x300, 29)),
+        (1, ("srli", 6, 29, 13)),
+        (1, ("srli", 6, 28, 12)),
+        (1, ("slli", 6, 28, 13)),
+        (2, ("andi", 6, 5, 3)),
+        (2, ("andi", 5, 6, 3)),
+        (2, ("andi", 6, 6, 2)),
+        (2, ("nop",)),
+        (3, ("addi", 7, 0, 2)),
+        (3, ("nop",)),
+        (4, ("beq", 6, 7, join)),
+        (4, ("bne", 5, 7, join)),
+        (4, ("bne", 6, 5, join)),
+    ]
+    for index, replacement in mutations:
+        mutated = dict(valid)
+        mutated[pcs[index]] = replacement
+        assert _check(mutated) == _FPU_CONTEXT_REASON
+    # FP load map and per-instruction checks.
+    missing_load = dict(valid)
+    missing_load.pop(pcs[6])
+    assert _check(missing_load) == _FPU_CONTEXT_REASON
+    wrong_offset = dict(valid)
+    wrong_offset[pcs[6]] = ("flw", 0, 2, 12)
+    assert _check(wrong_offset) == _FPU_CONTEXT_REASON
+    wrong_mnemonic = dict(valid)
+    wrong_mnemonic[pcs[6]] = ("fld", 0, 2, 8)
+    assert _check(wrong_mnemonic) == _FPU_CONTEXT_REASON
+    duplicate_load = dict(valid)
+    duplicate_load[pcs[39] - 1] = ("flw", 0, 2, 8)
+    assert _check(duplicate_load) == _FPU_CONTEXT_REASON
+    # fcsr load and restore state machine.
+    early_fcsr = dict(valid)
+    early_fcsr[pcs[5] - 1] = ("lw", 5, 2, 136)
+    assert _check(early_fcsr) == _FPU_CONTEXT_REASON
+    duplicate_fcsr_load = dict(valid)
+    duplicate_fcsr_load[pcs[39] - 1] = ("lw", 5, 2, 136)
+    assert _check(duplicate_fcsr_load) == _FPU_CONTEXT_REASON
+    no_fcsr_load = {pc: op for pc, op in valid.items() if pc != pcs[37]}
+    assert _check(no_fcsr_load) == _FPU_CONTEXT_REASON
+    wrong_fcsr_reg = dict(valid)
+    wrong_fcsr_reg[pcs[38]] = ("csrw", 0x003, 6)
+    assert _check(wrong_fcsr_reg) == _FPU_CONTEXT_REASON
+    before_load = dict(valid)
+    before_load[pcs[37]] = ("csrw", 0x003, 5)
+    assert _check(before_load) == _FPU_CONTEXT_REASON
+    double_csrw = dict(valid)
+    double_csrw[pcs[39] - 1] = ("csrw", 0x003, 5)
+    assert _check(double_csrw) == _FPU_CONTEXT_REASON
+    # SP pop without a prior fcsr restore is refused.
+    no_csrw = {pc: op for pc, op in valid.items() if pc != pcs[38]}
+    assert _check(no_csrw) == _FPU_CONTEXT_REASON
+    # Unexpected instruction inside the restore block.
+    extra = dict(valid)
+    extra[pcs[39] - 1] = ("nop",)
+    assert _check(extra) == _FPU_CONTEXT_REASON
+    # Word 8 uses fld/ld.
+    valid64, pcs64, join64, pop64 = _unit_fpu_restore(8, 8)
+    assert _verify_fpu_restore(
+        valid64,
+        pcs64,
+        word=8,
+        fpu_reg_size=8,
+        mstatus_restore_regs={28},
+        restore_pop_pc=pop64,
+    ) == (pcs64[39], join64)
+
+
+def test_riscv_fpu_prologue_derivation_rejects_invalid_code() -> None:
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapPrologue,
+        _derive_prologue_slots,
+    )
+    from freertos.stack_frame_profile import analyze_riscv_trap_blocks
+
+    elf = _synthetic_freertos_riscv_fpu_elf(xlen=32, fpu_reg_size=4)
+    word = 4
+    mask = 0xFFFFFFFF
+    anchors = dict(elf.anchors)
+    analysis = analyze_riscv_trap_blocks(elf)
+    assert not isinstance(analysis, str)
+    trap = _fpu_trap_code(elf)
+
+    def _derive(code: dict[int, tuple]):
+        return _derive_prologue_slots(
+            code,
+            word=word,
+            mask=mask,
+            tcb_ptr=anchors["pxCurrentTCB"],
+            crit_val_ptr=anchors["xCriticalNesting"],
+            has_crit_globals=True,
+        )
+
+    assert isinstance(_derive(trap), RiscvTrapPrologue)
+    # Special-instruction and FPU-block refusals propagate through derivation.
+    special = dict(trap)
+    special[min(trap) + 1] = ("vsetvl", 5, 6, 7)
+    assert _derive(special) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:fpu-context"
+    )
+    bad_fpu = dict(trap)
+    fpu_store = next(pc for pc, op in trap.items() if op[0] == "fsw" and op[2] == 2)
+    bad_fpu[fpu_store] = ("fsw", 0, 2, 12)
+    assert _derive(bad_fpu) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:fpu-context"
+    )
+    # Duplicate or mis-ordered mstatus stores fail the FPU slot proof.
+    mstatus_pc = analysis.prologue.mstatus_store_pc
+    assert mstatus_pc is not None
+    duplicate = dict(trap)
+    duplicate[mstatus_pc + 1] = ("sw", 5, 2, word)
+    assert _derive(duplicate) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:csr-slots"
+    )
+
+
+def test_riscv_fpu_restore_analysis_rejects_invalid_code() -> None:
+    from core.insn_riscv import RiscvCodeParser
+    from freertos.backtrace.riscv_trap_profile import (
+        RiscvTrapRestore,
+        _analyze_trap_restore,
+    )
+    from freertos.stack_frame_profile import analyze_riscv_trap_blocks
+
+    elf = _synthetic_freertos_riscv_fpu_elf(xlen=32, fpu_reg_size=4)
+    word = 4
+    mask = 0xFFFFFFFF
+    anchors = dict(elf.anchors)
+    analysis = analyze_riscv_trap_blocks(elf)
+    assert not isinstance(analysis, str)
+    restore = RiscvCodeParser(elf, "processed_source").instructions(terminal=("mret",))
+
+    def _analyze(code: dict[int, tuple]):
+        return _analyze_trap_restore(
+            code,
+            proc_pc=anchors["processed_source"],
+            word=word,
+            mask=mask,
+            prologue=analysis.prologue,
+            tcb_ptr=anchors["pxCurrentTCB"],
+            gp_addr=anchors.get("__global_pointer$"),
+        )
+
+    valid = _analyze(restore)
+    assert isinstance(valid, RiscvTrapRestore)
+    assert valid.fpu_pop_pc is not None and valid.fpu_join_pc is not None
+    # A mis-offset FP load fails the FPU restore proof.
+    bad = dict(restore)
+    fp_load = next(pc for pc, op in restore.items() if op[0] == "flw" and op[2] == 2)
+    bad[fp_load] = ("flw", 0, 2, 12)
+    assert _analyze(bad) == (
+        "scheduler-profile-mismatch:freertos_risc_v_trap_handler:fpu-context"
+    )
+    # An SP reload after the FPU pop is refused as an inconsistent restore.
+    late_sp = dict(restore)
+    sp_load = next(
+        pc
+        for pc, op in restore.items()
+        if op[0] == "lw" and op[1] == 2 and op[2] == 6 and op[3] == 0
+    )
+    late_sp[sp_load] = ("lw", 5, 6, 0)
+    pop_pc = valid.pop_pc
+    pc_a = pop_pc - 3
+    hi = (anchors["pxCurrentTCB"] - pc_a) & mask
+    late_sp[pc_a] = ("auipc", 7, hi)
+    late_sp[pc_a + 1] = ("lw", 7, 7, 0)
+    late_sp[pc_a + 2] = ("lw", 2, 7, 0)
+    assert _analyze(late_sp) == ("scheduler-profile-mismatch:processed_source:sp-load")
+
+
+def test_riscv_fpu_verify_switch_parts_rejects_wrong_initializer_size(monkeypatch):
+    import freertos.stack_frame_profile as ports
+    from freertos.stack_frame_profile import (
+        _riscv_verify_switch_parts,
+        analyze_riscv_trap_blocks,
+    )
+
+    elf = _synthetic_freertos_riscv_fpu_elf(xlen=32, fpu_reg_size=4)
+    analysis = analyze_riscv_trap_blocks(elf)
+    assert not isinstance(analysis, str)
+    monkeypatch.setattr(ports, "_riscv_initial_stack", lambda _elf, _word: (112, {}))
+    assert _riscv_verify_switch_parts(elf, analysis) is False
+    monkeypatch.setattr(ports, "_riscv_initial_stack", lambda _elf, _word: (124, {}))
+    assert _riscv_verify_switch_parts(elf, analysis) is False

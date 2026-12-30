@@ -245,8 +245,8 @@ the companion DWARF `.elf`.
 | `mps2-an505` | FreeRTOS | `qemu-system-arm -M mps2-an505 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv8-M Mainline (single Cortex-M33; `full`/`fpu`/`mpu-fpu`) |
 | `mps2-an521` | FreeRTOS | `qemu-system-arm -M mps2-an521 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv8-M Mainline (dual Cortex-M33, SSE-200) |
 | `microbit` | FreeRTOS | `qemu-system-arm -M microbit -global nrf51-soc.sram-size=262144 -kernel freertos.elf -semihosting-config enable=on,target=native` | `freertos.elf` | 32-bit Armv6-M (Cortex-M0, Thumb-1) |
-| `qemu-virt-rv32` | FreeRTOS | `qemu-system-riscv32 -M virt -cpu rv32 -m 256M -bios freertos.bin -semihosting-config enable=on` | `freertos.elf` | 32-bit RISC-V (`riscv:rv32`) |
-| `qemu-virt-rv64` | FreeRTOS | `qemu-system-riscv64 -M virt -cpu rv64 -m 256M -bios freertos.bin -semihosting-config enable=on` | `freertos.elf` | 64-bit RISC-V (`riscv:rv64`) |
+| `qemu-virt-rv32` | FreeRTOS | `qemu-system-riscv32 -M virt -cpu rv32 -m 256M -bios freertos.bin -semihosting-config enable=on` | `freertos.elf` | 32-bit RISC-V (`riscv:rv32`; `base`, `rv32-fpu`) |
+| `qemu-virt-rv64` | FreeRTOS | `qemu-system-riscv64 -M virt -cpu rv64 -m 256M -bios freertos.bin -semihosting-config enable=on` | `freertos.elf` | 64-bit RISC-V (`riscv:rv64`; `rv64`, `rv64-fpu`) |
 
 ## Integration suites
 
@@ -364,13 +364,18 @@ Verification spans four execution arms:
      discovery, external-index-to-handle translation, `arm-cm33-mpu` scheduler
      stages, live IRQ/fault cross-stack unwinding from `gdr_mpu_unpriv`, and
      IRQ-in-syscall dual-segment bridging with stack padding.
-   - **RISC-V (`qemu-virt-rv32` `10.3.1`/`10.4.6`/`11.1.0`/`11.3.1` `base`,
-     `qemu-virt-rv64` `10.4.6`/`11.1.0`/`11.3.1` `rv64`)**: `rv32imac_zicsr`
-     (`ilp32`) and `rv64imac_zicsr` (`lp64`, 64-bit ticks and heap bitmasks);
-     saved/live CFI unwinding across `10.3.x–11.3.1` trap layouts, M-mode IRQ
-     traps, synchronous `ecall` yield, `xPortStartFirstTask` first-start
-     stages, `vTaskSwitchContext` before/after TCB writeback,
-     `processed_source` restore stages, and fail-closed non-`ecall` sync faults.
+   - **RISC-V (`qemu-virt-rv32` `10.3.1`/`10.4.6`/`11.1.0`/`11.3.1` `base` plus
+     `11.3.1` `rv32-fpu`; `qemu-virt-rv64` `10.4.6`/`11.1.0`/`11.3.1` `rv64`
+     plus `11.3.1` `rv64-fpu`)**: `rv32imac_zicsr` (`ilp32`), `rv64imac_zicsr`
+     (`lp64`, 64-bit ticks and heap bitmasks), and `rv32imafc_zicsr`/`ilp32f`
+     plus `rv64imafdc_zicsr`/`lp64d` for `configENABLE_FPU == 1` lanes;
+     saved/live CFI unwinding across `10.3.x–11.3.1` trap layouts, clean and
+     dirty FPU saved frames, M-mode IRQ traps (including dirty FPU tasks),
+     synchronous `ecall` yield, dirty-FPU precise sync faults,
+     `xPortStartFirstTask` first-start stages, `vTaskSwitchContext`
+     before/after TCB writeback, `processed_source` restore stages (including
+     `trap-prologue-fpu-saving` and `restore-fpu-popped`), and fail-closed
+     non-`ecall` sync faults.
 3. **Optimization lanes (`opt` group & `--opt`)**: any live FreeRTOS lane
    accepts orthogonal `--opt O0|Og|O2|O3|Os|Ofast` (and `--toolchain DIR`); the
    standing `freertos-opt` group exercises `microbit` `full` (`-Os`),
@@ -400,7 +405,7 @@ Verification spans four execution arms:
 | `test_smp.py` | Dual-core `pxCurrentTCBs[0..1]` running-task resolution, `CPU` placement, core-affinity masks (`gdr_bound`), and preemption-disable state (`gdr_preempt`). |
 | `test_snapshot.py` | File-only negative testing for `frt check` and inline `Check[...]` failure/mismatch/corrupt verdicts on `freertos.elf` and `snapshot_heap.elf`. |
 | `test_startup.py` | Pre-task-creation vs post-scheduler-startup command output on `mps2-an385/full`. |
-| `test_backtrace.py` | Saved-context and live chains across all ports, proven exit completeness versus partial RISC-V first-task chains, external IRQ & SysTick cross-stack unwinding (including extended FPU frames on `mps2-an386`), real ARM M-profile PendSV/SVC and RISC-V `xPortStartFirstTask`/`ecall`/trap-prologue/`vTaskSwitchContext`/`processed_source` transition stages with raw oracles, MPU v2 save-copy/restore/first-start/incoming scheduler stages, live/saved/IRQ-in-syscall dual-segment bridge and padding checks, deterministic synchronous faults (`synchronous-fault` on M3/M4/M33 including MPU restricted unprivileged tasks, `fault-frame-imprecise` on M0, `exception-frame-type-unproven` on non-`ecall` RISC-V), bounded depth, explicit refusals, and unchanged halted target state. |
+| `test_backtrace.py` | Saved-context and live chains across all ports, proven exit completeness versus partial RISC-V first-task chains, external IRQ & SysTick cross-stack unwinding (including extended FPU frames on `mps2-an386` and clean/dirty RISC-V FPU frames on `rv32-fpu`/`rv64-fpu`), real ARM M-profile PendSV/SVC and RISC-V `xPortStartFirstTask`/`ecall`/trap-prologue/`vTaskSwitchContext`/`processed_source` transition stages (including RISC-V `trap-prologue-fpu-saving`/`restore-fpu-popped` and `frt tasks` saved PCs) with raw oracles, MPU v2 save-copy/restore/first-start/incoming scheduler stages, live/saved/IRQ-in-syscall dual-segment bridge and padding checks, deterministic synchronous faults (`synchronous-fault` on M3/M4/M33 including MPU restricted unprivileged tasks and dirty RISC-V FPU faults, `fault-frame-imprecise` on M0, `exception-frame-type-unproven` on non-`ecall` RISC-V), bounded depth, explicit refusals, and unchanged halted target state. |
 
 ### Isolated `.eh_frame` variant
 

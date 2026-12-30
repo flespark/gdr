@@ -29,8 +29,8 @@ preparation.
 | `mps2-an505` | Armv8-M Mainline | `11.3.1` | `full`, `fpu`, `mpu-fpu` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an505/` | `sched` (single Secure state CM33 integer/FPU/`arm-cm33-mpu-fpu` stages), `irq` (single, nested, 4B `STKALIGN`, FP `FPCA` lazy stacking on `fpu`/`mpu-fpu`, SysTick, syscall-stack IRQ gate on `mpu-fpu`), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL` via PMSAv8 read-only store; restricted unprivileged `gdr_mpu_unpriv` on `mpu-fpu`), plus `mpu-fpu` (`mpu-pool`, basic/extended TCB context, live `FPCA`/`SFPA`, dual-segment syscall bridge); TZ dual-world unsupported |
 | `mps2-an521` | Armv8-M Mainline | `11.3.1`, `11.1.0` | `11.3.1`: `smp`, `smp-fpu`, `mpu`; `11.1.0`: `snapshot` | `portable/GCC/ARM_CM33_NTZ/non_secure`, `profiles/board/mps2-an521/` | `sched` (`arm-cm33-smp`/`arm-cm33-smp-fpu` and `arm-cm33-mpu` PendSV/SVC/vTaskSwitchContext stages), `irq` (single, nested, 4B `STKALIGN`, SysTick on CPU0, syscall-stack IRQ gate on `mpu`), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL`; restricted unprivileged `gdr_mpu_unpriv` on `mpu`) on `smp`/`smp-fpu`/`mpu`; saved/live task unwind on `smp`/`smp-fpu` with `smp-no-context` and CPU1 extended FPU saved frames on `smp-fpu` (SSE-200 CPU0 lacks FPU hardware, so live lazy-FPU IRQs are a board/fixture limit), plus `mpu` (`mpu-pool`, first-start/incoming unstarted, dual-segment syscall bridge); `snapshot` file-only negative ELF |
 | — | Armv8-M Baseline | — | — | — | No QEMU Cortex-M23 CPU/machine model; verified in unit tests only |
-| `qemu-virt-rv32` | RV32 | `10.3.1`, `10.4.6`, `11.1.0`, `11.3.1` | `base` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv32/` | Saved/live CFI (`ilp32`), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.3.x–11.3.1` trap layouts (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
-| `qemu-virt-rv64` | RV64 | `10.4.6`, `11.1.0`, `11.3.1` | `rv64` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv64/` | Saved/live CFI (`lp64`, 64-bit tick), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.4.x–11.3.1` trap layouts (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
+| `qemu-virt-rv32` | RV32 | `10.3.1`, `10.4.6`, `11.1.0`, `11.3.1` | `10.3.x–11.3.1`: `base`; `11.3.1`: `rv32-fpu` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv32/` | Saved/live CFI (`ilp32`, `ilp32f`), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.3.x–11.3.1` trap layouts, plus `11.3.1` `rv32-fpu` conditional clean/dirty FPU frames and `trap-prologue-fpu-saving`/`restore-fpu-popped` stages (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
+| `qemu-virt-rv64` | RV64 | `10.4.6`, `11.1.0`, `11.3.1` | `10.4.x–11.3.1`: `rv64`; `11.3.1`: `rv64-fpu` | `portable/GCC/RISC-V`, `profiles/board/qemu-virt-rv64/` | Saved/live CFI (`lp64`/`lp64d`, 64-bit tick), M-mode `freertos_risc_v_trap_handler` IRQs, `ecall` yield, live `IllegalInstruction` / `LoadAccessFault` sync faults, `xPortStartFirstTask`, trap prologue, `vTaskSwitchContext`, `processed_source` restore stages across `10.4.x–11.3.1` trap layouts, plus `11.3.1` `rv64-fpu` conditional clean/dirty FPU frames and `trap-prologue-fpu-saving`/`restore-fpu-popped` stages (unmodeled sync faults fail closed); no vendor IRQ/fault extensions |
 
 ## Build dependencies and overrides
 
@@ -252,16 +252,17 @@ Verifies dual-core SMP task discovery (`CPU`, `Affinity`, `RunState`, `Preemptio
 
 ```bash
 python3 ci/test.py run freertos qemu-virt-rv32 11.1.0 base
+python3 ci/test.py run freertos qemu-virt-rv32 11.3.1 rv32-fpu
 ```
 
 ### RTOS config
 
-Links `V11.1.0` `portable/GCC/RISC-V` with `profiles/board/qemu-virt-rv32/`
-(QEMU `virt` RAM: 128 MiB at `0x80000000`, no flash, 10 MHz CLINT timer `configCPU_CLOCK_HZ=10000000`, `configISR_STACK_SIZE_WORDS=512`). Retains `.eh_frame` with `KEEP` in `linker.ld` so `--gc-sections` does not discard unwind tables.
+Links `V11.1.0`/`V11.3.1` `portable/GCC/RISC-V` with `profiles/board/qemu-virt-rv32/`
+(QEMU `virt` RAM: 128 MiB at `0x80000000`, no flash, 10 MHz CLINT timer `configCPU_CLOCK_HZ=10000000`, `configISR_STACK_SIZE_WORDS=512`). Retains `.eh_frame` with `KEEP` in `linker.ld` so `--gc-sections` does not discard unwind tables. Variant `rv32-fpu` adds `configENABLE_FPU 1` and a larger minimum task stack in `profiles/config/rv32-fpu/FreeRTOSConfig.h`; `startup.s` initializes `mstatus.FS` to Initial so boot FP code never traps on an Off status. `fault.c` performs FP work on `rv32-fpu` builds so synchronous faults land on a dirty FPU frame, and `gdr_fpu_gate` lets live tests keep the dirty `gdr_fpu` task executing FP instructions while `gdr_normal` stays clean.
 
 ### Build option
 
-Built with `riscv-none-elf-*`, `-march=rv32imac_zicsr -mabi=ilp32 -mcmodel=medany -Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables --specs=nano.specs --specs=nosys.specs`, producing `freertos.elf` and `freertos.bin`.
+Built with `riscv-none-elf-*`, `-march=rv32imac_zicsr -mabi=ilp32 -mcmodel=medany -Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables --specs=nano.specs --specs=nosys.specs`, producing `freertos.elf` and `freertos.bin`. Variant `rv32-fpu` switches to `-march=rv32imafc_zicsr -mabi=ilp32f -mcmodel=medany` and passes `-DconfigENABLE_FPU=1` so `portASM.S` selects the V11.3.1 FPU save/restore blocks in `portContext.h` (`portASM.S` includes `portContext.h` without `FreeRTOSConfig.h`).
 
 ### QEMU boot
 
@@ -270,26 +271,33 @@ GDB loads `freertos.elf` (`riscv:rv32`).
 
 ### Unwind testcase
 
-Covers 32-bit pointer width (`ilp32`), saved-context and live C CFI chains (matching RV64's first saved PC slot layout with 4-byte words), M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext` before/after writeback, `processed_source` restore stages, live `gdr_fault_gate`-controlled `IllegalInstruction` / `LoadAccessFault` sync faults (resumable via `freertos_risc_v_application_exception_handler` on V11.x), and fail-closed unmodeled sync-fault refusal. Vendor RISC-V IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) are unsupported.
+Covers 32-bit pointer width (`ilp32`), saved-context and live C CFI chains (matching RV64's first saved PC slot layout with 4-byte words), M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext` before/after writeback, `processed_source` restore stages, live `gdr_fault_gate`-controlled `IllegalInstruction` / `LoadAccessFault` sync faults (resumable via `freertos_risc_v_application_exception_handler` on V11.x), and fail-closed unmodeled sync-fault refusal. Variant `rv32-fpu` additionally covers clean and dirty `mstatus.FS` FPU saved frames, `frt tasks` saved PCs, M-mode IRQs and precise faults on `gdr_fpu` dirty frames, and live `trap-prologue-fpu-saving`/`restore-fpu-popped` scheduler stages. Vendor RISC-V IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) are unsupported.
 
 ## `qemu-virt-rv64` (RV64)
 
 ```bash
 python3 ci/test.py run freertos qemu-virt-rv64 11.1.0 rv64
+python3 ci/test.py run freertos qemu-virt-rv64 11.3.1 rv64-fpu
 ```
 
 ### RTOS config
 
-Links `V11.1.0` `portable/GCC/RISC-V` with `profiles/board/qemu-virt-rv64/`
+Links `V11.1.0`/`V11.3.1` `portable/GCC/RISC-V` with `profiles/board/qemu-virt-rv64/`
 (128 MiB RAM at `0x80000000`, 10 MHz CLINT timer, `configISR_STACK_SIZE_WORDS=512`).
 Requires variant `rv64`: the RISC-V port hardcodes `TickType_t` to 64 bits on
 RV64, whereas plain `base` leaves `configTICK_TYPE_WIDTH_IN_BITS` at 32 and
 misplaces event-group control bits; `config/rv64/FreeRTOSConfig.h` sets
 `TICK_TYPE_WIDTH_64_BITS`. Retains `.eh_frame` with `KEEP` in `linker.ld`.
+Variant `rv64-fpu` adds `configENABLE_FPU 1`, `TICK_TYPE_WIDTH_64_BITS`, a
+larger minimum task stack, and a 96 KiB heap in
+`profiles/config/rv64-fpu/FreeRTOSConfig.h`; `startup.s` initializes `mstatus.FS`
+to Initial, `fault.c` touches FP state on dirty FPU faults, and `gdr_fpu_gate`
+holds the dirty `gdr_fpu` task in FP work for live IRQ/scheduler tests while
+`gdr_normal` stays clean.
 
 ### Build option
 
-Built with `riscv-none-elf-*`, `-march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany -Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables --specs=nano.specs --specs=nosys.specs`, producing `freertos.elf` and `freertos.bin`.
+Built with `riscv-none-elf-*`, `-march=rv64imac_zicsr -mabi=lp64 -mcmodel=medany -Og -g3 -ffunction-sections -fdata-sections -fno-lto -funwind-tables --specs=nano.specs --specs=nosys.specs`, producing `freertos.elf` and `freertos.bin`. Variant `rv64-fpu` switches to `-march=rv64imafdc_zicsr -mabi=lp64d -mcmodel=medany` and passes `-DconfigENABLE_FPU=1` so `portASM.S` selects the V11.3.1 FPU save/restore blocks.
 
 ### QEMU boot
 
@@ -298,7 +306,7 @@ GDB loads `freertos.elf` (`riscv:rv64`).
 
 ### Unwind testcase
 
-Covers 64-bit pointer/tick width (`lp64`), non-first task exit sentinel (`0`), live CFI chains, M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext`, `processed_source` restore stages, live `gdr_fault_gate`-controlled `IllegalInstruction` / `LoadAccessFault` sync faults, and fail-closed unmodeled sync-fault refusal. Vendor RISC-V IRQ/fault extensions are unsupported.
+Covers 64-bit pointer/tick width (`lp64`), non-first task exit sentinel (`0`), live CFI chains, M-mode `freertos_risc_v_trap_handler` -> `xTaskIncrementTick` -> multi-frame task cross-stack unwinding, `xPortStartFirstTask`, trap prologue, `ecall` yield, `vTaskSwitchContext`, `processed_source` restore stages, live `gdr_fault_gate`-controlled `IllegalInstruction` / `LoadAccessFault` sync faults, and fail-closed unmodeled sync-fault refusal. Variant `rv64-fpu` additionally covers clean and dirty `mstatus.FS` FPU saved frames, `frt tasks` saved PCs, M-mode IRQs and precise faults on dirty `gdr_fpu` frames, and live `trap-prologue-fpu-saving`/`restore-fpu-popped` scheduler stages. Vendor RISC-V IRQ/fault extensions are unsupported.
 
 ## Shared config variants
 

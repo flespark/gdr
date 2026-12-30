@@ -19,6 +19,22 @@ static volatile uint32_t gdr_fault_done;
 static volatile uint32_t gdr_fault_scenario;
 volatile uint32_t gdr_fault_gate;
 
+#if defined(__riscv) && defined(configENABLE_FPU) && (configENABLE_FPU == 1)
+static volatile float gdr_fault_fp_sink;
+
+static __attribute__((noinline)) void gdr_fault_touch_fpu(void)
+{
+    volatile float value = 1.5f;
+    for (uint32_t index = 0; index < 16; index++) {
+        value = value * 1.25f + (float)index;
+    }
+    gdr_fault_fp_sink = value;
+}
+#define GDR_FAULT_TOUCH_FPU() gdr_fault_touch_fpu()
+#else
+#define GDR_FAULT_TOUCH_FPU() ((void)0)
+#endif
+
 enum {
     GDR_FAULT_SCENARIO_ILLEGAL = 0,
     GDR_FAULT_SCENARIO_LOAD = 1,
@@ -72,6 +88,7 @@ static void gdr_fault_task(void *argument)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        GDR_FAULT_TOUCH_FPU();
         gdr_fault_scenario = GDR_FAULT_SCENARIO_ILLEGAL;
         gdr_fault_illegal_leaf();
         vTaskDelay(pdMS_TO_TICKS(100));

@@ -177,6 +177,16 @@ def _rv_skip():
     )
 
 
+def _rv_fpu_skip():
+    return pytest.mark.skipif(
+        not (
+            SPEC.target.startswith("qemu-virt-rv")
+            and SPEC.config_variant in {"rv32-fpu", "rv64-fpu"}
+        ),
+        reason="requires a FreeRTOS QEMU RISC-V FPU fixture",
+    )
+
+
 def _backtrace(session, task: str | None = None) -> dict:
     command = (
         f"gdr api backtrace {task} --json"
@@ -3086,3 +3096,289 @@ def test_cli_backtrace_zero_pads_pc_and_normalizes_source(gdb_session):
 
     assert_address_column(output, "PC")
     assert_source_column(output, forbidden=(_elf_dir(gdb_session),))
+
+
+@_rv_fpu_skip()
+def test_riscv_fpu_saved_clean_and_dirty_frames_unwind(gdb_session):
+    """Dirty and clean RISC-V tasks decode their own frame geometry and unwind."""
+    word = _XLEN // 8
+    fpu_size = 8 if word == 8 else 4
+    fpu_bytes = 33 * fpu_size
+    probe = json_line(
+        gdb_session.run_python(
+            f"""
+import gdb, json
+from core.adapter import active
+from freertos.adapter import find_task
+
+word = {word}
+fpu_bytes = {fpu_bytes}
+inf = gdb.selected_inferior()
+out = {{}}
+for name in ("gdr_fpu", "gdr_normal"):
+    value = find_task(name, active().layout)
+    top = int(value["pxTopOfStack"])
+    mstatus = int.from_bytes(bytes(inf.read_memory(top + word, word)), "little")
+    fs = mstatus & 0x6000
+    shift = fpu_bytes if fs == 0x6000 else 0
+    mepc = int.from_bytes(bytes(inf.read_memory(top, word)), "little")
+    ra = int.from_bytes(bytes(inf.read_memory(top + shift + 2 * word, word)), "little")
+    basic_ra = int.from_bytes(bytes(inf.read_memory(top + 2 * word, word)), "little")
+    shifted_ra = int.from_bytes(bytes(inf.read_memory(top + fpu_bytes + 2 * word, word)), "little")
+    out[name] = {{
+        "top": top,
+        "fs": fs,
+        "mepc": mepc,
+        "mepc_symbol": gdb.execute(f"info symbol {{mepc:#x}}", to_string=True).split(" in section ")[0].strip(),
+        "ra": ra,
+        "ra_symbol": gdb.execute(f"info symbol {{ra:#x}}", to_string=True).split(" in section ")[0].strip(),
+        "basic_ra": basic_ra,
+        "shifted_ra": shifted_ra,
+    }}
+print(json.dumps(out))
+"""
+        )
+    )
+    assert probe["gdr_fpu"]["fs"] == 0x6000, probe
+    assert probe["gdr_normal"]["fs"] == 0x4000, probe
+    assert probe["gdr_fpu"]["ra"] == probe["gdr_fpu"]["shifted_ra"], probe
+    assert probe["gdr_fpu"]["ra"] != probe["gdr_fpu"]["basic_ra"], probe
+    assert probe["gdr_normal"]["ra"] == probe["gdr_normal"]["basic_ra"], probe
+    assert "vTaskDelay" in probe["gdr_fpu"]["mepc_symbol"], probe
+    assert "vTaskDelay" in probe["gdr_normal"]["mepc_symbol"], probe
+    assert "vTaskDelay" in probe["gdr_fpu"]["ra_symbol"], probe
+    assert "vTaskDelay" in probe["gdr_normal"]["ra_symbol"], probe
+
+    for name, leaf in (("gdr_fpu", "gdr_fpu_task"), ("gdr_normal", "gdr_delay_task")):
+        data = _backtrace(gdb_session, name)
+        assert data["complete"] is True, data
+        assert data["stop_reason"] == "task-exit", data
+        assert data["source"] == "saved", data
+        assert data["architecture"] == _ISA, data
+        assert data["bounds"] == "recorded", data
+        symbols = [frame["symbol"] or "" for frame in data["frames"]]
+        assert any(
+            "vTaskDelay" in symbol or "vPortYield" in symbol for symbol in symbols
+        ), symbols
+        assert any(leaf in symbol for symbol in symbols), symbols
+
+
+@_rv_fpu_skip()
+def test_riscv_fpu_frt_tasks_reports_clean_and_dirty_saved_pcs(gdb_session):
+    """``frt tasks`` reads saved mepc offset zero for both clean and dirty frames."""
+    word = _XLEN // 8
+    probe = json_line(
+        gdb_session.run_python(
+            f"""
+import gdb, json
+from core.adapter import active
+from freertos.adapter import find_task
+
+inf = gdb.selected_inferior()
+out = {{}}
+for name in ("gdr_fpu", "gdr_normal"):
+    value = find_task(name, active().layout)
+    top = int(value["pxTopOfStack"])
+    mepc = int.from_bytes(bytes(inf.read_memory(top, {word})), "little")
+    symbol = gdb.execute(f"info symbol {{mepc:#x}}", to_string=True).split(" in section ")[0].strip()
+    out[name] = "<" + symbol.replace(" + ", "+") + ">"
+print(json.dumps(out))
+"""
+        )
+    )
+    tasks = gdb_session.run("frt tasks", timeout=30)
+    assert "[gdr] error:" not in tasks, tasks
+    rows = {}
+    for line in tasks.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("gdr_fpu ", "gdr_normal ")):
+            rows[stripped.split()[0]] = stripped
+    for name in ("gdr_fpu", "gdr_normal"):
+        assert name in rows, tasks
+        assert "N/A" not in rows[name], rows[name]
+        assert probe[name] in rows[name], (probe[name], rows[name])
+
+
+@_rv_fpu_skip()
+def test_riscv_fpu_mmode_irq_on_dirty_task_crosses_isr_stack(gdb_session):
+    """A timer IRQ preempting dirty gdr_fpu crosses xISRStack via the 33*F frame."""
+    word = _XLEN // 8
+    prof = _rv_profile()
+    gdb_session.run("set var gdr_fault_gate = 0")
+    try:
+        _halt(gdb_session)
+        _write_u32(gdb_session, "gdr_fpu_gate", 1)
+        _stop_at(gdb_session, "gdr_fpu_loop")
+        gdb_session.run(
+            "tbreak xTaskIncrementTick if pxCurrentTCB == gdr_fpu_task_handle",
+            timeout=15,
+        )
+        out = gdb_session.run("continue", timeout=30)
+        assert "Temporary breakpoint" in out, out
+        raw = riscv_trap_state(gdb_session)
+        probe = json_line(
+            gdb_session.run_python(
+                f"""
+import gdb, json
+from core.adapter import active
+from freertos.adapter import find_task
+
+task = find_task("gdr_fpu", active().layout)
+top = int(task["pxTopOfStack"])
+mstatus = int.from_bytes(
+    bytes(gdb.selected_inferior().read_memory(top + {word}, {word})), "little"
+)
+print(json.dumps({{
+    "tcb": int(find_task("gdr_fpu", active().layout).address),
+    "top": top,
+    "fs": mstatus & 0x6000,
+    "trap_start": {prof.trap_start},
+    "fpu_alloc_pc": {prof.fpu_alloc_pc},
+    "fpu_join_pc": {prof.fpu_join_pc},
+}}))
+"""
+            )
+        )
+        assert raw["tcb"] == probe["tcb"], (raw, probe)
+        assert probe["fs"] == 0x6000, probe
+        data = _backtrace(gdb_session, "gdr_fpu")
+        assert data["complete"] is True, data
+        assert data["stop_reason"] == "task-exit", data
+        assert data["source"] == "current", data
+        assert data["task"] == "gdr_fpu", data
+        frames = data["frames"]
+        transitions = _exception_frames(data)
+        assert len(transitions) == 1 and transitions[0]["pc"] == raw["mepc"], (
+            transitions,
+            raw,
+        )
+        symbols = [frame["symbol"] or "" for frame in frames]
+        assert any("gdr_fpu_loop" in symbol for symbol in symbols), symbols
+        assert any("gdr_fpu_task" in symbol for symbol in symbols), symbols
+        assert f"exception:{raw['mcause']:#x} -> task:{raw['tcb']:#x}" in " ".join(
+            data["messages"]
+        ), data
+        current = _backtrace(gdb_session)
+        assert current["complete"] is True and current["task"] == "gdr_fpu", current
+    finally:
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_fpu_gate = 0")
+
+
+@_rv_fpu_skip()
+def test_riscv_fpu_live_synchronous_faults_use_dirty_extended_frame(gdb_session):
+    """Precise RISC-V faults on the FPU-dirty task cross the extended trap frame."""
+    word = _XLEN // 8
+    with _with_gate(gdb_session, "gdr_fault_gate"):
+        for stop_sym, expected_cause, expected_exc, expected_leaf in (
+            (
+                "gdr_fault_illegal_stop",
+                2,
+                "Exception:IllegalInstruction",
+                "gdr_fault_illegal_leaf",
+            ),
+            (
+                "gdr_fault_load_stop",
+                5,
+                "Exception:LoadAccessFault",
+                "gdr_fault_load_leaf",
+            ),
+        ):
+            _stop_at(gdb_session, stop_sym)
+            _stop_at(gdb_session, "gdr_rv_fault_handler_stop")
+            mcause = int(gdb_session.run("p/u $mcause").split("=")[1].strip())
+            mepc = int(gdb_session.run("p/x $mepc").split("=")[1].strip(), 16)
+            assert mcause == expected_cause, (stop_sym, mcause)
+            probe = json_line(
+                gdb_session.run_python(
+                    f"""
+import gdb, json
+from core.adapter import active
+from freertos.adapter import find_task
+
+task = find_task("gdr_fault", active().layout)
+top = int(task["pxTopOfStack"])
+mstatus = int.from_bytes(
+    bytes(gdb.selected_inferior().read_memory(top + {word}, {word})), "little"
+)
+print(json.dumps({{"top": top, "fs": mstatus & 0x6000}}))
+"""
+                )
+            )
+            assert probe["fs"] == 0x6000, probe
+            data = _backtrace(gdb_session, "gdr_fault")
+            assert data["task"] == "gdr_fault" and data["source"] == "current", data
+            assert data["complete"] is True, (stop_sym, data)
+            assert data["stop_reason"] == "synchronous-fault", (stop_sym, data)
+            assert any(expected_exc in message for message in data["messages"]), data
+            transitions = _exception_frames(data)
+            assert len(transitions) == 1 and transitions[0]["pc"] == mepc, (
+                transitions,
+                hex(mepc),
+            )
+            symbols = [frame["symbol"] or "" for frame in data["frames"]]
+            assert any(expected_leaf in symbol for symbol in symbols), symbols
+            assert any("gdr_fault_task" in symbol for symbol in symbols), symbols
+
+
+@_rv_fpu_skip()
+def test_riscv_fpu_scheduler_transition_stages(gdb_session):
+    """Live FPU-saving and FPU-popped scheduler stages emit consistent seeds."""
+    prof = _rv_profile()
+    assert prof.fpu_context_bytes > 0
+    assert prof.fpu_alloc_pc is not None and prof.fpu_join_pc is not None
+    assert prof.restore_fpu_pop_pc is not None and prof.restore_fpu_join_pc is not None
+    fpu_pc = min(
+        pc
+        for pc, stage in prof.stages.items()
+        if stage.name == "trap-prologue-fpu-saving"
+    )
+    gdb_session.run("set var gdr_fault_gate = 0")
+    try:
+        _halt(gdb_session)
+        _write_u32(gdb_session, "gdr_fpu_gate", 1)
+        _stop_at(gdb_session, "gdr_fpu_loop")
+        gdb_session.run(
+            f"tbreak *{fpu_pc:#x} if pxCurrentTCB == gdr_fpu_task_handle",
+            timeout=15,
+        )
+        hit = gdb_session.run("continue", timeout=30)
+        assert "Temporary breakpoint" in hit, hit
+        saving_raw = riscv_trap_state(gdb_session)
+        assert current_task_name(gdb_session) == "gdr_fpu"
+        saving = _backtrace(gdb_session, "gdr_fpu")
+        assert saving["complete"] is True, saving
+        assert saving["source"] == "current", saving
+        assert "stage=trap-prologue-fpu-saving" in " ".join(saving["messages"]), saving
+        assert saving["frames"][0]["pc"] == saving_raw["mepc"], saving
+        symbols = [frame["symbol"] or "" for frame in saving["frames"]]
+        assert any("gdr_fpu_loop" in symbol for symbol in symbols), symbols
+        assert any("gdr_fpu_task" in symbol for symbol in symbols), symbols
+
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_fpu_gate = 0")
+        gdb_session.run(
+            f"tbreak *{prof.restore_fpu_pop_pc:#x}",
+            timeout=15,
+        )
+        loaded_hit = gdb_session.run("continue", timeout=30)
+        assert "Temporary breakpoint" in loaded_hit, loaded_hit
+        loaded = _backtrace(gdb_session)
+        assert loaded["complete"] is True, loaded
+        assert "stage=restore-sp-loaded" in " ".join(loaded["messages"]), loaded
+
+        _clear_breakpoints(gdb_session)
+        gdb_session.run(
+            f"tbreak *{prof.restore_fpu_join_pc:#x}",
+            timeout=15,
+        )
+        popped_hit = gdb_session.run("continue", timeout=30)
+        assert "Temporary breakpoint" in popped_hit, popped_hit
+        popped_raw = riscv_trap_state(gdb_session)
+        popped = _backtrace(gdb_session)
+        assert popped["complete"] is True, popped
+        assert "stage=restore-fpu-popped" in " ".join(popped["messages"]), popped
+        assert popped["frames"][0]["pc"] == popped_raw["mepc"], popped
+    finally:
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_fpu_gate = 0")

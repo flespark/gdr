@@ -1262,8 +1262,12 @@ def test_tick_widths_by_variant():
     assert get_freertos_test_profile("tick16", "10.3.1").tick_bits == 16
     assert get_freertos_test_profile("tick16", "11.1.0", "mps2-an385").tick_bits == 16
     assert get_freertos_test_profile("rv64", "11.1.0", "qemu-virt-rv64").tick_bits == 64
+    assert (
+        get_freertos_test_profile("rv64-fpu", "11.3.1", "qemu-virt-rv64").tick_bits
+        == 64
+    )
     for variant in list_freertos_variants():
-        if variant in {"tick16", "rv64"}:
+        if variant in {"tick16", "rv64", "rv64-fpu"}:
             continue
         profile = get_freertos_test_profile(variant, "11.1.0")
         assert profile.tick_bits == 32, variant

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from core.backtrace.unwind import SeedFrame
 from core.backtrace.unwind_arm import BASIC_EXC_RETURNS, EXTENDED_EXC_RETURNS
+from core.backtrace.unwind_riscv import MSTATUS_FS_DIRTY, MSTATUS_FS_MASK
 from core.backtrace.unwind_segments import (
     ExceptionDetector,
     ExceptionHook,
@@ -357,17 +358,26 @@ def build_riscv_saved_context(
     *,
     gpr_offsets: Mapping[int, int] | None = None,
     frame_bytes: int | None = None,
+    fpu: bool = False,
+    fpu_context_bytes: int = 0,
 ) -> SavedStackContext:
-    """Build a FreeRTOS RISC-V integer saved-context layout."""
+    """Build a FreeRTOS RISC-V integer or FPU-dirty saved-context layout."""
     offsets = (
         dict(gpr_offsets)
         if gpr_offsets is not None
         else {1: word, **{reg: (reg - 3) * word for reg in range(5, 32)}}
     )
     span_bytes = 31 * word if frame_bytes is None else frame_bytes
+    if fpu_context_bytes:
+        offsets = {
+            register: offset + fpu_context_bytes for register, offset in offsets.items()
+        }
+        span_bytes += fpu_context_bytes
     ordered = tuple((reg, offsets[reg]) for reg in sorted(offsets))
     return SavedStackContext(
-        profile_id=f"freertos/{isa}/integer-gpr",
+        profile_id=(
+            f"freertos/{isa}/fpu-dirty" if fpu else f"freertos/{isa}/integer-gpr"
+        ),
         pointer_size=word,
         registers=ordered,
         pc_offset=0,
@@ -378,6 +388,49 @@ def build_riscv_saved_context(
         slot_aliases=(("r1", "lr"),),
         fill_word=int.from_bytes(bytes([0xA5]) * word, "little"),
         validation="live",
+        fpu=fpu,
+    )
+
+
+def decode_riscv_saved_context(
+    top: int,
+    read: Reader,
+    *,
+    basic: SavedStackContext,
+    fpu: SavedStackContext | None = None,
+    mstatus_offset: int,
+    endian: Endian,
+    stack_low: int | None = None,
+    stack_high: int | None = None,
+    exit_pc: int | None = None,
+    entry_pc: int | None = None,
+) -> tuple[SeedFrame | None, str]:
+    """Decode one FreeRTOS RISC-V task, selecting FPU when mstatus.FS is Dirty."""
+    saved_mstatus = read_slot(
+        read,
+        top + mstatus_offset,
+        basic.pointer_size,
+        endian,
+        stack_low=stack_low,
+        stack_high=stack_high,
+    )
+    if saved_mstatus is None:
+        return None, "saved-context-unreadable"
+    if (saved_mstatus & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY:
+        if fpu is None:
+            return None, "unsupported-extension-context"
+        context = fpu
+    else:
+        context = basic
+    return decode_saved_context(
+        context,
+        top,
+        read,
+        endian=endian,
+        stack_low=stack_low,
+        stack_high=stack_high,
+        exit_pc=exit_pc,
+        entry_pc=entry_pc,
     )
 
 
