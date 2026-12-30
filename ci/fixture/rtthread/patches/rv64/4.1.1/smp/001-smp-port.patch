@@ -1,0 +1,250 @@
+diff --git a/bsp/qemu-virt64-riscv/driver/board.c b/bsp/qemu-virt64-riscv/driver/board.c
+index 798e2f1b..325ff88c 100644
+--- a/bsp/qemu-virt64-riscv/driver/board.c
++++ b/bsp/qemu-virt64-riscv/driver/board.c
+@@ -57,6 +57,7 @@ void rt_hw_board_init(void)
+ #endif
+ 
+     rt_hw_tick_init();
++    rt_hw_clint_ipi_enable();
+     rt_kprintf("heap: [0x%08x - 0x%08x]\n", (rt_ubase_t) RT_HW_HEAP_BEGIN, (rt_ubase_t) RT_HW_HEAP_END);
+ 
+ #ifdef RT_USING_COMPONENTS_INIT
+diff --git a/bsp/qemu-virt64-riscv/rtconfig.h b/bsp/qemu-virt64-riscv/rtconfig.h
+index a737d41b..5a2cfa44 100644
+--- a/bsp/qemu-virt64-riscv/rtconfig.h
++++ b/bsp/qemu-virt64-riscv/rtconfig.h
+@@ -11,6 +11,9 @@
+ #define RT_THREAD_PRIORITY_32
+ #define RT_THREAD_PRIORITY_MAX 32
+ #define RT_TICK_PER_SECOND 100
++#define RT_USING_SMP
++#define RT_CPUS_NR 2
++#define RT_USING_SIGNALS
+ #define RT_USING_HOOK
+ #define RT_HOOK_USING_FUNC_PTR
+ #define RT_USING_IDLE_HOOK
+diff --git a/libcpu/risc-v/virt64/cpuport_smp.c b/libcpu/risc-v/virt64/cpuport_smp.c
+new file mode 100644
+index 00000000..987c597c
+--- /dev/null
++++ b/libcpu/risc-v/virt64/cpuport_smp.c
+@@ -0,0 +1,100 @@
++/*
++ * Copyright (c) 2006-2021, RT-Thread Development Team
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Change Logs:
++ * Date           Author       Notes
++ * 2018/12/23     Bernard      The first version
++ * 2018/12/27     Jesven       Add secondary cpu boot
++ * 2026/01/01     GDR          Adapt QEMU virt64 CLINT IPI bring-up
++ */
++
++#include <rthw.h>
++#include <rtthread.h>
++#include <stdint.h>
++
++#include "encoding.h"
++#include "interrupt.h"
++#include "tick.h"
++
++#ifdef RT_USING_SMP
++
++#ifndef CLINT_BASE
++#define CLINT_BASE 0x02000000UL
++#endif
++
++int rt_hw_cpu_id(void)
++{
++    return (int)read_csr(mhartid);
++}
++
++void rt_hw_spin_lock_init(rt_hw_spinlock_t *lock)
++{
++    lock->slock = 0;
++}
++
++void rt_hw_spin_lock(rt_hw_spinlock_t *lock)
++{
++    unsigned long tmp;
++
++    __asm__ volatile(
++        "1: li %0, 1\n"
++        "   amoswap.w.aq %0, %0, (%1)\n"
++        "   bnez %0, 1b\n"
++        : "=&r"(tmp)
++        : "r"(&lock->slock)
++        : "memory");
++}
++
++void rt_hw_spin_unlock(rt_hw_spinlock_t *lock)
++{
++    __asm__ volatile(
++        "amoswap.w.rl zero, zero, (%0)\n"
++        :
++        : "r"(&lock->slock)
++        : "memory");
++}
++
++void rt_hw_ipi_send(int ipi_vector, unsigned int cpu_mask)
++{
++    int idx;
++
++    (void)ipi_vector;
++    for (idx = 0; idx < RT_CPUS_NR; idx++)
++    {
++        if (cpu_mask & (1u << idx))
++        {
++            *(volatile uint32_t *)(CLINT_BASE + 4UL * (unsigned long)idx) = 1u;
++        }
++    }
++    __asm__ volatile("fence iorw, iorw" ::: "memory");
++}
++
++extern rt_base_t secondary_boot_flag;
++
++void rt_hw_secondary_cpu_up(void)
++{
++    __asm__ volatile("fence rw, rw" ::: "memory");
++    secondary_boot_flag = 0xa55a;
++}
++
++extern void rt_hw_scondary_interrupt_init(void);
++extern int rt_hw_tick_init(void);
++extern int rt_hw_clint_ipi_enable(void);
++
++void secondary_cpu_c_start(void)
++{
++    rt_hw_spin_lock(&_cpus_lock);
++    rt_hw_scondary_interrupt_init();
++    rt_hw_tick_init();
++    rt_hw_clint_ipi_enable();
++    rt_system_scheduler_start();
++}
++
++void rt_hw_secondary_cpu_idle_exec(void)
++{
++    __asm__ volatile("wfi");
++}
++
++#endif /*RT_USING_SMP*/
+diff --git a/libcpu/risc-v/virt64/interrupt.c b/libcpu/risc-v/virt64/interrupt.c
+index a4d5a4a4..f7783c75 100644
+--- a/libcpu/risc-v/virt64/interrupt.c
++++ b/libcpu/risc-v/virt64/interrupt.c
+@@ -50,6 +50,12 @@ int rt_hw_plic_irq_disable(int irq_number)
+     return 0;
+ }
+ 
++void rt_hw_scondary_interrupt_init(void)
++{
++    plic_set_threshold(0);
++    set_csr(mie, MIP_MEIP);
++}
++
+ /**
+  * This function will initialize hardware interrupt
+  */
+@@ -189,7 +195,9 @@ void handle_trap(rt_size_t xcause,rt_size_t xtval,rt_size_t xepc,struct rt_hw_st
+         {
+             case IRQ_M_SOFT:
+                 {
+-
++                    uint32_t hart = (uint32_t)read_csr(mhartid);
++                    *(volatile uint32_t *)(0x02000000UL + 4UL * hart) = 0u;
++                    rt_scheduler_ipi_handler(0, RT_NULL);
+                 }
+                 break;
+             case IRQ_M_TIMER:
+@@ -281,5 +289,7 @@ void handle_trap(rt_size_t xcause,rt_size_t xtval,rt_size_t xepc,struct rt_hw_st
+ #endif
+         while(1);
+     }
++#ifndef RT_USING_SMP
+     rt_hw_interrupt_enable(0);
++#endif
+ }
+diff --git a/libcpu/risc-v/virt64/startup_gcc.S b/libcpu/risc-v/virt64/startup_gcc.S
+index 9c12b6dd..b4388f45 100644
+--- a/libcpu/risc-v/virt64/startup_gcc.S
++++ b/libcpu/risc-v/virt64/startup_gcc.S
+@@ -8,6 +8,7 @@
+  * 2018/10/01     Bernard      The first version
+  * 2018/12/27     Jesven       Add SMP support
+  * 2020/6/12      Xim          Port to QEMU and remove SMP support
++ * 2026/01/01     GDR          Per-hart stacks and secondary hart bring-up
+  */
+ 
+ #define XSTATUS_FS         (3 << 13) /* initial state of FPU, clear to disable */
+@@ -26,13 +27,7 @@ _start:
+   mv t1, a0                         # get hartid in S-mode frome a0 register
+   sw t1, (t0)                       # store t1 register low 4 bits in memory address which is stored in t0
+ #else
+-  # setup stacks per hart
+-  csrr t0, mhartid                  # read current hart id
+-  slli t0, t0, 10                   # shift left the hart id by 1024
+-
+-  # park harts with id != 0
+   csrr a0, mhartid                  # read current hart id
+-  bnez a0, park                     # if we're not on the hart 0
+ #endif
+ 
+   csrw SRC_XIE, 0                   # clear Interrupt Registers
+@@ -54,12 +49,37 @@ _start:
+   la gp, __global_pointer$
+ .option pop
+ 
++  /* setup stacks per hart: sp = (mhartid + 1) * __STACKSIZE__ + __stack_start__ */
+   la   sp, __stack_start__
+-  li   t0, __STACKSIZE__
+-  add  sp, sp, t0
++  addi t1, a0, 1
++  li   t2, __STACKSIZE__
++  mul  t1, t1, t2
++  add  sp, sp, t1
+   csrw SRC_XSCRATCH, sp
++
++#ifdef RISCV_S_MODE
+   j primary_cpu_entry
++#else
++  bnez a0, secondary_cpu_entry
++  tail primary_cpu_entry
++#endif
++
++secondary_cpu_entry:
++#ifdef RT_USING_SMP
++  la a0, secondary_boot_flag
++  ld a0, 0(a0)
++  li a1, 0xa55a
++  beq a0, a1, 1f
++#endif
++  j secondary_cpu_entry
++
++#ifdef RT_USING_SMP
++1:
++  tail secondary_cpu_c_start
++#endif
+ 
+-park:
+-    wfi
+-    j park
++.data
++.global secondary_boot_flag
++.align 3
++secondary_boot_flag:
++    .dword 0
+diff --git a/libcpu/risc-v/virt64/tick.h b/libcpu/risc-v/virt64/tick.h
+index c5a55cf1..033ab8ac 100644
+--- a/libcpu/risc-v/virt64/tick.h
++++ b/libcpu/risc-v/virt64/tick.h
+@@ -13,7 +13,7 @@
+ 
+ //ask the CLINT for a timer interrupt.
+ #define CLINT                   (0x2000000L)
+-#define CLINT_MTIMECMP(hartid)  (CLINT + 0x4000 + 4*(hartid))
++#define CLINT_MTIMECMP(hartid)  (CLINT + 0x4000 + 8*(hartid))
+ #define CLINT_MTIME             (CLINT + 0xBFF8)            // cycles since boot.
+ 
+ int tick_isr(void);

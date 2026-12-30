@@ -1,4 +1,4 @@
-"""Live dual-core SMP assertions for RT-Thread Armv7-A (QEMU vexpress-a9 -smp 2)."""
+"""Live dual-core SMP assertions for RT-Thread Armv7-A and RV64 (QEMU -smp 2)."""
 
 from __future__ import annotations
 
@@ -12,9 +12,12 @@ SPEC = load_integration_spec()
 
 pytestmark = pytest.mark.skipif(
     SPEC.rtos != "rtthread"
-    or SPEC.target != "cortex-a9"
-    or SPEC.config_variant != "smp",
-    reason="requires the RT-Thread cortex-a9 SMP (-smp 2) QEMU lane",
+    or SPEC.config_variant != "smp"
+    or not (
+        SPEC.target == "cortex-a9"
+        or (SPEC.target == "rv64" and SPEC.version == "4.1.1")
+    ),
+    reason="requires the RT-Thread cortex-a9 or rv64 4.1.1 SMP (-smp 2) QEMU lane",
 )
 
 

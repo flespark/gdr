@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -21,9 +22,11 @@ from core.elf import (
     CodeSymbol,
     ElfImage,
     ElfSection,
+    Reader,
 )
 from core.stack_frame_parser import StackContextSelection
 from rtthread.adapter import Thread
+from rtthread.backtrace import riscv_smp_seed as smp_seed
 from rtthread.backtrace.riscv_scheduler_switch import (
     RiscvSchedulerStage,
     build_riscv_profile,
@@ -40,6 +43,10 @@ from rtthread.backtrace.unwind import (
 )
 from rtthread.layout import RT_THREAD_STACK_FILL, RtConfig, build_layouts
 from tests.unit.core.oracle_support import attributes_blob
+from tests.unit.rtthread.test_riscv_scheduler_switch import (
+    _smp_profile_base,
+    _synthetic_rtthread_smp_elf,
+)
 
 _TEXT_BASE = 0x80000000
 _FLAG_ADDR = 0x80013000
@@ -1029,6 +1036,9 @@ def test_rtthread_riscv_bridge_routes_current_and_pending_trap_owner(monkeypatch
             "rt_interrupt_nest": state["nest"],
         }.get(expr),
     )
+    _patch_gdb_read(monkeypatch, "read_irq_switch_flag", lambda: state["flag"])
+    _patch_gdb_read(monkeypatch, "read_irq_nest", lambda: state["nest"])
+    monkeypatch.setattr(unwind_context, "selected_cpu_id", lambda: 0)
     _patch_gdb_read(monkeypatch, "read_bytes", mem.read)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)
@@ -4145,3 +4155,4582 @@ def test_build_riscv_stage_seed_deferred_mepc_fpu_nest_limits():
     assert isinstance(mret_seed, SchedulerSeed)
     assert mret_seed.owner == "new" and mret_seed.seed.source == "unstarted"
     assert mret_seed.seed.sp == restored_sp
+
+
+# ---------------------------------------------------------------------------
+# RT-Thread RISC-V SMP scheduler and signal seeding
+# ---------------------------------------------------------------------------
+
+
+def _req(value: int | None) -> int:
+    assert value is not None
+    return value
+
+
+def _smp_selection(xlen: int = 64, *, fpu: bool = False) -> StackContextSelection:
+    if fpu:
+        return StackContextSelection("riscv64", "riscv", RISCV64_FPU_D, "ok")
+    if xlen == 64:
+        return StackContextSelection("riscv64", "riscv", RISCV64_INTEGER, "ok")
+    return StackContextSelection("riscv32", "riscv", RISCV32_INTEGER, "ok")
+
+
+def _smp_stage(profile, name: str) -> RiscvSchedulerStage:
+    stage = next((item for item in profile.stages.values() if item.name == name), None)
+    assert stage is not None, name
+    return stage
+
+
+def _smp_meta(profile, *, row_override=None, signal_row=None):
+    rows = [
+        (
+            profile.cpus_lock_restore_span[0],
+            profile.cpus_lock_restore_span[1],
+            row_override if row_override is not None else CfiRow(CfaRule(2, 0)),
+        ),
+        (
+            profile.irq_switch_span[0],
+            profile.irq_switch_span[1],
+            CfiRow(
+                CfaRule(2, 16),
+                {
+                    1: RegisterRule("offset", -8),
+                    8: RegisterRule("offset", -16),
+                },
+            ),
+        ),
+    ]
+    if profile.signal_check_span is not None:
+        rows.append(
+            (
+                profile.signal_check_span[0],
+                profile.signal_check_span[1],
+                signal_row
+                if signal_row is not None
+                else CfiRow(
+                    CfaRule(2, 32),
+                    {1: RegisterRule("offset", -8)},
+                ),
+            )
+        )
+    return UnwindMetadata(
+        elf=profile_elf(profile),
+        arch="riscv",
+        cfi_tables=(CfiTable.from_rows(rows, return_register=1, address_size=8),),
+        ehabi=None,
+        return_register=1,
+        frame_pointer_register=8,
+    )
+
+
+def profile_elf(profile):
+    # The synthetic SMP ELF has fixed layout; retrieve it via the cached fixture.
+    return _synthetic_rtthread_smp_elf(
+        xlen=profile.xlen,
+        signals=profile.has_signal_check,
+        fpu_reg_size=profile.fpu_bytes // 32 if profile.fpu_bytes else 0,
+    )
+
+
+def _smp_run(
+    profile,
+    sel,
+    stage,
+    *,
+    snap,
+    thread_addr=_OLD_ADDR,
+    thread_sp=_OLD_SP,
+    thread_entry: int | None = _OLD_ENTRY,
+    current_addr: int | None = _OLD_ADDR,
+    low=None,
+    high=None,
+    sp_offset=_SP_OFFSET,
+    metadata=None,
+    irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+    thread_oncpu: int | None = 0,
+    selected_hart: int = 0,
+    read: Reader | None = None,
+):
+    inferred = {
+        _OLD_ADDR: (_OLD_LOW, _OLD_HIGH),
+        _NEW_ADDR: (_NEW_LOW, _NEW_HIGH),
+        _OTHER_ADDR: (_OTHER_LOW, _OTHER_HIGH),
+    }.get(thread_addr)
+    if low is None:
+        low = inferred[0] if inferred is not None else _OLD_LOW
+    if high is None:
+        high = inferred[1] if inferred is not None else _OLD_HIGH
+    out = build_riscv_stage_seed(
+        profile,
+        sel,
+        stage,
+        flag_value=None,
+        from_ptr=None,
+        to_ptr=None,
+        sp_offset=sp_offset,
+        thread_addr=thread_addr,
+        thread_sp=thread_sp,
+        thread_entry=thread_entry,
+        current_addr=current_addr,
+        low=low,
+        high=high,
+        endian="little",
+        read=cast(Reader, read),
+        snapshot=snap,
+        irq_bounds=irq_bounds,
+        metadata=metadata,
+        thread_oncpu=thread_oncpu,
+        selected_hart=selected_hart,
+    )
+    if isinstance(out, SchedulerSeed):
+        stage_name = stage.name if stage is not None else ""
+        assert out.stage == stage_name
+        assert out.owner in {"old", "new", "other"}
+        assert out.evidence == (
+            f"stage={stage_name} seed={stage.seed if stage else ''} "
+            f"pc={snap.pc:#x} profile={profile.profile_id}@{profile.fingerprint} "
+            f"sp={snap.sp:#x} mcause={snap.mcause:#x} mepc={snap.mepc:#x}"
+        )
+        assert out.seed.source in {"current", "saved", "unstarted"}
+        assert out.seed.pc >= 0 and out.seed.sp > 0
+        assert out.seed.regs is not None
+        if out.seed.root_reason != "signal-entry":
+            expected_root = (thread_entry & ~1) if thread_entry else None
+            assert out.seed.root_pc == expected_root
+        if out.owner == "old" and out.stage in {
+            "trap-entry",
+            "trap-dispatch",
+            "trap-prologue-fpu-saving",
+            "trap-prologue-saving",
+            "context-switch-entry",
+            "context-switch-fpu-saving",
+            "context-switch-saving",
+        }:
+            assert out.seed.source == "current"
+        assert out.seed.regs[2] == out.seed.sp
+    return out
+
+
+def _smp_snap(
+    profile, pc, *, sp, regs=None, mepc=_OLD_LEAF + 8, mcause=None, mstatus=None
+):
+    base = {reg: 0x2000 + reg for reg in range(1, 32)}
+    base[2] = sp
+    if regs:
+        base.update(regs)
+    return RiscvSnapshot(
+        xlen=profile.xlen,
+        pc=pc,
+        sp=sp,
+        mstatus=MSTATUS_MPP_MACHINE | 0x80 if mstatus is None else mstatus,
+        mcause=((1 << (profile.xlen - 1)) | 7) if mcause is None else mcause,
+        mepc=mepc,
+        mtvec=profile.trap_start,
+        registers=base,
+    )
+
+
+def test_rtthread_riscv_smp_seed_switch_to_stages():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    mem.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx.fill_word, unstarted=True
+    )
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    entry = _smp_stage(p, "switch-to-entry")
+    loaded = _smp_stage(p, "switch-to-sp-loaded")
+    snap_entry = _smp_snap(
+        p,
+        entry.pc,
+        sp=_OLD_SP,
+        regs={10: _NEW_ADDR + _SP_OFFSET, 11: _NEW_ADDR},
+    )
+    out = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=snap_entry,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=None,
+        read=mem.read,
+    )
+    assert isinstance(out, SchedulerSeed)
+    assert out.owner == "new" and out.seed.source == "unstarted"
+    assert out.seed.pc == _NEW_ENTRY
+    # Other thread at entry follows its saved frame.
+    out_other = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=snap_entry,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        thread_entry=_OTHER_ENTRY,
+        current_addr=None,
+        read=mem.read,
+    )
+    assert isinstance(out_other, SchedulerSeed) and out_other.owner == "other"
+    # Identity hit with a mismatched a1 / oncpu refuses.
+    bad_a1 = _smp_snap(
+        p, entry.pc, sp=_OLD_SP, regs={10: _NEW_ADDR + _SP_OFFSET, 11: 0}
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=bad_a1,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=snap_entry,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=None,
+            thread_oncpu=1,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    # Unreadable saved frame.
+    assert _smp_run(
+        p,
+        sel,
+        entry,
+        snap=snap_entry,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_OTHER_SP,
+        thread_entry=_OTHER_ENTRY,
+        current_addr=None,
+        read=lambda *_a: None,
+    ) in ("saved-context-unreadable", "no-saved-context")
+
+    snap_loaded = _smp_snap(
+        p,
+        loaded.pc,
+        sp=_NEW_SP,
+        regs={10: _NEW_ADDR + _SP_OFFSET, 11: _NEW_ADDR},
+    )
+    out_loaded = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_loaded,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=None,
+        read=mem.read,
+    )
+    assert isinstance(out_loaded, SchedulerSeed) and out_loaded.owner == "new"
+    # Other thread at sp-loaded.
+    assert isinstance(
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=snap_loaded,
+            thread_addr=_OTHER_ADDR,
+            thread_sp=_OTHER_SP,
+            thread_entry=_OTHER_ENTRY,
+            current_addr=None,
+            read=mem.read,
+        ),
+        SchedulerSeed,
+    )
+    # sp mismatch with identity hit / unnamed sp-matched frame.
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=_smp_snap(
+                p,
+                loaded.pc,
+                sp=_OTHER_SP,
+                regs={10: _NEW_ADDR + _SP_OFFSET, 11: _NEW_ADDR},
+            ),
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=_smp_snap(p, loaded.pc, sp=_NEW_SP, regs={10: 0, 11: 0}),
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=snap_loaded,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=None,
+            thread_oncpu=1,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=_smp_snap(p, loaded.pc, sp=_NEW_SP, regs={10: 0, 11: 0}),
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    # sp-loaded with sp match but a0/a1 not naming the thread.
+    no_name = _smp_snap(p, loaded.pc, sp=_NEW_SP, regs={10: 0, 11: 0})
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=no_name,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    named = _smp_snap(p, loaded.pc, sp=_NEW_SP, regs={10: _NEW_ADDR, 11: 0})
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=named,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            thread_entry=_NEW_ENTRY,
+            current_addr=None,
+            read=lambda *_a: None,
+        )
+        == "no-saved-context"
+    )
+
+
+def test_rtthread_riscv_smp_seed_context_switch_stages():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    frame = p.frame_bytes
+    old_live_sp = _OLD_SP + frame
+    mem.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word)
+    mem.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx.fill_word, unstarted=True
+    )
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    entry = _smp_stage(p, "context-switch-entry")
+    saving = p.stages[p.switch_load_to_pc]
+    loaded = _smp_stage(p, "context-switch-sp-loaded")
+    snap_entry = _smp_snap(
+        p,
+        entry.pc,
+        sp=old_live_sp,
+        regs={
+            1: _OLD_LEAF + 8,
+            10: _OLD_ADDR + _SP_OFFSET,
+            11: _NEW_ADDR + _SP_OFFSET,
+            12: _NEW_ADDR,
+        },
+    )
+    out = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=snap_entry,
+        thread_addr=_OLD_ADDR,
+        thread_sp=old_live_sp,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out, SchedulerSeed)
+    assert out.owner == "old" and out.seed.source == "current"
+    assert out.seed.sp == old_live_sp
+    # Missing live registers.
+    subset = _smp_snap(
+        p,
+        entry.pc,
+        sp=old_live_sp,
+        regs={1: _OLD_LEAF + 8, 10: _OLD_ADDR + _SP_OFFSET, 12: _NEW_ADDR},
+    )
+    subset.registers.pop(5, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=subset,
+            thread_addr=_OLD_ADDR,
+            thread_sp=old_live_sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    # Outgoing identity mismatches.
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=snap_entry,
+            thread_addr=_OLD_ADDR,
+            thread_sp=old_live_sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        is not None
+    )
+    bad_a0 = _smp_snap(
+        p,
+        entry.pc,
+        sp=old_live_sp,
+        regs={1: _OLD_LEAF + 8, 10: 0, 11: _NEW_ADDR + _SP_OFFSET, 12: _NEW_ADDR},
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=bad_a0,
+            thread_addr=_OLD_ADDR,
+            thread_sp=old_live_sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=snap_entry,
+            thread_addr=_OLD_ADDR,
+            thread_sp=old_live_sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_SP,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    # Outgoing frame slot read branch (at store pc with live regs fallback).
+    store_stage = RiscvSchedulerStage(
+        "context-switch-saving",
+        "old",
+        "live-prologue",
+        p.switch_store_from_pc,
+        "rt_hw_context_switch",
+        "saving before store",
+    )
+    snap_store = _smp_snap(
+        p,
+        p.switch_store_from_pc,
+        sp=old_live_sp,
+        regs={
+            1: _OLD_LEAF + 8,
+            10: _OLD_ADDR + _SP_OFFSET,
+            11: _NEW_ADDR + _SP_OFFSET,
+            12: _NEW_ADDR,
+        },
+    )
+    out_store = _smp_run(
+        p,
+        sel,
+        store_stage,
+        snap=snap_store,
+        thread_addr=_OLD_ADDR,
+        thread_sp=old_live_sp,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_store, SchedulerSeed) and out_store.owner == "old"
+    # Saving stage reads slots from memory and requires a nonzero return pc.
+    snap_save = _smp_snap(
+        p,
+        saving.pc,
+        sp=_OLD_SP,
+        regs={10: 0, 11: _NEW_ADDR + _SP_OFFSET, 12: _NEW_ADDR},
+    )
+    out_save = _smp_run(
+        p,
+        sel,
+        saving,
+        snap=snap_save,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_save, SchedulerSeed) and out_save.seed.pc == _OLD_ENTRY + 12
+    no_ra = _Mem(8)
+    no_ra.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=0, fill=ctx.fill_word)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            saving,
+            snap=snap_save,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=no_ra.read,
+        )
+        == "scheduler-save-window-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            saving,
+            snap=snap_save,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=lambda *_a: None,
+        )
+        == "saved-context-unreadable"
+    )
+    # Entry ret_pc zero.
+    zero_ret = _smp_snap(
+        p,
+        entry.pc,
+        sp=old_live_sp,
+        regs={1: 0, 10: _OLD_ADDR + _SP_OFFSET, 12: _NEW_ADDR},
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=zero_ret,
+            thread_addr=_OLD_ADDR,
+            thread_sp=old_live_sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-save-window-inconsistent"
+    )
+    # Entry with a1 pointing to the same thread.
+    same_a1 = _smp_snap(
+        p,
+        entry.pc,
+        sp=old_live_sp,
+        regs={
+            1: _OLD_LEAF + 8,
+            10: _OLD_ADDR + _SP_OFFSET,
+            11: _OLD_ADDR + _SP_OFFSET,
+            12: _NEW_ADDR,
+        },
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=same_a1,
+            thread_addr=_OLD_ADDR,
+            thread_sp=old_live_sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+
+    # Pre-load non-current thread (incoming to_thread identified by a2).
+    pre = _smp_snap(
+        p,
+        saving.pc,
+        sp=old_live_sp,
+        regs={1: _OLD_LEAF + 8, 10: 0, 11: _NEW_ADDR + _SP_OFFSET, 12: _NEW_ADDR},
+    )
+    out_new = _smp_run(
+        p,
+        sel,
+        saving,
+        snap=pre,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_new, SchedulerSeed)
+    assert out_new.owner == "new" and out_new.seed.source == "unstarted"
+    no_a2 = _smp_snap(
+        p, saving.pc, sp=old_live_sp, regs={10: 0, 11: _NEW_ADDR + _SP_OFFSET}
+    )
+    no_a2.registers.pop(12, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            saving,
+            snap=no_a2,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    assert isinstance(
+        _smp_run(
+            p,
+            sel,
+            saving,
+            snap=pre,
+            thread_addr=_OTHER_ADDR,
+            thread_sp=_OTHER_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        ),
+        SchedulerSeed,
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            saving,
+            snap=pre,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            thread_oncpu=1,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert _smp_run(
+        p,
+        sel,
+        saving,
+        snap=pre,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    ) in ("saved-context-unreadable", "no-saved-context")
+
+    # Post-load context-switch-sp-loaded.
+    snap_loaded = _smp_snap(
+        p,
+        loaded.pc,
+        sp=_NEW_SP,
+        regs={10: _NEW_ADDR, 11: _OLD_ADDR + _SP_OFFSET, 12: _NEW_ADDR},
+    )
+    out_loaded = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_loaded,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_loaded, SchedulerSeed) and out_loaded.owner == "new"
+    # Old thread is reported as saved/other.
+    out_old_saved = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_loaded,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_old_saved, SchedulerSeed) and out_old_saved.owner == "other"
+    # Other thread with no identity.
+    out_other = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_loaded,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_other, SchedulerSeed) and out_other.owner == "other"
+    # Candidate via oncpu + sp only (a0/a2 mismatched).
+    snap_cpu = _smp_snap(
+        p,
+        loaded.pc,
+        sp=_NEW_SP,
+        regs={10: 0, 12: 0},
+    )
+    out_cpu = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_cpu,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_cpu, SchedulerSeed) and out_cpu.owner == "new"
+    # Candidate with sp mismatch.
+    snap_mismatch = _smp_snap(
+        p,
+        loaded.pc,
+        sp=_OTHER_SP,
+        regs={10: _NEW_ADDR, 12: _NEW_ADDR},
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=snap_mismatch,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=snap_loaded,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            thread_oncpu=1,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=_smp_snap(
+                p,
+                loaded.pc,
+                sp=_NEW_SP,
+                regs={10: 0, 11: _OLD_ADDR + _SP_OFFSET, 13: _NEW_ADDR},
+            ),
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            read=lambda *_a: None,
+        )
+        == "no-saved-context"
+    )
+
+
+def test_rtthread_riscv_smp_seed_fpu_context_switch_stage():
+    _elf, p = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    sel = _smp_selection(64, fpu=True)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    # FPU-saving stage: live GPRs before integer save; sp includes only FPU block.
+    stage = _smp_stage(p, "context-switch-fpu-saving")
+    sp = _OLD_HIGH - 0x200
+    mem.write_frame(
+        _OLD_HIGH - 0x400, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    snap = _smp_snap(
+        p,
+        stage.pc,
+        sp=sp,
+        regs={
+            1: _OLD_LEAF + 8,
+            10: _OLD_ADDR + _SP_OFFSET,
+            11: _NEW_ADDR + _SP_OFFSET,
+            12: _NEW_ADDR,
+        },
+    )
+    out = _smp_run(
+        p,
+        sel,
+        stage,
+        snap=snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=sp,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        low=sp - 0x100,
+        high=sp + 0x400,
+    )
+    assert isinstance(out, SchedulerSeed)
+    assert out.owner == "old" and out.seed.sp == sp + p.fpu_bytes
+
+
+def test_rtthread_riscv_smp_seed_switch_interrupt_stages():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    mem.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word)
+    mem.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx.fill_word, unstarted=True
+    )
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    before = _smp_stage(p, "switch-interrupt-before-load")
+    loaded = _smp_stage(p, "switch-interrupt-sp-loaded")
+    snap_before = _smp_snap(
+        p,
+        before.pc,
+        sp=_OLD_SP + 0x40,
+        regs={
+            10: _OLD_SP,
+            11: _OLD_ADDR + _SP_OFFSET,
+            12: _NEW_ADDR + _SP_OFFSET,
+            13: _NEW_ADDR,
+        },
+    )
+    out_old = _smp_run(
+        p,
+        sel,
+        before,
+        snap=snap_before,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_old, SchedulerSeed)
+    assert out_old.owner == "old" and out_old.seed.pc == _OLD_LEAF + 8
+    # Before-load missing arguments.
+    no_args = _smp_snap(p, before.pc, sp=_OLD_SP + 0x40, regs={13: _NEW_ADDR})
+    no_args.registers.pop(10, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            before,
+            snap=no_args,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    # a1 mismatch / a3 equals current thread / frame outside stack.
+    bad_a1 = _smp_snap(
+        p,
+        before.pc,
+        sp=_OLD_SP + 0x40,
+        regs={10: _OLD_SP, 11: 0, 13: _NEW_ADDR},
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            before,
+            snap=bad_a1,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    same_to = _smp_snap(
+        p,
+        before.pc,
+        sp=_OLD_SP + 0x40,
+        regs={10: _OLD_SP, 11: _OLD_ADDR + _SP_OFFSET, 13: _OLD_ADDR},
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            before,
+            snap=same_to,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    outside = _smp_snap(
+        p,
+        before.pc,
+        sp=_OLD_SP + 0x40,
+        regs={10: _OLD_LOW - 0x100, 11: _OLD_ADDR + _SP_OFFSET, 13: _NEW_ADDR},
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            before,
+            snap=outside,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    # New thread at before-load.
+    no_a3 = _smp_snap(
+        p,
+        before.pc,
+        sp=_OLD_SP + 0x40,
+        regs={10: _OLD_SP, 11: _OLD_ADDR + _SP_OFFSET},
+    )
+    no_a3.registers.pop(13, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            before,
+            snap=no_a3,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    assert isinstance(
+        _smp_run(
+            p,
+            sel,
+            before,
+            snap=snap_before,
+            thread_addr=_OTHER_ADDR,
+            thread_sp=_OTHER_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        ),
+        SchedulerSeed,
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            before,
+            snap=snap_before,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            thread_oncpu=1,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_new_before = _smp_run(
+        p,
+        sel,
+        before,
+        snap=snap_before,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_new_before, SchedulerSeed) and out_new_before.owner == "new"
+
+    # sp-loaded transitions.
+    snap_loaded = _smp_snap(
+        p,
+        loaded.pc,
+        sp=_NEW_SP,
+        regs={10: _OLD_SP, 11: _OLD_ADDR + _SP_OFFSET, 13: _NEW_ADDR},
+    )
+    out_loaded = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_loaded,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_loaded, SchedulerSeed) and out_loaded.owner == "new"
+    out_old_loaded = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_loaded,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_old_loaded, SchedulerSeed) and out_old_loaded.owner == "other"
+    out_other_loaded = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_loaded,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_other_loaded, SchedulerSeed)
+    snap_cpu = _smp_snap(p, loaded.pc, sp=_NEW_SP, regs={10: 0, 13: 0})
+    out_cpu = _smp_run(
+        p,
+        sel,
+        loaded,
+        snap=snap_cpu,
+        thread_addr=_NEW_ADDR,
+        thread_sp=_NEW_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_cpu, SchedulerSeed) and out_cpu.owner == "new"
+    snap_mis = _smp_snap(p, loaded.pc, sp=_OTHER_SP, regs={10: 0, 13: _NEW_ADDR})
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=snap_mis,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=snap_loaded,
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            thread_oncpu=1,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            loaded,
+            snap=_smp_snap(
+                p,
+                loaded.pc,
+                sp=_NEW_SP,
+                regs={10: 0, 11: _OLD_ADDR + _SP_OFFSET, 13: _NEW_ADDR},
+            ),
+            thread_addr=_NEW_ADDR,
+            thread_sp=_NEW_SP,
+            current_addr=_OLD_ADDR,
+            read=lambda *_a: None,
+        )
+        == "no-saved-context"
+    )
+
+
+def test_rtthread_riscv_smp_seed_trap_stages():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    mem.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word)
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    entry = _smp_stage(p, "trap-entry")
+    dispatch = _smp_stage(p, "trap-dispatch")
+    prologue = _smp_stage(p, "trap-prologue-saving")
+    epilogue = _smp_stage(p, "trap-epilogue-irq-switch")
+
+    # trap-entry and trap-dispatch.
+    snap_entry = _smp_snap(p, entry.pc, sp=_OLD_SP)
+    out_entry = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=snap_entry,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_entry, SchedulerSeed)
+    assert out_entry.owner == "old" and out_entry.seed.pc == _OLD_LEAF + 8
+    snap_dispatch = _smp_snap(p, dispatch.pc, sp=_IRQ_SP)
+    out_dispatch = _smp_run(
+        p,
+        sel,
+        dispatch,
+        snap=snap_dispatch,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        read=mem.read,
+    )
+    assert isinstance(out_dispatch, SchedulerSeed) and out_dispatch.owner == "old"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch,
+            snap=snap_dispatch,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            irq_bounds=None,
+            read=mem.read,
+        )
+        == "exception-stack-bounds-unavailable"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch,
+            snap=snap_dispatch,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            irq_bounds=(_IRQ_LOW, _IRQ_LOW + 16),
+            read=mem.read,
+        )
+        == "exception-stack-outside-bounds"
+    )
+    bad_cause = _smp_snap(p, entry.pc, sp=_OLD_SP, mcause=(1 << 63) | 5)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=bad_cause,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "exception-number-unverified"
+    )
+    sync_fault = _smp_snap(p, entry.pc, sp=_OLD_SP, mcause=5)
+    out_fault = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=sync_fault,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_fault, SchedulerSeed) and out_fault.fault is not None
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=snap_entry,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_other = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=snap_entry,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_other, SchedulerSeed) and out_other.owner == "other"
+    subset = _smp_snap(p, entry.pc, sp=_OLD_SP)
+    subset.registers.pop(5, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry,
+            snap=subset,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    for bad_mepc in (0, _OLD_LEAF + 9):
+        assert (
+            _smp_run(
+                p,
+                sel,
+                entry,
+                snap=_smp_snap(p, entry.pc, sp=_OLD_SP, mepc=bad_mepc),
+                thread_addr=_OLD_ADDR,
+                thread_sp=_OLD_SP,
+                current_addr=_OLD_ADDR,
+                read=mem.read,
+            )
+            == "exception-context-unproven"
+        )
+
+    # trap-prologue-saving before and after mv s0, sp.
+    snap_pro = _smp_snap(p, prologue.pc, sp=_OLD_SP)
+    out_pro = _smp_run(
+        p,
+        sel,
+        prologue,
+        snap=snap_pro,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_pro, SchedulerSeed)
+    assert out_pro.seed.pc == _OLD_LEAF + 8
+    assert (
+        _smp_run(
+            p,
+            sel,
+            prologue,
+            snap=snap_pro,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_pro_other = _smp_run(
+        p,
+        sel,
+        prologue,
+        snap=snap_pro,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_pro_other, SchedulerSeed) and out_pro_other.owner == "other"
+    outside_pro = _smp_snap(p, prologue.pc, sp=_OLD_LOW - 0x100)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            prologue,
+            snap=outside_pro,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    subset_pro = _smp_snap(p, prologue.pc, sp=_OLD_SP)
+    subset_pro.registers.pop(9, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            prologue,
+            snap=subset_pro,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            prologue,
+            snap=_smp_snap(p, prologue.pc, sp=_OLD_SP, mepc=0),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            prologue,
+            snap=_smp_snap(p, prologue.pc, sp=_OLD_SP, mcause=8),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "exception-frame-type-unproven"
+    )
+    late_stage = p.stages[p.trap_call_start - 4]
+    trap_base = _OLD_SP
+    trap_mem = _Mem(8)
+    trap_mem.write_frame(
+        trap_base, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    snap_late = _smp_snap(p, late_stage.pc, sp=_IRQ_SP, regs={8: trap_base}, mcause=5)
+    out_late = _smp_run(
+        p,
+        sel,
+        late_stage,
+        snap=snap_late,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=trap_mem.read,
+    )
+    assert isinstance(out_late, SchedulerSeed)
+    assert out_late.seed.sp == trap_base + p.frame_bytes
+    assert out_late.fault is not None
+    no_s0 = _smp_snap(p, late_stage.pc, sp=_IRQ_SP)
+    no_s0.registers.pop(8, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            late_stage,
+            snap=no_s0,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=trap_mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            late_stage,
+            snap=_smp_snap(p, late_stage.pc, sp=_IRQ_SP, regs={8: _OLD_LOW - 0x20}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=trap_mem.read,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            late_stage,
+            snap=snap_late,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=lambda *_a: None,
+        )
+        == "saved-context-unreadable"
+    )
+
+    # trap-epilogue-irq-switch before and after sp restore.
+    snap_ep = _smp_snap(p, epilogue.pc, sp=_IRQ_SP, regs={8: trap_base})
+    out_ep = _smp_run(
+        p,
+        sel,
+        epilogue,
+        snap=snap_ep,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=trap_mem.read,
+    )
+    assert isinstance(out_ep, SchedulerSeed) and out_ep.owner == "old"
+    assert out_ep.seed.pc == _OLD_LEAF + 8
+    assert (
+        _smp_run(
+            p,
+            sel,
+            epilogue,
+            snap=snap_ep,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=trap_mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_ep_other = _smp_run(
+        p,
+        sel,
+        epilogue,
+        snap=snap_ep,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_ep_other, SchedulerSeed) and out_ep_other.owner == "other"
+    no_s0 = _smp_snap(p, epilogue.pc, sp=_IRQ_SP)
+    no_s0.registers.pop(8, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            epilogue,
+            snap=no_s0,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=trap_mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            epilogue,
+            snap=_smp_snap(p, epilogue.pc, sp=_IRQ_SP, regs={8: _OLD_LOW - 4}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=trap_mem.read,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    late_ep_pc = p.trap_irq_switch_call_pc
+    assert late_ep_pc is not None
+    late_ep = p.stages[late_ep_pc]
+    assert (
+        _smp_run(
+            p,
+            sel,
+            late_ep,
+            snap=_smp_snap(p, late_ep.pc, sp=_IRQ_SP, regs={8: trap_base}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=trap_mem.read,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    snap_late_ep = _smp_snap(p, late_ep.pc, sp=trap_base, regs={8: trap_base})
+    assert isinstance(
+        _smp_run(
+            p,
+            sel,
+            late_ep,
+            snap=snap_late_ep,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=trap_mem.read,
+        ),
+        SchedulerSeed,
+    )
+
+
+def test_rtthread_riscv_smp_seed_trap_fpu_prologue_stage():
+    _elf, p = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    sel = _smp_selection(64, fpu=True)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    sp = _OLD_HIGH - 0x200
+    mem.write_frame(
+        _OLD_HIGH - 0x300, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    stage = _smp_stage(p, "trap-prologue-fpu-saving")
+    snap = _smp_snap(p, stage.pc, sp=sp)
+    out = _smp_run(
+        p,
+        sel,
+        stage,
+        snap=snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=sp,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        low=sp - 0x100,
+        high=_OLD_HIGH,
+    )
+    assert isinstance(out, SchedulerSeed)
+    assert out.owner == "old" and out.seed.sp == sp + p.fpu_bytes
+    assert (
+        _smp_run(
+            p,
+            sel,
+            stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=sp,
+            current_addr=None,
+            read=mem.read,
+            low=sp - 0x100,
+            high=_OLD_HIGH,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_other = _smp_run(
+        p,
+        sel,
+        stage,
+        snap=snap,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_other, SchedulerSeed) and out_other.owner == "other"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            low=sp - 0x100,
+            high=sp + 4,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            stage,
+            snap=_smp_snap(p, stage.pc, sp=sp, mepc=0),
+            thread_addr=_OLD_ADDR,
+            thread_sp=sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            low=sp - 0x100,
+            high=_OLD_HIGH,
+        )
+        == "exception-context-unproven"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            stage,
+            snap=_smp_snap(p, stage.pc, sp=sp, mcause=8),
+            thread_addr=_OLD_ADDR,
+            thread_sp=sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            low=sp - 0x100,
+            high=_OLD_HIGH,
+        )
+        == "exception-frame-type-unproven"
+    )
+    subset = _smp_snap(p, stage.pc, sp=sp)
+    subset.registers.pop(5, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            stage,
+            snap=subset,
+            thread_addr=_OLD_ADDR,
+            thread_sp=sp,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            low=sp - 0x100,
+            high=_OLD_HIGH,
+        )
+        == "live-registers-unavailable"
+    )
+
+
+def test_rtthread_riscv_smp_seed_cfi_helper_and_irq_dispatch_stages():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    meta = _smp_meta(p)
+    mem = _Mem(8)
+    frame_base = _OLD_SP
+    mem.write_frame(
+        frame_base, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    # CFI linkage for irq-switch-dispatch.
+    dispatch_pc = p.irq_switch_span[0] + 4
+    dispatch_stage = RiscvSchedulerStage(
+        "irq-switch-dispatch",
+        "old",
+        "epilogue-from",
+        dispatch_pc,
+        "rt_scheduler_do_irq_switch",
+        "dispatch",
+    )
+    snap_sp = frame_base - 16
+    mem.words[snap_sp] = frame_base
+    mem.words[frame_base - 8] = _req(p.trap_irq_switch_return_pc)
+    snap = _smp_snap(
+        p, dispatch_pc, sp=snap_sp, regs={8: frame_base, 1: p.trap_irq_switch_return_pc}
+    )
+    out = _smp_run(
+        p,
+        sel,
+        dispatch_stage,
+        snap=snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        metadata=meta,
+    )
+    assert isinstance(out, SchedulerSeed)
+    assert out.owner == "old" and out.seed.pc == _OLD_LEAF + 8
+    # Failure branches.
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch_stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+    out_other = _smp_run(
+        p,
+        sel,
+        dispatch_stage,
+        snap=snap,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        metadata=meta,
+    )
+    assert isinstance(out_other, SchedulerSeed) and out_other.owner == "other"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch_stage,
+            snap=_smp_snap(p, dispatch_pc, sp=_OLD_LOW - 8),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch_stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=None,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+    wrong_ret = _Mem(8)
+    wrong_ret.words[snap_sp] = frame_base
+    wrong_ret.words[frame_base - 8] = _OLD_LEAF
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch_stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=wrong_ret.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+    bad_s0 = _Mem(8)
+    bad_s0.words[snap_sp] = frame_base + 8
+    bad_s0.words[frame_base - 8] = _req(p.trap_irq_switch_return_pc)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch_stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=bad_s0.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+    no_frame = _Mem(8)
+    no_frame.words[snap_sp] = frame_base
+    no_frame.words[frame_base - 8] = _req(p.trap_irq_switch_return_pc)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch_stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=no_frame.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+
+    # cpus-lock-restore success and failures.
+    lock_pc = p.cpus_lock_restore_span[0]
+    lock_stage = RiscvSchedulerStage(
+        "cpus-lock-restore",
+        "new",
+        "restore-frame",
+        lock_pc,
+        "rt_cpus_lock_status_restore",
+        "restore",
+    )
+    lock_snap = _smp_snap(p, lock_pc, sp=_OLD_SP, regs={1: p.cpus_lock_return_pcs[0]})
+    out_lock = _smp_run(
+        p,
+        sel,
+        lock_stage,
+        snap=lock_snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        metadata=meta,
+    )
+    assert isinstance(out_lock, SchedulerSeed) and out_lock.owner == "new"
+    out_lock_other = _smp_run(
+        p,
+        sel,
+        lock_stage,
+        snap=lock_snap,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        metadata=meta,
+    )
+    assert isinstance(out_lock_other, SchedulerSeed) and out_lock_other.owner == "other"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            lock_stage,
+            snap=lock_snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=None,
+        )
+        == "scheduler-stage-ambiguous:rt_cpus_lock_status_restore"
+    )
+    bad_return = _smp_snap(p, lock_pc, sp=_OLD_SP, regs={1: _OLD_LEAF})
+    assert (
+        _smp_run(
+            p,
+            sel,
+            lock_stage,
+            snap=bad_return,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_cpus_lock_status_restore"
+    )
+    wrong_sp = _smp_snap(
+        p, lock_pc, sp=_OLD_SP + 8, regs={1: p.cpus_lock_return_pcs[0]}
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            lock_stage,
+            snap=wrong_sp,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_cpus_lock_status_restore"
+    )
+    empty_lock = _smp_run(
+        p,
+        sel,
+        lock_stage,
+        snap=lock_snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=lambda *_a: None,
+        metadata=meta,
+    )
+    assert empty_lock in ("no-saved-context", "saved-context-unreadable")
+
+
+def _smp_mem_with_frames(word: int, ctx) -> _Mem:
+    mem = _Mem(word)
+    mem.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word)
+    mem.write_frame(
+        _NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx.fill_word, unstarted=True
+    )
+    mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    return mem
+
+
+def _write_signal_frame(
+    mem: _Mem,
+    base: int,
+    ctx,
+    signal_entry: int,
+    saved_a0: int,
+    *,
+    ra: int = 0,
+    epc: int | None = None,
+) -> None:
+    mem.write_frame(
+        base, epc=signal_entry if epc is None else epc, ra=ra, fill=ctx.fill_word
+    )
+    mem.words[base + 10 * mem.word] = saved_a0
+
+
+def test_rtthread_riscv_smp_seed_signal_stages():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    meta = _smp_meta(p)
+    mem = _smp_mem_with_frames(8, ctx)
+    sig_addr = p.signal_entry_symbol
+    assert sig_addr is not None
+
+    # signal-check-preamble at mv a0, sp and after the stack switch.
+    preamble_first = _smp_stage(p, "signal-check-preamble")
+    assert preamble_first.pc == p.signal_mv_sp_pc
+    out_first = _smp_run(
+        p,
+        sel,
+        preamble_first,
+        snap=_smp_snap(p, preamble_first.pc, sp=_OLD_SP),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_first, SchedulerSeed) and out_first.owner == "new"
+    assert out_first.seed.pc == _OLD_LEAF + 8
+    assert (
+        _smp_run(
+            p,
+            sel,
+            preamble_first,
+            snap=_smp_snap(p, preamble_first.pc, sp=_OLD_LOW - 8),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            preamble_first,
+            snap=_smp_snap(p, preamble_first.pc, sp=_OLD_SP),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_other = _smp_run(
+        p,
+        sel,
+        preamble_first,
+        snap=_smp_snap(p, preamble_first.pc, sp=_OLD_SP),
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_other, SchedulerSeed) and out_other.owner == "other"
+    call_pc = p.signal_check_call_pc
+    assert call_pc is not None
+    call_stage = RiscvSchedulerStage(
+        "signal-check-preamble",
+        "new",
+        "restore-frame",
+        call_pc,
+        "rt_hw_context_switch_exit",
+        "preamble",
+    )
+    snap_call = _smp_snap(p, call_pc, sp=_IRQ_SP, regs={10: _OLD_SP})
+    out_call = _smp_run(
+        p,
+        sel,
+        call_stage,
+        snap=snap_call,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+    )
+    assert isinstance(out_call, SchedulerSeed) and out_call.owner == "new"
+    # On-thread sp (before the stack switch) with a0 naming the frame.
+    out_thread_sp = _smp_run(
+        p,
+        sel,
+        call_stage,
+        snap=_smp_snap(p, call_pc, sp=_OLD_SP, regs={10: _OLD_SP}),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+    )
+    assert isinstance(out_thread_sp, SchedulerSeed)
+    no_a0 = _smp_snap(p, call_pc, sp=_IRQ_SP)
+    no_a0.registers.pop(10, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            call_stage,
+            snap=no_a0,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "live-registers-unavailable"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            call_stage,
+            snap=_smp_snap(p, call_pc, sp=_OLD_LOW - 8, regs={10: _OLD_SP}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            irq_bounds=None,
+        )
+        == "exception-stack-bounds-unavailable"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            call_stage,
+            snap=_smp_snap(p, call_pc, sp=_OLD_LOW - 8, regs={10: _OLD_SP}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "exception-stack-outside-bounds"
+    )
+    mid_stage = RiscvSchedulerStage(
+        "signal-check-preamble",
+        "new",
+        "restore-frame",
+        call_pc - 4,
+        "rt_hw_context_switch_exit",
+        "preamble",
+    )
+    out_mid = _smp_run(
+        p,
+        sel,
+        mid_stage,
+        snap=_smp_snap(p, call_pc - 4, sp=_OLD_LOW - 8, regs={10: _OLD_SP}),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+    )
+    assert isinstance(out_mid, SchedulerSeed)
+
+    # signal-check-return: normal and injected frames.
+    ret_stage = _smp_stage(p, "signal-check-return")
+    assert ret_stage.pc == p.signal_check_return_pc
+    out_normal = _smp_run(
+        p,
+        sel,
+        ret_stage,
+        snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: _OLD_SP}),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_normal, SchedulerSeed)
+    assert out_normal.seed.pc == _OLD_LEAF + 8 and out_normal.owner == "new"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: _OLD_SP}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_ret_other = _smp_run(
+        p,
+        sel,
+        ret_stage,
+        snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: _OTHER_SP}),
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_ret_other, SchedulerSeed) and out_ret_other.owner == "other"
+    no_a0_ret = _smp_snap(p, ret_stage.pc, sp=_IRQ_SP)
+    no_a0_ret.registers.pop(10, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=no_a0_ret,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    # Controlled signal-injected frame at _OLD_SP + 0x100, saved a0 pointing
+    # back at an intact frame at _OLD_SP.
+    sig_base = _OLD_SP + 0x100
+    _write_signal_frame(mem, sig_base, ctx, sig_addr, _OLD_SP)
+    out_sig = _smp_run(
+        p,
+        sel,
+        ret_stage,
+        snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: sig_base}),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_sig, SchedulerSeed)
+    assert out_sig.seed.pc == sig_addr & ~1
+    assert out_sig.seed.root_pc == sig_addr & ~1
+    assert out_sig.seed.root_reason == "signal-entry"
+    assert out_sig.owner == "new"
+    # Signal validation failures through the return stage.
+    bad_epc = _smp_mem_with_frames(8, ctx)
+    _write_signal_frame(bad_epc, sig_base, ctx, sig_addr, _OLD_SP, epc=_OLD_LEAF)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: sig_base}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=bad_epc.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    bad_ra = _smp_mem_with_frames(8, ctx)
+    _write_signal_frame(bad_ra, sig_base, ctx, sig_addr, _OLD_SP, ra=0x20)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: sig_base}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=bad_ra.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    bad_a0 = _smp_mem_with_frames(8, ctx)
+    _write_signal_frame(bad_a0, sig_base, ctx, sig_addr, _OLD_LOW - 0x100)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: sig_base}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=bad_a0.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    sparse_a0 = _smp_mem_with_frames(8, ctx)
+    unread_ctx = _OLD_LOW + 0x80
+    _write_signal_frame(sparse_a0, sig_base, ctx, sig_addr, unread_ctx)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: sig_base}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=sparse_a0.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: _OLD_LOW - 0x100}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            ret_stage,
+            snap=_smp_snap(p, ret_stage.pc, sp=_IRQ_SP, regs={10: sig_base}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=lambda *_a: None,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    no_sig_profile = replace(p, has_signal_check=False)
+    assert (
+        smp_seed._riscv_signal_seed(
+            no_sig_profile,
+            ctx,
+            frame_base=sig_base,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            stage_name="signal-check-return",
+            evidence="e",
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    no_entry_profile = replace(p, signal_entry_symbol=None)
+    assert (
+        smp_seed._riscv_signal_seed(
+            no_entry_profile,
+            ctx,
+            frame_base=sig_base,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            stage_name="signal-check-return",
+            evidence="e",
+        )
+        == "scheduler-signal-context-unproven"
+    )
+
+    # signal-check-running inside rt_signal_check.
+    assert p.signal_check_span is not None
+    run_pc = p.signal_check_span[0] + 4
+    run_stage = RiscvSchedulerStage(
+        "signal-check-running",
+        "new",
+        "restore-frame",
+        run_pc,
+        "rt_signal_check",
+        "running",
+    )
+    irq_mem = _Mem(8)
+    irq_mem.words[_IRQ_SP + 24] = _req(p.signal_check_return_pc)
+    # Saved thread frame for the signal-check thread.
+    irq_mem.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    irq_mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    snap_run = _smp_snap(p, run_pc, sp=_IRQ_SP)
+    out_run = _smp_run(
+        p,
+        sel,
+        run_stage,
+        snap=snap_run,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=irq_mem.read,
+        metadata=meta,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+    )
+    assert isinstance(out_run, SchedulerSeed) and out_run.owner == "new"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            run_stage,
+            snap=snap_run,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=irq_mem.read,
+            metadata=meta,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+    out_run_other = _smp_run(
+        p,
+        sel,
+        run_stage,
+        snap=snap_run,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=irq_mem.read,
+        metadata=meta,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+    )
+    assert isinstance(out_run_other, SchedulerSeed) and out_run_other.owner == "other"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            run_stage,
+            snap=snap_run,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=irq_mem.read,
+            metadata=meta,
+            irq_bounds=None,
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            run_stage,
+            snap=_smp_snap(p, run_pc, sp=_OLD_LOW - 8),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=irq_mem.read,
+            metadata=meta,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            run_stage,
+            snap=snap_run,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=irq_mem.read,
+            metadata=None,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+    wrong_pc_mem = _Mem(8)
+    wrong_pc_mem.words[_IRQ_SP + 24] = _OLD_LEAF
+    assert (
+        _smp_run(
+            p,
+            sel,
+            run_stage,
+            snap=snap_run,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=wrong_pc_mem.read,
+            metadata=meta,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            run_stage,
+            snap=snap_run,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_LOW - 0x100,
+            current_addr=_OLD_ADDR,
+            read=irq_mem.read,
+            metadata=meta,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+    no_frame_mem = _Mem(8)
+    no_frame_mem.words[_IRQ_SP + 24] = _req(p.signal_check_return_pc)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            run_stage,
+            snap=snap_run,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=no_frame_mem.read,
+            metadata=meta,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+
+
+def test_rtthread_riscv_smp_seed_restore_stages():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _smp_mem_with_frames(8, ctx)
+    sig_addr = p.signal_entry_symbol
+    assert sig_addr is not None
+    frame = p.frame_bytes
+    restore = next(
+        st
+        for st in p.stages.values()
+        if st.name == "restore-window" and st.function == "rt_hw_context_switch_exit"
+    )
+    # Normal thread frame restore.
+    out = _smp_run(
+        p,
+        sel,
+        restore,
+        snap=_smp_snap(p, restore.pc, sp=_OLD_SP),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out, SchedulerSeed) and out.owner == "new"
+    assert out.seed.pc == _OLD_LEAF + 8
+    assert (
+        _smp_run(
+            p,
+            sel,
+            restore,
+            snap=_smp_snap(p, restore.pc, sp=_OLD_SP),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_other = _smp_run(
+        p,
+        sel,
+        restore,
+        snap=_smp_snap(p, restore.pc, sp=_OLD_SP),
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_other, SchedulerSeed) and out_other.owner == "other"
+    # Signal-injected frame restore.
+    sig_base = _OLD_SP + 0x100
+    sig_mem = _smp_mem_with_frames(8, ctx)
+    _write_signal_frame(sig_mem, sig_base, ctx, sig_addr, _OLD_SP)
+    out_sig = _smp_run(
+        p,
+        sel,
+        restore,
+        snap=_smp_snap(p, restore.pc, sp=sig_base),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=sig_mem.read,
+    )
+    assert isinstance(out_sig, SchedulerSeed)
+    assert out_sig.seed.pc == sig_addr & ~1
+    assert out_sig.seed.root_reason == "signal-entry"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            restore,
+            snap=_smp_snap(p, restore.pc, sp=sig_base + 0x10),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=sig_mem.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    # Restore decode failure in the normal frame path.
+    bad_mem = _Mem(8)
+    assert _smp_run(
+        p,
+        sel,
+        restore,
+        snap=_smp_snap(p, restore.pc, sp=_OLD_SP),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=bad_mem.read,
+    ) in ("no-saved-context", "saved-context-unreadable")
+
+    # restore-fpu-window on the FPU profile.
+    _elf_f, pf = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    self_f = _smp_selection(64, fpu=True)
+    cf = self_f.context
+    assert cf is not None
+    fpu_restore = next(
+        st
+        for st in pf.stages.values()
+        if st.name == "restore-fpu-window"
+        and st.function == "rt_hw_context_switch_exit"
+    )
+    fpu_mem = _smp_mem_with_frames(8, cf)
+    fpu_base = _OLD_SP
+    fpu_sp = fpu_base + 32 * 8
+    fpu_snap = _smp_snap(pf, fpu_restore.pc, sp=fpu_sp, mepc=_OLD_LEAF + 8)
+    out_fpu = _smp_run(
+        pf,
+        self_f,
+        fpu_restore,
+        snap=fpu_snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=fpu_base,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_fpu, SchedulerSeed)
+    assert out_fpu.owner == "new" and out_fpu.seed.pc == _OLD_LEAF + 8
+    assert out_fpu.seed.source == "current"
+    # Unstarted-style restored FPU frame.
+    unstarted_pop = _smp_snap(pf, fpu_restore.pc, sp=fpu_sp, mepc=_NEW_ENTRY)
+    unstarted_pop.registers[5] = cf.fill_word
+    unstarted_pop.registers[9] = cf.fill_word
+    for reg in (6, 7, 8, *range(18, 28)):
+        unstarted_pop.registers[reg] = cf.fill_word
+    out_unt = _smp_run(
+        pf,
+        self_f,
+        fpu_restore,
+        snap=unstarted_pop,
+        thread_addr=_OLD_ADDR,
+        thread_sp=fpu_base,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_unt, SchedulerSeed) and out_unt.seed.source == "unstarted"
+    assert out_unt.seed.root_pc == _NEW_ENTRY
+    assert (
+        _smp_run(
+            pf,
+            self_f,
+            fpu_restore,
+            snap=fpu_snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=fpu_base,
+            current_addr=None,
+            read=fpu_mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_fpu_other = _smp_run(
+        pf,
+        self_f,
+        fpu_restore,
+        snap=fpu_snap,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_fpu_other, SchedulerSeed) and out_fpu_other.owner == "other"
+    assert (
+        _smp_run(
+            pf,
+            self_f,
+            fpu_restore,
+            snap=_smp_snap(pf, fpu_restore.pc, sp=fpu_sp, mstatus=0),
+            thread_addr=_OLD_ADDR,
+            thread_sp=fpu_base,
+            current_addr=_OLD_ADDR,
+            read=fpu_mem.read,
+        )
+        == "unsupported-exception-model"
+    )
+    assert (
+        _smp_run(
+            pf,
+            self_f,
+            fpu_restore,
+            snap=_smp_snap(pf, fpu_restore.pc, sp=_OLD_LOW - 8, mepc=_OLD_LEAF + 8),
+            thread_addr=_OLD_ADDR,
+            thread_sp=fpu_base,
+            current_addr=_OLD_ADDR,
+            read=fpu_mem.read,
+            low=_OLD_LOW,
+            high=_OLD_LOW + 0x100,
+        )
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        _smp_run(
+            pf,
+            self_f,
+            fpu_restore,
+            snap=_smp_snap(pf, fpu_restore.pc, sp=fpu_sp, mepc=0),
+            thread_addr=_OLD_ADDR,
+            thread_sp=fpu_base,
+            current_addr=_OLD_ADDR,
+            read=fpu_mem.read,
+        )
+        == "exception-context-unproven"
+    )
+    # Signal-injected frame in restore-fpu-window.
+    sig_base_f = _OLD_SP
+    sig_f_mem = _smp_mem_with_frames(8, cf)
+    _write_signal_frame(sig_f_mem, sig_base_f, cf, sig_addr, _OLD_SP)
+    out_f_sig = _smp_run(
+        pf,
+        self_f,
+        fpu_restore,
+        snap=fpu_snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=sig_f_mem.read,
+    )
+    assert isinstance(out_f_sig, SchedulerSeed)
+    assert out_f_sig.seed.root_reason == "signal-entry"
+    assert (
+        _smp_run(
+            pf,
+            self_f,
+            fpu_restore,
+            snap=fpu_snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OTHER_SP,
+            current_addr=_OLD_ADDR,
+            read=fpu_mem.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    subset_f = _smp_snap(pf, fpu_restore.pc, sp=fpu_sp, mepc=_OLD_LEAF + 8)
+    subset_f.registers.pop(5, None)
+    assert (
+        _smp_run(
+            pf,
+            self_f,
+            fpu_restore,
+            snap=subset_f,
+            thread_addr=_OLD_ADDR,
+            thread_sp=fpu_base,
+            current_addr=_OLD_ADDR,
+            read=fpu_mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+
+    # restore-sp-popped on the integer signals profile.
+    popped = p.stages[p.exit_mret_pc]
+    popped_sp = _OLD_SP + frame
+    popped_snap = _smp_snap(p, popped.pc, sp=popped_sp, mepc=_OLD_LEAF + 8)
+    out_popped = _smp_run(
+        p,
+        sel,
+        popped,
+        snap=popped_snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_popped, SchedulerSeed) and out_popped.seed.source == "current"
+    unstarted_popped = _smp_snap(p, popped.pc, sp=popped_sp, mepc=_NEW_ENTRY)
+    for reg in (5, 6, 7, 8, 9, *range(18, 28)):
+        unstarted_popped.registers[reg] = ctx.fill_word
+    out_p_unt = _smp_run(
+        p,
+        sel,
+        popped,
+        snap=unstarted_popped,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=_NEW_ENTRY,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_p_unt, SchedulerSeed) and out_p_unt.seed.source == "unstarted"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            popped,
+            snap=popped_snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    out_p_other = _smp_run(
+        p,
+        sel,
+        popped,
+        snap=popped_snap,
+        thread_addr=_OTHER_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_p_other, SchedulerSeed) and out_p_other.owner == "other"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            popped,
+            snap=_smp_snap(p, popped.pc, sp=popped_sp, mstatus=0),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "unsupported-exception-model"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            popped,
+            snap=_smp_snap(p, popped.pc, sp=_OLD_LOW - 4),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-psp-inconsistent"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            popped,
+            snap=_smp_snap(p, popped.pc, sp=popped_sp, mepc=0),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "exception-context-unproven"
+    )
+    # Signal-injected frame in restore-sp-popped.
+    popped_sig_snap = _smp_snap(p, popped.pc, sp=popped_sp, mepc=_OLD_LEAF + 8)
+    sig_pop_mem = _smp_mem_with_frames(8, ctx)
+    _write_signal_frame(sig_pop_mem, _OLD_SP, ctx, sig_addr, _OLD_SP + 0x40)
+    out_p_sig = _smp_run(
+        p,
+        sel,
+        popped,
+        snap=popped_sig_snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OTHER_SP,
+        current_addr=_OLD_ADDR,
+        read=sig_pop_mem.read,
+    )
+    assert isinstance(out_p_sig, SchedulerSeed)
+    assert out_p_sig.seed.root_reason == "signal-entry"
+    assert (
+        _smp_run(
+            p,
+            sel,
+            popped,
+            snap=popped_sig_snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OTHER_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    subset_p = _smp_snap(p, popped.pc, sp=popped_sp, mepc=_OLD_LEAF + 8)
+    subset_p.registers.pop(5, None)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            popped,
+            snap=subset_p,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "live-registers-unavailable"
+    )
+
+
+def test_rtthread_riscv_smp_seed_cfi_caller_branches_and_stage_bounds():
+    elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    snap = _smp_snap(p, p.cpus_lock_restore_span[0], sp=_OLD_SP, regs={1: _OLD_LEAF})
+    snap.registers.pop(2, None)
+    assert (
+        smp_seed._riscv_cfi_caller(
+            None,
+            snap,
+            read=lambda *_a: None,
+            low=0,
+            high=0x1000,
+            endian="little",
+            word=8,
+            mask=(1 << 64) - 1,
+        )
+        is None
+    )
+
+    def _meta_row(row):
+        return _smp_meta(p, row_override=row)
+
+    # No matching CFI row.
+    meta_none = UnwindMetadata(
+        elf=elf,
+        arch="riscv",
+        cfi_tables=(),
+        ehabi=None,
+        return_register=1,
+        frame_pointer_register=8,
+    )
+    assert (
+        smp_seed._riscv_cfi_caller(
+            meta_none,
+            _smp_snap(p, p.cpus_lock_restore_span[0], sp=_OLD_SP),
+            read=lambda *_a: None,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=(1 << 64) - 1,
+        )
+        is None
+    )
+    # Row error.
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(CfiRow(error="bad")),
+            _smp_snap(p, p.cpus_lock_restore_span[0], sp=_OLD_SP),
+            read=lambda *_a: None,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=(1 << 64) - 1,
+        )
+        is None
+    )
+    # CFA errors / expression / missing register / missing register value.
+    for cfa in (
+        CfaRule(error="bad"),
+        CfaRule(expression=b"\x00"),
+        CfaRule(register=None, offset=0),
+        CfaRule(register=9, offset=0),
+    ):
+        row = CfiRow(cfa=cfa)
+        assert (
+            smp_seed._riscv_cfi_caller(
+                _meta_row(row),
+                _smp_snap(p, p.cpus_lock_restore_span[0], sp=_OLD_SP),
+                read=lambda *_a: None,
+                low=_OLD_LOW,
+                high=_OLD_HIGH,
+                endian="little",
+                word=8,
+                mask=(1 << 64) - 1,
+            )
+            is None
+        )
+    # CFA outside bounds.
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(CfiRow(cfa=CfaRule(2, 0))),
+            _smp_snap(p, p.cpus_lock_restore_span[0], sp=_OLD_LOW - 8),
+            read=lambda *_a: None,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=(1 << 64) - 1,
+        )
+        is None
+    )
+    # Register rules: offset reads, same missing, register copy/missing,
+    # undefined, unsupported kind, and unreadable offset.
+    base_snap = _smp_snap(
+        p, p.cpus_lock_restore_span[0], sp=_OLD_SP, regs={1: 0x80001234}
+    )
+    mask = (1 << 64) - 1
+    mem = _Mem(8)
+    mem.words[_OLD_SP - 8] = 0x80002222
+    row_same = CfiRow(
+        cfa=CfaRule(2, 0),
+        registers={
+            1: RegisterRule("offset", -8),
+            4: RegisterRule("same"),
+            5: RegisterRule("register", register=1),
+            9: RegisterRule("undefined"),
+            10: RegisterRule("val_offset", 0),
+        },
+    )
+    snap5 = replace(base_snap, sp=_OLD_SP + 16)
+    snap5.registers[4] = 7
+    snap5.registers[5] = 8
+    # CFA = sp+16 = _OLD_SP+32 -> rule offset -8 reads unreadable unless set.
+    mem.words[_OLD_SP + 16 + 16 - 8] = 0x80003333
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(row_same),
+            snap5,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is None
+    )  # unsupported val_offset
+    row_ok = CfiRow(
+        cfa=CfaRule(2, 16),
+        registers={
+            1: RegisterRule("offset", -8),
+            4: RegisterRule("same"),
+            5: RegisterRule("register", register=1),
+            9: RegisterRule("undefined"),
+            10: RegisterRule("same"),
+        },
+    )
+    snap_reg = replace(base_snap, sp=_OLD_SP - 8)
+    snap_reg.registers[2] = _OLD_SP - 8
+    snap_reg.registers[4] = 7
+    snap_reg.registers[5] = 8
+    mem.words[_OLD_SP] = 0x80003333
+    out_cfi = smp_seed._riscv_cfi_caller(
+        _meta_row(row_ok),
+        snap_reg,
+        read=mem.read,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        word=8,
+        mask=mask,
+    )
+    assert out_cfi is not None
+    assert out_cfi[0] == 0x80003333 and out_cfi[1] == _OLD_SP + 8
+    assert out_cfi[2][5] == 0x80003333 and 9 not in out_cfi[2]
+    # Missing "same" source register.
+    snap_missing_same = replace(base_snap, sp=_OLD_SP - 8)
+    snap_missing_same.registers[2] = _OLD_SP - 8
+    snap_missing_same.registers.pop(4, None)
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(CfiRow(cfa=CfaRule(2, 16), registers={4: RegisterRule("same")})),
+            snap_missing_same,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is None
+    )
+    # Register copy missing source.
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(
+                CfiRow(
+                    cfa=CfaRule(2, 16),
+                    registers={5: RegisterRule("register", register=99)},
+                )
+            ),
+            snap_reg,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is None
+    )
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(
+                CfiRow(
+                    cfa=CfaRule(2, 16),
+                    registers={5: RegisterRule("register", register=None)},
+                )
+            ),
+            snap_reg,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is None
+    )
+    # Unreadable offset slot.
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(
+                CfiRow(cfa=CfaRule(2, 16), registers={1: RegisterRule("offset", -8)})
+            ),
+            snap_reg,
+            read=lambda *_a: None,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is None
+    )
+    # Missing return register after CFI.
+    snap_no_ret = replace(base_snap, sp=_OLD_SP - 8)
+    snap_no_ret.registers[2] = _OLD_SP - 8
+    snap_no_ret.registers.pop(1, None)
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _meta_row(CfiRow(cfa=CfaRule(2, 16))),
+            snap_no_ret,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is None
+    )
+    # Top-level SMP boundary checks.
+    assert (
+        build_riscv_stage_seed(
+            p,
+            sel,
+            None,
+            flag_value=None,
+            from_ptr=None,
+            to_ptr=None,
+            sp_offset=None,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            thread_entry=_OLD_ENTRY,
+            current_addr=_OLD_ADDR,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            read=mem.read,
+            snapshot=_smp_snap(p, p.switch_to_start, sp=_OLD_SP),
+        )
+        == "scheduler-state-unavailable"
+    )
+    unknown = RiscvSchedulerStage("bogus-stage", "new", "x", _OLD_SP, "fn", "detail")
+    assert (
+        _smp_run(
+            p,
+            sel,
+            unknown,
+            snap=_smp_snap(p, _OLD_SP, sp=_OLD_SP),
+            read=mem.read,
+        )
+        == "scheduler-transition-unproven"
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            None,
+            snap=_smp_snap(p, _OLD_SP, sp=_OLD_SP),
+            read=mem.read,
+        )
+        is None
+    )
+
+
+def test_rtthread_riscv_smp_seed_remaining_branches():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mask = (1 << 64) - 1
+    lock_pc = p.cpus_lock_restore_span[0]
+    # CFI loop over an empty table before the matching table.
+    base_snap = _smp_snap(p, lock_pc, sp=_OLD_SP, regs={1: 0x80001234})
+    base_snap.registers.pop(2, None)
+    mem = _Mem(8)
+    meta_multi = replace(
+        _smp_meta(p),
+        cfi_tables=(
+            CfiTable.from_rows((), return_register=1, address_size=8, endian="little"),
+            *_smp_meta(p).cfi_tables,
+        ),
+    )
+    assert (
+        smp_seed._riscv_cfi_caller(
+            meta_multi,
+            _smp_snap(p, lock_pc, sp=_OLD_SP, regs={1: 0x80001234}),
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is not None
+    )
+    # Missing CFA base register.
+    assert (
+        smp_seed._riscv_cfi_caller(
+            _smp_meta(p, row_override=CfiRow(cfa=CfaRule(2, 0))),
+            base_snap,
+            read=mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            word=8,
+            mask=mask,
+        )
+        is None
+    )
+    # irq-switch frame bounds failure with valid CFI s0 link.
+    dispatch_pc = p.irq_switch_span[0] + 4
+    dispatch_stage = RiscvSchedulerStage(
+        "irq-switch-dispatch",
+        "old",
+        "epilogue-from",
+        dispatch_pc,
+        "rt_scheduler_do_irq_switch",
+        "dispatch",
+    )
+    bad_base = _OLD_HIGH - 0x20
+    snap_sp = bad_base - 16
+    mem.words[snap_sp] = bad_base
+    mem.words[bad_base - 8] = _req(p.trap_irq_switch_return_pc)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            dispatch_stage,
+            snap=_smp_snap(
+                p,
+                dispatch_pc,
+                sp=snap_sp,
+                regs={8: bad_base, 1: p.trap_irq_switch_return_pc},
+            ),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=_smp_meta(p),
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+    # context-switch / switch-interrupt current_addr None.
+    entry_stage = _smp_stage(p, "context-switch-entry")
+    assert (
+        _smp_run(
+            p,
+            sel,
+            entry_stage,
+            snap=_smp_snap(p, entry_stage.pc, sp=_OLD_SP),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    intr_stage = _smp_stage(p, "switch-interrupt-before-load")
+    assert (
+        _smp_run(
+            p,
+            sel,
+            intr_stage,
+            snap=_smp_snap(p, intr_stage.pc, sp=_OLD_SP),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=None,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+    # FPU restore stages without RT_USING_SIGNALS cover the no-signal branch.
+    _no_sig_fpu, npf = _smp_profile_base(xlen=64, signals=False, fpu_reg_size=8)
+    sel_f = _smp_selection(64, fpu=True)
+    cf = sel_f.context
+    assert cf is not None
+    fpu_mem = _smp_mem_with_frames(8, cf)
+    fpu_restore = next(
+        st for st in npf.stages.values() if st.name == "restore-fpu-window"
+    )
+    fpu_sp = _OLD_SP + 32 * 8
+    out_f = _smp_run(
+        npf,
+        sel_f,
+        fpu_restore,
+        snap=_smp_snap(npf, fpu_restore.pc, sp=fpu_sp, mepc=_OLD_LEAF + 8),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_f, SchedulerSeed)
+    popped = npf.stages[npf.exit_mret_pc]
+    out_p = _smp_run(
+        npf,
+        sel_f,
+        popped,
+        snap=_smp_snap(npf, popped.pc, sp=_OLD_SP + 512, mepc=_OLD_LEAF + 8),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_p, SchedulerSeed)
+
+
+def test_rtthread_riscv_smp_seed_guard_and_fault_call_arguments(monkeypatch):
+    from core.backtrace.unwind_arm import FaultPrecision
+
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _Mem(8)
+    mem.write_frame(_OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word)
+    guard_calls: list[tuple] = []
+    fault_calls: list[tuple] = []
+    sentinel = FaultPrecision(
+        precise=True, fault="Exception:IllegalInstruction", evidence="sentinel"
+    )
+    monkeypatch.setattr(
+        smp_seed,
+        "riscv_exception_guard",
+        lambda mcause, pc, *, xlen, allow_sync, allow_ecall: (
+            guard_calls.append((mcause, pc, xlen, allow_sync, allow_ecall)) or None
+        ),
+    )
+    monkeypatch.setattr(
+        smp_seed,
+        "riscv_fault_precision",
+        lambda mcause, xlen, *, mepc=None, mtval=None: (
+            fault_calls.append((mcause, xlen, mepc, mtval)) or sentinel
+        ),
+    )
+
+    entry = _smp_stage(p, "trap-entry")
+    snap_entry = replace(
+        _smp_snap(p, entry.pc, sp=_OLD_SP, mcause=2, mepc=_OLD_LEAF + 2),
+        mtval=0x1234,
+    )
+    out_entry = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=snap_entry,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_entry, SchedulerSeed)
+    assert out_entry.fault is sentinel
+    assert out_entry.seed.pc == (_OLD_LEAF + 2) & ~1
+    assert guard_calls[-1] == (2, snap_entry.pc, 64, True, False)
+    assert fault_calls[-1] == (2, 64, _OLD_LEAF + 2, 0x1234)
+
+    dispatch = _smp_stage(p, "trap-dispatch")
+    snap_dispatch = replace(
+        _smp_snap(p, dispatch.pc, sp=_IRQ_SP, mcause=2, mepc=_OLD_LEAF + 2),
+        mtval=0x99,
+    )
+    out_dispatch = _smp_run(
+        p,
+        sel,
+        dispatch,
+        snap=snap_dispatch,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        read=mem.read,
+    )
+    assert isinstance(out_dispatch, SchedulerSeed)
+    assert out_dispatch.fault is sentinel
+    assert guard_calls[-1] == (2, snap_dispatch.pc, 64, True, False)
+    assert fault_calls[-1] == (2, 64, _OLD_LEAF + 2, 0x99)
+
+    prologue = _smp_stage(p, "trap-prologue-saving")
+    snap_pro = replace(
+        _smp_snap(p, prologue.pc, sp=_OLD_SP, mcause=2, mepc=_OLD_LEAF + 2),
+        mtval=0x77,
+    )
+    out_pro = _smp_run(
+        p,
+        sel,
+        prologue,
+        snap=snap_pro,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_pro, SchedulerSeed)
+    assert out_pro.fault is sentinel
+    assert guard_calls[-1] == (2, snap_pro.pc, 64, True, False)
+    assert fault_calls[-1] == (2, 64, _OLD_LEAF + 2, 0x77)
+
+    _elf_f, pf = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    self_f = _smp_selection(64, fpu=True)
+    cf = self_f.context
+    assert cf is not None
+    fpu_mem = _Mem(8)
+    fpu_stage = _smp_stage(pf, "trap-prologue-fpu-saving")
+    snap_fpu = replace(
+        _smp_snap(pf, fpu_stage.pc, sp=_OLD_SP, mcause=2, mepc=_OLD_LEAF + 2),
+        mtval=0x55,
+    )
+    out_fpu = _smp_run(
+        pf,
+        self_f,
+        fpu_stage,
+        snap=snap_fpu,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_fpu, SchedulerSeed)
+    assert out_fpu.fault is sentinel
+    assert out_fpu.seed.sp == _OLD_SP + pf.fpu_bytes
+    assert guard_calls[-1] == (2, snap_fpu.pc, 64, True, False)
+    assert fault_calls[-1] == (2, 64, _OLD_LEAF + 2, 0x55)
+
+
+def test_rtthread_riscv_smp_seed_bounds_boundaries_and_decode_paths():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _smp_mem_with_frames(8, ctx)
+
+    # trap-dispatch irq bounds are inclusive at both endpoints.
+    dispatch = _smp_stage(p, "trap-dispatch")
+    for edge in (_IRQ_LOW, _IRQ_HIGH):
+        out = _smp_run(
+            p,
+            sel,
+            dispatch,
+            snap=_smp_snap(p, dispatch.pc, sp=edge, mcause=2, mepc=_OLD_LEAF + 8),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+            read=mem.read,
+        )
+        assert isinstance(out, SchedulerSeed), edge
+    for edge in (_IRQ_LOW - 4, _IRQ_HIGH + 4):
+        assert (
+            _smp_run(
+                p,
+                sel,
+                dispatch,
+                snap=_smp_snap(p, dispatch.pc, sp=edge),
+                thread_addr=_OLD_ADDR,
+                thread_sp=_OLD_SP,
+                current_addr=_OLD_ADDR,
+                irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+                read=mem.read,
+            )
+            == "exception-stack-outside-bounds"
+        )
+
+    # signal-check-preamble frame-base and on-thread boundaries are inclusive.
+    sig_stage = next(
+        st
+        for st in p.stages.values()
+        if st.name == "signal-check-preamble" and st.pc == p.signal_mv_sp_pc
+    )
+    frame = p.frame_bytes
+    low, high = _OLD_SP, _OLD_SP + frame
+    out_sig_low = _smp_run(
+        p,
+        sel,
+        sig_stage,
+        snap=_smp_snap(p, sig_stage.pc, sp=low),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        low=low,
+        high=high,
+        read=mem.read,
+    )
+    assert isinstance(out_sig_low, SchedulerSeed)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            sig_stage,
+            snap=_smp_snap(p, sig_stage.pc, sp=high),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            low=low,
+            high=high,
+            read=mem.read,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+    # At low=high=sp the stage check passes; the frame then fails restoration.
+    assert (
+        _smp_run(
+            p,
+            sel,
+            sig_stage,
+            snap=_smp_snap(p, sig_stage.pc, sp=_OLD_SP),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            low=_OLD_SP,
+            high=_OLD_SP,
+            read=mem.read,
+        )
+        == "scheduler-frame-outside-task-stack"
+    )
+
+    call_stage = next(
+        st
+        for st in p.stages.values()
+        if st.name == "signal-check-preamble" and st.pc == p.signal_check_call_pc
+    )
+    a0_frame = _OLD_SP
+    for sp, irq_bounds in (
+        (low, None),
+        (high, None),
+        (_IRQ_LOW, (_IRQ_LOW, _IRQ_LOW + 0x100)),
+        (_IRQ_HIGH, (_IRQ_HIGH - 0x100, _IRQ_HIGH)),
+    ):
+        out_call = _smp_run(
+            p,
+            sel,
+            call_stage,
+            snap=_smp_snap(p, call_stage.pc, sp=sp, regs={10: a0_frame}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            low=low,
+            high=high,
+            irq_bounds=irq_bounds,
+            read=mem.read,
+        )
+        assert isinstance(out_call, SchedulerSeed), (sp, irq_bounds)
+    assert (
+        _smp_run(
+            p,
+            sel,
+            call_stage,
+            snap=_smp_snap(p, call_stage.pc, sp=_IRQ_HIGH + 0x100, regs={10: a0_frame}),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            low=low,
+            high=high,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+            read=mem.read,
+        )
+        == "exception-stack-outside-bounds"
+    )
+
+    # Saved decode call sites reject frames outside [low, high] even when the
+    # backing memory holds a complete frame.
+    frame_mem = _Mem(8)
+    frame_mem.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    frame_mem.write_frame(
+        _OTHER_SP, epc=_OTHER_ENTRY + 8, ra=_THREAD_EXIT, fill=ctx.fill_word
+    )
+    frame_mem.write_frame(_NEW_SP, epc=_NEW_ENTRY, ra=_THREAD_EXIT, fill=ctx.fill_word)
+    switch_to_entry = _smp_stage(p, "switch-to-entry")
+    switch_to_loaded = _smp_stage(p, "switch-to-sp-loaded")
+    saved_paths = (
+        (
+            switch_to_entry,
+            _smp_snap(
+                p,
+                switch_to_entry.pc,
+                sp=_OLD_SP,
+                regs={10: _OLD_ADDR + _SP_OFFSET, 11: _OLD_ADDR},
+            ),
+            _OLD_ADDR,
+            _OLD_SP,
+        ),
+        (
+            switch_to_loaded,
+            _smp_snap(
+                p,
+                switch_to_loaded.pc,
+                sp=_OLD_SP,
+                regs={10: _OLD_ADDR + _SP_OFFSET, 11: _OLD_ADDR},
+            ),
+            _OLD_ADDR,
+            _OLD_SP,
+        ),
+        (
+            _smp_stage(p, "switch-interrupt-sp-loaded"),
+            _smp_snap(
+                p,
+                _smp_stage(p, "switch-interrupt-sp-loaded").pc,
+                sp=_NEW_SP,
+                regs={10: _NEW_ADDR, 13: _NEW_ADDR},
+            ),
+            _NEW_ADDR,
+            _NEW_SP,
+        ),
+    )
+    for stage, snap, thread_addr, thread_sp in saved_paths:
+        for low, high in (
+            (thread_sp + 0x100, _OLD_HIGH if thread_addr == _OLD_ADDR else _NEW_HIGH),
+            (_OLD_LOW if thread_addr == _OLD_ADDR else _NEW_LOW, thread_sp - 0x10),
+        ):
+            out = _smp_run(
+                p,
+                sel,
+                stage,
+                snap=snap,
+                thread_addr=thread_addr,
+                thread_sp=thread_sp,
+                current_addr=_OLD_ADDR,
+                low=low,
+                high=high,
+                read=frame_mem.read,
+            )
+            assert not isinstance(out, SchedulerSeed), (stage.name, low, high)
+        # Exact inclusive boundaries still decode.
+        high = _OLD_HIGH if thread_addr == _OLD_ADDR else _NEW_HIGH
+        out_ok = _smp_run(
+            p,
+            sel,
+            stage,
+            snap=snap,
+            thread_addr=thread_addr,
+            thread_sp=thread_sp,
+            current_addr=_OLD_ADDR,
+            low=thread_sp,
+            high=high,
+            read=frame_mem.read,
+        )
+        assert isinstance(out_ok, SchedulerSeed), stage.name
+
+    # saved("other") call path also passes low/high through _riscv_saved_seed.
+    for low, high in (
+        (_OTHER_SP + 0x100, _OTHER_HIGH),
+        (_OTHER_LOW, _OTHER_SP - 0x10),
+    ):
+        out_other = _smp_run(
+            p,
+            sel,
+            switch_to_entry,
+            snap=_smp_snap(p, switch_to_entry.pc, sp=_OTHER_SP),
+            thread_addr=_OTHER_ADDR,
+            thread_sp=_OTHER_SP,
+            current_addr=_OLD_ADDR,
+            low=low,
+            high=high,
+            read=frame_mem.read,
+        )
+        assert not isinstance(out_other, SchedulerSeed), (low, high)
+
+    # cpus-lock-restore high boundary: sp is in bounds but the saved frame
+    # extends past high; decode fails unless stack_high is dropped.
+    meta = _smp_meta(p)
+    lock_pc = p.cpus_lock_restore_span[0]
+    lock_stage = smp_seed.RiscvSchedulerStage(
+        "cpus-lock-restore",
+        "new",
+        "restore-frame",
+        lock_pc,
+        "rt_cpus_lock_status_restore",
+        "restore",
+    )
+    lock_mem = _Mem(8)
+    lock_mem.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    lock_snap = _smp_snap(
+        p,
+        lock_pc,
+        sp=_OLD_SP,
+        regs={1: p.cpus_lock_return_pcs[0]},
+    )
+    assert not isinstance(
+        _smp_run(
+            p,
+            sel,
+            lock_stage,
+            snap=lock_snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            low=_OLD_SP,
+            high=_OLD_SP + 0x20,
+            read=lock_mem.read,
+            metadata=meta,
+        ),
+        SchedulerSeed,
+    )
+
+    # Direct helper bounds: _riscv_saved_seed and _riscv_decode_saved.
+    for helper in (smp_seed._riscv_saved_seed,):
+        result = helper(
+            ctx,
+            top=_OLD_SP,
+            read=frame_mem.read,
+            low=_OLD_SP + 0x100,
+            high=_OLD_HIGH,
+            endian="little",
+            entry=_OLD_ENTRY,
+            stage="stage",
+            owner="old",
+            evidence="evidence",
+        )
+        assert isinstance(result, str)
+        result = helper(
+            ctx,
+            top=_OLD_SP,
+            read=frame_mem.read,
+            low=_OLD_LOW,
+            high=_OLD_SP + 0x10,
+            endian="little",
+            entry=_OLD_ENTRY,
+            stage="stage",
+            owner="old",
+            evidence="evidence",
+        )
+        assert isinstance(result, str)
+    for low, high in (
+        (_OLD_SP + 0x100, _OLD_HIGH),
+        (_OLD_LOW, _OLD_SP + 0x10),
+    ):
+        decoded, reason = smp_seed._riscv_decode_saved(
+            ctx,
+            top=_OLD_SP,
+            read=frame_mem.read,
+            low=low,
+            high=high,
+            endian="little",
+            entry=_OLD_ENTRY,
+        )
+        assert decoded is None and reason
+
+
+def test_rtthread_riscv_smp_seed_parity_masking_and_stage_conditions():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _smp_mem_with_frames(8, ctx)
+
+    # mepc bit 1 is valid and must be masked only with ~1.
+    for stage_name in (
+        "trap-entry",
+        "trap-dispatch",
+        "trap-prologue-saving",
+    ):
+        stage = _smp_stage(p, stage_name)
+        sp = _IRQ_SP if stage_name == "trap-dispatch" else _OLD_SP
+        irq_bounds = (_IRQ_LOW, _IRQ_HIGH) if stage_name == "trap-dispatch" else None
+        out = _smp_run(
+            p,
+            sel,
+            stage,
+            snap=_smp_snap(p, stage.pc, sp=sp, mepc=_OLD_LEAF + 2),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            irq_bounds=irq_bounds,
+        )
+        assert isinstance(out, SchedulerSeed), stage_name
+        assert out.seed.pc == _OLD_LEAF + 2
+        for bad_mepc in (0, 1):
+            assert (
+                _smp_run(
+                    p,
+                    sel,
+                    stage,
+                    snap=_smp_snap(p, stage.pc, sp=sp, mepc=bad_mepc),
+                    thread_addr=_OLD_ADDR,
+                    thread_sp=_OLD_SP,
+                    current_addr=_OLD_ADDR,
+                    read=mem.read,
+                    irq_bounds=irq_bounds,
+                )
+                == "exception-context-unproven"
+            )
+    _elf_f, pf = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    self_f = _smp_selection(64, fpu=True)
+    cf = self_f.context
+    assert cf is not None
+    fpu_mem = _Mem(8)
+    fpu_stage = _smp_stage(pf, "trap-prologue-fpu-saving")
+    out_f = _smp_run(
+        pf,
+        self_f,
+        fpu_stage,
+        snap=_smp_snap(pf, fpu_stage.pc, sp=_OLD_SP, mepc=_OLD_LEAF + 2),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_f, SchedulerSeed) and out_f.seed.pc == _OLD_LEAF + 2
+
+    # Return address bit 1 preserved by ~1 masking on current and saved paths.
+    entry = _smp_stage(p, "context-switch-entry")
+    out_ret = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=_smp_snap(
+            p,
+            entry.pc,
+            sp=_OLD_SP,
+            regs={
+                1: _OLD_LEAF + 2,
+                10: _OLD_ADDR + _SP_OFFSET,
+                11: 0,
+            },
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_ret, SchedulerSeed) and out_ret.seed.pc == _OLD_LEAF + 2
+    out_ret_saved = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=_smp_snap(
+            p,
+            entry.pc,
+            sp=_OLD_SP,
+            regs={1: _OLD_LEAF + 8, 10: _OLD_ADDR + _SP_OFFSET, 11: 0},
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_ret_saved, SchedulerSeed)
+
+    # Unstarted detection uses bit-1-sensitive entry comparisons.
+    epilogue_stage = _smp_stage(p, "trap-epilogue-irq-switch")
+    bit1_entry = _OLD_ENTRY + 2
+    bit1_frame = _OLD_SP + 0x100
+    bit1_mem = _Mem(8)
+    bit1_mem.write_frame(
+        bit1_frame,
+        epc=bit1_entry,
+        ra=_THREAD_EXIT,
+        fill=ctx.fill_word,
+        unstarted=True,
+    )
+    out_bit1 = _smp_run(
+        p,
+        sel,
+        epilogue_stage,
+        snap=_smp_snap(
+            p, epilogue_stage.pc, sp=_IRQ_SP, mepc=bit1_entry, regs={8: bit1_frame}
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=bit1_frame,
+        thread_entry=bit1_entry,
+        current_addr=_OLD_ADDR,
+        read=bit1_mem.read,
+    )
+    assert isinstance(out_bit1, SchedulerSeed)
+    assert out_bit1.seed.source == "unstarted"
+    assert out_bit1.seed.pc == bit1_entry and out_bit1.seed.root_pc == bit1_entry
+    # Matching fill words but mismatched entry must stay current, not unstarted.
+    restore_sp_stage = p.stages[p.exit_mret_pc]
+    restore_sp = _OLD_SP + p.frame_bytes
+    fill_regs = dict.fromkeys((5, 6, 7, 8, 9, *range(18, 28)), ctx.fill_word)
+    mismatch_entry = bit1_entry + 0x20
+    restored_mismatch = _smp_run(
+        p,
+        sel,
+        restore_sp_stage,
+        snap=_smp_snap(
+            p,
+            restore_sp_stage.pc,
+            sp=restore_sp,
+            mepc=bit1_entry,
+            mstatus=MSTATUS_MPP_MACHINE | 0x80,
+            regs=fill_regs,
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=mismatch_entry,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(restored_mismatch, SchedulerSeed)
+    assert restored_mismatch.seed.source == "current"
+    assert restored_mismatch.seed.root_pc == mismatch_entry & ~1
+    assert restored_mismatch.seed.pc == bit1_entry
+    # With exact entry and fill words, restore-sp-popped produces unstarted root.
+    restored_unt = _smp_run(
+        p,
+        sel,
+        restore_sp_stage,
+        snap=_smp_snap(
+            p,
+            restore_sp_stage.pc,
+            sp=restore_sp,
+            mepc=bit1_entry,
+            mstatus=MSTATUS_MPP_MACHINE | 0x80,
+            regs=fill_regs,
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=bit1_entry,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(restored_unt, SchedulerSeed)
+    assert restored_unt.seed.source == "unstarted"
+    assert restored_unt.seed.root_pc == bit1_entry
+    assert restored_unt.seed.pc == bit1_entry
+
+    # FPU current seed sp and need_bytes boundaries.
+    _elf_f, pf = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    self_f = _smp_selection(64, fpu=True)
+    cf = self_f.context
+    assert cf is not None
+    fpu_mem = _smp_mem_with_frames(8, cf)
+    fpu_entry = _smp_stage(pf, "context-switch-entry")
+    fpu_saving = _smp_stage(pf, "context-switch-fpu-saving")
+    fpu_plain_saving = _smp_stage(pf, "context-switch-saving")
+    out_fpu_entry = _smp_run(
+        pf,
+        self_f,
+        fpu_entry,
+        snap=_smp_snap(
+            pf,
+            fpu_entry.pc,
+            sp=_OLD_HIGH,
+            regs={
+                1: _OLD_LEAF + 8,
+                10: _OLD_ADDR + _SP_OFFSET,
+                11: 0,
+            },
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_fpu_entry, SchedulerSeed)
+    assert out_fpu_entry.seed.sp == _OLD_HIGH
+    fpu_sp_edge = _OLD_HIGH - pf.fpu_bytes
+    out_fpu_saving = _smp_run(
+        pf,
+        self_f,
+        fpu_saving,
+        snap=_smp_snap(
+            pf,
+            fpu_saving.pc,
+            sp=fpu_sp_edge,
+            regs={
+                1: _OLD_LEAF + 8,
+                10: _OLD_ADDR + _SP_OFFSET,
+                11: 0,
+            },
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_fpu_saving, SchedulerSeed)
+    assert out_fpu_saving.seed.sp == _OLD_HIGH
+    # context-switch-fpu-saving accepts a bounds width fitting fpu_bytes only.
+    fpu_snap = _smp_snap(
+        pf,
+        fpu_saving.pc,
+        sp=_OLD_SP,
+        regs={1: _OLD_LEAF + 8, 10: _OLD_ADDR + _SP_OFFSET, 11: 0},
+    )
+    out_fpu_bounds = _smp_run(
+        pf,
+        self_f,
+        fpu_saving,
+        snap=fpu_snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_SP + pf.fpu_bytes,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_fpu_bounds, SchedulerSeed)
+    # context-switch-saving requires the full integer frame bounds.
+    out_plain_bounds = _smp_run(
+        pf,
+        self_f,
+        fpu_plain_saving,
+        snap=_smp_snap(
+            pf,
+            fpu_plain_saving.pc,
+            sp=_OLD_SP,
+            regs={10: _OLD_ADDR + _SP_OFFSET, 11: 0},
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_SP + pf.fpu_bytes,
+        read=fpu_mem.read,
+    )
+    assert out_plain_bounds == "scheduler-frame-outside-task-stack"
+    # Context-switch-entry with need_bytes 0 accepts sp exactly at high.
+    out_entry_edge = _smp_run(
+        pf,
+        self_f,
+        fpu_entry,
+        snap=_smp_snap(
+            pf,
+            fpu_entry.pc,
+            sp=_OLD_HIGH,
+            regs={
+                1: _OLD_LEAF + 8,
+                10: _OLD_ADDR + _SP_OFFSET,
+                11: 0,
+            },
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_entry_edge, SchedulerSeed)
+
+    # trap-prologue-saving at exact mv_s0_pc uses snapshot.sp not s0.
+    pro_pc_stage = p.stages[p.trap_mv_s0_pc]
+    out_at_s0 = _smp_run(
+        p,
+        sel,
+        pro_pc_stage,
+        snap=_smp_snap(p, pro_pc_stage.pc, sp=_OLD_SP, regs={8: _OTHER_LOW}),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_at_s0, SchedulerSeed)
+
+    # switch_a0_clobber_pc equality check.
+    clobber_stage = p.stages[p.switch_a0_clobber_pc]
+    assert (
+        _smp_run(
+            p,
+            sel,
+            clobber_stage,
+            snap=_smp_snap(
+                p,
+                clobber_stage.pc,
+                sp=_OLD_SP,
+                regs={10: 0, 11: _NEW_ADDR + _SP_OFFSET},
+            ),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-owner-inconsistent"
+    )
+
+    # context-switch-sp-loaded and switch-interrupt-sp-loaded candidate matching.
+    for stage, reg in (
+        (_smp_stage(p, "context-switch-sp-loaded"), 12),
+        (_smp_stage(p, "switch-interrupt-sp-loaded"), 13),
+    ):
+        for regs in ({reg: _NEW_ADDR}, {10: _NEW_ADDR}):
+            assert (
+                _smp_run(
+                    p,
+                    sel,
+                    stage,
+                    snap=_smp_snap(p, stage.pc, sp=_NEW_SP, regs=regs),
+                    thread_addr=_NEW_ADDR,
+                    thread_sp=_NEW_SP,
+                    current_addr=_OLD_ADDR,
+                    thread_oncpu=1,
+                    selected_hart=0,
+                    read=mem.read,
+                )
+                == "scheduler-owner-inconsistent"
+            )
+
+    # a0/a1 live overrides honor snapshot values over live fallback args.
+    snap_live = _smp_snap(
+        p,
+        _smp_stage(p, "switch-to-entry").pc,
+        sp=_OLD_SP,
+        regs={10: _OLD_ADDR + _SP_OFFSET, 11: _OLD_ADDR},
+    )
+    out_live = _smp_run(
+        p,
+        sel,
+        _smp_stage(p, "switch-to-entry"),
+        snap=snap_live,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_live, SchedulerSeed)
+
+    # switch-to-sp-loaded identity requires both a0 and a1 consistency with sp.
+    switch_to_loaded = _smp_stage(p, "switch-to-sp-loaded")
+    assert (
+        _smp_run(
+            p,
+            sel,
+            switch_to_loaded,
+            snap=_smp_snap(
+                p,
+                switch_to_loaded.pc,
+                sp=_OLD_SP,
+                regs={10: _OLD_ADDR, 11: _OTHER_ADDR},
+            ),
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OTHER_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-saved-sp-inconsistent"
+    )
+
+    # context-switch-entry with a mismatched a0 at the clobber boundary.
+    out_clobber_ok = _smp_run(
+        p,
+        sel,
+        clobber_stage,
+        snap=_smp_snap(
+            p,
+            clobber_stage.pc,
+            sp=_OLD_SP,
+            regs={10: _OLD_ADDR + _SP_OFFSET, 11: 0},
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_clobber_ok, SchedulerSeed)
+
+
+def test_rtthread_riscv_smp_seed_cfi_and_restore_helpers_direct():
+    from core.backtrace.unwind_cfi import CfaRule, CfiRow, CfiTable, RegisterRule
+
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mask = (1 << 64) - 1
+    pc, sp = 0x1000, 0x2000
+
+    def _meta(row):
+        return UnwindMetadata(
+            elf=UnwindMetadata.from_elf(_elf).elf,
+            arch="riscv",
+            cfi_tables=(
+                CfiTable.from_rows(
+                    [(pc, pc + 4, row)],
+                    return_register=1,
+                    address_size=8,
+                ),
+            ),
+            ehabi=None,
+            return_register=1,
+            frame_pointer_register=8,
+        )
+
+    mem = _Mem(8)
+    snap = _smp_snap(p, pc, sp=sp, regs={2: sp, 3: 0x55})
+    # Lower CFA boundary inclusive.
+    mem.words[sp] = 0x1234
+    lower_meta = _meta(CfiRow(CfaRule(2, 0), {1: RegisterRule("offset", 0)}))
+    result = smp_seed._riscv_cfi_caller(
+        lower_meta,
+        snap,
+        read=mem.read,
+        low=sp,
+        high=sp + 0x10,
+        endian="little",
+        word=8,
+        mask=mask,
+    )
+    assert result is not None
+    assert result[0] == 0x1234 and result[1] == sp
+    assert result[2][2] == sp and result[2][3] == 0x55
+    # Upper CFA boundary inclusive with a negative slot offset.
+    mem.words[sp - 8] = 0x4321
+    upper_meta = _meta(CfiRow(CfaRule(2, 0), {1: RegisterRule("offset", -8)}))
+    upper_result = smp_seed._riscv_cfi_caller(
+        upper_meta,
+        snap,
+        read=mem.read,
+        low=sp - 0x10,
+        high=sp,
+        endian="little",
+        word=8,
+        mask=mask,
+    )
+    assert upper_result is not None and upper_result[0] == 0x4321
+    # CFA outside either bound refuses.
+    for low, high in ((sp + 1, sp + 0x20), (sp - 0x20, sp - 1)):
+        assert (
+            smp_seed._riscv_cfi_caller(
+                lower_meta,
+                snap,
+                read=mem.read,
+                low=low,
+                high=high,
+                endian="little",
+                word=8,
+                mask=mask,
+            )
+            is None
+        )
+    # Register slots outside [low, high] stay unreadable even if backing memory holds data.
+    mem.words[sp + 8] = 0x9999
+    mem.words[sp - 8] = 0x4321
+    for rule_offset, low, high in (
+        (-8, sp, sp + 0x10),
+        (8, sp - 0x10, sp),
+    ):
+        row_meta = _meta(
+            CfiRow(CfaRule(2, 0), {1: RegisterRule("offset", rule_offset)})
+        )
+        assert (
+            smp_seed._riscv_cfi_caller(
+                row_meta,
+                snap,
+                read=mem.read,
+                low=low,
+                high=high,
+                endian="little",
+                word=8,
+                mask=mask,
+            )
+            is None
+        )
+    # CFA error/expression/register masks each refuse independently.
+    for cfa in (
+        CfaRule(register=2, error="bad"),
+        CfaRule(register=2, expression=b"\x00"),
+        CfaRule(register=None),
+    ):
+        row_meta = _meta(CfiRow(cfa, {1: RegisterRule("offset", 0)}))
+        assert (
+            smp_seed._riscv_cfi_caller(
+                row_meta,
+                snap,
+                read=mem.read,
+                low=sp,
+                high=sp + 0x10,
+                endian="little",
+                word=8,
+                mask=mask,
+            )
+            is None
+        )
+    # Undefined rule may omit a register not present in snapshot registers.
+    undef_meta = _meta(
+        CfiRow(
+            CfaRule(2, 0),
+            {
+                1: RegisterRule("offset", 0),
+                5: RegisterRule("undefined"),
+            },
+        )
+    )
+    snap_no5 = _smp_snap(p, pc, sp=sp, regs={2: sp, 3: 0x55})
+    snap_no5.registers.pop(5, None)
+    out_undef = smp_seed._riscv_cfi_caller(
+        undef_meta,
+        snap_no5,
+        read=mem.read,
+        low=sp,
+        high=sp + 0x10,
+        endian="little",
+        word=8,
+        mask=mask,
+    )
+    assert out_undef is not None and 5 not in out_undef[2]
+
+    # _riscv_restore_from_frame direct success, epc override and bit-1 masking.
+    frame_mem = _Mem(8)
+    frame_mem.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    seed, reason = smp_seed._riscv_restore_from_frame(
+        p,
+        ctx,
+        frame_base=_OLD_SP,
+        read=frame_mem.read,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        entry=_OLD_ENTRY,
+    )
+    assert reason == "ok" and seed is not None and seed.pc == _OLD_LEAF + 8
+    seed_override, reason_override = smp_seed._riscv_restore_from_frame(
+        p,
+        ctx,
+        frame_base=_OLD_SP,
+        read=frame_mem.read,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        entry=_OLD_ENTRY,
+        epc_override=_OLD_LEAF + 2,
+    )
+    assert reason_override == "ok" and seed_override is not None
+    assert seed_override.pc == _OLD_LEAF + 2
+    for bad_epc in (0, 1):
+        bad_seed, bad_reason = smp_seed._riscv_restore_from_frame(
+            p,
+            ctx,
+            frame_base=_OLD_SP,
+            read=frame_mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            entry=_OLD_ENTRY,
+            epc_override=bad_epc,
+        )
+        assert bad_seed is None and bad_reason == "exception-context-unproven"
+    # epc_override absent uses decoded code pc; odd code pc is rejected.
+    odd_mem = _Mem(8)
+    odd_mem.write_frame(
+        _OLD_SP, epc=_OLD_LEAF + 9, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    bad_decoded, bad_dec_reason = smp_seed._riscv_restore_from_frame(
+        p,
+        ctx,
+        frame_base=_OLD_SP,
+        read=odd_mem.read,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        entry=_OLD_ENTRY,
+    )
+    assert bad_decoded is None and bad_dec_reason == "exception-context-unproven"
+
+    # _riscv_signal_seed direct validation cases.
+    sig_mem = _Mem(8)
+    sig_base = _OLD_SP + 0x100
+    sig_addr = p.signal_entry_symbol
+    assert sig_addr is not None
+    _write_signal_frame(sig_mem, sig_base, ctx, sig_addr, sig_base)
+    sig_out = smp_seed._riscv_signal_seed(
+        p,
+        ctx,
+        frame_base=sig_base,
+        read=sig_mem.read,
+        low=_OLD_LOW,
+        high=_OLD_HIGH,
+        endian="little",
+        stage_name="restore-window",
+        evidence="ev",
+    )
+    assert isinstance(sig_out, SchedulerSeed)
+    assert sig_out.seed.root_reason == "signal-entry"
+    # Out-of-bounds saved a0 and unreadable saved a0 fail closed.
+    bad_a0_mem = _Mem(8)
+    _write_signal_frame(bad_a0_mem, sig_base, ctx, sig_addr, sig_base)
+    bad_a0_mem.words[sig_base + 10 * 8] = _OLD_HIGH + 0x100
+    assert (
+        smp_seed._riscv_signal_seed(
+            p,
+            ctx,
+            frame_base=sig_base,
+            read=bad_a0_mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            stage_name="restore-window",
+            evidence="ev",
+        )
+        == "scheduler-signal-context-unproven"
+    )
+    unreadable_a0_mem = _Mem(8)
+    _write_signal_frame(unreadable_a0_mem, sig_base, ctx, sig_addr, _OLD_SP)
+    assert (
+        smp_seed._riscv_signal_seed(
+            p,
+            ctx,
+            frame_base=sig_base,
+            read=unreadable_a0_mem.read,
+            low=_OLD_LOW,
+            high=_OLD_HIGH,
+            endian="little",
+            stage_name="restore-window",
+            evidence="ev",
+        )
+        == "scheduler-signal-context-unproven"
+    )
+
+
+def test_rtthread_riscv_smp_seed_none_entry_and_lock_parity_mutants():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _smp_mem_with_frames(8, ctx)
+    entry = _smp_stage(p, "trap-entry")
+    out_none = _smp_run(
+        p,
+        sel,
+        entry,
+        snap=_smp_snap(p, entry.pc, sp=_OLD_SP),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=None,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_none, SchedulerSeed) and out_none.seed.root_pc is None
+    # Saved-path decoding with entry=None.
+    switch_to = _smp_stage(p, "switch-to-sp-loaded")
+    out_saved_none = _smp_run(
+        p,
+        sel,
+        switch_to,
+        snap=_smp_snap(
+            p,
+            switch_to.pc,
+            sp=_OLD_SP,
+            regs={10: _OLD_ADDR + _SP_OFFSET, 11: _OLD_ADDR},
+        ),
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        thread_entry=None,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out_saved_none, SchedulerSeed)
+    assert out_saved_none.seed.root_pc is None
+
+    # cpus-lock-restore return PC with bit 1 set must be rejected by ~1 masking.
+    lock_pc = p.cpus_lock_restore_span[0]
+    lock_stage = smp_seed.RiscvSchedulerStage(
+        "cpus-lock-restore",
+        "new",
+        "restore-frame",
+        lock_pc,
+        "rt_cpus_lock_status_restore",
+        "restore",
+    )
+    lock_snap = _smp_snap(
+        p,
+        lock_pc,
+        sp=_OLD_SP,
+        regs={1: p.cpus_lock_return_pcs[0] + 2},
+    )
+    assert (
+        _smp_run(
+            p,
+            sel,
+            lock_stage,
+            snap=lock_snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=_smp_meta(p),
+        )
+        == "scheduler-stage-ambiguous:rt_cpus_lock_status_restore"
+    )
+
+
+def test_rtthread_riscv_smp_seed_expected_none_and_fpu_bit1():
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    meta = _smp_meta(p)
+    frame_base = _OLD_SP
+    snap_sp = frame_base - 16
+    mem = _Mem(8)
+    mem.write_frame(
+        frame_base, epc=_OLD_LEAF + 8, ra=_OLD_ENTRY + 12, fill=ctx.fill_word
+    )
+    mem.words[snap_sp] = frame_base
+    mem.words[frame_base - 8] = _req(p.trap_irq_switch_return_pc)
+    dispatch_pc = p.irq_switch_span[0] + 4
+    dispatch_stage = RiscvSchedulerStage(
+        "irq-switch-dispatch",
+        "old",
+        "epilogue-from",
+        dispatch_pc,
+        "rt_scheduler_do_irq_switch",
+        "dispatch",
+    )
+    snap_dispatch = _smp_snap(
+        p,
+        dispatch_pc,
+        sp=snap_sp,
+        regs={8: frame_base, 1: p.trap_irq_switch_return_pc},
+    )
+    no_expected = replace(p, trap_irq_switch_return_pc=None)
+    assert (
+        _smp_run(
+            no_expected,
+            sel,
+            dispatch_stage,
+            snap=snap_dispatch,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+            metadata=meta,
+        )
+        == "scheduler-stage-ambiguous:rt_scheduler_do_irq_switch"
+    )
+    # signal-check-running expected None also returns ambiguous.
+    run_stage = RiscvSchedulerStage(
+        "signal-check-running",
+        "new",
+        "restore-frame",
+        p.signal_check_span[0] + 4,
+        "rt_signal_check",
+        "running",
+    )
+    irq_mem = _Mem(8)
+    irq_mem.words[_IRQ_SP + 32 - 8] = _req(p.signal_check_return_pc)
+    snap_run = _smp_snap(p, run_stage.pc, sp=_IRQ_SP)
+    no_sig_expected = replace(p, signal_check_return_pc=None)
+    assert (
+        _smp_run(
+            no_sig_expected,
+            sel,
+            run_stage,
+            snap=snap_run,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=irq_mem.read,
+            metadata=meta,
+            irq_bounds=(_IRQ_LOW, _IRQ_HIGH),
+        )
+        == "scheduler-stage-ambiguous:rt_signal_check"
+    )
+
+    # restore-fpu-window with bit-1 mepc is accepted and preserves bit 1.
+    _elf_f, pf = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    self_f = _smp_selection(64, fpu=True)
+    cf = self_f.context
+    assert cf is not None
+    fpu_restore = next(
+        st
+        for st in pf.stages.values()
+        if st.name == "restore-fpu-window"
+        and st.function == "rt_hw_context_switch_exit"
+    )
+    fpu_mem = _smp_mem_with_frames(8, cf)
+    fpu_base = _OLD_SP
+    fpu_sp = fpu_base + 32 * 8
+    out_fpu = _smp_run(
+        pf,
+        self_f,
+        fpu_restore,
+        snap=_smp_snap(pf, fpu_restore.pc, sp=fpu_sp, mepc=_OLD_LEAF + 2),
+        thread_addr=_OLD_ADDR,
+        thread_sp=fpu_base,
+        current_addr=_OLD_ADDR,
+        read=fpu_mem.read,
+    )
+    assert isinstance(out_fpu, SchedulerSeed)
+    assert out_fpu.seed.pc == _OLD_LEAF + 2
+
+
+def test_rtthread_riscv_smp_seed_read_slot_defaults(monkeypatch):
+    _elf, p = _smp_profile_base(xlen=64)
+    sel = _smp_selection(64)
+    ctx = sel.context
+    assert ctx is not None
+    mem = _smp_mem_with_frames(8, ctx)
+    stage = _smp_stage(p, "context-switch-saving")
+    snap = _smp_snap(
+        p,
+        stage.pc,
+        sp=_OLD_SP,
+        regs={10: _OLD_ADDR + _SP_OFFSET, 11: 0},
+    )
+    monkeypatch.setattr(smp_seed, "_riscv_read_slots", lambda *_a, **_k: {})
+    assert (
+        _smp_run(
+            p,
+            sel,
+            stage,
+            snap=snap,
+            thread_addr=_OLD_ADDR,
+            thread_sp=_OLD_SP,
+            current_addr=_OLD_ADDR,
+            read=mem.read,
+        )
+        == "scheduler-save-window-inconsistent"
+    )
+    monkeypatch.setattr(smp_seed, "_riscv_read_slots", lambda *_a, **_k: {1: 2, 10: 0})
+    out = _smp_run(
+        p,
+        sel,
+        stage,
+        snap=snap,
+        thread_addr=_OLD_ADDR,
+        thread_sp=_OLD_SP,
+        current_addr=_OLD_ADDR,
+        read=mem.read,
+    )
+    assert isinstance(out, SchedulerSeed)
+    assert out.seed.pc == 2
+    assert out.seed.sp == _OLD_SP + p.frame_bytes
+    assert out.seed.regs[2] == out.seed.sp

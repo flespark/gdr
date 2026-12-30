@@ -1,0 +1,127 @@
+diff --git a/bsp/qemu-virt64-riscv/applications/fault.c b/bsp/qemu-virt64-riscv/applications/fault.c
+index f98ff934..707de93f 100644
+--- a/bsp/qemu-virt64-riscv/applications/fault.c
++++ b/bsp/qemu-virt64-riscv/applications/fault.c
+@@ -86,5 +86,7 @@ void gdr_fault_fixture_start(void)
+     RT_ASSERT(rt_thread_init(&gdr_fault_thread, "gdr_fault", gdr_fault_entry,
+                              RT_NULL, gdr_fault_stack, sizeof(gdr_fault_stack),
+                              20, 10) == RT_EOK);
++    RT_ASSERT(rt_thread_control(&gdr_fault_thread, RT_THREAD_CTRL_BIND_CPU,
++                                (void *)0) == RT_EOK);
+     RT_ASSERT(rt_thread_startup(&gdr_fault_thread) == RT_EOK);
+ }
+diff --git a/bsp/qemu-virt64-riscv/applications/main.c b/bsp/qemu-virt64-riscv/applications/main.c
+index 9033bbb1..05944e30 100644
+--- a/bsp/qemu-virt64-riscv/applications/main.c
++++ b/bsp/qemu-virt64-riscv/applications/main.c
+@@ -21,9 +21,10 @@
+  */
+ 
+ #include <rtthread.h>
++#include <signal.h>
+ extern void gdr_fault_fixture_start(void);
+ 
+-#define THREAD_STACK_SIZE 1024
++#define THREAD_STACK_SIZE 2048
+ #define THREAD_PRIORITY   20
+ #define MAILBOX_SIZE      4
+ #define MESSAGE_SIZE      8
+@@ -84,6 +85,15 @@ static struct rt_thread worker8_thread;
+ static struct rt_thread worker9_thread;
+ static struct rt_thread worker10_thread;
+ static struct rt_thread worker11_thread;
++static rt_uint8_t cpu1_spin_stack[THREAD_STACK_SIZE];
++static struct rt_thread cpu1_spin_thread;
++#ifdef RT_USING_SIGNALS
++static rt_uint8_t gdr_sig_stack[THREAD_STACK_SIZE];
++static struct rt_thread gdr_sig_thread;
++volatile rt_uint32_t gdr_sig_gate;
++static volatile rt_uint32_t gdr_sig_done;
++static volatile rt_uint32_t gdr_sig_hits;
++#endif
+ 
+ static void test_timer_timeout(void *parameter)
+ {
+@@ -260,6 +270,48 @@ static void worker11_entry(void *parameter)
+     }
+ }
+ 
++#ifdef RT_USING_SIGNALS
++static void gdr_sig_handler(int signo)
++{
++    (void)signo;
++    gdr_sig_hits++;
++}
++
++static void gdr_sig_entry(void *parameter)
++{
++    (void)parameter;
++    rt_signal_install(SIGUSR1, gdr_sig_handler);
++    rt_signal_unmask(SIGUSR1);
++    while (1)
++    {
++        __asm volatile("nop" ::: "memory");
++    }
++}
++#endif
++
++static __attribute__((noinline)) void cpu1_spin_entry(void *parameter)
++{
++    (void)parameter;
++    while (1)
++    {
++#ifdef RT_USING_SIGNALS
++        if (gdr_sig_gate)
++        {
++            if (!gdr_sig_done)
++            {
++                gdr_sig_done = 1;
++                rt_thread_kill(&gdr_sig_thread, SIGUSR1);
++            }
++        }
++        else
++        {
++            gdr_sig_done = 0;
++        }
++#endif
++        __asm volatile("nop" ::: "memory");
++    }
++}
++
+ int main(void)
+ {
+     rt_kprintf("GDR test fixture starting...\n");
+@@ -376,6 +428,16 @@ int main(void)
+                    worker11_stack, sizeof(worker11_stack),
+                    THREAD_PRIORITY + 10, 10);
+ 
++    rt_thread_init(&cpu1_spin_thread, "cpu1_spin", cpu1_spin_entry, RT_NULL,
++                   cpu1_spin_stack, sizeof(cpu1_spin_stack), 29, 10);
++    rt_thread_control(&cpu1_spin_thread, RT_THREAD_CTRL_BIND_CPU, (void *)1);
++#ifdef RT_USING_SIGNALS
++    rt_thread_init(&gdr_sig_thread, "gdr_sig", gdr_sig_entry, RT_NULL,
++                   gdr_sig_stack, sizeof(gdr_sig_stack), 29, 10);
++    rt_thread_control(&gdr_sig_thread, RT_THREAD_CTRL_BIND_CPU, (void *)0);
++#endif
++
++    rt_thread_control(&worker3_thread, RT_THREAD_CTRL_BIND_CPU, (void *)0);
+     rt_thread_startup(&locker_thread);
+     rt_thread_startup(&worker1_thread);
+     rt_thread_startup(&worker2_thread);
+@@ -388,12 +450,15 @@ int main(void)
+     rt_thread_startup(&worker9_thread);
+     rt_thread_startup(&worker10_thread);
+     rt_thread_startup(&worker11_thread);
+-
+     gdr_fault_fixture_start();
+     /* Allow every waiter to reach its blocked state before announcing
+      * readiness. main() yields via mdelay so lower-priority workers run and
+      * block on their IPC objects first. */
++    rt_thread_startup(&cpu1_spin_thread);
+     rt_thread_mdelay(20);
++#ifdef RT_USING_SIGNALS
++    rt_thread_startup(&gdr_sig_thread);
++#endif
+ 
+     rt_kprintf("GDR test fixture ready.\n");
+ 

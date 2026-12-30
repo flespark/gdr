@@ -383,6 +383,16 @@ def _selected_cpu_id() -> int:
     return 0
 
 
+def selected_cpu_id() -> int:
+    """Return GDB's selected CPU index without resuming the inferior.
+
+    Prefers the halted core's affinity register (Cortex-A ``mpidr`` /
+    ``mpidr_el1``, RISC-V ``mhartid``), then GDB's selected thread number.
+    Falls back to CPU 0 when neither is available.
+    """
+    return _selected_cpu_id()
+
+
 def _smp_current_thread() -> gdb.Value | None:
     """Return the current thread for GDB's selected RT-Thread CPU."""
     cpu_id = _selected_cpu_id()
@@ -494,6 +504,28 @@ def read_irq_nest() -> int | None:
             continue
         try:
             return read_int(cpu["irq_nest"])
+        except (gdb.error, gdb.MemoryError, TypeError, ValueError):
+            return None
+    return None
+
+
+def read_irq_switch_flag() -> int | None:
+    """Pending IRQ context-switch flag of the selected CPU, or ``None``.
+
+    UP kernels keep ``rt_thread_switch_interrupt_flag`` as a global; SMP
+    kernels keep it in the selected CPU's ``struct rt_cpu.irq_switch_flag``.
+    """
+    if gdb is None:
+        return None
+    flag = lookup_symbol("rt_thread_switch_interrupt_flag")
+    if flag is not None:
+        return read_int(flag)
+    for symbol in _CPU_TABLE_SYMBOLS:
+        cpu = _cpu_from_table(lookup_symbol(symbol), _selected_cpu_id())
+        if cpu is None:
+            continue
+        try:
+            return read_int(cpu["irq_switch_flag"])
         except (gdb.error, gdb.MemoryError, TypeError, ValueError):
             return None
     return None

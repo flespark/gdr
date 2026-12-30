@@ -141,6 +141,20 @@ def _riscv_skip():
     )
 
 
+def _rv_up_skip():
+    return pytest.mark.skipif(
+        SPEC.config_variant == "smp",
+        reason="requires the RT-Thread RISC-V UP fixture",
+    )
+
+
+def _rv_smp_skip():
+    return pytest.mark.skipif(
+        SPEC.config_variant != "smp",
+        reason="requires the RT-Thread RISC-V SMP fixture",
+    )
+
+
 def _rv_fpu_skip():
     return pytest.mark.skipif(
         SPEC.target != "rv64"
@@ -179,7 +193,8 @@ def _clear_breakpoints(session) -> None:
 
 
 def _stop_symbol(session, name: str) -> None:
-    session.run(f"tbreak {name}")
+    condition = " if $mhartid == 0" if SPEC.config_variant == "smp" else ""
+    session.run(f"tbreak {name}{condition}")
     output = session.run("continue", timeout=30)
     assert "Temporary breakpoint" in output, output
 
@@ -419,9 +434,11 @@ def _rv_hold_and_break(session, stop_symbol: str) -> None:
     _stop_symbol(session, "gdr_bt_live_leaf")
     session.run("set var gdr_irq_hold = 1")
     session.run("stepi 4")
-    bp_out = session.run(
-        f"tbreak {stop_symbol} if rt_current_thread == &worker3_thread"
-    )
+    if SPEC.config_variant == "smp":
+        condition = "$mhartid == 0 && _cpus[0].current_thread == &worker3_thread"
+    else:
+        condition = "rt_current_thread == &worker3_thread"
+    bp_out = session.run(f"tbreak {stop_symbol} if {condition}")
     assert "Temporary breakpoint" in bp_out, bp_out
     out = session.run("continue", timeout=30)
     assert "Temporary breakpoint" in out, out
@@ -1264,19 +1281,27 @@ def test_riscv_trap_callee_unwinds_to_multiframe_worker_task(gdb_session):
     try:
         _rv_hold_and_break(gdb_session, "rt_tick_increase")
         gdb_session.run("stepi 4")
+        nest_expr = (
+            "_cpus[0].irq_nest" if SPEC.config_variant == "smp" else "rt_interrupt_nest"
+        )
+        flag_expr = (
+            "_cpus[0].irq_switch_flag"
+            if SPEC.config_variant == "smp"
+            else "rt_thread_switch_interrupt_flag"
+        )
         raw = _json_line(
             gdb_session.run_python(
-                """
+                f"""
 import gdb, json
 frame = gdb.newest_frame()
 mask = (1 << (64 if gdb.lookup_type('rt_ubase_t').sizeof == 8 else 32)) - 1
-print(json.dumps({
+print(json.dumps({{
     "mcause": int(frame.read_register("mcause")) & mask,
     "mepc": int(frame.read_register("mepc")) & mask,
-    "nest": int(gdb.parse_and_eval("rt_interrupt_nest")),
-    "switch_flag": int(gdb.parse_and_eval("rt_thread_switch_interrupt_flag")),
+    "nest": int(gdb.parse_and_eval("{nest_expr}")),
+    "switch_flag": int(gdb.parse_and_eval("{flag_expr}")),
     "thread": int(gdb.parse_and_eval("&worker3_thread")),
-}))
+}}))
 """
             )
         )
@@ -1431,7 +1456,18 @@ def test_riscv_first_start_switch_to_stages():
         session.start()
         session.run(f"gdr init rtthread {SPEC.version}", timeout=30)
         _stop_at_address(session, prof.switch_to_start)
-        to_name = _rv_thread_name(session, "rt_current_thread")
+        if SPEC.config_variant == "smp":
+            to_name = session.run_python(
+                """
+import gdb
+frame = gdb.newest_frame()
+a1 = int(frame.read_register("a1"))
+thread = gdb.Value(a1).cast(gdb.lookup_type("struct rt_thread").pointer())
+print(thread["name"].string().rstrip("\\x00"))
+"""
+            ).strip()
+        else:
+            to_name = _rv_thread_name(session, "rt_current_thread")
         for req in (None, to_name):
             data = _backtrace(session, req)
             _assert_completed_owner(
@@ -1446,8 +1482,13 @@ def test_riscv_first_start_switch_to_stages():
         )
 
         _stop_at_address(session, prof.exit_start)
+        exit_stage = (
+            "signal-check-preamble"
+            if SPEC.config_variant == "smp"
+            else "restore-window"
+        )
         _assert_completed_owner(
-            _backtrace(session), stage="restore-window", sources={"unstarted"}
+            _backtrace(session), stage=exit_stage, sources={"unstarted"}
         )
 
         _stop_at_address(session, prof.exit_mret_pc)
@@ -1495,9 +1536,33 @@ def test_riscv_context_switch_and_restore_stages(gdb_session):
     gdb_session.run("set var gdr_irq_hold = 0")
     try:
         _stop_at_address(gdb_session, prof.switch_start)
-        owners = _json_line(
-            gdb_session.run_python(
-                """
+        if SPEC.config_variant == "smp":
+            owners = _json_line(
+                gdb_session.run_python(
+                    """
+import gdb, json
+from core.gdb_layout import member_offset
+frame = gdb.newest_frame()
+mask = (1 << 64) - 1
+off = member_offset("struct rt_thread", ("sp",))
+t = gdb.lookup_type("struct rt_thread").pointer()
+a0 = int(frame.read_register("a0")) & mask
+a1 = int(frame.read_register("a1")) & mask
+a2 = int(frame.read_register("a2")) & mask
+from_t = gdb.Value(a0 - off).cast(t)
+to_t = gdb.Value(a2).cast(t)
+print(json.dumps({
+    "from_name": from_t["name"].string().rstrip("\\x00"),
+    "to_name": to_t["name"].string().rstrip("\\x00"),
+    "a1_match": (int(to_t) & mask) + off == a1,
+}))
+"""
+                )
+            )
+        else:
+            owners = _json_line(
+                gdb_session.run_python(
+                    """
 import gdb, json
 from core.gdb_layout import member_offset
 frame = gdb.newest_frame()
@@ -1514,8 +1579,8 @@ print(json.dumps({
     "a1_match": (int(to_t) & mask) + off == a1,
 }))
 """
+                )
             )
-        )
         assert owners["a1_match"] and owners["from_name"] != owners["to_name"], owners
         from_name = owners["from_name"]
         to_name = owners["to_name"]
@@ -1562,9 +1627,14 @@ print(json.dumps({
         )
 
         _stop_at_address(gdb_session, prof.exit_start)
+        exit_stage = (
+            "signal-check-preamble"
+            if SPEC.config_variant == "smp"
+            else "restore-window"
+        )
         _assert_rv_owner(
             _backtrace(gdb_session),
-            stage="restore-window",
+            stage=exit_stage,
             sources={"saved", "unstarted"},
         )
 
@@ -1579,7 +1649,194 @@ print(json.dumps({
         gdb_session.run("set var gdr_irq_hold = 0")
 
 
+def _rv_cpu0_thread_name(session) -> str:
+    state = _json_line(
+        session.run_python(
+            """
+import gdb, json
+cur = gdb.parse_and_eval("_cpus[0].current_thread")
+print(json.dumps({"name": cur["name"].string().rstrip("\\x00") if int(cur) else None}))
+"""
+        )
+    )
+    assert state["name"], state
+    return state["name"]
+
+
+def _rv_reg_thread_name(session, reg: str) -> str:
+    state = _json_line(
+        session.run_python(
+            f"""
+import gdb, json
+frame = gdb.newest_frame()
+addr = int(frame.read_register("{reg}")) & ((1 << 64) - 1)
+thread = gdb.Value(addr).cast(gdb.lookup_type("struct rt_thread").pointer())
+print(json.dumps({{"name": thread["name"].string().rstrip("\\x00")}}))
+"""
+        )
+    )
+    return state["name"]
+
+
 @_riscv_skip()
+@_rv_smp_skip()
+def test_riscv64_smp_trap_irq_switch_and_dispatch_stages(gdb_session):
+    prof = _rv_profile()
+    assert prof.smp and prof.has_signal_check
+    try:
+        _rv_hold_and_break(gdb_session, f"*{prof.trap_mv_sp_pc:#x}")
+        d_ep = _backtrace(gdb_session, "worker3")
+        _assert_completed_owner(
+            d_ep, stage="trap-epilogue-irq-switch", sources={"saved"}
+        )
+        assert any(
+            "gdr_bt_live_leaf" in (frame["symbol"] or "") for frame in d_ep["frames"]
+        ), d_ep
+
+        gdb_session.run("stepi 1")
+        d_step = _backtrace(gdb_session, "worker3")
+        _assert_completed_owner(
+            d_step, stage="trap-epilogue-irq-switch", sources={"saved"}
+        )
+
+        _clear_breakpoints(gdb_session)
+        _stop_at_address(gdb_session, prof.irq_switch_span[0] + 4)
+        d_dispatch = _backtrace(gdb_session)
+        _assert_completed_owner(
+            d_dispatch, stage="irq-switch-dispatch", sources={"saved"}
+        )
+        assert any(
+            "gdr_bt_live_leaf" in (frame["symbol"] or "")
+            for frame in d_dispatch["frames"]
+        ), d_dispatch
+    finally:
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_irq_hold = 0")
+
+
+@_riscv_skip()
+@_rv_smp_skip()
+def test_riscv64_smp_irq_switch_and_cpus_lock_stages(gdb_session):
+    prof = _rv_profile()
+    try:
+        _rv_hold_and_break(gdb_session, f"*{prof.switch_interrupt_start:#x}")
+        to_name = _rv_reg_thread_name(gdb_session, "a3")
+        d_old = _backtrace(gdb_session)
+        _assert_completed_owner(
+            d_old, stage="switch-interrupt-before-load", sources={"saved"}
+        )
+        assert any(
+            "gdr_bt_live_leaf" in (frame["symbol"] or "") for frame in d_old["frames"]
+        ), d_old
+        d_new = _backtrace(gdb_session, to_name)
+        assert d_new["complete"] is True, d_new
+        assert d_new["task"] == to_name, d_new
+        assert any(
+            "scheduler stage switch-interrupt-before-load " in msg
+            for msg in d_new["messages"]
+        ), d_new
+
+        gdb_session.run("stepi 1")
+        d_store = _backtrace(gdb_session)
+        _assert_completed_owner(
+            d_store, stage="switch-interrupt-before-load", sources={"saved"}
+        )
+        gdb_session.run("stepi 1")
+        d_loaded = _backtrace(gdb_session)
+        _assert_completed_owner(
+            d_loaded, stage="switch-interrupt-sp-loaded", sources={"saved"}
+        )
+        assert d_loaded["task"] == to_name, d_loaded
+        d_saved_old = _backtrace(gdb_session, "worker3")
+        _assert_completed_owner(
+            d_saved_old, stage="switch-interrupt-sp-loaded", sources={"saved"}
+        )
+
+        _clear_breakpoints(gdb_session)
+        _stop_at_address(gdb_session, prof.cpus_lock_restore_span[0])
+        d_restore = _backtrace(gdb_session, to_name)
+        _assert_completed_owner(d_restore, stage="cpus-lock-restore", sources={"saved"})
+        _stop_at_address(gdb_session, prof.cpus_lock_restore_span[0] + 4)
+        d_restore_body = _backtrace(gdb_session, to_name)
+        _assert_completed_owner(
+            d_restore_body, stage="cpus-lock-restore", sources={"saved"}
+        )
+    finally:
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_irq_hold = 0")
+
+
+@_riscv_skip()
+@_rv_smp_skip()
+def test_riscv64_smp_signal_check_preamble_return_and_injection(gdb_session):
+    prof = _rv_profile()
+    assert prof.has_signal_check and prof.signal_entry_symbol is not None
+    assert prof.signal_mv_sp_pc is not None
+    assert prof.signal_check_call_pc is not None
+    assert prof.signal_check_return_pc is not None
+    gdb_session.run("set var gdr_sig_gate = 0")
+    try:
+        _stop_at_address(gdb_session, prof.signal_mv_sp_pc)
+        to_name = _rv_cpu0_thread_name(gdb_session)
+        d_entry = _backtrace(gdb_session, to_name)
+        _assert_completed_owner(
+            d_entry, stage="signal-check-preamble", sources={"saved", "unstarted"}
+        )
+        _stop_at_address(gdb_session, prof.signal_check_call_pc)
+        d_call = _backtrace(gdb_session, to_name)
+        _assert_completed_owner(
+            d_call, stage="signal-check-preamble", sources={"saved", "unstarted"}
+        )
+        _stop_at_address(gdb_session, prof.signal_check_return_pc)
+        d_return = _backtrace(gdb_session, to_name)
+        _assert_completed_owner(
+            d_return, stage="signal-check-return", sources={"saved", "unstarted"}
+        )
+        _stop_at_address(gdb_session, prof.exit_mret_pc)
+        d_mret = _backtrace(gdb_session)
+        _assert_completed_owner(
+            d_mret, stage="restore-sp-popped", sources={"current", "unstarted"}
+        )
+
+        _clear_breakpoints(gdb_session)
+        gdb_session.run(
+            f"tbreak *{prof.signal_check_span[0]:#x} if $mhartid == 0 && "
+            f"_cpus[0].current_thread == &gdr_sig_thread && "
+            f"(gdr_sig_thread.stat & 0x40) != 0"
+        )
+        gdb_session.run("set var gdr_sig_done = 0")
+        gdb_session.run("set var gdr_sig_gate = 1")
+        out = gdb_session.run("continue", timeout=30)
+        assert "Temporary breakpoint" in out, out
+        d_running = _backtrace(gdb_session, "gdr_sig")
+        _assert_completed_owner(
+            d_running, stage="signal-check-running", sources={"saved"}
+        )
+
+        _clear_breakpoints(gdb_session)
+        gdb_session.run(
+            f"tbreak *{prof.signal_check_return_pc:#x} if $mhartid == 0 && "
+            f"_cpus[0].current_thread == &gdr_sig_thread"
+        )
+        out = gdb_session.run("continue", timeout=30)
+        assert "Temporary breakpoint" in out, out
+        d_signal = _backtrace(gdb_session, "gdr_sig")
+        assert d_signal["complete"] is True, d_signal
+        assert d_signal["source"] == "saved", d_signal
+        assert d_signal["stop_reason"] == "signal-entry", json.dumps(d_signal)
+        assert d_signal["frames"], d_signal
+        assert "_signal_entry" in (d_signal["frames"][0]["symbol"] or ""), d_signal
+        assert any(
+            "scheduler stage signal-check-return " in msg
+            for msg in d_signal["messages"]
+        ), d_signal
+    finally:
+        _clear_breakpoints(gdb_session)
+        gdb_session.run("set var gdr_sig_gate = 0")
+
+
+@_riscv_skip()
+@_rv_up_skip()
 def test_riscv_trap_prologue_and_epilogue_stages(gdb_session):
     prof = _rv_profile()
     try:
@@ -1676,6 +1933,7 @@ def test_riscv_trap_prologue_and_epilogue_stages(gdb_session):
 
 
 @_riscv_skip()
+@_rv_up_skip()
 def test_riscv_trap_nested_e310_and_broken_profile_fail_closed(gdb_session):
     prof = _rv_profile()
     try:

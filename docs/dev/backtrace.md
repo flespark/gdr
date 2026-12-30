@@ -226,6 +226,23 @@ on `configENABLE_VPU == 1`, unsupported FP widths, `rv64if` (`F < W`), extra
 stack adjustments, missing FPU/VPU context macros when present, and missing CPU
 `f`/`d` extensions.
 
+RT-Thread `rv64` `4.1.1` `ARCH_RISCV_FPU` images verify unconditional
+two-segment `32 * FREGBYTES` + `32 * REGBYTES` frames across
+`rt_hw_context_switch`, `rt_hw_context_switch_exit`, and `trap_entry`, plus
+`context-switch-fpu-saving`, `trap-prologue-fpu-saving`, and
+`restore-fpu-window` stages; width mismatches fail closed. RT-Thread
+`RT_USING_SMP` images select mutually exclusive SMP profiles (never UP) that
+verify `rt_hw_context_switch_to`, `rt_hw_context_switch`,
+`rt_hw_context_switch_interrupt` (`rt_cpus_lock_status_restore`), `trap_entry`
+(`rt_scheduler_do_irq_switch` and tail `rt_hw_context_switch_exit`), and the
+optional `RT_USING_SIGNALS` preamble (`rt_signal_check` over the per-hart IRQ
+stack). Stops inside `rt_cpus_lock_status_restore`,
+`rt_scheduler_do_irq_switch`, and `rt_signal_check` require CFI linkage;
+injected signal frames must match `_signal_entry`, `ra == 0`, and in-bounds
+saved `a0`, otherwise unwinding fails closed with
+`scheduler-signal-context-unproven`. Hybrid/partial symbol sets, `e310` SMP,
+and FreeRTOS RISC-V SMP images fail closed.
+
 ## Firmware Build & Configuration Requirements
 
 ### Mandatory for Unwinding and Verification
@@ -326,9 +343,11 @@ The operational limits below apply across bare-metal and all RTOS adapters:
   [verified Machine-mode trap and scheduler model](#risc-v-m-mode-trap--scheduler-verification).
   FreeRTOS RISC-V FPU support is limited to `V11.3.1` `F >= W` layouts with
   `configENABLE_VPU == 0`; `rv64if`, VPU contexts, pre-`V11.3.1` FPU, and
-  Supervisor/User-mode or vendor IRQ models remain outside scope. Vendor IRQ
-  extensions and non-yield synchronous fault fixture suites are outside the
-  current Unicorn scope.
+  Supervisor/User-mode or vendor IRQ models remain outside scope. RT-Thread
+  RISC-V FPU and SMP support is limited to `rv64` `4.1.1` (`ARCH_RISCV_FPU_D`,
+  `RT_USING_SMP`/`RT_USING_SIGNALS`); RV32 `E310` SMP and cross-`_signal_entry`
+  return unwinding remain outside scope. Vendor IRQ extensions and non-yield
+  synchronous fault fixture suites are outside the current Unicorn scope.
 
 ## Cross-Axis Backtrace Capability Overview
 
@@ -355,7 +374,7 @@ live in `docs/dev/backtrace/<rtos>.md`.
 | Armv8-M Mainline | Supported (live, IRQ, precise fault; single-Secure NTZ) | Supported (`mps2-an505` single-Secure `tz=0` integer/`softfp`/`fpu` saved/live/unstarted/IRQ+lazy FPU/precise fault/scheduler); SMP Excluded (upstream `cortex-m33` port lacks `RT_USING_SMP`); dual-world TZ Deferred | Supported (`ARM_CM33_NTZ` `mps2-an505` integer/`fpu`/`mpu-fpu` saved/live/first-start+incoming unstarted/IRQ+lazy FPU/precise fault/scheduler; `mps2-an521` `smp`/`smp-fpu` selected-core (CPU0) saved/live/first-start+incoming unstarted/single+nested+SysTick IRQ/precise fault/scheduler (`arm-cm33-smp`/`arm-cm33-smp-fpu`) with per-core MSP bounds and `smp-fpu` CPU1 extended FPU saved frames, plus `mpu`/`mpu-fpu` first-start+incoming unstarted/IRQ/fault/scheduler and MPU v2 `task-syscall` bridge with `vRequestSystemCallExit`); live CPU0 lazy-FPU IRQs Excluded (board/fixture limit: SSE-200 CPU0 lacks FPU hardware); combined SMP+MPU Excluded (upstream `#error`); other-core SMP Excluded (halted-core limit: `smp-no-context`); MPU v1 & dual-world TZ Deferred | ISA vs. upstream vs. fixture vs. deferred separated |
 | Armv8-M Baseline | Excluded (ISA/port unverified: `unverified-port`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port unverified; QEMU/Unicorn lack `cortex-m23`) | Excluded (ISA/port + fixture) |
 | Armv7-A | Supported (live, no FP fallback) | Supported (`3.1.0–3.1.5` 64B plain & `4.0.0–4.1.1` 72B LWP saved/live/SMP/signal); `4.0.0` unstarted Excluded (upstream zero-fill); IRQ/fault/scheduler/VFP Deferred | Deferred (no FreeRTOS Cortex-A9 adapter lane) | FP fallback disabled by ABI policy |
-| RV32 / RV64 | Supported (live, M-mode trap) | Supported (`4.0.5` RV32 E310, `4.0.4–4.1.1` RV64 virt64: saved/live/unstarted/M-mode IRQ/precise sync fault/scheduler); E310 nested trap Excluded (port ABI: `nested-trap-epc-unproven`); RV FPU/SMP Deferred | Supported (`10.3.x–11.3.x` RV32/RV64: saved/live/first-start+incoming unstarted/M-mode IRQ+yield/precise sync fault/scheduler); `V11.3.1` `rv32-fpu`/`rv64-fpu` adds clean/dirty FPU saved frames, M-mode IRQ/fault, and scheduler stages; SMP Excluded (upstream port lacks SMP); pre-`V11.3.1` FPU, `rv64if` (`F < W`), and VPU Excluded (upstream port limits) | ISA/ABI/upstream vs. deferred separated |
+| RV32 / RV64 | Supported (live, M-mode trap) | Supported (`4.0.5` RV32 E310, `4.0.4–4.1.1` RV64 virt64: saved/live/unstarted/M-mode IRQ/precise sync fault/scheduler); RV64 `4.1.1` adds `fpu` two-segment FPU saved/trap/scheduler frames and `smp` (`RT_USING_SMP`/`RT_USING_SIGNALS` per-hart IRQ bounds, deferred ownership, helper/`rt_signal_check` stages); E310 nested trap & RV32 E310 SMP Excluded (upstream port limits); other-core SMP Excluded (`smp-no-context`); cross-`_signal_entry` return Deferred | Supported (`10.3.x–11.3.x` RV32/RV64: saved/live/first-start+incoming unstarted/M-mode IRQ+yield/precise sync fault/scheduler); `V11.3.1` `rv32-fpu`/`rv64-fpu` adds clean/dirty FPU saved frames, M-mode IRQ/fault, and scheduler stages; SMP Excluded (upstream port lacks SMP); pre-`V11.3.1` FPU, `rv64if` (`F < W`), and VPU Excluded (upstream port limits) | ISA/ABI/upstream vs. deferred separated |
 
 ### 3. Cross-Hardware-Coupled RTOS Configurations
 
@@ -369,16 +388,22 @@ live in `docs/dev/backtrace/<rtos>.md`.
   FreeRTOS `V11.3.1` also verifies RISC-V clean/dirty FPU saved contexts,
   M-mode IRQ/fault trap frames, and `trap-prologue-fpu-saving`/
   `restore-fpu-popped` scheduler stages on `rv32-fpu` and `rv64-fpu`;
-  RT-Thread RISC-V FPU and FreeRTOS RISC-V `rv64if`/VPU remain deferred.
+  RT-Thread RV64 `4.1.1` `fpu` verifies two-segment RISC-V FPU saved/trap
+  frames and `context-switch-fpu-saving`/`trap-prologue-fpu-saving`/
+  `restore-fpu-window` stages. FreeRTOS RISC-V `rv64if`/VPU and live RV32
+  RT-Thread FPU remain deferred.
 - **SMP**: Halted-core tasks unwind from live registers and other-core actively
   running tasks fail closed with `smp-no-context`. Live multi-core SMP unwinding
   is verified on FreeRTOS Armv8-M Mainline (`mps2-an521` `smp` and `smp-fpu`:
   selected-core (CPU0) saved/live, first-start/incoming unstarted,
   single/nested/SysTick IRQ, precise faults, `arm-cm33-smp`/`arm-cm33-smp-fpu`
   scheduler transitions, per-core MSP bounds, and `smp-fpu` CPU1 extended FPU
-  saved frames) and RT-Thread Armv7-A (`cortex-a9` `4.0.5` `smp` `-smp 2`
+  saved frames), RT-Thread Armv7-A (`cortex-a9` `4.0.5` `smp` `-smp 2`
   dual-core lane with `_cpus` globals and live cross-core `smp-no-context`
-  refusal).
+  refusal), and RT-Thread RISC-V `rv64` `4.1.1` `smp` (`-smp 2` with
+  `_cpus[hart]` state, per-hart IRQ bounds, deferred switch ownership, and
+  SMP/helper/`rt_signal_check` stages; other-core threads report
+  `smp-no-context`).
 - **Armv8-M MPU wrappers v2**: FreeRTOS (`mps2-an521` `mpu` and `mps2-an505`
   `mpu-fpu`) stores task saved contexts in the TCB (`context_in_tcb=True`),
   recovering the real task SP from the saved SP slot for basic and extended FPU

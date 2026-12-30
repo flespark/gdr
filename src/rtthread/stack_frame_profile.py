@@ -12,10 +12,14 @@ from core.insn_arm import ArmInstruction, decode_arm
 from core.insn_riscv import (
     EvidenceError,
     RiscvCodeParser,
+    riscv_code_decoder,
     riscv_fp_frame_accesses,
     riscv_frame_accesses,
+    riscv_initial_const_addrs,
+    riscv_instruction_size,
     riscv_slot_map,
     riscv_stack_frame_size,
+    riscv_update_const_addr,
 )
 from core.insn_thumb import ThumbInstruction, decode_thumb, resolved_literal
 from core.stack_frame_parser import (
@@ -58,6 +62,123 @@ def select_context(elf: ElfImage) -> StackContextSelection:
 
 _RISCV_FRAME_WORDS = 32
 _RISCV_FPU_WIDTHS = (4, 8)
+_CSR_MHARTID = 0xF14
+_CSR_MSTATUS = 0x300
+_CSR_MEPC = 0x341
+
+
+def _riscv_smp_build(elf: ElfImage) -> bool | None:
+    """Return UP/SMP mode, or ``None`` for a hybrid symbol combination."""
+    lock = elf.symbol_address("rt_cpus_lock_status_restore") is not None
+    irq_switch = elf.symbol_address("rt_scheduler_do_irq_switch") is not None
+    signal = elf.symbol_address("rt_signal_check") is not None
+    if lock and irq_switch:
+        return True
+    if lock or irq_switch or signal:
+        return None
+    return False
+
+
+def riscv_decode_routine(
+    elf: ElfImage,
+    symbol: str,
+    *,
+    terminal: tuple[str, ...] = ("mret",),
+    stop_at_tail: bool = True,
+    max_instructions: int = 256,
+) -> dict[int, tuple]:
+    """Decode one routine from its symbol until a terminal control transfer.
+
+    With *stop_at_tail*, decoding stops after an unconditional ``jal x0`` or
+    ``jalr x0`` so trailing functions or padding are never decoded.  Raises
+    :class:`EvidenceError` for a missing anchor, unknown encoding, or budget
+    exhaustion.
+    """
+    start = elf.symbol_address(symbol)
+    if start is None or elf.pointer_size not in (4, 8):
+        raise EvidenceError("symbol unavailable")
+    xlen = elf.pointer_size * 8
+    result: dict[int, tuple] = {}
+    pc = start
+    while len(result) < max_instructions:
+        raw = elf.read_at(pc, 2)
+        if raw is None:
+            raise EvidenceError("instruction unavailable")
+        size = riscv_instruction_size(raw)
+        word_raw = raw if size == 2 else elf.read_at(pc, 4)
+        if word_raw is None:
+            raise EvidenceError("instruction unavailable")
+        op = riscv_code_decoder(int.from_bytes(word_raw, "little"), size, pc, xlen)
+        result[pc] = op
+        if op[0] in terminal:
+            return result
+        if stop_at_tail and op[0] in ("jal", "jalr") and op[1] == 0:
+            return result
+        pc += size
+    raise EvidenceError("instruction budget exceeded")
+
+
+def riscv_control_flow_targets(
+    elf: ElfImage, code: dict[int, tuple]
+) -> dict[int, tuple[int, int]]:
+    """Map each ``jal``/``jalr`` PC to ``(link_register, target_or_zero)``.
+
+    ``auipc`` + ``addi``/``lui``/``add`` constant tracking resolves direct
+    tail/call sequences; an indirect target with no constant base maps to
+    ``(link, 0)`` so callers cannot mistake it for a verified address.
+    """
+    xlen = elf.pointer_size * 8
+    mask = (1 << xlen) - 1
+    const_addrs = riscv_initial_const_addrs(elf)
+    targets: dict[int, tuple[int, int]] = {}
+    for pc in sorted(code):
+        op = code[pc]
+        if op[0] == "jal":
+            targets[pc] = (op[1], op[2] & mask)
+        elif op[0] == "jalr":
+            target = (const_addrs[op[2]] + op[3]) & mask if op[2] in const_addrs else 0
+            targets[pc] = (op[1], target)
+        riscv_update_const_addr(op, pc, mask, const_addrs)
+    return targets
+
+
+def _riscv_strip_signal_preamble(
+    elf: ElfImage, restore: dict[int, tuple]
+) -> dict[int, tuple] | None:
+    """Return *restore* without the verified SMP ``rt_signal_check`` preamble."""
+    pcs = sorted(restore)
+    if len(pcs) < 3 or restore[pcs[0]] not in (
+        ("add", 10, 0, 2),
+        ("addi", 10, 2, 0),
+    ):
+        return None
+    signal_addr = elf.symbol_address("rt_signal_check")
+    if signal_addr is None:
+        return None
+    targets = riscv_control_flow_targets(elf, restore)
+    call_pcs = [pc for pc in pcs if targets.get(pc) == (1, signal_addr)]
+    if len(call_pcs) != 1:
+        return None
+    call_pc = call_pcs[0]
+    call_index = pcs.index(call_pc)
+    call_start_index = call_index
+    if (
+        restore[call_pc][0] == "jalr"
+        and call_index > 0
+        and restore[pcs[call_index - 1]][0] == "auipc"
+        and restore[pcs[call_index - 1]][1] == restore[call_pc][2]
+    ):
+        call_start_index -= 1
+    next_index = call_index + 1
+    if next_index >= len(pcs):
+        return None
+    next_pc = pcs[next_index]
+    if restore[next_pc] not in (("add", 2, 0, 10), ("addi", 2, 10, 0)):
+        return None
+    preamble = [restore[pc] for pc in pcs[:call_start_index]]
+    if not any(op == ("csrr", 5, _CSR_MHARTID) for op in preamble):
+        return None
+    return {pc: restore[pc] for pc in pcs[next_index + 1 :]}
 
 
 def _riscv_fp_block_matches(
@@ -222,11 +343,35 @@ def _riscv_verify_context_switch(elf: ElfImage) -> int | None:
     """Compare context-switch frame effects and restore flow; return FP register width."""
     if elf.pointer_size not in (4, 8):
         return None
+    smp = _riscv_smp_build(elf)
+    if smp is None:
+        return None
     word = elf.pointer_size
     try:
-        switch = RiscvCodeParser(
-            elf, "rt_hw_context_switch", "rt_hw_context_switch_exit"
-        ).instructions()
+        switch_start = elf.symbol_address("rt_hw_context_switch")
+        exit_address = elf.symbol_address("rt_hw_context_switch_exit")
+        interrupt_address = elf.symbol_address("rt_hw_context_switch_interrupt")
+        if smp:
+            if (
+                switch_start is None
+                or exit_address is None
+                or interrupt_address is None
+                or not switch_start < interrupt_address < exit_address
+            ):
+                return None
+            switch = RiscvCodeParser(
+                elf, "rt_hw_context_switch", "rt_hw_context_switch_interrupt"
+            ).instructions()
+            restore_addr = elf.symbol_address("rt_cpus_lock_status_restore")
+            switch_targets = riscv_control_flow_targets(elf, switch)
+            if restore_addr is None or not any(
+                target == (1, restore_addr) for target in switch_targets.values()
+            ):
+                return None
+        else:
+            switch = RiscvCodeParser(
+                elf, "rt_hw_context_switch", "rt_hw_context_switch_exit"
+            ).instructions()
         prologue = riscv_fpu_save_prologue(switch, word=word)
         if prologue is None:
             return None
@@ -263,6 +408,13 @@ def _riscv_verify_context_switch(elf: ElfImage) -> int | None:
         restore = RiscvCodeParser(elf, "rt_hw_context_switch_exit").instructions(
             terminal=("mret",)
         )
+        if smp and elf.symbol_address("rt_signal_check") is not None:
+            stripped = _riscv_strip_signal_preamble(elf, restore)
+            if stripped is None:
+                return None
+            restore = stripped
+        elif smp and any(op[0] in ("jal", "jalr") for op in restore.values()):
+            return None
         epilogue = riscv_fpu_restore_epilogue(restore, word=word)
         if epilogue is None:
             return None
@@ -309,6 +461,9 @@ def analyze_riscv_trap_profile(elf: ElfImage) -> RiscvTrapSpan | None:
     """Extract a verified M-mode ``trap_entry`` span and epc policy for RT-Thread."""
     if elf.pointer_size not in (4, 8):
         return None
+    smp = _riscv_smp_build(elf)
+    if smp is None:
+        return None
     switch_fpu_reg_size = _riscv_verify_context_switch(elf)
     if switch_fpu_reg_size is None:
         return None
@@ -318,7 +473,10 @@ def analyze_riscv_trap_profile(elf: ElfImage) -> RiscvTrapSpan | None:
     if trap_start is None:
         return None
     try:
-        insns = RiscvCodeParser(elf, "trap_entry").instructions(terminal=("mret",))
+        if smp:
+            insns = riscv_decode_routine(elf, "trap_entry", terminal=("mret",))
+        else:
+            insns = RiscvCodeParser(elf, "trap_entry").instructions(terminal=("mret",))
     except (EvidenceError, ValueError, TypeError):
         return None
     pcs = sorted(insns)
@@ -376,12 +534,42 @@ def analyze_riscv_trap_profile(elf: ElfImage) -> RiscvTrapSpan | None:
 
     call_start = dispatch_jals[0]
     call_end = mv_sp_pc
-    spurious_pc = elf.symbol_address("spurious_interrupt")
-    exit_end = (
-        spurious_pc
-        if spurious_pc is not None and spurious_pc > pcs[-1]
-        else pcs[-1] + 4
-    )
+    if smp:
+        exit_start = elf.symbol_address("rt_hw_context_switch_exit")
+        irq_switch_addr = elf.symbol_address("rt_scheduler_do_irq_switch")
+        targets = riscv_control_flow_targets(elf, insns)
+        post = pcs[pcs.index(mv_sp_pc) + 1 :]
+
+        def _match_jump(index: int, expected: tuple[int, int]) -> int:
+            pc = post[index]
+            if targets.get(pc) == expected:
+                return 1
+            if (
+                index + 1 < len(post)
+                and insns[pc][0] == "auipc"
+                and targets.get(post[index + 1]) == expected
+            ):
+                return 2
+            return 0
+
+        assert exit_start is not None and irq_switch_addr is not None
+        if len(post) < 3 or insns[post[0]] not in (
+            ("add", 10, 0, 8),
+            ("addi", 10, 8, 0),
+        ):
+            return None
+        call_len = _match_jump(1, (1, irq_switch_addr))
+        tail_len = _match_jump(1 + call_len, (0, exit_start)) if call_len else 0
+        if not call_len or not tail_len:
+            return None
+        exit_end = post[-1] + (2 if insns[post[-1]][0] == "jalr" else 4)
+    else:
+        spurious_pc = elf.symbol_address("spurious_interrupt")
+        exit_end = (
+            spurious_pc
+            if spurious_pc is not None and spurious_pc > pcs[-1]
+            else pcs[-1] + 4
+        )
 
     def _stores_mepc_at_zero(window: dict[int, tuple[object, ...]]) -> bool:
         mepc_regs = {
@@ -399,6 +587,8 @@ def analyze_riscv_trap_profile(elf: ElfImage) -> RiscvTrapSpan | None:
     post_call = {pc: op for pc, op in insns.items() if pc >= call_end}
     if _stores_mepc_at_zero(pre_call):
         epc_offset: int | None = 0
+    elif smp:
+        return None
     elif _stores_mepc_at_zero(post_call):
         epc_offset = None
     else:

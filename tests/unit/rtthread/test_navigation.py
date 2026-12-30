@@ -1713,3 +1713,68 @@ def test_get_tick_continues_past_a_cpu_without_a_tick_field(monkeypatch):
     monkeypatch.setattr(navigation, "read_int", lambda value: value)
 
     assert navigation.get_tick() == 9
+
+
+class _SwitchCpu:
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def __getitem__(self, key: str) -> object:
+        if key != "irq_switch_flag":
+            raise TypeError(key)
+        return self._value
+
+
+def test_selected_cpu_id_delegates_to_the_halted_core(monkeypatch):
+    monkeypatch.setattr(navigation, "_selected_cpu_id", lambda: 2)
+    assert navigation.selected_cpu_id() == 2
+
+
+def test_read_irq_switch_flag_reads_the_up_global(monkeypatch):
+    monkeypatch.setattr(navigation, "gdb", _FakeGdb)
+    monkeypatch.setattr(
+        navigation,
+        "lookup_symbol",
+        lambda name: 5 if name == "rt_thread_switch_interrupt_flag" else None,
+    )
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    assert navigation.read_irq_switch_flag() == 5
+
+
+def test_read_irq_switch_flag_reads_the_selected_cpu_field(monkeypatch):
+    table = _FakeValue(_FakeGdb.TYPE_CODE_ARRAY, [_SwitchCpu(2)])
+    monkeypatch.setattr(navigation, "gdb", _FakeGdb)
+    monkeypatch.setattr(
+        navigation, "lookup_symbol", lambda name: table if name == "_cpus" else None
+    )
+    monkeypatch.setattr(navigation, "_selected_cpu_id", lambda: 0)
+    monkeypatch.setattr(navigation, "read_int", lambda value: value)
+    assert navigation.read_irq_switch_flag() == 2
+
+
+def test_read_irq_switch_flag_is_none_without_gdb_or_tables(monkeypatch):
+    monkeypatch.setattr(navigation, "gdb", None)
+    assert navigation.read_irq_switch_flag() is None
+    monkeypatch.setattr(navigation, "gdb", _FakeGdb)
+    monkeypatch.setattr(navigation, "lookup_symbol", lambda _name: None)
+    assert navigation.read_irq_switch_flag() is None
+
+
+def test_read_irq_switch_flag_is_none_when_the_cpu_field_is_unreadable(monkeypatch):
+    class _UnreadableCpu:
+        def __getitem__(self, key: str):
+            raise TypeError(key)
+
+    monkeypatch.setattr(navigation, "gdb", _FakeGdb)
+    monkeypatch.setattr(
+        navigation,
+        "lookup_symbol",
+        lambda name: None if name == "rt_thread_switch_interrupt_flag" else object(),
+    )
+    monkeypatch.setattr(navigation, "_selected_cpu_id", lambda: 0)
+    monkeypatch.setattr(
+        navigation,
+        "_cpu_from_table",
+        lambda _table, _cpu_id: _UnreadableCpu(),
+    )
+    assert navigation.read_irq_switch_flag() is None

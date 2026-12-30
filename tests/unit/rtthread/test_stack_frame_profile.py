@@ -13,12 +13,19 @@ from dataclasses import replace
 
 import pytest
 
-from core.elf import ElfImage, cpu_of
+from core.elf import SHF_EXECINSTR, ElfImage, ElfSection, cpu_of
+from core.insn_riscv import EvidenceError
 from rtthread.stack_frame_profile import (
     _armv7em_fpu_verify_context,
     _armv8m_mainline_fpu_verify_context,
     _code_span,
+    _riscv_smp_build,
+    _riscv_strip_signal_preamble,
+    _riscv_verify_context_switch,
     analyze_hardfault_trampoline,
+    analyze_riscv_trap_profile,
+    riscv_control_flow_targets,
+    riscv_decode_routine,
     select_context,
 )
 from tests.support.loader import (
@@ -31,6 +38,25 @@ from tests.unit.core.oracle_support import (
     SymbolSpec,
     attributes_blob,
     build_elf,
+)
+from tests.unit.rtthread.test_riscv_scheduler_switch import (
+    _SMP_EXIT_ADDR,
+    _SMP_IRQ_SWITCH_ADDR,
+    _SMP_SIGNAL_ADDR,
+    _TEXT_BASE,
+    _encode_i,
+    _encode_j,
+    _encode_r,
+    _encode_u,
+    _smp_profile_base,
+    _synthetic_rtthread_elf,
+    _synthetic_rtthread_smp_elf,
+)
+from tests.unit.rtthread.test_riscv_scheduler_switch import (
+    _TEXT_BASE as _SMP_TEXT_BASE,
+)
+from tests.unit.rtthread.test_riscv_scheduler_switch import (
+    _smp_patch_pc as _smp_patch_text_pc,
 )
 
 _FPU_VERIFIERS = {
@@ -2291,3 +2317,664 @@ def _encode_j_ra(offset: int) -> int:
         | (1 << 7)
         | 111
     )
+
+
+# ---------------------------------------------------------------------------
+# RT-Thread RISC-V SMP compiled profile verification
+# ---------------------------------------------------------------------------
+
+
+def _req(value: int | None) -> int:
+    assert value is not None
+    return value
+
+
+def _smp_anchor_variant(elf, name, address=None):
+    anchors = tuple((n, a) for n, a in elf.anchors if n != name)
+    if address is not None:
+        anchors = (*anchors, (name, address))
+    return replace(elf, anchors=anchors)
+
+
+def test_rtthread_riscv_select_context_smp_up_and_hybrid_fail_closed():
+    smp_elf, smp_prof = _smp_profile_base()
+    assert smp_prof.smp
+    selection = select_context(smp_elf)
+    assert selection.reason == "ok"
+    assert selection.context is not None
+    assert selection.context.profile_id == "rtthread/riscv64/integer"
+
+    fpu_elf, fpu_prof = _smp_profile_base(xlen=64, fpu_reg_size=8)
+    assert fpu_prof.fpu_bytes == 256
+    fpu_sel = select_context(fpu_elf)
+    assert fpu_sel.reason == "ok" and fpu_sel.context is not None
+    assert fpu_sel.context.profile_id == "rtthread/riscv64/fpu-d"
+
+    up_elf = _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc")
+    assert _riscv_smp_build(up_elf) is False
+
+    # Hybrid marker-only combinations fail closed in the selector.
+    for marker in (
+        "rt_cpus_lock_status_restore",
+        "rt_scheduler_do_irq_switch",
+        "rt_signal_check",
+    ):
+        hybrid = replace(up_elf, anchors=(*up_elf.anchors, (marker, 0x8000F000)))
+        assert _riscv_smp_build(hybrid) is None
+        assert select_context(hybrid).reason == "unrecognizable-stack-frame-layout"
+        assert _riscv_verify_context_switch(hybrid) is None
+        assert analyze_riscv_trap_profile(hybrid) is None
+    lock_only = replace(
+        smp_elf,
+        anchors=tuple(
+            (n, a) for n, a in smp_elf.anchors if n != "rt_scheduler_do_irq_switch"
+        ),
+    )
+    assert _riscv_smp_build(lock_only) is None
+    assert select_context(lock_only).reason == "unrecognizable-stack-frame-layout"
+    assert _riscv_verify_context_switch(lock_only) is None
+    assert analyze_riscv_trap_profile(lock_only) is None
+
+
+def test_rtthread_riscv_smp_context_switch_verification_mutations():
+    elf, p = _smp_profile_base()
+    nop = 0x00000013
+    # Missing/invalid switch symbol ordering.
+    assert (
+        _riscv_verify_context_switch(
+            _smp_anchor_variant(
+                elf, "rt_hw_context_switch_interrupt", _SMP_TEXT_BASE + 0x20
+            )
+        )
+        is None
+    )
+    assert (
+        _riscv_verify_context_switch(
+            _smp_anchor_variant(elf, "rt_hw_context_switch", None)
+        )
+        is None
+    )
+    assert (
+        _riscv_verify_context_switch(
+            _smp_anchor_variant(elf, "rt_hw_context_switch_exit", None)
+        )
+        is None
+    )
+    # Restore call not targeting rt_cpus_lock_status_restore.
+    no_restore_call = _smp_patch_text_pc(elf, _req(p.switch_restore_call_pc), [nop])
+    # Fill the gap with nops already present; verify fails at the restore-call gate.
+    assert _riscv_verify_context_switch(no_restore_call) is None
+    assert select_context(no_restore_call).reason == "unrecognizable-stack-frame-layout"
+    # Signal preamble stripped failure and no-signal exit with a call.
+    bad_exit = _smp_patch_text_pc(elf, _SMP_EXIT_ADDR, [nop])
+    assert _riscv_verify_context_switch(bad_exit) is None
+    no_sig_elf, no_sig_prof = _smp_profile_base(signals=False)
+    called_exit = _smp_patch_text_pc(
+        no_sig_elf,
+        no_sig_prof.exit_start,
+        [_encode_j(1, _SMP_SIGNAL_ADDR - (no_sig_prof.exit_start + 4))],
+    )
+    assert _riscv_verify_context_switch(called_exit) is None
+    # FPU width mismatch between switch and exit.
+    mismatch = _synthetic_rtthread_smp_elf(fpu_reg_size=8, exit_fpu_reg_size=4)
+    assert _riscv_verify_context_switch(mismatch) is None
+    # UP-style trap verifier handles SMP branches and rejects bad epc policy.
+    span = analyze_riscv_trap_profile(elf)
+    assert span is not None
+    assert span.layout.epc_offset == 0
+    assert span.call_start < span.call_end < span.exit_end
+    # Trap post-switch sequence mutations.
+    trap = p.trap_start
+    mv_sp = p.trap_mv_sp_pc
+    assert analyze_riscv_trap_profile(_smp_patch_text_pc(elf, mv_sp + 4, [nop])) is None
+    assert (
+        analyze_riscv_trap_profile(
+            _smp_patch_text_pc(elf, _req(p.trap_irq_switch_call_pc), [nop])
+        )
+        is None
+    )
+    assert (
+        analyze_riscv_trap_profile(
+            _smp_patch_text_pc(
+                elf,
+                _req(p.trap_irq_switch_return_pc),
+                [_encode_j(0, 0)],
+            )
+        )
+        is None
+    )
+    # Trap prologue missing stacked mepc at slot zero -> SMP refusal.
+    assert analyze_riscv_trap_profile(_smp_patch_text_pc(elf, trap + 20, [nop])) is None
+    # Pair call in the post-switch epilogue and pair-tail analysis branches.
+    auipc_pc = mv_sp + 8
+    delta = _SMP_IRQ_SWITCH_ADDR - auipc_pc
+    hi = (delta + 0x800) & ~0xFFF
+    pair_call = _smp_patch_text_pc(
+        elf,
+        mv_sp + 4,
+        [
+            _encode_r(0, 8, 0, 0, 10, 51),
+            _encode_u(23, 1, hi),
+            _encode_i(103, 1, 0, 1, delta - hi),
+            0x30200073,
+        ],
+    )
+    # Terminal mret instead of the tail jump is refused.
+    assert analyze_riscv_trap_profile(pair_call) is None
+    pair_both = _smp_patch_text_pc(
+        elf,
+        mv_sp + 4,
+        [
+            _encode_r(0, 8, 0, 0, 10, 51),
+            _encode_u(23, 1, hi),
+            _encode_i(103, 1, 0, 1, delta - hi),
+            _encode_j(0, _SMP_EXIT_ADDR - (mv_sp + 16)),
+        ],
+    )
+    pair_span = analyze_riscv_trap_profile(pair_both)
+    assert pair_span is not None
+    # Decode failures and short trap entries.
+    assert analyze_riscv_trap_profile(_smp_patch_text_pc(elf, trap, [0])) is None
+    assert (
+        analyze_riscv_trap_profile(
+            _smp_patch_text_pc(elf, trap, [_encode_j(0, _SMP_EXIT_ADDR - trap)])
+        )
+        is None
+    )
+
+
+def test_rtthread_riscv_decode_helpers_and_signal_preamble_edges():
+    elf, _p = _smp_profile_base()
+    # Missing symbol / invalid pointer size / unreadable bytes / budget.
+    with pytest.raises(EvidenceError):
+        riscv_decode_routine(elf, "missing_symbol")
+    with pytest.raises(EvidenceError):
+        riscv_decode_routine(replace(elf, pointer_size=2), "rt_hw_context_switch_to")
+    with pytest.raises(EvidenceError):
+        riscv_decode_routine(
+            replace(elf, anchors=(("rt_hw_context_switch_to", 0x90000000),)),
+            "rt_hw_context_switch_to",
+        )
+    with pytest.raises(EvidenceError):
+        riscv_decode_routine(elf, "rt_hw_context_switch_to", max_instructions=1)
+    half = ElfImage(
+        pointer_size=8,
+        endian="little",
+        machine=243,
+        sections=(ElfSection(".text", _SMP_TEXT_BASE, b"\x03\x00", SHF_EXECINSTR, 1),),
+        symbols=(),
+        anchors=(("fn", _SMP_TEXT_BASE),),
+    )
+    with pytest.raises(EvidenceError):
+        riscv_decode_routine(half, "fn")
+    # Direct control-flow target helper covers jal/jalr/gp-relative branches.
+    code = {
+        _TEXT_BASE: ("jal", 1, _TEXT_BASE + 0x40),
+        _TEXT_BASE + 4: ("jalr", 0, 10, 0),
+        _TEXT_BASE + 8: ("auipc", 6, 0x10),
+        _TEXT_BASE + 12: ("jalr", 0, 6, -0x10),
+    }
+    targets = riscv_control_flow_targets(elf, code)
+    assert targets[_TEXT_BASE] == (1, _TEXT_BASE + 0x40)
+    assert targets[_TEXT_BASE + 4] == (0, 0)
+    assert targets[_TEXT_BASE + 12] == (0, _TEXT_BASE + 8)
+
+    # Direct _riscv_strip_signal_preamble edge branches.
+    good_pcs = {
+        _TEXT_BASE: ("add", 10, 0, 2),
+        _TEXT_BASE + 4: ("csrr", 5, 0xF14),
+        _TEXT_BASE + 8: ("jal", 1, _SMP_SIGNAL_ADDR),
+        _TEXT_BASE + 12: ("add", 2, 0, 10),
+        _TEXT_BASE + 16: ("mret",),
+    }
+    assert _riscv_strip_signal_preamble(elf, {_TEXT_BASE: ("nop",)}) is None
+    assert (
+        _riscv_strip_signal_preamble(
+            elf,
+            {_TEXT_BASE: ("add", 10, 0, 2), _TEXT_BASE + 4: ("nop",)},
+        )
+        is None
+    )
+    no_sig = replace(
+        elf, anchors=tuple((n, a) for n, a in elf.anchors if n != "rt_signal_check")
+    )
+    assert _riscv_strip_signal_preamble(no_sig, good_pcs) is None
+    assert (
+        _riscv_strip_signal_preamble(
+            elf,
+            {
+                _TEXT_BASE: ("add", 10, 0, 2),
+                _TEXT_BASE + 4: ("csrr", 5, 0xF14),
+                _TEXT_BASE + 8: ("nop",),
+                _TEXT_BASE + 12: ("add", 2, 0, 10),
+            },
+        )
+        is None
+    )
+    # Call at the last instruction -> next_index out of range.
+    assert (
+        _riscv_strip_signal_preamble(
+            elf,
+            {
+                _TEXT_BASE: ("add", 10, 0, 2),
+                _TEXT_BASE + 4: ("nop",),
+                _TEXT_BASE + 8: ("jal", 1, _SMP_SIGNAL_ADDR),
+            },
+        )
+        is None
+    )
+    # Next instruction is not mv sp, a0.
+    assert (
+        _riscv_strip_signal_preamble(
+            elf,
+            {
+                _TEXT_BASE: ("add", 10, 0, 2),
+                _TEXT_BASE + 4: ("jal", 1, _SMP_SIGNAL_ADDR),
+                _TEXT_BASE + 8: ("nop",),
+            },
+        )
+        is None
+    )
+    # Missing csrr mhartid in preamble.
+    assert (
+        _riscv_strip_signal_preamble(
+            elf,
+            {
+                _TEXT_BASE: ("add", 10, 0, 2),
+                _TEXT_BASE + 4: ("nop",),
+                _TEXT_BASE + 8: ("jal", 1, _SMP_SIGNAL_ADDR),
+                _TEXT_BASE + 12: ("add", 2, 0, 10),
+            },
+        )
+        is None
+    )
+    # Two signal calls -> refused.
+    assert (
+        _riscv_strip_signal_preamble(
+            elf,
+            {
+                _TEXT_BASE: ("add", 10, 0, 2),
+                _TEXT_BASE + 4: ("jal", 1, _SMP_SIGNAL_ADDR),
+                _TEXT_BASE + 8: ("jal", 1, _SMP_SIGNAL_ADDR),
+                _TEXT_BASE + 12: ("add", 2, 0, 10),
+            },
+        )
+        is None
+    )
+    # Auipc + jalr call pair is recognized and stripped.
+    call_pc = _TEXT_BASE + 8
+    delta = _SMP_SIGNAL_ADDR - call_pc
+    hi = (delta + 0x800) & ~0xFFF
+    stripped = _riscv_strip_signal_preamble(
+        elf,
+        {
+            _TEXT_BASE: ("add", 10, 0, 2),
+            _TEXT_BASE + 4: ("csrr", 5, 0xF14),
+            call_pc: ("auipc", 1, hi),
+            call_pc + 4: ("jalr", 1, 1, delta - hi),
+            call_pc + 8: ("addi", 2, 10, 0),
+            call_pc + 12: ("mret",),
+        },
+    )
+    assert stripped == {call_pc + 12: ("mret",)}
+
+
+def test_rtthread_riscv_decode_routine_messages_limits_and_boundaries():
+    from core.elf import EM_RISCV, ElfImage, ElfSection
+
+    base = 0x80000000
+
+    def _elf(data: bytes, *, size: int = 8) -> ElfImage:
+        return ElfImage(
+            pointer_size=size,
+            endian="little",
+            machine=EM_RISCV,
+            sections=(ElfSection(".text", base, data, SHF_EXECINSTR, 1),),
+            symbols=(),
+            anchors=(("fn", base),),
+        )
+
+    with pytest.raises(EvidenceError) as exc:
+        riscv_decode_routine(_elf(b"\x01\x00"), "missing")
+    assert str(exc.value) == "symbol unavailable"
+    with pytest.raises(EvidenceError) as exc:
+        riscv_decode_routine(_elf(b"\x01\x00", size=2), "fn")
+    assert str(exc.value) == "symbol unavailable"
+
+    # First 2-byte read unavailable and 4-byte word read unavailable.
+    direct = _synthetic_rtthread_elf(xlen=64, epc_mode="stacked-epc")
+    no_bytes = replace(direct, anchors=(*direct.anchors, ("no_bytes", 0x90000000)))
+    with pytest.raises(EvidenceError) as exc:
+        riscv_decode_routine(no_bytes, "no_bytes")
+    assert str(exc.value) == "instruction unavailable"
+    truncated_word = _elf(b"\x13\x00")
+    with pytest.raises(EvidenceError) as exc:
+        riscv_decode_routine(truncated_word, "fn")
+    assert str(exc.value) == "instruction unavailable"
+
+    # Compressed final instruction uses the 2-byte raw bytes without a 4-byte read.
+    compressed = riscv_decode_routine(_elf(b"\x82\x80"), "fn", terminal=("ret",))
+    assert len(compressed) == 1
+
+    # Budget default, exact limit, and < vs <= loop boundary.
+    one_then_terminal = _elf(b"\x01\x00" + b"\x73\x00\x20\x30")
+    assert len(riscv_decode_routine(one_then_terminal, "fn", max_instructions=2)) == 2
+    with pytest.raises(EvidenceError) as exc:
+        riscv_decode_routine(one_then_terminal, "fn", max_instructions=1)
+    assert str(exc.value) == "instruction budget exceeded"
+    boundary = _elf(b"\x01\x00" * 256 + b"\x73\x00\x20\x30")
+    with pytest.raises(EvidenceError) as exc:
+        riscv_decode_routine(boundary, "fn")
+    assert str(exc.value) == "instruction budget exceeded"
+
+    # Tail stops on both jal x0 and jalr x0 before reading past the section.
+    jal_tail = _elf(b"\x6f\x00\x00\x00")
+    assert len(riscv_decode_routine(jal_tail, "fn", stop_at_tail=True)) == 1
+    jalr_tail = _elf(b"\x67\x00\x00\x00")
+    assert len(riscv_decode_routine(jalr_tail, "fn", stop_at_tail=True)) == 1
+
+
+def test_rtthread_arm_instruction_sequence_and_port_boundaries() -> None:
+    from core.elf import ElfImage
+    from core.insn_thumb import ThumbInstruction
+    from rtthread.stack_frame_profile import (
+        _instruction_sequence,
+        _port_instructions,
+    )
+    from tests.unit.core.oracle_support import SectionSpec, SymbolSpec, build_elf
+
+    insn = ThumbInstruction(0x1000, 2, "mov", {"rd": 4})
+    expected = (("mov", {"rd": 4}),)
+    assert _instruction_sequence((insn,), expected) == (insn,)
+    assert _instruction_sequence((insn,), (("mov", {"rd": 5}),)) is None
+    # Too few instructions for expected layout must not enter an out-of-range loop.
+    assert (
+        _instruction_sequence(
+            (ThumbInstruction(0x1000, 2, "mov", {"rd": 4}),),
+            (("mov", {"rd": 4}), ("mov", {"rd": 4})),
+        )
+        is None
+    )
+
+    data = build_elf(
+        is_64=False,
+        endian="little",
+        machine=40,
+        sections=(SectionSpec(".text", 0x1000, b"\x00" * 8, _SHT_PROGBITS, _SHF_CODE),),
+        symbols=(SymbolSpec("fn", 0x1000, 8, 2),),
+    )
+    elf = ElfImage.from_bytes(data)
+    assert elf is not None
+    other_first = {"count": 0}
+
+    def decode_other_then_bx(_elf, address, _end):
+        other_first["count"] += 1
+        if address == 0x1000:
+            return ThumbInstruction(address, 2, "other", {})
+        return ThumbInstruction(address, 2, "bx", {"rm": 14})
+
+    assert (
+        _port_instructions(elf, "fn", None, decode_other_then_bx, stop_at_return=True)
+        is None
+    )
+    assert (
+        _port_instructions(
+            elf, "fn", None, lambda *_a: "undecodable", stop_at_return=False
+        )
+        is None
+    )
+
+    def decode_oversized(_elf, address, _end):
+        return ThumbInstruction(address, 6, "nop", {})
+
+    assert _port_instructions(elf, "fn", None, decode_oversized) is None
+
+
+def test_rtthread_arm_context_variant_and_profile_conditions(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    from core.insn_arm import ArmInstruction
+    from core.insn_thumb import ThumbInstruction
+    from rtthread import stack_frame_profile as ports
+
+    def arm(mnemonic: str, **operands) -> ArmInstruction:
+        return ArmInstruction(0x1000, 4, mnemonic, operands)
+
+    base = [
+        arm("sub", rd=13, rn=13, immediate=8),
+        arm("str", rd=13, rn=0, offset=0),
+        arm("ldr", rd=13, rn=1, offset=0),
+        arm("stmdb", reglist=0x4000),
+        arm("stmdb", reglist=0x5FFF),
+        arm("mrs", psr="cpsr"),
+    ]
+    elf = cast(
+        ElfImage,
+        SimpleNamespace(
+            symbol_address=lambda name: 0x1000 if name == "rt_hw_stack_init" else None
+        ),
+    )
+    seq = {"value": tuple(base)}
+    monkeypatch.setattr(ports, "_port_instructions", lambda *_a, **_k: seq["value"])
+    assert ports._armv7a_context_variant(elf) == "lwp"
+
+    # Using stm (rather than stmdb) for both saves still proves LWP.
+    stm_saves = [
+        arm("sub", rd=13, rn=13, immediate=8),
+        arm("str", rd=13, rn=0, offset=0),
+        arm("ldr", rd=13, rn=1, offset=0),
+        arm("stm", reglist=0x4000),
+        arm("stm", reglist=0x5FFF),
+        arm("mrs", psr="cpsr"),
+    ]
+    seq["value"] = tuple(stm_saves)
+    assert ports._armv7a_context_variant(elf) == "lwp"
+
+    # Any sub with rn==sp and rd!=sp refuses before save analysis; dropping
+    # the sub guard (or its rn operand) would fall through to lwp.
+    bad_sub = arm("sub", rd=0, rn=13, immediate=4)
+    seq["value"] = (bad_sub, *base)
+    assert ports._armv7a_context_variant(elf) is None
+
+    # A user-bank stm with no stack adjustment refuses; dropping stm from the
+    # detector would misclassify it as plain.
+    user_bank = [
+        arm("str", rd=13, rn=0, offset=0),
+        arm("ldr", rd=13, rn=1, offset=0),
+        arm("stm", reglist=0x4000, user_bank=True),
+        arm("stm", reglist=0x5FFF),
+        arm("mrs", psr="cpsr"),
+    ]
+    seq["value"] = tuple(user_bank)
+    assert ports._armv7a_context_variant(elf) is None
+
+    # _m_profile_verify_context generic branch: crafted sequences.
+    def thumb(address: int, mnemonic: str, **operands) -> ThumbInstruction:
+        return ThumbInstruction(address, 2, mnemonic, operands)
+
+    def build_pend(
+        *,
+        saves_mnemonics: tuple[str, str],
+        restores_mnemonics: tuple[str, str],
+        include_msr: bool = True,
+        mrs_sysm: int = 9,
+        msr_sysm: int = 9,
+        include_msr_psp: bool = True,
+        extra: tuple[ThumbInstruction, ...] = (),
+    ) -> tuple[ThumbInstruction, ...]:
+        items = [
+            thumb(0x2000, "mrs", rd=5, sysm=mrs_sysm),
+            thumb(0x2002, saves_mnemonics[0], rn=1, reglist=0xF0),
+            thumb(0x2004, saves_mnemonics[1], rn=1, reglist=0xF0),
+            thumb(0x2006, restores_mnemonics[0], rn=1, reglist=0xF0),
+            thumb(0x2008, restores_mnemonics[1], rn=1, reglist=0xF0),
+            *[
+                thumb(0x200A + idx * 2, "mov", rd=4 + idx, rm=8 + idx)
+                for idx in range(4)
+            ],
+            *extra,
+            thumb(0x2020, "str_imm", rt=5, rn=0, imm=0),
+        ]
+        if include_msr:
+            items.insert(
+                1,
+                thumb(0x2001, "msr", rn=5, sysm=msr_sysm if include_msr_psp else 8),
+            )
+        return tuple(items)
+
+    request = (thumb(0x2100, "str_imm", rt=0, rn=1, imm=0),)
+    pend_value = {
+        "value": build_pend(
+            saves_mnemonics=("stmdb", "stm"), restores_mnemonics=("ldmdb", "ldm")
+        )
+    }
+
+    def port_stub(_elf, name, _end, _decoder):
+        if name == "rt_hw_context_switch":
+            return request
+        return pend_value["value"]
+
+    monkeypatch.setattr(ports, "_port_instructions", port_stub)
+    assert ports._m_profile_verify_context(elf, "armv6-m") is True
+
+    # Removing either save or restore mnemonic family drops below 2 entries.
+    for saves in (("stmdb", "nop"), ("stm", "nop"), ("nop", "nop")):
+        pend_value["value"] = build_pend(
+            saves_mnemonics=saves, restores_mnemonics=("ldmdb", "ldm")
+        )
+        assert ports._m_profile_verify_context(elf, "armv6-m") is False
+    for restores in (("ldmdb", "nop"), ("ldm", "nop"), ("nop", "nop")):
+        pend_value["value"] = build_pend(
+            saves_mnemonics=("stmdb", "stm"), restores_mnemonics=restores
+        )
+        assert ports._m_profile_verify_context(elf, "armv6-m") is False
+
+    # No mrs PSP: empty psp_registers refuses even if other checks would pass.
+    pend_value["value"] = build_pend(
+        saves_mnemonics=("stmdb", "stm"),
+        restores_mnemonics=("ldmdb", "ldm"),
+        mrs_sysm=8,
+    )
+    assert ports._m_profile_verify_context(elf, "armv6-m") is False
+
+    # Non-mrs instruction carrying sysm 9 must not satisfy psp_registers.
+    fake_sysm = thumb(0x2030, "nop", rd=5, sysm=9)
+    pend_value["value"] = build_pend(
+        saves_mnemonics=("stmdb", "stm"),
+        restores_mnemonics=("ldmdb", "ldm"),
+        mrs_sysm=8,
+        extra=(fake_sysm,),
+    )
+    assert ports._m_profile_verify_context(elf, "armv6-m") is False
+
+    # Missing msr psp refuses even when psp_registers is populated.
+    pend_value["value"] = build_pend(
+        saves_mnemonics=("stmdb", "stm"),
+        restores_mnemonics=("ldmdb", "ldm"),
+        include_msr=False,
+    )
+    assert ports._m_profile_verify_context(elf, "armv6-m") is False
+    # Wrong msr sysm must not satisfy the msr predicate.
+    pend_value["value"] = build_pend(
+        saves_mnemonics=("stmdb", "stm"),
+        restores_mnemonics=("ldmdb", "ldm"),
+        mrs_sysm=9,
+        msr_sysm=9,
+        include_msr_psp=False,
+    )
+    assert ports._m_profile_verify_context(elf, "armv6-m") is False
+
+
+def test_rtthread_arm_psp_geometry_direct_mutations() -> None:
+    from core.insn_thumb import ThumbInstruction
+    from rtthread.stack_frame_profile import _armv7m_psp_geometry
+
+    def ti(address: int, mnemonic: str, **operands) -> ThumbInstruction:
+        return ThumbInstruction(address, 2, mnemonic, operands)
+
+    base = (
+        ti(0, "mrs", rd=1, sysm=9),
+        ti(2, "stmdb", rn=1, reglist=0xFF0, wback=True),
+        ti(4, "str_imm", rt=1, rn=0, imm=0),
+        ti(6, "nop"),
+        ti(8, "ldr_imm", rt=1, rn=1, imm=0),
+        ti(10, "ldmia", rn=1, reglist=0xFF0, wback=True),
+        ti(12, "msr", rn=1, sysm=9),
+    )
+    assert _armv7m_psp_geometry(base)
+
+    # rd lookup key mismatch: mov rd=1 must reject before the later str_imm returns True.
+    bad_rd = list(base)
+    bad_rd[2] = ti(4, "mov", rd=1)
+    bad_rd[3] = ti(6, "str_imm", rt=1, rn=0, imm=0)
+    assert not _armv7m_psp_geometry(tuple(bad_rd))
+
+    # Pre/post-indexed instruction touching the saved register rejects.
+    bad_post = list(base)
+    bad_post[2] = ti(4, "str_post", rn=1)
+    bad_post[3] = ti(6, "str_imm", rt=1, rn=0, imm=0)
+    assert not _armv7m_psp_geometry(tuple(bad_post))
+
+
+def test_rtthread_riscv_trap_profile_mutation_edges() -> None:
+    from tests.unit.rtthread.test_riscv_scheduler_switch import (
+        _SMP_EXIT_ADDR,
+        _SMP_TRAP_OFF,
+        _TEXT_BASE,
+        _encode_i,
+        _encode_s,
+        _encode_u,
+        _smp_profile_base,
+    )
+
+    elf, p = _smp_profile_base(xlen=64)
+    base_span = analyze_riscv_trap_profile(elf)
+    assert base_span is not None
+    assert base_span.layout.epc_sync_addend == 0
+    assert base_span.layout.mstatus_offset == 16
+    assert base_span.call_start == _TEXT_BASE + _SMP_TRAP_OFF + 0xA4
+
+    # Addi variant for the post-mv_sp a0 <- s0 move is accepted.
+    tail_mv = p.trap_mv_sp_pc + 4
+    addi_a0 = _smp_patch_text_pc(elf, tail_mv, [_encode_i(19, 10, 0, 8, 0)])
+    assert analyze_riscv_trap_profile(addi_a0) is not None
+
+    # Swap the trap tail to a 2-instruction auipc+jalr tail: jalr end uses 2 bytes.
+    tail_pc = _req(p.trap_irq_switch_return_pc)
+    delta = _SMP_EXIT_ADDR - tail_pc
+    hi = (delta + 0x800) & ~0xFFF
+    lo = delta - hi
+    jalr_tail = _smp_patch_text_pc(
+        elf,
+        tail_pc,
+        [_encode_u(23, 5, hi), _encode_i(103, 0, 0, 5, lo)],
+    )
+    jalr_span = analyze_riscv_trap_profile(jalr_tail)
+    assert jalr_span is not None
+    assert jalr_span.exit_end == tail_pc + 6
+
+    # mstatus source and store guards reject wrong shapes individually.
+    mstatus_csrr = _TEXT_BASE + _SMP_TRAP_OFF + 8
+    mstatus_store = _TEXT_BASE + _SMP_TRAP_OFF + 0xC
+    # Non-csrr instruction whose third operand is 0x300 must not enter mstatus_regs.
+    no_csrr = _smp_patch_text_pc(elf, mstatus_csrr, [_encode_u(55, 1, 0x300)])
+    span_no_csrr = analyze_riscv_trap_profile(no_csrr)
+    assert span_no_csrr is not None and span_no_csrr.layout.mstatus_offset is None
+    # Store of a register not loaded from mstatus refuses the mstatus slot.
+    wrong_reg = _smp_patch_text_pc(elf, mstatus_store, [_encode_s(35, 3, 2, 2, 16)])
+    span_wrong_reg = analyze_riscv_trap_profile(wrong_reg)
+    assert span_wrong_reg is not None and span_wrong_reg.layout.mstatus_offset is None
+
+    # Two dispatch jals: the first call_start PC is reported.
+    extra_jal_pc = _TEXT_BASE + _SMP_TRAP_OFF + 0xA0
+    first_dispatch = _smp_patch_text_pc(elf, extra_jal_pc, [_encode_i(111, 1, 0, 0, 0)])
+    first_span = analyze_riscv_trap_profile(first_dispatch)
+    assert first_span is not None
+    assert first_span.call_start == extra_jal_pc
+
+    # FPU register width 4 is accepted (trap_fpu_reg_size > 0 boundary).
+    _elf4, _p4 = _smp_profile_base(xlen=64, fpu_reg_size=4)
+    span4 = analyze_riscv_trap_profile(_elf4)
+    assert span4 is not None
+    assert span4.layout.total_frame_bytes == 32 * 8 + 32 * 4

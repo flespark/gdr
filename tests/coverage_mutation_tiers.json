@@ -282,6 +282,18 @@
         "tests/unit/rtthread/test_backtrace_gdb.py"
       ]
     },
+    "src/rtthread/backtrace/riscv_smp_verify.py": {
+      "tests": [
+        "tests/unit/rtthread/test_riscv_scheduler_switch.py",
+        "tests/unit/rtthread/test_riscv_scheduler_seed.py"
+      ]
+    },
+    "src/rtthread/backtrace/riscv_smp_seed.py": {
+      "tests": [
+        "tests/unit/rtthread/test_riscv_scheduler_seed.py",
+        "tests/unit/rtthread/test_backtrace_gdb.py"
+      ]
+    },
     "src/rtthread/backtrace/unwind.py": {
       "tests": [
         "tests/unit/rtthread/test_backtrace.py",

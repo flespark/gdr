@@ -58,7 +58,8 @@ def get_rtthread_qemu_profile(
             firmware_option="-bios",
             ready_marker="GDR test fixture ready.",
             pointer_width=4 if spec.target == "rv32" else 8,
-            qemu_args=("-cpu", spec.target, "-m", "256M"),
+            qemu_args=("-cpu", spec.target, "-m", "256M")
+            + (("-smp", "2") if spec.config_variant == "smp" else ()),
             init_command=f"gdr init rtthread {spec.version}",
         )
     raise RuntimeError(f"unknown GDR_QEMU_TARGET: {spec.target}")

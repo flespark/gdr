@@ -234,7 +234,7 @@ the companion DWARF `.elf`.
 | Target | RTOS | QEMU startup | GDB symbols | Pointer / ABI |
 | --- | --- | --- | --- | --- |
 | `cortex-a9` | RT-Thread | `qemu-system-arm -M vexpress-a9 -kernel rtthread.elf` (plus `-smp 2` on `smp`) | `rtthread.elf` | 32-bit ARM (default, `4.0.5` `smp`) |
-| `rv64` | RT-Thread | `qemu-system-riscv64 -M virt -cpu rv64 -m 256M -bios rtthread.bin` | `rtthread.elf` | 64-bit RISC-V (`riscv:rv64`) |
+| `rv64` | RT-Thread | `qemu-system-riscv64 -M virt -cpu rv64 -m 256M -bios rtthread.bin` (plus `-smp 2` on `smp`) | `rtthread.elf` | 64-bit RISC-V (`riscv:rv64`; default/`fpu`/`smp`) |
 | `mps2-an385` | RT-Thread | `qemu-system-arm -M mps2-an385 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv7-M (Cortex-M3) |
 | `microbit` | RT-Thread | `qemu-system-arm -M microbit -global nrf51-soc.sram-size=262144 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv6-M (Cortex-M0) |
 | `mps2-an505` | RT-Thread | `qemu-system-arm -M mps2-an505 -kernel rtthread.elf` | `rtthread.elf` | 32-bit Armv8-M Mainline (single Cortex-M33; default/`softfp`/`fpu`) |
@@ -270,7 +270,11 @@ and cache `ci/.cache/fixtures/rtthread/<target>/<version>[/<variant>]/rtthread.e
 - **`rv64` (`4.0.4`, `4.0.5`, `4.1.0`, `4.1.1`)**: Verifies 64-bit pointer
   alignment, 64-bit switch-frame `PC` recovery, and BSP path transitions
   (`bsp/qemu-riscv-virt64` through `4.1.0`, `bsp/qemu-virt64-riscv` in
-  `4.1.1`). Upstream has no QEMU RV64 BSP for `3.1.x`.
+  `4.1.1`). Upstream has no QEMU RV64 BSP for `3.1.x`. The `4.1.1` `fpu`
+  overlay enables `ARCH_RISCV_FPU`/`ARCH_RISCV_FPU_D`, FPU stack slots and
+  live FP workers; the `4.1.1` `smp` overlay enables `RT_USING_SMP`,
+  `RT_CPUS_NR 2`, `RT_USING_SIGNALS`, per-hart stacks, CLINT MSIP IPI
+  dispatch, a pinned core-1 spinner, and a CPU0 signal trigger on `-smp 2`.
 - **Arm Cortex-M and RV32 ports (`4.0.5`)**: `microbit` (Armv6-M),
   `mps2-an385` (Armv7-M), `mps2-an386` (`soft`/`softfp`/`fpu` Armv7E-M),
   `mps2-an505` (default, `softfp`, and `fpu` single-core Armv8-M Mainline), and `rv32`
@@ -301,7 +305,8 @@ Each fixture spawns healthy and blocked worker threads (`worker1`..`worker11`,
 | `test_commands.py` | Every `rtt` list and detail command (`threads`/`thread`, `semaphores`, `mutexes`, `events`, `mailboxes`, `msgqueues`, `mempools`, `timers`, `objects`, `system`, `heap`, `heap dump`, `check`, `watch`/`unwatch`), waiter chains (`count@names`), mailbox slot addresses, timer `Src` discovery channels (`registry+active`), and proven saved-frame `PC`. |
 | `test_api.py` | `$gdr_json`, `$gdr_json_chunk`, `$gdr_dump`, `gdr api <subcommand>`, `gdr probe` evidence, and `gdr reset` / `--force` / `--allow-unverified` session lifecycle. |
 | `test_startup.py` | Separate paused-at-reset QEMU session verifying that snapshots taken before kernel initialization safely stop on `NULL` timer-list heads instead of fabricating wrapped object addresses, and recover once the scheduler starts. |
-| `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386 and `worker_fpu` FPU frames on AN386/AN505), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding (including Armv8-M SMP selected-core IRQs), real ARM M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (including SMP `PendSV_Handler`, static/runtime `vTaskSwitchContext`, and `vRestoreContextOfFirstTask` first-start; `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` frames (including Armv8-M SMP faults), `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, `smp-no-context`, and unchanged target state. |
+| `test_backtrace.py` | Saved/current chains (including `soft`/`softfp`/`fpu` ABI coverage on AN386, `worker_fpu` FPU frames on AN386/AN505, and RV64 `fpu` two-segment FPU frames), unstarted roots, exit completeness, external IRQ & SysTick cross-stack unwinding (including Armv8-M SMP and RV64 `smp` per-hart selected-core IRQs), real ARM M-profile and RISC-V (`rv32`/`rv64`) scheduler/trap transition stages (including SMP `PendSV_Handler`, static/runtime `vTaskSwitchContext`, and `vRestoreContextOfFirstTask` first-start; `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` prologue/epilogue switches, `rt_hw_context_switch_exit`/`spurious_interrupt`, RV64 `fpu`/`smp` stages, `rt_cpus_lock_status_restore`/`rt_scheduler_do_irq_switch`/`rt_signal_check` helper stops including signal-injection validation, and E310 `nested-trap-epc-unproven`), deterministic `synchronous-fault` frames (including Armv8-M SMP and RV64 `fpu` faults), `NMI`/`DebugMonitor` refusals, bounded output, structured refusals, `smp-no-context`, and unchanged target state. |
+| `test_smp.py` | Dual-core `_cpus[]`/`rt_cpu_index` running-task resolution, selected-core live unwinding, and cross-core `smp-no-context` refusal on `cortex-a9` `4.0.5` and RV64 `4.1.1` `smp` (`-smp 2`). |
 | `test_fixtures.py` | Consolidated port/fixture oracles: Armv6-M/Armv7-M, Armv8-M Mainline, and RV32 saved-frame offsets, raw-seed exit checks, bounded interrupt-stack/heap/vector evidence, and `microbit` PendSV/timer/IRQ vector checks. |
 
 ### FreeRTOS (`tests/integration/freertos/`)

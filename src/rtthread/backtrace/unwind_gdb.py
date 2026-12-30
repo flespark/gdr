@@ -64,6 +64,8 @@ from rtthread.navigation import (
     get_current_thread,
     infer_stack_growth,
     iter_threads,
+    read_irq_nest,
+    read_irq_switch_flag,
     resolve_thread,
 )
 from rtthread.navigation import (
@@ -259,7 +261,7 @@ def _resolve_live_owner(
     elif selection.family == "riscv" and metadata is not None:
         xlen = 64 if selection.isa == "riscv64" else 32
         rv_snap, _reason = unwind_context.riscv_snapshot(xlen=xlen)
-        nest = read_int(eval_identifier("rt_interrupt_nest"))
+        nest = read_irq_nest()
         if rv_snap is None or nest not in (None, 0):
             return current
         live_pc, live_sp = rv_snap.pc, rv_snap.sp
@@ -286,13 +288,82 @@ def _resolve_live_owner(
     return current if outgoing is None else outgoing
 
 
+def _riscv_smp_live_stage_thread(
+    adapter,
+    profile,
+    stage,
+    snapshot,
+    sp_offset: int | None,
+):
+    """Resolve the thread actively owning an SMP scheduler/helper stop."""
+    if not getattr(profile, "smp", False) or sp_offset is None:
+        return None
+    if stage.name in (
+        "context-switch-sp-loaded",
+        "switch-interrupt-sp-loaded",
+        "cpus-lock-restore",
+    ):
+        owner = _thread_owning_sp(adapter.layout, snapshot.sp)
+        if owner is not None:
+            return owner
+        for reg in (10, 13):
+            value = snapshot.registers.get(reg)
+            if value:
+                candidate = find_thread(f"{value:#x}", adapter.layout)
+                if candidate is not None:
+                    return candidate
+        return None
+    if stage.name in ("switch-to-entry", "switch-to-sp-loaded"):
+        registers = snapshot.registers
+        a0 = registers.get(10)
+        a1 = registers.get(11)
+        if stage.name == "switch-to-entry" and a0:
+            candidate = find_thread(f"{a0 - sp_offset:#x}", adapter.layout)
+            if candidate is not None:
+                return candidate
+        for value in (a1, a0):
+            if value:
+                candidate = find_thread(f"{value:#x}", adapter.layout)
+                if candidate is not None:
+                    return candidate
+        if stage.name == "switch-to-sp-loaded":
+            return _thread_owning_sp(adapter.layout, snapshot.sp)
+    return None
+
+
+def _riscv_smp_incoming_thread(adapter, metadata, selection):
+    """Resolve an SMP first-start incoming thread before current_thread is set."""
+    if not isinstance(metadata.elf, ElfImage):
+        return None
+    xlen = 64 if selection.isa == "riscv64" else 32
+    profile, _reason = build_riscv_scheduler_profile(metadata.elf)
+    if profile is None or not getattr(profile, "smp", False):
+        return None
+    snapshot, _snap_reason = unwind_context.riscv_snapshot(xlen=xlen)
+    if snapshot is None:
+        return None
+    stage = classify_riscv_stage(profile, snapshot.pc)
+    if isinstance(stage, str) or stage is None:
+        return None
+    if stage.name not in ("switch-to-entry", "switch-to-sp-loaded"):
+        return None
+    sp_offset = member_offset("struct rt_thread", ("sp",))
+    return _riscv_smp_live_stage_thread(adapter, profile, stage, snapshot, sp_offset)
+
+
 def _current_pc_backtrace(adapter, max_depth: int) -> BacktraceReport:
     current = get_current_thread()
     selection = _backtrace_context()
     architecture = selection.isa or "unknown"
     metadata = _unwind_metadata(adapter)
-    flag = read_int(eval_identifier("rt_thread_switch_interrupt_flag"))
+    flag = (
+        read_irq_switch_flag()
+        if selection.family == "riscv"
+        else read_int(eval_identifier("rt_thread_switch_interrupt_flag"))
+    )
     live_owner = _resolve_live_owner(adapter, current, metadata, selection, flag=flag)
+    if live_owner is None and selection.family == "riscv" and metadata is not None:
+        live_owner = _riscv_smp_incoming_thread(adapter, metadata, selection)
     if live_owner is not None:
         value = live_owner
         if selection.isa in _ARM_M_ISAS and metadata is not None:
@@ -346,7 +417,13 @@ def _current_pc_backtrace(adapter, max_depth: int) -> BacktraceReport:
                     )
                     if outgoing is not None:
                         value = outgoing
-                elif (rv_stage is None and flag == 1) or (
+                elif not isinstance(rv_stage, str) and rv_stage is not None:
+                    smp_owner = _riscv_smp_live_stage_thread(
+                        adapter, rv_profile, rv_stage, rv_snapshot, sp_offset
+                    )
+                    if smp_owner is not None:
+                        value = smp_owner
+                if (rv_stage is None and flag == 1) or (
                     not isinstance(rv_stage, str)
                     and rv_stage is not None
                     and (
@@ -534,7 +611,11 @@ def _backtrace_thread(
         )
     current = get_current_thread()
     metadata = _unwind_metadata(adapter)
-    flag = read_int(eval_identifier("rt_thread_switch_interrupt_flag"))
+    flag = (
+        read_irq_switch_flag()
+        if selection.family == "riscv"
+        else read_int(eval_identifier("rt_thread_switch_interrupt_flag"))
+    )
     live_owner = _resolve_live_owner(adapter, current, metadata, selection, flag=flag)
     ctx = unwind_context.TargetContext(
         task=thread,
@@ -553,7 +634,8 @@ def _backtrace_thread(
         return resolved
     seed, scheduler_decision, scheduler_note, fault, scheduler_handler = resolved
     exit_pc = unwind_context.exit_pc()
-    seed = task_exit_root(seed, exit_pc)
+    if seed.root_reason != "signal-entry":
+        seed = task_exit_root(seed, exit_pc)
     handler = unwind_context.prepare_handler_setup(
         ctx,
         seed,

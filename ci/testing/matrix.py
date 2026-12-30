@@ -196,6 +196,7 @@ RTTHREAD_RV32 = (Lane("rtthread", "rv32", "4.0.5"),)
 RTTHREAD_RV64 = (
     *tuple(Lane("rtthread", "rv64", v) for v in ("4.0.4", "4.0.5", "4.1.0", "4.1.1")),
     Lane("rtthread", "rv64", "4.1.1", "fpu"),
+    Lane("rtthread", "rv64", "4.1.1", "smp"),
 )
 RTTHREAD_RISCV = RTTHREAD_RV32 + RTTHREAD_RV64
 RTTHREAD_PORTS = RTTHREAD_ARM_PORTS + RTTHREAD_RV32

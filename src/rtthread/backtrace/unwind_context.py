@@ -86,6 +86,11 @@ from rtthread.backtrace.unwind import (
 from rtthread.backtrace.unwind import (
     decode_saved_context as decode_backtrace_context,
 )
+from rtthread.navigation import (
+    read_irq_nest,
+    read_irq_switch_flag,
+    selected_cpu_id,
+)
 from rtthread.stack_frame_profile import (
     analyze_hardfault_trampoline,
     analyze_riscv_trap_profile,
@@ -213,13 +218,14 @@ def _riscv_scheduler_decision(
     current,
     low: int,
     high: int,
+    metadata: UnwindMetadata | None = None,
 ) -> SchedulerSeed | tuple[str, str] | None:
     """Resolve active RISC-V scheduler/trap transitions or fail closed."""
     if elf is None:
         return None
     xlen = 64 if architecture == "riscv64" else 32
     profile, profile_reason = build_riscv_scheduler_profile(elf)
-    flag = read_int(eval_identifier("rt_thread_switch_interrupt_flag"))
+    flag = read_irq_switch_flag()
     snapshot, snapshot_reason = riscv_snapshot(xlen=xlen)
     if snapshot is None:
         if flag not in (None, 0):
@@ -240,7 +246,8 @@ def _riscv_scheduler_decision(
                 "compiled RISC-V switch/trap code does not match a verified profile",
             )
         return None
-    if flag is None:
+    smp = bool(getattr(profile, "smp", False))
+    if flag is None and not smp:
         return (
             "scheduler-state-unavailable",
             "rt_thread_switch_interrupt_flag is not readable",
@@ -251,7 +258,8 @@ def _riscv_scheduler_decision(
     if isinstance(stage, str):
         return stage, "the stop is inside a transition function but not a proven stage"
     if (
-        flag == 0
+        not smp
+        and flag == 0
         and stage is not None
         and stage.name in ("trap-entry", "trap-dispatch")
         and current is not None
@@ -260,12 +268,22 @@ def _riscv_scheduler_decision(
         # NOTE: Un-switched trap entry and ISR dispatch unwind through
         # prepare_riscv_handler_unwind so frames keep the ISR call chain.
         return None
-
-    from_ptr = read_int(eval_identifier("rt_interrupt_from_thread"))
-    to_ptr = read_int(eval_identifier("rt_interrupt_to_thread"))
+    if (
+        smp
+        and stage is not None
+        and stage.name in ("trap-entry", "trap-dispatch")
+        and current is not None
+        and value_address(current) == thread.address
+    ):
+        return None
+    if smp and stage is None:
+        return None
+    from_ptr = None if smp else read_int(eval_identifier("rt_interrupt_from_thread"))
+    to_ptr = None if smp else read_int(eval_identifier("rt_interrupt_to_thread"))
     sp_offset = member_offset("struct rt_thread", ("sp",))
-    nest_count = read_int(eval_identifier("rt_interrupt_nest"))
-    irq_detail = _riscv_irq_stack_bounds(elf, hart_id=max(0, thread.oncpu or 0))
+    nest_count = read_irq_nest()
+    hart_id = max(0, selected_cpu_id())
+    irq_detail = _riscv_irq_stack_bounds(elf, hart_id=hart_id)
     irq_bounds = (irq_detail[0], irq_detail[1]) if irq_detail is not None else None
     live_a0 = snapshot.registers.get(10)
     live_a1 = snapshot.registers.get(11)
@@ -296,6 +314,9 @@ def _riscv_scheduler_decision(
         irq_bounds=irq_bounds,
         live_a0=live_a0,
         live_a1=live_a1,
+        metadata=metadata,
+        thread_oncpu=thread.oncpu,
+        selected_hart=hart_id,
     )
     if isinstance(outcome, str):
         return outcome, f"the pending RISC-V switch state refused unwind ({outcome})"
@@ -311,6 +332,7 @@ def _scheduler_decision(
     current,
     low: int,
     high: int,
+    metadata: UnwindMetadata | None = None,
 ) -> (
     SchedulerSeed
     | tuple[SchedulerSeed, SchedulerHandlerContext]
@@ -327,6 +349,7 @@ def _scheduler_decision(
             current=current,
             low=low,
             high=high,
+            metadata=metadata,
         )
     if architecture not in ("armv6-m", "armv7-m", "armv7e-m", "armv8-m.mainline"):
         return None
@@ -468,7 +491,9 @@ def exit_pc() -> int | None:
 
 def _resolve_live_seed(ctx: TargetContext) -> SeedFrame | BacktraceReport:
     thread = ctx.task
-    selected = selected_core(gdb)
+    selected = (
+        selected_cpu_id() if ctx.selection.family == "riscv" else selected_core(gdb)
+    )
     if thread.oncpu is not None and thread.oncpu != selected:
         return ctx.stop(
             "smp-no-context",
@@ -572,6 +597,7 @@ def resolve_target_seed(
         current=ctx.current,
         low=ctx.low,
         high=ctx.high,
+        metadata=ctx.metadata,
     )
     scheduler_handler: SchedulerHandlerContext | None = None
     if isinstance(raw_decision, tuple):
@@ -672,7 +698,7 @@ def _prepare_riscv_handler(
 ) -> HandlerSetup | BacktraceReport:
     thread = ctx.task
     elf_image = ctx.metadata.elf if ctx.metadata is not None else None
-    switch_flag = read_int(eval_identifier("rt_thread_switch_interrupt_flag"))
+    switch_flag = read_irq_switch_flag()
     pending_trap_owner = (
         scheduler_decision is not None
         and scheduler_decision.owner == "old"
@@ -681,9 +707,9 @@ def _prepare_riscv_handler(
     )
     if (ctx.is_current and scheduler_decision is None) or pending_trap_owner:
         span = analyze_riscv_trap_profile(elf_image) if elf_image is not None else None
-        hart_id = max(0, thread.oncpu or 0)
+        hart_id = max(0, selected_cpu_id())
         irq_bounds = _riscv_irq_stack_bounds(elf_image, hart_id=hart_id)
-        nest_count = read_int(eval_identifier("rt_interrupt_nest"))
+        nest_count = read_irq_nest()
         in_isr_stack = (
             irq_bounds is not None and irq_bounds[0] <= seed.sp <= irq_bounds[1]
         )
@@ -694,10 +720,16 @@ def _prepare_riscv_handler(
         )
         if in_isr_stack or in_trap_span or bool(nest_count):
             if switch_flag and not pending_trap_owner:
-                return ctx.stop(
-                    "scheduler-transition-unproven",
-                    "rt_thread_switch_interrupt_flag is active during RISC-V trap",
+                smp_profile = (
+                    build_riscv_scheduler_profile(elf_image)[0]
+                    if isinstance(elf_image, ElfImage)
+                    else None
                 )
+                if smp_profile is None or not smp_profile.smp:
+                    return ctx.stop(
+                        "scheduler-transition-unproven",
+                        "rt_thread_switch_interrupt_flag is active during RISC-V trap",
+                    )
             if span is None:
                 return ctx.stop(
                     "exception-model-unverified",
@@ -741,13 +773,19 @@ def _prepare_riscv_handler(
                 return ctx.stop(*setup)
             return HandlerSetup.exception_stack(setup, task_segment, ctx.metadata)
     elif switch_flag and scheduler_decision is None:
-        sp_offset = member_offset("struct rt_thread", ("sp",))
-        from_thread = read_int(eval_identifier("rt_interrupt_from_thread"))
-        if sp_offset is not None and from_thread == thread.address + sp_offset:
-            return ctx.stop(
-                "scheduler-transition-unproven",
-                "thread has a pending RISC-V interrupt context switch",
-            )
+        smp_profile = (
+            build_riscv_scheduler_profile(elf_image)[0]
+            if isinstance(elf_image, ElfImage)
+            else None
+        )
+        if smp_profile is None or not smp_profile.smp:
+            sp_offset = member_offset("struct rt_thread", ("sp",))
+            from_thread = read_int(eval_identifier("rt_interrupt_from_thread"))
+            if sp_offset is not None and from_thread == thread.address + sp_offset:
+                return ctx.stop(
+                    "scheduler-transition-unproven",
+                    "thread has a pending RISC-V interrupt context switch",
+                )
     return HandlerSetup(seed, fault, metadata=ctx.metadata)
 
 

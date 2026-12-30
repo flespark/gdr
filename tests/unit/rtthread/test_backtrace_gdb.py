@@ -1985,6 +1985,9 @@ def _patch_riscv_decision(
     monkeypatch.setattr(
         unwind_context, "build_riscv_stage_seed", lambda *_a, **_kw: outcome
     )
+    monkeypatch.setattr(unwind_context, "read_irq_switch_flag", lambda: flag)
+    monkeypatch.setattr(unwind_context, "read_irq_nest", lambda: values["nest"])
+    monkeypatch.setattr(unwind_context, "selected_cpu_id", lambda: 0)
     monkeypatch.setattr(unwind_context, "arch_or_default", lambda: (4, "little"))
     monkeypatch.setattr(unwind_context, "read_bytes", lambda *_args: None)
     monkeypatch.setattr(unwind_context, "value_address", lambda _value: 0x4000)
@@ -2453,15 +2456,16 @@ def test_riscv_scheduler_decision_falls_back_to_live_call_arguments(monkeypatch)
     assert (captured["live_a0"], captured["live_a1"]) == (1, 2)
 
 
-def test_riscv_scheduler_decision_reads_the_irq_stack_for_the_thread_core(
+def test_riscv_scheduler_decision_reads_the_irq_stack_for_the_selected_hart(
     monkeypatch,
 ):
-    """The IRQ stack span is resolved for the thread's own hart."""
+    """The IRQ stack span is resolved for the selected hart's mhartid."""
     seed = _scheduler_seed(stage="switch-entry")
     captured: dict[str, object] = {}
     _patch_riscv_decision(
         monkeypatch, flag=1, stage=SimpleNamespace(name="switch-entry"), outcome=seed
     )
+    monkeypatch.setattr(unwind_context, "selected_cpu_id", lambda: 3)
     monkeypatch.setattr(
         unwind_context,
         "_riscv_irq_stack_bounds",
@@ -2480,6 +2484,7 @@ def test_riscv_scheduler_decision_reads_the_irq_stack_for_the_thread_core(
     assert unwind_context._riscv_scheduler_decision(**kwargs) is seed
     assert captured["hart_id"] == 3
     assert captured["irq_bounds"] == (0x3000, 0x3400)
+    assert captured["selected_hart"] == 3
 
 
 def _target_context(**overrides):
@@ -2737,6 +2742,9 @@ def _patch_riscv_handler(
         }.get(name),
     )
     monkeypatch.setattr(unwind_context, "read_int", lambda value: values.get(value))
+    monkeypatch.setattr(unwind_context, "read_irq_switch_flag", lambda: switch_flag)
+    monkeypatch.setattr(unwind_context, "read_irq_nest", lambda: nest)
+    monkeypatch.setattr(unwind_context, "selected_cpu_id", lambda: 0)
     monkeypatch.setattr(unwind_context, "analyze_riscv_trap_profile", lambda _elf: span)
     monkeypatch.setattr(
         unwind_context, "_riscv_irq_stack_bounds", lambda *_a, **_kw: irq_bounds
@@ -3260,6 +3268,11 @@ def _riscv_backtrace_env(
         }.get(name),
     )
     monkeypatch.setattr(bridge, "read_int", lambda value: values.get(value))
+    monkeypatch.setattr(bridge, "read_irq_switch_flag", lambda: flag)
+    monkeypatch.setattr(bridge, "read_irq_nest", lambda: nest)
+    monkeypatch.setattr(unwind_context, "read_irq_switch_flag", lambda: flag)
+    monkeypatch.setattr(unwind_context, "read_irq_nest", lambda: nest)
+    monkeypatch.setattr(unwind_context, "selected_cpu_id", lambda: 0)
     monkeypatch.setattr(
         unwind_context,
         "riscv_snapshot",
@@ -3576,6 +3589,11 @@ def _riscv_current_pc_env(
         }.get(name),
     )
     monkeypatch.setattr(bridge, "read_int", lambda value: values.get(value))
+    monkeypatch.setattr(bridge, "read_irq_switch_flag", lambda: flag)
+    monkeypatch.setattr(bridge, "read_irq_nest", lambda: 0)
+    monkeypatch.setattr(unwind_context, "read_irq_switch_flag", lambda: flag)
+    monkeypatch.setattr(unwind_context, "read_irq_nest", lambda: 0)
+    monkeypatch.setattr(unwind_context, "selected_cpu_id", lambda: 0)
     monkeypatch.setattr(bridge, "value_address", lambda value: 0x4090 if value else 0)
     captured: dict[str, object] = {}
 
@@ -3974,3 +3992,431 @@ def test_current_pc_backtrace_reports_riscv_boot_outside_a_scheduler_symbol(
     )
 
     assert bridge.backtrace(SimpleNamespace(layout=object())) == "boot"
+
+
+def test_riscv_scheduler_decision_smp_trap_and_idle_paths(monkeypatch):
+    """SMP trap-entry for the current thread and unknown stages defer cleanly."""
+
+    class _SmpProfile:
+        smp = True
+
+    current = SimpleNamespace(address=0x4000)
+    kwargs = _riscv_decision_kwargs(current=current)
+    _patch_riscv_decision(
+        monkeypatch,
+        flag=0,
+        stage=SimpleNamespace(name="trap-entry"),
+        profile=_SmpProfile(),
+    )
+    assert unwind_context._riscv_scheduler_decision(**kwargs) is None
+    # Unclassified PC inside SMP defers to the trap handler path.
+    _patch_riscv_decision(
+        monkeypatch,
+        flag=1,
+        stage=None,
+        snapshot=_riscv_live_snapshot(registers={10: 1, 11: 2}),
+        profile=_SmpProfile(),
+    )
+    assert unwind_context._riscv_scheduler_decision(**kwargs) is None
+    # Snapshot with only a0/a1 supplied exercises each live-argument fallback branch.
+    seed = _scheduler_seed(stage="switch-entry")
+    captured: dict[str, object] = {}
+    _patch_riscv_decision(
+        monkeypatch,
+        flag=1,
+        stage=SimpleNamespace(name="switch-entry"),
+        outcome=seed,
+        snapshot=_riscv_live_snapshot(registers={10: 7}),
+        profile=_SmpProfile(),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "build_riscv_stage_seed",
+        lambda *_args, **kw: captured.update(kw) or seed,
+    )
+    assert unwind_context._riscv_scheduler_decision(**kwargs) is seed
+    assert captured["live_a0"] == 7 and captured["live_a1"] == 2
+
+    _patch_riscv_decision(
+        monkeypatch,
+        flag=1,
+        stage=SimpleNamespace(name="switch-entry"),
+        outcome=seed,
+        snapshot=_riscv_live_snapshot(registers={11: 8}),
+        profile=_SmpProfile(),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "build_riscv_stage_seed",
+        lambda *_args, **kw: captured.update(kw) or seed,
+    )
+    assert unwind_context._riscv_scheduler_decision(**kwargs) is seed
+    assert captured["live_a0"] == 1 and captured["live_a1"] == 8
+
+
+def test_riscv_handler_smp_profile_allows_irq_switch_during_trap(monkeypatch):
+    from core.elf import ElfImage as _Elf
+
+    class _SmpProfile:
+        smp = True
+
+    trap_setup = SimpleNamespace(proven=True)
+    _patch_riscv_handler(
+        monkeypatch,
+        switch_flag=1,
+        irq_bounds=(0x2000, 0x3000),
+        span=_TrapSpan(),
+        nest=1,
+        setup=trap_setup,
+        snapshot=_riscv_live_snapshot(),
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "build_riscv_scheduler_profile",
+        lambda _elf: (_SmpProfile(), "ok"),
+    )
+    monkeypatch.setattr(
+        unwind_context.HandlerSetup,
+        "exception_stack",
+        staticmethod(lambda *_args: "wrapped"),
+    )
+    seed = SeedFrame(0x1000, 0x2080, {}, source="current")
+    ctx = _riscv_handler_context()
+    ctx = replace(ctx, metadata=SimpleNamespace(elf=_Elf(4, "little", 243, (), ())))
+    setup = unwind_context._prepare_riscv_handler(
+        ctx, seed, None, scheduler_decision=None, exit_pc=None
+    )
+    assert setup == "wrapped"
+
+    # Non-trap pending switch with an SMP profile falls through to a plain seed.
+    _patch_riscv_handler(monkeypatch, switch_flag=1, sp_offset=0x10, from_thread=0x4010)
+    monkeypatch.setattr(
+        unwind_context,
+        "build_riscv_scheduler_profile",
+        lambda _elf: (_SmpProfile(), "ok"),
+    )
+    plain = SeedFrame(0x1000, 0x2080, {}, source="saved")
+    ctx2 = _riscv_handler_context(is_current=False)
+    ctx2 = replace(ctx2, metadata=SimpleNamespace(elf=_Elf(4, "little", 243, (), ())))
+    setup2 = unwind_context._prepare_riscv_handler(
+        ctx2, plain, None, scheduler_decision=None, exit_pc=None
+    )
+    assert isinstance(setup2, HandlerSetup)
+    assert setup2.seed is plain
+
+
+def test_riscv_smp_live_stage_thread_resolves_owner_variants(monkeypatch):
+    from rtthread.backtrace import unwind_gdb as bt
+
+    adapter = SimpleNamespace(layout=object())
+    owner = Thread(name="owner", address=0x6000)
+    monkeypatch.setattr(bt, "_thread_owning_sp", lambda *_a: owner)
+    monkeypatch.setattr(bt, "find_thread", lambda *_a: None)
+    profile = SimpleNamespace(smp=True)
+
+    def _stage(name):
+        return SimpleNamespace(name=name)
+
+    snap = _riscv_live_snapshot(registers={10: 0x6000})
+    for name in (
+        "context-switch-sp-loaded",
+        "switch-interrupt-sp-loaded",
+        "cpus-lock-restore",
+    ):
+        assert (
+            bt._riscv_smp_live_stage_thread(adapter, profile, _stage(name), snap, 0x10)
+            is owner
+        )
+    # Fallback register lookup resolves a thread when stack ownership is unknown.
+    monkeypatch.setattr(bt, "_thread_owning_sp", lambda *_a: None)
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, profile, _stage("cpus-lock-restore"), snap, 0x10
+        )
+        is None
+    )
+    monkeypatch.setattr(
+        bt, "find_thread", lambda spec, _l: owner if spec == "0x6000" else None
+    )
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, profile, _stage("cpus-lock-restore"), snap, 0x10
+        )
+        is owner
+    )
+    # Switch-to entry/sp-loaded identity resolution paths.
+    snap_entry = _riscv_live_snapshot(registers={10: 0x6010})
+    found: list[str] = []
+    monkeypatch.setattr(
+        bt,
+        "find_thread",
+        lambda spec, _l: found.append(spec) or owner if spec == "0x6000" else None,
+    )
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, profile, _stage("switch-to-entry"), snap_entry, 0x10
+        )
+        is owner
+    )
+    assert found == ["0x6000"]
+    snap_sp = _riscv_live_snapshot(registers={11: 0x6000})
+    found.clear()
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, profile, _stage("switch-to-sp-loaded"), snap_sp, 0x10
+        )
+        is owner
+    )
+    assert found and found[0] == "0x6000"
+    # switch-to-sp-loaded falls back to stack ownership.
+    monkeypatch.setattr(bt, "find_thread", lambda *_a: None)
+    monkeypatch.setattr(bt, "_thread_owning_sp", lambda *_a: owner)
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, profile, _stage("switch-to-sp-loaded"), snap_sp, 0x10
+        )
+        is owner
+    )
+    # switch-to-entry with an unresolvable a0 falls through to the a1/a0 loop,
+    # and a zero register reaches the final switch-to-sp-loaded check.
+    monkeypatch.setattr(bt, "find_thread", lambda *_a: None)
+    monkeypatch.setattr(bt, "_thread_owning_sp", lambda *_a: owner)
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter,
+            profile,
+            _stage("switch-to-entry"),
+            _riscv_live_snapshot(registers={10: 0x6000, 11: 0}),
+            0x10,
+        )
+        is None
+    )
+    monkeypatch.setattr(bt, "find_thread", lambda *_a: None)
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter,
+            profile,
+            _stage("switch-to-entry"),
+            _riscv_live_snapshot(registers={10: 0, 11: 0}),
+            0x10,
+        )
+        is None
+    )
+    # Non-SMP / unknown stage returns None.
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, SimpleNamespace(smp=False), _stage("cpus-lock-restore"), snap, 0x10
+        )
+        is None
+    )
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, profile, _stage("other-stage"), snap, 0x10
+        )
+        is None
+    )
+    assert (
+        bt._riscv_smp_live_stage_thread(
+            adapter, profile, _stage("cpus-lock-restore"), snap, None
+        )
+        is None
+    )
+
+
+def test_riscv_smp_incoming_thread_resolves_first_start(monkeypatch):
+    from rtthread.backtrace import unwind_gdb as bt
+
+    adapter = SimpleNamespace(layout=object())
+    selection = StackContextSelection("riscv64", "riscv", RISCV64_INTEGER, "ok")
+    fake_meta = SimpleNamespace(elf=object())
+    assert bt._riscv_smp_incoming_thread(adapter, fake_meta, selection) is None
+    # Use a real minimal ElfImage dummy subclass recognised by isinstance.
+    from core.elf import ElfImage as _Elf
+
+    class _ElfStub(_Elf):
+        pass
+
+    meta = SimpleNamespace(elf=_ElfStub(8, "little", 243, (), ()))
+    profile = SimpleNamespace(smp=True)
+    monkeypatch.setattr(
+        bt, "build_riscv_scheduler_profile", lambda _elf: (profile, "ok")
+    )
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_snapshot",
+        lambda **_kw: (None, "unreadable"),
+    )
+    assert bt._riscv_smp_incoming_thread(adapter, meta, selection) is None
+    monkeypatch.setattr(
+        unwind_context,
+        "riscv_snapshot",
+        lambda **_kw: (_riscv_live_snapshot(), "ok"),
+    )
+    monkeypatch.setattr(bt, "classify_riscv_stage", lambda *_a: None)
+    assert bt._riscv_smp_incoming_thread(adapter, meta, selection) is None
+    monkeypatch.setattr(
+        bt, "classify_riscv_stage", lambda *_a: SimpleNamespace(name="restore-window")
+    )
+    assert bt._riscv_smp_incoming_thread(adapter, meta, selection) is None
+    # Non-SMP profile is refused.
+    monkeypatch.setattr(
+        bt,
+        "build_riscv_scheduler_profile",
+        lambda _elf: (SimpleNamespace(smp=False), "ok"),
+    )
+    assert bt._riscv_smp_incoming_thread(adapter, meta, selection) is None
+    # Valid first-start stage resolves through the helper.
+    monkeypatch.setattr(
+        bt, "build_riscv_scheduler_profile", lambda _elf: (profile, "ok")
+    )
+    monkeypatch.setattr(
+        bt, "classify_riscv_stage", lambda *_a: SimpleNamespace(name="switch-to-entry")
+    )
+    monkeypatch.setattr(bt, "member_offset", lambda *_a: 0x10)
+    owner = Thread(name="owner", address=0x6000)
+    monkeypatch.setattr(
+        bt,
+        "_riscv_smp_live_stage_thread",
+        lambda *_a: owner,
+    )
+    assert bt._riscv_smp_incoming_thread(adapter, meta, selection) is owner
+
+
+def test_riscv_smp_current_pc_stage_override_and_live_owner_gate(monkeypatch):
+    from rtthread.backtrace import unwind_gdb as bt
+
+    # _riscv_smp_live_stage_thread path inside _current_pc_backtrace.
+    class _SmpProfile:
+        smp = True
+
+    owner = Thread(name="owner", address=0x6000)
+    adapter, captured = _riscv_current_pc_env(
+        monkeypatch,
+        stage=SimpleNamespace(name="context-switch-sp-loaded", pc=0x3000),
+        flag=0,
+        profile=_SmpProfile(),
+        owning=owner,
+    )
+    monkeypatch.setattr(bt, "member_offset", lambda *_a: 0x10)
+    bridge.backtrace(adapter)
+    assert captured["value"] is owner
+
+    # ARM live-owner branch where snapshot is None retains the owner.
+    selection = StackContextSelection("armv7-m", "arm", ARMV7M_INTEGER, "ok")
+    monkeypatch.setattr(bridge, "_backtrace_context", lambda: selection)
+    monkeypatch.setattr(
+        bridge, "_unwind_metadata", lambda _adapter: _fake_metadata("app_main")
+    )
+    monkeypatch.setattr(bridge, "get_current_thread", lambda: "current")
+    monkeypatch.setattr(bridge, "_resolve_live_owner", lambda *_a, **_kw: "current")
+    monkeypatch.setattr(bridge, "build_scheduler_profile", lambda _elf: "profile")
+    monkeypatch.setattr(bridge, "classify_scheduler_stage", lambda *_a: None)
+    monkeypatch.setattr(unwind_context, "arm_snapshot", lambda: (None, "unavailable"))
+    monkeypatch.setattr(bridge, "eval_identifier", lambda _n: None)
+    monkeypatch.setattr(bridge, "read_int", lambda _v: 0)
+    monkeypatch.setattr(bridge, "value_address", lambda _v: 0x4000)
+    monkeypatch.setattr(
+        bridge,
+        "_backtrace_thread",
+        lambda _a, value, _t, _d: captured.update({"value": value}),
+    )
+    bridge.backtrace(SimpleNamespace(layout=object()))
+    assert captured["value"] == "current"
+
+    # RISC-V boot path with scheduler symbol check false/true branches covered by existing tests;
+    # also cover ARM live handler snapshot branch where snapshot exists but symbol matches.
+    monkeypatch.setattr(
+        unwind_context, "arm_snapshot", lambda: (_arm_snapshot(pc=0x1200), "ok")
+    )
+    monkeypatch.setattr(bridge, "riscv_pc_in_scheduler_symbol", lambda *_a: False)
+    bridge.backtrace(SimpleNamespace(layout=object()))
+    assert captured["value"] == "current"
+
+
+def test_riscv_smp_signal_seed_root_survives_task_exit_root(monkeypatch):
+    from core.backtrace.unwind_gdb import HandlerSetup
+    from rtthread.backtrace import unwind_gdb as bt
+
+    thread = Thread(
+        name="gdr_sig",
+        address=0x4000,
+        sp=0x2080,
+        entry=0x1200,
+        stack_addr=0x2000,
+        stack_size=0x1000,
+        stack_grows_up=False,
+    )
+    seed = SeedFrame(
+        0x2000, 0x2080, {}, source="saved", root_pc=0x2000, root_reason="signal-entry"
+    )
+    monkeypatch.setattr(bt, "value_to_thread", lambda *_a, **_kw: thread)
+    monkeypatch.setattr(
+        bt,
+        "_backtrace_context",
+        lambda: StackContextSelection("riscv64", "riscv", RISCV64_INTEGER, "ok"),
+    )
+    monkeypatch.setattr(bt, "_stack_growth", lambda *_a: False)
+    monkeypatch.setattr(bt, "get_current_thread", lambda: None)
+    monkeypatch.setattr(bt, "_unwind_metadata", lambda _adapter: None)
+    monkeypatch.setattr(bt, "read_irq_switch_flag", lambda: 0)
+    monkeypatch.setattr(bt, "_resolve_live_owner", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        bt.unwind_context,
+        "resolve_target_seed",
+        lambda _ctx: (seed, None, None, None, None),
+    )
+    monkeypatch.setattr(bt.unwind_context, "exit_pc", lambda: 0x9000)
+    captured: dict[str, SeedFrame] = {}
+    monkeypatch.setattr(
+        bt.unwind_context,
+        "prepare_handler_setup",
+        lambda _ctx, seed, *_a, **_kw: (
+            captured.update({"seed": seed}) or HandlerSetup(seed=seed, fault=None)
+        ),
+    )
+    monkeypatch.setattr(bt, "unwind_task_report", lambda *_a, **_kw: "report")
+    assert (
+        bt._backtrace_thread(SimpleNamespace(layout=object()), "value", "gdr_sig", 8)
+        == "report"
+    )
+    assert captured["seed"].root_reason == "signal-entry"
+    assert captured["seed"].root_pc == 0x2000
+
+
+def test_arm_current_pc_boot_path_tolerates_an_unreadable_snapshot(monkeypatch):
+    from typing import cast
+
+    from core.stack_frame_parser import SavedStackContext
+    from rtthread.backtrace import unwind_gdb as bt
+
+    selection = StackContextSelection(
+        "armv7-m",
+        "arm",
+        cast(SavedStackContext, SimpleNamespace(verified=True)),
+        "ok",
+    )
+    sentinel = object()
+    monkeypatch.setattr(bt, "get_current_thread", lambda: None)
+    monkeypatch.setattr(bt, "_backtrace_context", lambda: selection)
+    monkeypatch.setattr(
+        bt, "_unwind_metadata", lambda _a: SimpleNamespace(elf=object())
+    )
+    monkeypatch.setattr(bt, "read_int", lambda _v: 0)
+    monkeypatch.setattr(bt, "eval_identifier", lambda _n: None)
+    monkeypatch.setattr(bt, "_resolve_live_owner", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        bt.unwind_context, "arm_snapshot", lambda: (None, "live-registers-unavailable")
+    )
+    monkeypatch.setattr(bt, "live_boot_backtrace_report", lambda **_kw: sentinel)
+    assert bt._current_pc_backtrace(SimpleNamespace(layout=object()), 8) is sentinel
+
+
+def test_scheduler_decision_returns_non_pendsv_seed_unchanged(monkeypatch):
+    seed = _scheduler_seed(stage="svc-entry")
+    _patch_arm_decision(
+        monkeypatch,
+        flag=1,
+        stage=SimpleNamespace(function="SVC_Handler", name="svc-entry"),
+        outcome=seed,
+    )
+    assert unwind_context._scheduler_decision(**_arm_decision_kwargs()) is seed

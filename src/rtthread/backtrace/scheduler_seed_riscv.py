@@ -7,13 +7,11 @@ ARM M-profile seeds live in :mod:`rtthread.backtrace.scheduler_seed_arm`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
 from core.backtrace.scheduler_seed import (
     SchedulerSeed,
     frame_in_bounds,
 )
-from core.backtrace.unwind import SeedFrame
+from core.backtrace.unwind import SeedFrame, UnwindMetadata
 from core.backtrace.unwind_riscv import (
     MSTATUS_MPP_MACHINE,
     MSTATUS_MPP_MASK,
@@ -22,158 +20,25 @@ from core.backtrace.unwind_riscv import (
     riscv_fault_precision,
     u_xlen_mask,
 )
-from core.elf import RISCV_CONVENTION, Endian, Reader
+from core.elf import Endian, Reader
 from core.stack_frame_parser import (
     SavedStackContext,
     StackContextSelection,
-    decode_profile_slots,
-    read_slot,
 )
 
 from .riscv_scheduler_switch import (
     RiscvSchedulerProfile,
     RiscvSchedulerStage,
 )
-from .unwind import decode_saved_context
-
-_REQUIRED_RISCV_LIVE_REGS = frozenset(
-    reg for reg, _name in RISCV_CONVENTION.live_registers
+from .riscv_smp_seed import (
+    _REQUIRED_RISCV_LIVE_REGS,
+    _RISCV_CALLEE_FILL_REGS,
+    _build_smp_riscv_stage_seed,
+    _riscv_decode_saved,
+    _riscv_read_slots,
+    _riscv_restore_from_frame,
+    _riscv_saved_seed,
 )
-_RISCV_CALLEE_FILL_REGS = (5, 6, 7, 8, 9, *range(18, 28))
-
-
-def _riscv_saved_seed(
-    context: SavedStackContext,
-    *,
-    top: int,
-    read: Reader,
-    low: int,
-    high: int,
-    endian: Endian,
-    entry: int | None,
-    stage: str,
-    owner: str,
-    evidence: str,
-) -> SchedulerSeed | str:
-    seed, reason = decode_saved_context(
-        context,
-        top,
-        read,
-        endian=endian,
-        entry=entry or None,
-        stack_low=low,
-        stack_high=high,
-    )
-    if seed is None:
-        return reason
-    return SchedulerSeed(seed, stage, owner, evidence)
-
-
-def _riscv_decode_saved(
-    context: SavedStackContext,
-    *,
-    top: int,
-    read: Reader,
-    low: int,
-    high: int,
-    endian: Endian,
-    entry: int | None,
-) -> tuple[SeedFrame | None, str]:
-    return decode_saved_context(
-        context,
-        top,
-        read,
-        endian=endian,
-        entry=entry or None,
-        stack_low=low,
-        stack_high=high,
-    )
-
-
-def _riscv_read_slots(
-    slots: tuple[tuple[int, int, int], ...],
-    *,
-    frame_base: int,
-    stage_pc: int | None,
-    word: int,
-    mask: int,
-    low: int,
-    high: int,
-    endian: Endian,
-    read: Reader,
-    live_regs: Mapping[int, int],
-) -> dict[int, int] | str:
-    regs: dict[int, int] = {}
-    for reg, offset, done_pc in slots:
-        if stage_pc is None or stage_pc >= done_pc:
-            val = read_slot(
-                read,
-                frame_base + offset,
-                word,
-                endian,
-                stack_low=low,
-                stack_high=high,
-            )
-            if val is None:
-                return "saved-context-unreadable"
-            regs[reg] = val & mask
-        elif reg in live_regs:
-            regs[reg] = live_regs[reg] & mask
-        else:
-            return "live-registers-unavailable"
-    return regs
-
-
-def _riscv_restore_from_frame(
-    profile: RiscvSchedulerProfile,
-    context: SavedStackContext,
-    *,
-    frame_base: int,
-    read: Reader,
-    low: int,
-    high: int,
-    endian: Endian,
-    entry: int | None,
-    epc_override: int | None = None,
-) -> tuple[SeedFrame | None, str]:
-    mask = u_xlen_mask(profile.xlen)
-    if not frame_in_bounds(low, high, frame_base, profile.frame_bytes):
-        return None, "scheduler-frame-outside-task-stack"
-    if epc_override is not None and (epc_override == 0 or (epc_override & 1)):
-        return None, "exception-context-unproven"
-    decoded, reason = decode_profile_slots(
-        context,
-        frame_base,
-        read,
-        endian=endian,
-        stack_low=low,
-        stack_high=high,
-        pc_override=epc_override,
-    )
-    if decoded is None:
-        return None, reason
-    pc = epc_override if epc_override is not None else decoded.code_pc
-    if pc == 0 or (pc & 1):
-        return None, "exception-context-unproven"
-    registers = decoded.registers
-    unstarted = bool(
-        entry
-        and (pc & ~1) == (entry & ~1)
-        and all(
-            registers.get(reg, 0) == context.fill_word
-            for reg in _RISCV_CALLEE_FILL_REGS
-        )
-    )
-    return (
-        SeedFrame(
-            pc=pc & ~1,
-            sp=(frame_base + profile.frame_bytes) & mask,
-            regs=registers,
-            source="unstarted" if unstarted else "saved",
-            root_pc=(pc & ~1) if unstarted else ((entry & ~1) if entry else None),
-        ),
-        "ok",
-    )
 
 
 def _riscv_check_nest(
@@ -379,6 +244,9 @@ def build_riscv_stage_seed(
     irq_bounds: tuple[int, int] | None = None,
     live_a0: int | None = None,
     live_a1: int | None = None,
+    metadata: UnwindMetadata | None = None,
+    thread_oncpu: int | None = None,
+    selected_hart: int = 0,
 ) -> SchedulerSeed | None | str:
     """Resolve one RISC-V scheduler/trap transition seed or fail closed."""
     context = selection.context
@@ -390,6 +258,30 @@ def build_riscv_stage_seed(
         or context.fpu != (profile.fpu_bytes != 0)
     ):
         return "scheduler-profile-unsupported-image"
+    if profile.smp:
+        if sp_offset is None:
+            return "scheduler-state-unavailable"
+        return _build_smp_riscv_stage_seed(
+            profile,
+            context,
+            stage,
+            sp_offset=sp_offset,
+            thread_addr=thread_addr,
+            thread_sp=thread_sp,
+            thread_entry=thread_entry,
+            current_addr=current_addr,
+            low=low,
+            high=high,
+            endian=endian,
+            read=read,
+            snapshot=snapshot,
+            irq_bounds=irq_bounds,
+            live_a0=live_a0,
+            live_a1=live_a1,
+            metadata=metadata,
+            thread_oncpu=thread_oncpu,
+            selected_hart=selected_hart,
+        )
     if flag_value is None or from_ptr is None or to_ptr is None or sp_offset is None:
         return "scheduler-state-unavailable"
     if flag_value == 0 and stage is None:

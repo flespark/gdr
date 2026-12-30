@@ -17,7 +17,7 @@ fixtures live in
 | Armv7E-M (`mps2-an386`: `soft`/`softfp`/`fpu`) | Integer (`soft`) + basic/extended FPU (`softfp`/`fpu`, including VFP callee-saves and epilogue recovery; live QEMU `-O0`) | Saved + `first-start` / PendSV restore | Single, nested, SysTick, extended FPU lazy stacking (`softfp`/`fpu`) | Precise faults + trampoline | Verified M4 integer/`M4F` first-start, PendSV, `switch-return` | FPU (`softfp`/`fpu`) | Unavailable FPU state -> `exception-fp-state-unavailable`; unverified profiles refused |
 | Armv8-M Mainline (`mps2-an505`: integer/`softfp`/`fpu`) | Integer + basic/extended FPU (`softfp`/`fpu`, including VFP callee-saves, active FPU `CONTROL` states, and epilogue recovery; live QEMU `-O0`/`-Os`), single-Secure `tz=0`, valid stack limit, privileged control state | Saved + `first-start` / PendSV restore | Single, nested, SysTick, extended FPU lazy stacking (`softfp`/`fpu`) | Precise faults + trampoline | CM33 integer/`softfp`/`fpu` first-start, PendSV (secure FP control state admitted only alongside active FPU context), `switch-return` | FPU (`softfp`/`fpu`) | Non-secure TZ returns, invalid/unaligned stack limits, unprivileged or non-FPU secure-FP control states, SMP, Baseline refused |
 | Armv7-A (`cortex-a9`, `3.1.0–3.1.5`, `4.0.0–4.1.1`) | Integer SMP/signal/LWP (`4.x`, 72B LWP frame) & plain integer (`3.1.x`, 64B non-LWP frame; `EHABI`/`CFI`/`epilogue`; no FP fallback; live QEMU `-O0`/`-O2`) | Saved context only (`4.0.0` zero-filled slots remain `saved`) | Refused | Refused | Unsupported | Kernel LWP context (`_cpus` SMP globals on 4.x; live dual-core `-smp 2` lane verifies selected-core live unwind and cross-core `smp-no-context` refusal) | Armv7-A IRQ/fault/scheduler transitions & VFP/NEON saved contexts deferred |
-| RV32 (`E310`, `4.0.5`) & RV64 (`virt64`, `4.0.4–4.1.1`) | Integer `ilp32`/`lp64` (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-O0`, `rv32` `-O2`, `rv64` `-Os`) | Saved + switch / trap / restore stages | M-mode direct or vectored trap dispatch (`E310` deferred EPC; `virt64` stacked EPC with saved Machine-mode status verification) | Precise M-mode sync faults (`mcause` 0/1/2/4/5/6/7; live QEMU `IllegalInstruction` & `LoadAccessFault`); unmodeled causes -> `exception-frame-type-unproven`; unverified `trap_entry` -> `exception-model-unverified` | `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt` | — | `E310` nested trap (`nested-trap-epc-unproven`), `RT_USING_SMP`, `rt_signal_check`, RV FPU saved contexts, vendor IRQs refused |
+| RV32 (`E310`, `4.0.5`) & RV64 (`virt64`, `4.0.4–4.1.1`) | Integer `ilp32`/`lp64` and RV64 `4.1.1` `ARCH_RISCV_FPU_D` two-segment frames (`CFI`/`leaf`, linker-relaxation safe; live QEMU `-O0`, `rv32` `-O2`, `rv64` `-Os`, `rv64` `fpu`/`smp`) | Saved + switch / trap / restore stages | M-mode direct or vectored trap dispatch (`E310` deferred EPC; `virt64` stacked EPC with saved Machine-mode status verification; per-hart interrupt stack bounds on `virt64` `smp`) | Precise M-mode sync faults (`mcause` 0/1/2/4/5/6/7; live QEMU `IllegalInstruction` & `LoadAccessFault`; FPU traps on `rv64` `fpu`); unmodeled causes -> `exception-frame-type-unproven`; unverified `trap_entry` -> `exception-model-unverified` | `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt`; `rv64` `fpu` adds `context-switch-fpu-saving`/`trap-prologue-fpu-saving`/`restore-fpu-window`; `smp` adds `rt_hw_context_switch_interrupt`, `rt_scheduler_do_irq_switch`, `rt_cpus_lock_status_restore`, `rt_signal_check` stages | FPU (`rv64` `4.1.1` `fpu`); SMP (`rv64` `4.1.1` `smp` `-smp 2`: `_cpus[hart]` state, per-hart IRQ bounds, deferred switch ownership, selected-hart live unwind, other-hart `smp-no-context`); `RT_USING_SIGNALS` preamble and validated `_signal_entry` frames | `E310` nested trap (`nested-trap-epc-unproven`), RV32 `E310` SMP, hybrid/partial SMP profiles, invalid signal frames (`scheduler-signal-context-unproven`), vendor IRQs refused; cross-`_signal_entry` return deferred |
 
 ## Unstarted Threads and Port Rules
 
@@ -38,6 +38,20 @@ validate Machine-mode status from the saved trap frame when the handler clears
 live status before return, while non-Machine live status at raw trap entry (or
 non-zero non-Machine live status after save) still fails closed with
 `unsupported-exception-model`.
+
+On RV64 `virt64` `4.1.1`, compiled `ARCH_RISCV_FPU` profiles require matching
+`FREGBYTES` width across `rt_hw_context_switch`, `rt_hw_context_switch_exit`,
+and `trap_entry`; mismatched `e310` traps fail closed. `RT_USING_SMP` profiles
+are mutually exclusive with UP profiles: they verify
+`rt_hw_context_switch_interrupt` (`rt_cpus_lock_status_restore`), `trap_entry`
+(`rt_scheduler_do_irq_switch` and tail `rt_hw_context_switch_exit`), and the
+optional `RT_USING_SIGNALS` preamble (`rt_signal_check` over the per-hart IRQ
+stack), classify stops inside the three C helper spans via CFI linkage, and
+honor deferred `_cpus[hart].current_thread` updates until
+`rt_cpus_lock_status_restore` completes. An injected frame returned by
+`rt_signal_check` must match `_signal_entry`, `ra == 0`, and in-bounds saved
+`a0`; otherwise unwinding fails closed with
+`scheduler-signal-context-unproven`.
 
 ## Unfillable Limits and Evidence
 
@@ -75,6 +89,17 @@ contract, or verification-platform limits rather than deferred implementation:
   path) and resets `sp` to the interrupt-stack top on trap entry. A nested trap
   (`rt_interrupt_nest > 1`) overwrites the single hardware `mepc` CSR before the
   outer return address is saved, making outer-task recovery impossible.
+- **RV32 `E310` SMP and hybrid/partial SMP profiles — upstream port limit**:
+  The verified SMP sequence requires `virt64` `4.1.1`'s
+  `rt_cpus_lock_status_restore`, `rt_scheduler_do_irq_switch`, and
+  `_cpus[hart]` state layout; E310 SMP images, partial symbol sets, and
+  FreeRTOS RISC-V SMP-flagged images fail closed instead of selecting a
+  profile.
+- **RV64 `virt64` `4.1.1` SMP cells**: `rv64` `4.1.1` `smp` (`-smp 2`,
+  `RT_USING_SMP`, `RT_USING_SIGNALS`) is supported (including combined
+  `ARCH_RISCV_FPU` verification). Other-core actively running threads are
+  Excluded by the halted-target contract (`smp-no-context`); cross-`_signal_entry`
+  return unwinding through injected signal-handler frames is Deferred.
 - **Cortex-M0+ / relocated Armv6-M VTOR, Armv8-M Baseline, `IACCVIOL`, and vendor RISC-V IRQs — verification-platform limits**:
   Cortex-M0 hardware omits `VTOR`, and standard QEMU (`qemu-system-arm`) and
   Unicorn provide neither `cortex-m0plus` nor `cortex-m23` CPU models. QEMU MPS2

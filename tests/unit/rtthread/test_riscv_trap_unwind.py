@@ -203,6 +203,9 @@ def _setup_rtt_session(
             "rt_interrupt_from_thread": from_thread,
         }.get(expr),
     )
+    _patch_gdb_read(monkeypatch, "read_irq_nest", lambda: nest_count)
+    _patch_gdb_read(monkeypatch, "read_irq_switch_flag", lambda: switch_flag)
+    monkeypatch.setattr(unwind_context, "selected_cpu_id", lambda: 0)
     _patch_gdb_read(monkeypatch, "read_bytes", _read_bytes)
     monkeypatch.setattr(bridge, "lookup_symbol_at", lambda addr: f"sym_{addr:#x}")
     monkeypatch.setattr(bridge, "source_location_at", lambda _addr: None)

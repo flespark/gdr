@@ -19,7 +19,7 @@ cleans an existing working tree.
 | `mps2-an505` | Armv8-M Mainline | `4.0.5` | default, `softfp`, `fpu` | `bsp/gdr-mps2-an505` (patch + `softfp`/`fpu` overlays) | `sched` (single Secure state CM33 stages), `irq` (single, nested, 4B `STKALIGN`, SysTick; FP lazy stacking in `softfp`/`fpu`), `fault` (`UNDEFINSTR`, precise `BusFault`, `MemManage` `DACCVIOL` via PMSAv8 read-only store); TZ dual-world and nonzero `SPLIM` unsupported |
 | — | Armv8-M Baseline | — | — | — | No QEMU Cortex-M23 CPU/machine model; verified in unit tests only |
 | `rv32` | RV32 | `4.0.5` | default | `bsp/gdr-rv32` (patch) | Saved/live CFI (`ilp32`), M-mode `trap_entry` cross-stack (E310 `deferred-mepc`; nested `>1` fails `nested-trap-epc-unproven`), live `IllegalInstruction` / `LoadAccessFault` sync faults, `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `spurious_interrupt` / `exit` stages; no vendor IRQ/fault extensions (XuanTie, Nuclei ECLIC, WCH PFIC) |
-| `rv64` | RV64 | `4.0.4, 4.0.5, 4.1.0, 4.1.1` | default | `bsp/qemu-riscv-virt64` (`4.0.4–4.1.0`), `bsp/qemu-virt64-riscv` (`4.1.1`) | Saved/live CFI (`lp64`), M-mode `trap_entry` (`stacked-epc`), live `IllegalInstruction` / `LoadAccessFault` sync faults, `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `rt_hw_context_switch_exit` stages; no vendor IRQ/fault extensions |
+| `rv64` | RV64 | `4.0.4, 4.0.5, 4.1.0, 4.1.1` | default, `fpu` (`4.1.1`), `smp` (`4.1.1`) | `bsp/qemu-riscv-virt64` (`4.0.4–4.1.0`), `bsp/qemu-virt64-riscv` (`4.1.1`, plus `fpu`/`smp` overlays) | Saved/live CFI (`lp64`), M-mode `trap_entry` (`stacked-epc`), live `IllegalInstruction` / `LoadAccessFault` sync faults, `rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry` epilogue switches, and `rt_hw_context_switch_exit` stages; `4.1.1` `fpu` adds two-segment FPU contexts/traps/scheduler stages; `4.1.1` `smp` adds per-hart `-smp 2` state and selected-core unwind, `rt_hw_context_switch_interrupt`/`rt_scheduler_do_irq_switch`/`rt_cpus_lock_status_restore`/`rt_signal_check` stages, and controlled signal-frame injection; no vendor IRQ/fault extensions |
 
 Patch series live under `patches/<target>/<version>/`. A patch must apply
 cleanly to its own BSP and toolchain; do not share patches between the
@@ -341,6 +341,8 @@ scope lives in
 
 ```bash
 python3 ci/test.py matrix rtthread-rv64
+python3 ci/test.py run rtthread rv64 4.1.1 fpu
+python3 ci/test.py run rtthread rv64 4.1.1 smp
 ```
 
 ### RTOS config
@@ -348,6 +350,17 @@ python3 ci/test.py matrix rtthread-rv64
 Uses upstream `bsp/qemu-riscv-virt64` (`4.0.4`, `4.0.5`, `4.1.0`) and
 `bsp/qemu-virt64-riscv` (`4.1.1`) with upstream `RT_NAME_MAX=20`. Exercises the
 16550 UART and 10 MHz CLINT on QEMU `virt`; 3.1.x has no upstream RV64 BSP.
+
+`patches/rv64/4.1.1/fpu/` adds the `ARCH_RISCV_FPU` + `ARCH_RISCV_FPU_D`
+overlay: `cpuport.h` FP load/store macros, 32 FP registers in
+`struct rt_hw_stack_frame`, enabled `mstatus.FS` at startup, `2048B` thread
+stacks, `worker_fpu` double-precision frames, and `gdr_unstarted`.
+`patches/rv64/4.1.1/smp/` adds the `RT_USING_SMP`, `RT_CPUS_NR 2`, and
+`RT_USING_SIGNALS` overlay: per-hart stacks and secondary-hart bootstrap,
+`rt_hw_spin_lock`/IPI helpers with CLINT MSIP dispatch into
+`rt_scheduler_ipi_handler`, per-hart `CLINT_MTIMECMP`, `2048B` stacks, a
+`cpu1_spin` thread pinned to CPU 1, a CPU 0 `gdr_sig` thread that installs and
+unmasks `SIGUSR1`, and CPU 0 binding for `worker3`/`gdr_fault`.
 
 ### Build option
 
@@ -358,7 +371,7 @@ in shared containers) for `rv64gc` / `lp64`, `-g3 -gdwarf-4`, publishing both
 ### QEMU boot
 
 `qemu-system-riscv64 -M virt -cpu rv64 -m 256M -bios rtthread.bin`; GDB loads
-`rtthread.elf` (`riscv:rv64`).
+`rtthread.elf` (`riscv:rv64`). The `smp` lane adds `-smp 2`.
 
 ### Unwind testcase
 
@@ -368,4 +381,11 @@ M-mode CLINT `trap_entry` -> `handle_trap` -> `rt_tick_increase` cross-stack unw
 and `rt_hw_context_switch_to` / `rt_hw_context_switch` / `trap_entry` epilogue /
 `rt_hw_context_switch_exit` scheduler stages, plus live `gdr_fault_gate`-controlled
 `IllegalInstruction` / `LoadAccessFault` sync faults (`002-fault-fixture.patch`).
-Vendor IRQ/fault extensions are unsupported.
+The `fpu` lane adds two-segment FPU saved frames, intentional-FPU trap frames,
+and `worker_fpu` live/saved coverage. The `smp` lane adds dual-core `_cpus[]`
+selected-core live unwind and cross-core `smp-no-context`, per-hart trap
+cross-stack unwinding, `rt_hw_context_switch`/`rt_cpus_lock_status_restore` and
+`rt_scheduler_do_irq_switch`/`rt_hw_context_switch_interrupt` helper stages, and
+the `RT_USING_SIGNALS` preamble through no-signal stops, controlled `SIGUSR1`
+injection at `_signal_entry`, and `scheduler-signal-context-unproven` refusal of
+unverified signal frames. Vendor IRQ/fault extensions are unsupported.

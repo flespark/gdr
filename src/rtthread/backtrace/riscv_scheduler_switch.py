@@ -1,11 +1,12 @@
 """Compiled RT-Thread RISC-V scheduler and trap stage verification (pure).
 
 The module verifies ``rt_hw_context_switch_to``, ``rt_hw_context_switch``,
-``rt_hw_context_switch_exit``, ``trap_entry``, and ``spurious_interrupt`` from
-the loaded ELF via :mod:`core.insn_riscv`, distinguishing ``virt64``
-(``stacked-epc``) from ``e310`` (``deferred-mepc``), proving the optional
-``ARCH_RISCV_FPU`` two-segment FPU stacking, and refusing SMP or signal-stack
-variants.
+``rt_hw_context_switch_interrupt``, ``rt_hw_context_switch_exit``,
+``trap_entry``, and ``spurious_interrupt`` from the loaded ELF via
+:mod:`core.insn_riscv`, distinguishing ``virt64`` (``stacked-epc``) from
+``e310`` (``deferred-mepc``), proving the optional ``ARCH_RISCV_FPU``
+two-segment FPU stacking, and verifying ``RT_USING_SMP`` switch/IRQ paths and
+the optional ``RT_USING_SIGNALS`` exit preamble.
 """
 
 from __future__ import annotations
@@ -32,6 +33,17 @@ from ..stack_frame_profile import (
     riscv_fpu_restore_epilogue,
     riscv_fpu_save_prologue,
 )
+from .riscv_smp_verify import (
+    RiscvSchedulerStage,
+    _build_smp_stage_map,
+    _call_sites,
+    _verify_context_switch_smp,
+    _verify_signal_preamble,
+    _verify_switch_interrupt_smp,
+    _verify_switch_to_smp,
+    _verify_trap_smp,
+    verify_helper_span,
+)
 
 RV32_PROFILE_ID = "rtthread/rv32/riscv-mtvec-v1"
 RV64_PROFILE_ID = "rtthread/rv64/riscv-mtvec-v1"
@@ -39,7 +51,17 @@ RV64_PROFILE_ID = "rtthread/rv64/riscv-mtvec-v1"
 _FRAME_WORDS = 32
 _CSR_MSTATUS = 0x300
 _CSR_MEPC = 0x341
-_SMP_OR_SIGNAL_SYMBOLS = (
+_CSR_MCAUSE = 0x342
+_CSR_MTVAL = 0x343
+_CSR_MHARTID = 0xF14
+_UP_GLOBAL_SYMBOLS = (
+    "rt_current_thread",
+    "rt_thread_switch_interrupt_flag",
+    "rt_interrupt_from_thread",
+    "rt_interrupt_to_thread",
+)
+_CPU_TABLE_SYMBOLS = ("_cpus", "rt_cpus", "rt_cpu_table", "_rt_cpus")
+_SMP_MARKER_SYMBOLS = (
     "rt_cpus_lock_status_restore",
     "rt_scheduler_do_irq_switch",
     "rt_signal_check",
@@ -48,23 +70,15 @@ RISCV_SCHEDULER_SYMBOLS = frozenset(
     (
         "rt_hw_context_switch_to",
         "rt_hw_context_switch",
+        "rt_hw_context_switch_interrupt",
         "rt_hw_context_switch_exit",
         "trap_entry",
         "spurious_interrupt",
+        "rt_cpus_lock_status_restore",
+        "rt_scheduler_do_irq_switch",
+        "rt_signal_check",
     )
 )
-
-
-@dataclass(frozen=True)
-class RiscvSchedulerStage:
-    """One classified PC inside RT-Thread's RISC-V scheduler or trap code."""
-
-    name: str
-    owner: str
-    seed: str
-    pc: int
-    function: str
-    detail: str
 
 
 @dataclass(frozen=True)
@@ -112,6 +126,25 @@ class RiscvSchedulerProfile:
     trap_int_alloc_pc: int | None = None
     exit_int_pop_pc: int | None = None
     exit_fpu_pop_pc: int | None = None
+    smp: bool = False
+    switch_interrupt_start: int | None = None
+    switch_interrupt_end: int | None = None
+    switch_interrupt_store_from_pc: int | None = None
+    switch_interrupt_load_to_pc: int | None = None
+    switch_interrupt_restore_call_pc: int | None = None
+    switch_to_restore_call_pc: int | None = None
+    switch_restore_call_pc: int | None = None
+    trap_irq_switch_call_pc: int | None = None
+    trap_irq_switch_return_pc: int | None = None
+    has_signal_check: bool = False
+    signal_check_call_pc: int | None = None
+    signal_check_return_pc: int | None = None
+    signal_mv_sp_pc: int | None = None
+    signal_entry_symbol: int | None = None
+    cpus_lock_restore_span: tuple[int, int] | None = None
+    irq_switch_span: tuple[int, int] | None = None
+    signal_check_span: tuple[int, int] | None = None
+    cpus_lock_return_pcs: tuple[int, ...] = ()
 
 
 def _expected_gpr_slots(word: int) -> dict[int, int]:
@@ -259,8 +292,22 @@ def _verify_context_switch(
 
 
 def _verify_context_switch_exit(
-    elf: ElfImage, word: int
-) -> tuple[dict[int, tuple], int, int, int, int | None, int | None] | str:
+    elf: ElfImage, word: int, *, smp: bool = False
+) -> (
+    tuple[
+        dict[int, tuple],
+        int,
+        int,
+        int,
+        int | None,
+        int | None,
+        bool,
+        int | None,
+        int | None,
+        int | None,
+    ]
+    | str
+):
     try:
         insns = RiscvCodeParser(elf, "rt_hw_context_switch_exit").instructions(
             terminal=("mret",)
@@ -270,21 +317,43 @@ def _verify_context_switch_exit(
     pcs = sorted(insns)
     if len(pcs) < 10 or insns[pcs[-1]] != ("mret",):
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:terminal"
-    epilogue = riscv_fpu_restore_epilogue(insns, word=word)
+    has_signal_check = False
+    signal_mv_sp_pc: int | None = None
+    signal_call_pc: int | None = None
+    signal_return_pc: int | None = None
+    epilogue_insns = insns
+    if smp:
+        signal_addr = elf.symbol_address("rt_signal_check")
+        if signal_addr is not None:
+            preamble = _verify_signal_preamble(elf, insns, signal_addr)
+            if preamble is None:
+                return "scheduler-profile-mismatch:rt_hw_context_switch_exit:signal-preamble"
+            signal_mv_sp_pc, signal_call_pc, signal_return_pc, start = preamble
+            epilogue_pcs = pcs[start:]
+            epilogue_insns = {pc: insns[pc] for pc in epilogue_pcs}
+            if any(op[0] in ("jal", "jalr") for op in epilogue_insns.values()):
+                return "scheduler-profile-mismatch:rt_hw_context_switch_exit:call"
+            has_signal_check = True
+        elif any(op[0] in ("jal", "jalr") for op in insns.values()):
+            return "scheduler-profile-mismatch:rt_hw_context_switch_exit:call"
+    epilogue = riscv_fpu_restore_epilogue(epilogue_insns, word=word)
     if epilogue is None:
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:fpu-stacking"
     fpu_reg_size, int_pop_pc, fpu_pop_pc = epilogue
+    epilogue_pcs = sorted(epilogue_insns)
     if fpu_reg_size == 0:
-        pop_pc = pcs[-2]
-        if insns[pop_pc] != ("addi", 2, 2, _FRAME_WORDS * word):
+        if len(epilogue_pcs) < 2:
+            return "scheduler-profile-mismatch:rt_hw_context_switch_exit:terminal"
+        pop_pc = epilogue_pcs[-2]
+        if epilogue_insns[pop_pc] != ("addi", 2, 2, _FRAME_WORDS * word):
             return "scheduler-profile-mismatch:rt_hw_context_switch_exit:sp-pop"
     else:
         assert int_pop_pc is not None and fpu_pop_pc is not None
         pop_pc = int_pop_pc
-    if any(op[0] == "jal" for op in insns.values()):
+    if any(op[0] == "jal" for op in insns.values()) and not has_signal_check:
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:call"
     load_op = "ld" if word == 8 else "lw"
-    loads = riscv_frame_accesses(insns, "load", 2)
+    loads = riscv_frame_accesses(epilogue_insns, "load", 2)
     restored = riscv_slot_map(loads)
     for reg, offset in _expected_gpr_slots(word).items():
         if offset not in restored.get(reg, set()):
@@ -292,14 +361,14 @@ def _verify_context_switch_exit(
     epc_load_reg = next(
         (
             op[1]
-            for op in insns.values()
+            for op in epilogue_insns.values()
             if op[0] == load_op and op[2] == 2 and op[3] == 0
         ),
         None,
     )
     if epc_load_reg is None or not any(
         op[0] == "csrw" and op[1] == _CSR_MEPC and op[2] == epc_load_reg
-        for op in insns.values()
+        for op in epilogue_insns.values()
     ):
         return "scheduler-profile-mismatch:rt_hw_context_switch_exit:mepc"
     if 2 * word not in loads:
@@ -307,10 +376,14 @@ def _verify_context_switch_exit(
     return (
         insns,
         pop_pc,
-        pcs[-1],
+        epilogue_pcs[-1],
         fpu_reg_size,
         int_pop_pc if fpu_reg_size else None,
         fpu_pop_pc if fpu_reg_size else None,
+        has_signal_check,
+        signal_mv_sp_pc,
+        signal_call_pc,
+        signal_return_pc,
     )
 
 
@@ -794,6 +867,270 @@ def _build_stage_map(
     return stages
 
 
+def _riscv_build_mode(elf: ElfImage) -> tuple[str, str | None]:
+    """Classify UP, SMP, or a refused partial/hybrid symbol combination."""
+    up_present = [
+        name for name in _UP_GLOBAL_SYMBOLS if elf.symbol_address(name) is not None
+    ]
+    smp_present = [
+        name for name in _SMP_MARKER_SYMBOLS if elf.symbol_address(name) is not None
+    ]
+    cpu_table = next(
+        (name for name in _CPU_TABLE_SYMBOLS if elf.symbol_address(name) is not None),
+        None,
+    )
+    if not smp_present and cpu_table is None:
+        if len(up_present) == len(_UP_GLOBAL_SYMBOLS):
+            return "up", None
+        return "invalid", "scheduler-profile-symbol-missing:kernel-globals"
+    if up_present:
+        return "invalid", "scheduler-profile-unsupported-smp"
+    required = (
+        "rt_cpus_lock_status_restore",
+        "rt_scheduler_do_irq_switch",
+        "rt_hw_context_switch_interrupt",
+    )
+    if any(elf.symbol_address(name) is None for name in required) or cpu_table is None:
+        return "invalid", "scheduler-profile-unsupported-smp"
+    return "smp", None
+
+
+def _build_riscv_profile_smp(
+    elf: ElfImage, word: int, xlen: int
+) -> tuple[RiscvSchedulerProfile | None, str]:
+    exit_start = elf.symbol_address("rt_hw_context_switch_exit")
+    restore_addr = elf.symbol_address("rt_cpus_lock_status_restore")
+    irq_switch_addr = elf.symbol_address("rt_scheduler_do_irq_switch")
+    enter_addr = elf.symbol_address("rt_interrupt_enter")
+    handle_addr = elf.symbol_address("handle_trap")
+    leave_addr = elf.symbol_address("rt_interrupt_leave")
+    stack_start = elf.symbol_address("__stack_start__")
+    spurious_addr = elf.symbol_address("spurious_interrupt")
+    required = (
+        ("rt_hw_context_switch_exit", exit_start),
+        ("rt_cpus_lock_status_restore", restore_addr),
+        ("rt_scheduler_do_irq_switch", irq_switch_addr),
+        ("rt_interrupt_enter", enter_addr),
+        ("handle_trap", handle_addr),
+        ("rt_interrupt_leave", leave_addr),
+        ("__stack_start__", stack_start),
+        ("spurious_interrupt", spurious_addr),
+    )
+    for name, addr in required:
+        if addr is None:
+            return None, f"scheduler-profile-symbol-missing:{name}"
+    assert (
+        exit_start is not None
+        and restore_addr is not None
+        and irq_switch_addr is not None
+        and enter_addr is not None
+        and handle_addr is not None
+        and leave_addr is not None
+        and stack_start is not None
+        and spurious_addr is not None
+    )
+    switch_to_res = _verify_switch_to_smp(elf, word, exit_start, restore_addr)
+    if isinstance(switch_to_res, str):
+        return None, switch_to_res
+    switch_to_insns, _switch_to_entry, switch_to_call = switch_to_res
+    switch_res = _verify_context_switch_smp(elf, word, exit_start, restore_addr)
+    if isinstance(switch_res, str):
+        return None, switch_res
+    (
+        switch_insns,
+        store_from_pc,
+        a0_clobber_pc,
+        load_to_pc,
+        switch_saved_slots,
+        switch_fpu_reg_size,
+        switch_int_alloc_pc,
+        switch_restore_call_pc,
+        _switch_restore_return_pc,
+    ) = switch_res
+    interrupt_res = _verify_switch_interrupt_smp(elf, word, exit_start, restore_addr)
+    if isinstance(interrupt_res, str):
+        return None, interrupt_res
+    (
+        switch_interrupt_insns,
+        interrupt_store_pc,
+        interrupt_load_pc,
+        interrupt_call_pc,
+    ) = interrupt_res
+    exit_res = _verify_context_switch_exit(elf, word, smp=True)
+    if isinstance(exit_res, str):
+        return None, exit_res
+    (
+        exit_insns,
+        exit_pop_pc,
+        exit_mret_pc,
+        exit_fpu_reg_size,
+        exit_int_pop_pc,
+        exit_fpu_pop_pc,
+        has_signal_check,
+        signal_mv_sp_pc,
+        signal_call_pc,
+        signal_return_pc,
+    ) = exit_res
+    trap_res = _verify_trap_smp(
+        elf,
+        word,
+        exit_start,
+        irq_switch_addr=irq_switch_addr,
+        enter_addr=enter_addr,
+        handle_addr=handle_addr,
+        leave_addr=leave_addr,
+        stack_start=stack_start,
+    )
+    if isinstance(trap_res, str):
+        return None, trap_res
+    trap_info, trap_all_pcs = trap_res
+    trap_fpu_reg_size: int = trap_info["trap_fpu_reg_size"]  # type: ignore[assignment]
+    trap_int_alloc_pc: int = trap_info["trap_int_alloc_pc"]  # type: ignore[assignment]
+    if not (switch_fpu_reg_size == exit_fpu_reg_size == trap_fpu_reg_size):
+        return None, "scheduler-profile-mismatch:fpu-stacking"
+    cpus_lock_span = verify_helper_span(elf, "rt_cpus_lock_status_restore")
+    irq_switch_span = verify_helper_span(elf, "rt_scheduler_do_irq_switch")
+    signal_check_span = (
+        verify_helper_span(elf, "rt_signal_check") if has_signal_check else None
+    )
+    if cpus_lock_span is None:
+        return None, "scheduler-profile-mismatch:rt_cpus_lock_status_restore:span"
+    if irq_switch_span is None:
+        return None, "scheduler-profile-mismatch:rt_scheduler_do_irq_switch:span"
+    if has_signal_check and signal_check_span is None:
+        return None, "scheduler-profile-mismatch:rt_signal_check:span"
+    cpus_lock_return_pcs = tuple(
+        return_pc
+        for insns in (switch_to_insns, switch_insns, switch_interrupt_insns)
+        for _start, return_pc in _call_sites(elf, insns, restore_addr)
+    )
+    if len(cpus_lock_return_pcs) != 3:
+        return None, "scheduler-profile-mismatch:rt_cpus_lock_status_restore:call-sites"
+    exit_fpu_window: tuple[int, int] | None = None
+    if exit_fpu_reg_size:
+        assert exit_int_pop_pc is not None and exit_fpu_pop_pc is not None
+        exit_fpu_window = (exit_int_pop_pc, exit_fpu_pop_pc)
+    switch_to_start = min(switch_to_insns)
+    switch_to_end = _insn_end(elf, max(switch_to_insns))
+    switch_start = min(switch_insns)
+    switch_end = _insn_end(elf, max(switch_insns))
+    switch_interrupt_start = min(switch_interrupt_insns)
+    switch_interrupt_end = _insn_end(elf, max(switch_interrupt_insns))
+    exit_end = _insn_end(elf, exit_mret_pc)
+    trap_start: int = trap_info["trap_start"]  # type: ignore[assignment]
+    trap_end: int = trap_info["trap_end"]  # type: ignore[assignment]
+    ordered = sorted(
+        (
+            ("rt_hw_context_switch_to", switch_to_start, switch_to_end),
+            ("rt_hw_context_switch", switch_start, switch_end),
+            (
+                "rt_hw_context_switch_interrupt",
+                switch_interrupt_start,
+                switch_interrupt_end,
+            ),
+            ("rt_hw_context_switch_exit", exit_start, exit_end),
+            ("trap_entry", trap_start, trap_end),
+        ),
+        key=lambda item: item[1],
+    )
+    for (prev_name, _ps, prev_end), (cur_name, cur_start, _ce) in zip(
+        ordered, ordered[1:], strict=False
+    ):
+        if cur_start < prev_end:
+            return None, f"scheduler-profile-symbol-overlap:{prev_name}:{cur_name}"
+    stages = _build_smp_stage_map(
+        switch_to_insns=switch_to_insns,
+        switch_insns=switch_insns,
+        switch_load_to_pc=load_to_pc,
+        switch_fpu_limit=switch_int_alloc_pc if switch_fpu_reg_size else None,
+        switch_interrupt_insns=switch_interrupt_insns,
+        switch_interrupt_load_to_pc=interrupt_load_pc,
+        exit_insns=exit_insns,
+        exit_pop_pc=exit_pop_pc,
+        exit_fpu_window=exit_fpu_window,
+        has_signal_check=has_signal_check,
+        signal_check_call_pc=signal_call_pc,
+        signal_check_return_pc=signal_return_pc,
+        trap_info=trap_info,
+    )
+    tokens = [
+        f"switch_to:{len(switch_to_insns)}",
+        f"switch:{len(switch_insns)}",
+        f"irq:{len(switch_interrupt_insns)}",
+        f"exit:{len(exit_insns)}",
+        f"trap:{len(trap_all_pcs)}:{trap_info['epc_mode']}",
+        f"fpu:{switch_fpu_reg_size}",
+        "smp:1",
+        f"signal:{int(has_signal_check)}",
+    ]
+    fingerprint = hashlib.sha256("\n".join(tokens).encode("utf-8")).hexdigest()[:16]
+    return (
+        RiscvSchedulerProfile(
+            profile_id=RV64_PROFILE_ID if xlen == 64 else RV32_PROFILE_ID,
+            fingerprint=fingerprint,
+            xlen=xlen,
+            word_size=word,
+            frame_bytes=_FRAME_WORDS * word + _FRAME_WORDS * switch_fpu_reg_size,
+            fpu_bytes=_FRAME_WORDS * switch_fpu_reg_size,
+            epc_mode=trap_info["epc_mode"],  # type: ignore[arg-type]
+            flag_symbol=0,
+            from_symbol=0,
+            to_symbol=0,
+            current_thread_symbol=0,
+            switch_to_start=switch_to_start,
+            switch_to_end=switch_to_end,
+            switch_start=switch_start,
+            switch_end=switch_end,
+            switch_store_from_pc=store_from_pc,
+            switch_a0_clobber_pc=a0_clobber_pc,
+            switch_load_to_pc=load_to_pc,
+            exit_start=exit_start,
+            exit_end=exit_end,
+            exit_pop_sp_pc=exit_pop_pc,
+            exit_mret_pc=exit_mret_pc,
+            trap_start=trap_start,
+            trap_end=trap_end,
+            trap_mv_s0_pc=trap_info["mv_s0_pc"],  # type: ignore[arg-type]
+            trap_call_start=trap_info["call_start"],  # type: ignore[arg-type]
+            trap_mv_sp_pc=trap_info["mv_sp_pc"],  # type: ignore[arg-type]
+            trap_clear_flag_pc=0,
+            trap_epc_store_pc=None,
+            trap_store_from_pc=0,
+            trap_load_to_pc=0,
+            spurious_start=spurious_addr,
+            spurious_end=trap_info["spurious_end"],  # type: ignore[arg-type]
+            spurious_mret_pc=None,
+            switch_saved_slots=switch_saved_slots,
+            trap_saved_slots=trap_info["saved_slots"],  # type: ignore[arg-type]
+            stages=stages,
+            switch_int_alloc_pc=(switch_int_alloc_pc if switch_fpu_reg_size else None),
+            trap_int_alloc_pc=trap_int_alloc_pc if switch_fpu_reg_size else None,
+            exit_int_pop_pc=exit_int_pop_pc,
+            exit_fpu_pop_pc=exit_fpu_pop_pc,
+            smp=True,
+            switch_interrupt_start=switch_interrupt_start,
+            switch_interrupt_end=switch_interrupt_end,
+            switch_interrupt_store_from_pc=interrupt_store_pc,
+            switch_interrupt_load_to_pc=interrupt_load_pc,
+            switch_interrupt_restore_call_pc=interrupt_call_pc,
+            switch_to_restore_call_pc=switch_to_call,
+            switch_restore_call_pc=switch_restore_call_pc,
+            trap_irq_switch_call_pc=trap_info["trap_irq_switch_call_pc"],  # type: ignore[arg-type]
+            trap_irq_switch_return_pc=trap_info["trap_irq_switch_return_pc"],  # type: ignore[arg-type]
+            has_signal_check=has_signal_check,
+            signal_check_call_pc=signal_call_pc,
+            signal_check_return_pc=signal_return_pc,
+            signal_mv_sp_pc=signal_mv_sp_pc,
+            signal_entry_symbol=elf.resolve_static_symbol("_signal_entry"),
+            cpus_lock_restore_span=cpus_lock_span,
+            irq_switch_span=irq_switch_span,
+            signal_check_span=signal_check_span,
+            cpus_lock_return_pcs=cpus_lock_return_pcs,
+        ),
+        "ok",
+    )
+
+
 def build_riscv_profile(
     elf: ElfImage | None,
 ) -> tuple[RiscvSchedulerProfile | None, str]:
@@ -807,16 +1144,17 @@ def build_riscv_profile(
     cpu = cpu_of(elf)
     if cpu.reason != "ok" or cpu.isa not in ("riscv32", "riscv64"):
         return None, "scheduler-profile-unsupported-image"
-    if any(elf.symbol_address(sym) is not None for sym in _SMP_OR_SIGNAL_SYMBOLS):
-        return None, "scheduler-profile-unsupported-smp"
+    mode, mode_error = _riscv_build_mode(elf)
+    if mode_error is not None:
+        return None, mode_error
+    if mode == "smp":
+        return _build_riscv_profile_smp(elf, elf.pointer_size, elf.pointer_size * 8)
 
     flag_addr = elf.symbol_address("rt_thread_switch_interrupt_flag")
     from_addr = elf.symbol_address("rt_interrupt_from_thread")
     to_addr = elf.symbol_address("rt_interrupt_to_thread")
     cur_addr = elf.symbol_address("rt_current_thread")
     exit_start = elf.symbol_address("rt_hw_context_switch_exit")
-    if None in (flag_addr, from_addr, to_addr, cur_addr, exit_start):
-        return None, "scheduler-profile-symbol-missing:kernel-globals"
     assert (
         flag_addr is not None
         and from_addr is not None
@@ -856,6 +1194,10 @@ def build_riscv_profile(
         exit_fpu_reg_size,
         exit_int_pop_pc,
         exit_fpu_pop_pc,
+        _has_signal_check,
+        _signal_mv_sp_pc,
+        _signal_call_pc,
+        _signal_return_pc,
     ) = exit_res
 
     trap_res = _verify_trap_and_spurious(
@@ -977,12 +1319,52 @@ def classify_riscv_stage(
     stage = profile.stages.get(pc)
     if stage is not None:
         return stage
-    for start, end, name in (
+    for span, name, function, owner, seed, detail in (
+        (
+            profile.cpus_lock_restore_span,
+            "cpus-lock-restore",
+            "rt_cpus_lock_status_restore",
+            "new",
+            "restore-frame",
+            "rt_cpus_lock_status_restore proving incoming thread ownership via CFI linkage",
+        ),
+        (
+            profile.irq_switch_span,
+            "irq-switch-dispatch",
+            "rt_scheduler_do_irq_switch",
+            "old",
+            "epilogue-from",
+            "rt_scheduler_do_irq_switch proving interrupted thread frame via CFI linkage",
+        ),
+        (
+            profile.signal_check_span,
+            "signal-check-running",
+            "rt_signal_check",
+            "new",
+            "restore-frame",
+            "rt_signal_check proving exit preamble linkage on the IRQ stack",
+        ),
+    ):
+        if span is not None and span[0] <= pc < span[1]:
+            return RiscvSchedulerStage(name, owner, seed, pc, function, detail)
+    ranges = [
         (profile.switch_to_start, profile.switch_to_end, "rt_hw_context_switch_to"),
         (profile.switch_start, profile.switch_end, "rt_hw_context_switch"),
         (profile.exit_start, profile.exit_end, "rt_hw_context_switch_exit"),
         (profile.trap_start, profile.trap_end, "trap_entry"),
+    ]
+    if (
+        profile.switch_interrupt_start is not None
+        and profile.switch_interrupt_end is not None
     ):
+        ranges.append(
+            (
+                profile.switch_interrupt_start,
+                profile.switch_interrupt_end,
+                "rt_hw_context_switch_interrupt",
+            )
+        )
+    for start, end, name in ranges:
         if start <= pc < end:
             return f"scheduler-stage-ambiguous:{name}"
     return None

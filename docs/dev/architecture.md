@@ -56,7 +56,8 @@ pure abstractions without duplicating implementations (enforced by
              backtrace/{unwind_segments, scheduler_seed_riscv,
              unwind_expr,unwind_cfi,     arm_scheduler_switch,
              unwind_ehabi,unwind_leaf,   arm_scheduler_specs,
-             unwind_epilogue,unwind}     riscv_scheduler_switch}.py
+             unwind_epilogue,unwind}     riscv_scheduler_switch,
+                                         riscv_smp_verify}.py
   [Contracts presentation, heapmap,
    & Bridge] gdb_bridge, gdb_macros,
              gdb_layout
@@ -118,9 +119,11 @@ pure abstractions without duplicating implementations (enforced by
 | `backtrace/unwind.py` / `backtrace/unwind_gdb.py` | Pure saved-context layouts for integer/FPU ARM M-profile, integer Armv7-A, and RV32/RV64, thread selection, and backtrace entry. See [RT-Thread backtrace reference](backtrace/rtthread.md#rt-thread-backtrace-matrix). |
 | `backtrace/unwind_context.py` | Bounded live and saved seeds, libcpu scheduler evidence, and Arm and RISC-V handler setup. |
 | `backtrace/arm_scheduler_switch.py` | Pure compiled ARM M-profile (`armv6-m`, `armv7-m`, `armv7e-m-fpu`, single-Secure-state `armv8m-integer`/`fpu`) scheduler transition profiles (`rt_hw_context_switch`, `PendSV_Handler`, `rt_hw_context_switch_to`) and stage classification. |
-| `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V scheduler/trap transition profiles and stage classification (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt`; distinguishing `virt64` `stacked-epc` from `e310` `deferred-mepc`). |
+| `backtrace/riscv_scheduler_switch.py` | Pure compiled RISC-V scheduler/trap transition profiles and stage classification (`rt_hw_context_switch_to`, `rt_hw_context_switch`, `rt_hw_context_switch_interrupt`, `trap_entry`, `rt_hw_context_switch_exit`, `spurious_interrupt`; mutually exclusive UP and `RT_USING_SMP` profiles distinguishing `virt64` `stacked-epc` from `e310` `deferred-mepc`, with optional per-hart `RT_USING_SIGNALS` helper stages). |
+| `backtrace/riscv_smp_verify.py` | Pure compiled `RT_USING_SMP` RISC-V switch, trap, `rt_signal_check`, and C helper-span verification consumed by the scheduler profile builder. |
 | `backtrace/scheduler_seed_arm.py` | Owner-consistent seeds from classified ARM M-profile scheduler stages. |
-| `backtrace/scheduler_seed_riscv.py` | Owner-consistent seeds from classified RISC-V scheduler/trap stages. |
+| `backtrace/scheduler_seed_riscv.py` | Owner-consistent seeds from classified RISC-V scheduler/trap stages across UP and SMP profiles. |
+| `backtrace/riscv_smp_seed.py` | SMP RISC-V stage seed decoding across deferred `_cpus[hart].current_thread` ownership, helper CFI linkage, and validated `_signal_entry` signal frames. |
 | `adapter.py` | Intermediate models, value conversion, task/object tables, detail dispatch, system summaries. |
 | `views.py` | Column contracts, object detail pairs, typed navigation cells, and heap views. |
 | `diagnostics.py` | Bounded raw-memory walks, IPC and heap verdicts, and `rtt check`. |
