@@ -57,7 +57,7 @@ developer-home paths configure this runner.
 | `list [GROUP] [--json]` | List supported RTOS/target/version/variant/opt coordinates without side effects. |
 | `plan [--changed] [--base REF] [--files ...] [--json]` | Compute minimal unit, mutation, static, docs, extension, fuzz, and QEMU commands for changed files. |
 | `status [--json]` | Summarize `ci/.cache` readiness, registered tools, cached fixtures, and latest structured reports. |
-| `validate [--scope all\|static\|unit\|docs] [--skip-hooks]` | Run ruff, pyright, `docs_gate.py`, Vale, hooks, `pytest tests/unit --cov` + `coverage_gate.py`, and Zensical build. |
+| `validate [--scope all\|static\|unit\|docs\|cached-elfs] [--rtos all\|rtthread\|freertos] [--skip-hooks]` | Run ruff, pyright, `docs_gate.py`, Vale, hooks, `pytest tests/unit --cov` + `coverage_gate.py`, Zensical build, or Layer-2 cached-ELF differential/analyzer checks. |
 | `mutation --module PATH\|--changed [--base REF\|auto]\|--all` | Run isolated Tier 1 `mutmut` gate against `tests/coverage_mutation_tiers.json` with JSON report output. |
 | `extension [--package] [--no-install]` | Run `vscode/` install, vendor, schema handshake, type-check, tests, and optional VSIX packaging. |
 | `compat-gdb api\|gdb12\|latest\|all-distros` | Run GDB Python API checks, GDB 12/latest Cortex-A9 closed-loop, or full multi-distro Podman sweep. |
@@ -208,14 +208,14 @@ splits execution across GitHub Actions and CNB (1:1 alignment with
 
 | Pipeline | Trigger | Unified CLI stages | Cache volumes & evidence |
 | --- | --- | --- | --- |
-| `validate` | `main` push, PR | `validate --scope static`, `--scope unit` (Py 3.14 + `testing:coverage` LCOV), `--scope docs`, `--scope unit` (Py 3.10) inside `qemu-matrix` image | `downloads`, `fixtures` (read-only); `validate-evidence.tar.gz` |
+| `validate` | `main` push, PR | `validate --scope static`, `--scope unit` (Py 3.14 + `testing:coverage` LCOV), `--scope docs`, `--scope unit` (Py 3.10) inside `qemu-matrix` image | `ci/.cache/downloads`; `validate-evidence.tar.gz` |
 | `mutation-pr` / `mutation-tier1` | PR `ifModify` / weekly cron (`cnb:apply`) & triggers | `mutation --changed --base auto` / `mutation --all` | `ci/.cache/downloads`; `mutation-*-evidence.tar.gz` |
 | `extension` | `main` push, PR | `extension --package` (+ VSIX attachment on push) | `ci/.cache/downloads`; `extension-evidence.tar.gz` |
 | `compat-gdb` | `main` push, PR `ifModify` | `compat-gdb gdb12` + bookworm/24.04/trixie/sid `gdb-api-apt.sh` | `sources`, `fixtures`, `downloads`; `compat-gdb-evidence.tar.gz` |
 | `compat-gdb-latest` | Monthly cron (`cnb:apply`) & API trigger | `compat-gdb latest --prefix /opt/gdb-latest` | `sources`, `fixtures`, `downloads`; `compat-gdb-latest-evidence.tar.gz` |
 | `bare-eh-frame` | `main` push, PR | `matrix bare` | `sources`, `fixtures`, `downloads`; `bare-eh-frame-evidence.tar.gz` |
-| `rtthread` | `main` push, PR | `matrix rtthread-{arm-ports,a9,riscv,opt}` | `sources`, `fixtures`, `downloads`; `rtthread-evidence.tar.gz` |
-| `freertos` | `main` push, PR | `matrix freertos-{snapshot,config,arm-version,arm-m0,arm-m4,arm-m33,arm-smp-mpu,rv32,rv64,opt}` | `sources`, `fixtures`, `downloads`; `freertos-evidence.tar.gz` |
+| `rtthread` | `main` push, PR | `matrix rtthread-{arm-ports,a9,riscv,opt}` + `validate --scope cached-elfs --rtos rtthread` | `sources`, `fixtures`, `downloads`; `rtthread-evidence.tar.gz` |
+| `freertos` | `main` push, PR | `matrix freertos-{snapshot,config,arm-version,arm-m0,arm-m4,arm-m33,arm-smp-mpu,rv32,rv64,opt}` + `validate --scope cached-elfs --rtos freertos` | `sources`, `fixtures`, `downloads`; `freertos-evidence.tar.gz` |
 | `fuzz-unwind` | `main` push, PR, web/API triggers | `fuzz smoke`, `fuzz campaign --duration ${FUZZ_DURATION:-300}` | `ci/.cache/fuzz`; `fuzz-unwind-bundle.tar.gz` |
 
 CNB mounts non-overlapping volumes (`copy-on-write` on `main` push,

@@ -29,6 +29,24 @@ from .runner import (
 
 _VALE_PATTERNS: tuple[str, ...] = ("*.md", "*.py", "*.ts", "*.c", "*.h", "*.S")
 _FUZZ_CONTAINER_PYTHON = Path("/opt/fuzz-venv/bin/python")
+_CACHED_ELF_CORE_TESTS: tuple[str, ...] = (
+    "tests/unit/core/test_oracle_decoders.py",
+    "tests/unit/core/test_oracle_unwind_tables.py",
+)
+_CACHED_ELF_RTOS_TESTS: dict[str, tuple[str, ...]] = {
+    "freertos": (
+        "tests/unit/freertos/test_riscv_scheduler_switch.py",
+        "tests/unit/freertos/test_riscv_trap_unwind.py",
+        "tests/unit/freertos/test_scheduler_switch.py",
+        "tests/unit/freertos/test_scheduler_switch_ports.py",
+    ),
+    "rtthread": (
+        "tests/unit/rtthread/test_riscv_scheduler_switch.py",
+        "tests/unit/rtthread/test_riscv_trap_unwind.py",
+        "tests/unit/rtthread/test_scheduler_switch.py",
+        "tests/unit/rtthread/test_stack_frame_profile.py",
+    ),
+}
 DISTRO_GDB_MATRIX: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "GDB 13 (Debian bookworm / Py 3.11)",
@@ -108,11 +126,17 @@ def run_validate(
     scope: str = "all",
     skip_hooks: bool = False,
     python_bin: str | None = None,
+    rtos: str = "all",
 ) -> None:
-    """Run host validation scopes (``static``, ``unit``, ``docs``, or ``all``)."""
+    """Run host validation scopes (``static``, ``unit``, ``docs``, ``cached-elfs``, or ``all``)."""
+    if rtos != "all" and scope != "cached-elfs":
+        raise ValueError("--rtos is only valid with --scope cached-elfs")
     initialize(prompt=True)
     py_tag = _python_tag(python_bin)
-    run_dir = report_dir("validate", f"{scope}-{py_tag}")
+    run_label = (
+        f"{scope}-{rtos}-{py_tag}" if scope == "cached-elfs" else f"{scope}-{py_tag}"
+    )
+    run_dir = report_dir("validate", run_label)
     started = time.monotonic()
     steps: list[tuple[str, bool, float]] = []
     artifacts: dict[str, str] = {}
@@ -144,7 +168,7 @@ def run_validate(
         uv_bin: str | None = None
         dev_venv: Path | None = None
 
-        if "static" in scopes or "unit" in scopes:
+        if "static" in scopes or "unit" in scopes or "cached-elfs" in scopes:
             uv_bin, dev_env, dev_venv = _sync_uv_env(
                 base_env, groups=("dev",), python_bin=python_bin
             )
@@ -239,6 +263,36 @@ def run_validate(
                     str(cov_json),
                 ],
                 env=dev_env,
+            )
+
+        if "cached-elfs" in scopes:
+            assert uv_bin is not None and dev_env is not None
+            selected_rtos = ("freertos", "rtthread") if rtos == "all" else (rtos,)
+            for name in selected_rtos:
+                fixture_dir = CACHE / "fixtures" / name
+                if not any(fixture_dir.glob("**/*.elf")):
+                    raise ValueError(
+                        f"no cached {name} firmware ELFs under {fixture_dir}"
+                    )
+            targets = [
+                *_CACHED_ELF_CORE_TESTS,
+                *(p for name in selected_rtos for p in _CACHED_ELF_RTOS_TESTS[name]),
+            ]
+            junit_xml = run_dir / "junit.xml"
+            artifacts["junit_xml"] = str(junit_xml)
+            _step(
+                f"pytest-cached-elfs-{rtos}",
+                [
+                    uv_bin,
+                    "run",
+                    "--no-sync",
+                    "pytest",
+                    *targets,
+                    "-v",
+                    f"--junitxml={junit_xml}",
+                ],
+                env=dev_env,
+                log_name=f"pytest-cached-elfs-{rtos}.log",
             )
 
         if "docs" in scopes:

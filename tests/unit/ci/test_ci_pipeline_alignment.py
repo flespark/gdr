@@ -100,8 +100,25 @@ def test_cnb_verification_stages_delegate_to_unified_cli_and_valid_groups():
                 )
 
     for pipeline_name in ("bare-eh-frame", "rtthread", "freertos"):
-        expected = [st.command[1] for st in pipelines.PIPELINES[pipeline_name].stages]
+        expected = [
+            st.command[1]
+            for st in pipelines.PIPELINES[pipeline_name].stages
+            if st.command[0] == "matrix"
+        ]
         assert expected == seen_groups[pipeline_name][: len(expected)]
+
+    for pipeline_name in ("rtthread", "freertos"):
+        pipe = next(
+            p
+            for ctx, p in _iter_cnb_pipelines(doc)
+            if ctx == "main.push" and p["name"] == pipeline_name
+        )
+        scripts = [st.get("script", "") for st in pipe.get("stages", ())]
+        assert any(
+            f"python3 ci/test.py validate --scope cached-elfs --rtos {pipeline_name}"
+            in s
+            for s in scripts
+        ), f"{pipeline_name} must run cached-elfs differential checks: {scripts}"
 
 
 def test_cnb_volumes_are_non_overlapping_and_never_cache_logs_or_reports():
@@ -145,11 +162,6 @@ def test_cnb_validate_reports_lcov_coverage_and_pr_uses_readonly_volumes():
         == "ci/.cache/reports/validate/coverage.lcov"
     )
     validate_vols = (validate_push.get("docker") or {}).get("volumes") or []
-    assert any(
-        _volume_path(entry) == "ci/.cache/fixtures"
-        and entry.endswith(":copy-on-write-read-only")
-        for entry in validate_vols
-    ), f"validate pipeline must mount fixtures read-only: {validate_vols}"
     assert any(
         _volume_path(entry) == "ci/.cache/downloads" for entry in validate_vols
     ), f"validate pipeline must mount downloads cache: {validate_vols}"

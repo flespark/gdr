@@ -133,6 +133,11 @@ PIPELINES: dict[str, PipelineSpec] = {
             PipelineStage("rtthread-a9", "qemu", ("matrix", "rtthread-a9")),
             PipelineStage("rtthread-riscv", "qemu", ("matrix", "rtthread-riscv")),
             PipelineStage("rtthread-opt", "qemu", ("matrix", "rtthread-opt")),
+            PipelineStage(
+                "rtthread-cached-elfs",
+                "qemu",
+                ("validate", "--scope", "cached-elfs", "--rtos", "rtthread"),
+            ),
         ),
     ),
     "freertos": PipelineSpec(
@@ -154,6 +159,11 @@ PIPELINES: dict[str, PipelineSpec] = {
             PipelineStage("freertos-rv32", "qemu", ("matrix", "freertos-rv32")),
             PipelineStage("freertos-rv64", "qemu", ("matrix", "freertos-rv64")),
             PipelineStage("freertos-opt", "qemu", ("matrix", "freertos-opt")),
+            PipelineStage(
+                "freertos-cached-elfs",
+                "qemu",
+                ("validate", "--scope", "cached-elfs", "--rtos", "freertos"),
+            ),
         ),
     ),
     "fuzz-unwind": PipelineSpec(
@@ -188,7 +198,8 @@ def _run_host_stage(stage: PipelineStage) -> None:
     head = cmd[0]
     if head == "validate":
         scope = cmd[cmd.index("--scope") + 1] if "--scope" in cmd else "all"
-        run_validate(scope=scope)
+        rtos = cmd[cmd.index("--rtos") + 1] if "--rtos" in cmd else "all"
+        run_validate(scope=scope, rtos=rtos)
         return
     if head == "mutation":
         if "--all" in cmd:

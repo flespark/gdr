@@ -54,7 +54,7 @@ also support fast local loops:
 | --------- | --------- |
 | `python3 ci/test.py plan --changed [--json]` | Compute minimal unit, mutation, static, fuzz, and QEMU commands for changed files |
 | `python3 ci/test.py status [--json]` | Inspect `ci/.cache` readiness and latest structured run reports |
-| `python3 ci/test.py validate [--scope all\|static\|unit\|docs]` | Run `ruff`, `pyright`, `docs_gate.py`, Vale, hooks, `pytest tests/unit --cov` + `coverage_gate.py`, and Zensical build |
+| `python3 ci/test.py validate [--scope all\|static\|unit\|docs\|cached-elfs]` | Run `ruff`, `pyright`, `docs_gate.py`, Vale, hooks, `pytest tests/unit --cov` + `coverage_gate.py`, Zensical build, or Layer-2 cached-ELF checks |
 | `python3 ci/test.py mutation --module <path>\|--changed\|--all` | Run isolated Tier 1 `mutmut` gate (`>=95%` kill rate) against `tests/coverage_mutation_tiers.json` |
 | `python3 ci/test.py extension [--package]` | Vendor runtime, verify schema handshake, type-check, test, and package `vscode/` |
 | `python3 ci/test.py compat-gdb api\|gdb12\|latest\|all-distros` | Run GDB Python API checks and GDB 12 / latest closed-loop baselines |

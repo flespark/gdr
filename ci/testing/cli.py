@@ -139,9 +139,15 @@ def parser() -> argparse.ArgumentParser:
     )
     validate_cmd.add_argument(
         "--scope",
-        choices=("all", "static", "unit", "docs"),
+        choices=("all", "static", "unit", "docs", "cached-elfs"),
         default="all",
         help="subset of host validation to execute (default: all)",
+    )
+    validate_cmd.add_argument(
+        "--rtos",
+        choices=("all", "rtthread", "freertos"),
+        default="all",
+        help="RTOS fixture family for --scope cached-elfs (default: all)",
     )
     validate_cmd.add_argument(
         "--skip-hooks",
@@ -447,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
                 scope=options.scope,
                 skip_hooks=options.skip_hooks,
                 python_bin=options.python,
+                rtos=options.rtos,
             )
             return 0
         if options.command == "mutation":

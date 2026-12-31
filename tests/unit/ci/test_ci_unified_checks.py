@@ -105,7 +105,14 @@ def test_cli_dispatches_validate_mutation_extension_compat_and_fuzz(monkeypatch)
     monkeypatch.setattr(checks, "run_fuzz", fuzz)
 
     assert cli.main(["validate", "--scope", "unit", "--skip-hooks"]) == 0
-    val.assert_called_once_with(scope="unit", skip_hooks=True, python_bin=None)
+    val.assert_called_once_with(
+        scope="unit", skip_hooks=True, python_bin=None, rtos="all"
+    )
+    val.reset_mock()
+    assert cli.main(["validate", "--scope", "cached-elfs", "--rtos", "rtthread"]) == 0
+    val.assert_called_once_with(
+        scope="cached-elfs", skip_hooks=False, python_bin=None, rtos="rtthread"
+    )
 
     assert (
         cli.main(["mutation", "--changed", "--base", "auto", "--show-survivors"]) == 0
@@ -196,7 +203,38 @@ def test_ci_pipeline_runs_stages_in_container_mode(monkeypatch):
         ("run", "qemu", ["matrix", "rtthread-a9"]),
         ("run", "qemu", ["matrix", "rtthread-riscv"]),
         ("run", "qemu", ["matrix", "rtthread-opt"]),
+        ("run", "qemu", ["validate", "--scope", "cached-elfs", "--rtos", "rtthread"]),
     ]
+
+
+def test_run_validate_cached_elfs_requires_elfs_and_runs_rtos_suite(
+    isolated_cache, monkeypatch
+):
+    with pytest.raises(ValueError, match="--rtos is only valid"):
+        checks.run_validate(scope="unit", rtos="rtthread")
+
+    monkeypatch.setattr(
+        checks,
+        "_sync_uv_env",
+        lambda env, **_kw: ("uv", dict(env), isolated_cache / "env/test"),
+    )
+    with pytest.raises(ValueError, match="no cached rtthread firmware ELFs"):
+        checks.run_validate(scope="cached-elfs", rtos="rtthread")
+
+    elf = isolated_cache / "fixtures/rtthread/rv64/4.1.1/rtthread.elf"
+    elf.parent.mkdir(parents=True)
+    elf.write_bytes(b"\x7fELF")
+    captured: list[list[str]] = []
+    monkeypatch.setattr(
+        checks, "command", lambda args, **_kw: captured.append(list(args))
+    )
+    checks.run_validate(scope="cached-elfs", rtos="rtthread")
+    assert len(captured) == 1
+    cmd = captured[0]
+    assert "tests/unit/core/test_oracle_decoders.py" in cmd
+    assert "tests/unit/core/test_oracle_unwind_tables.py" in cmd
+    assert "tests/unit/rtthread/test_stack_frame_profile.py" in cmd
+    assert not any("tests/unit/freertos/" in arg for arg in cmd)
 
 
 def test_mutation_gate_writes_json_report_on_noop_and_execution(tmp_path, monkeypatch):
