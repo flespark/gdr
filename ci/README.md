@@ -208,7 +208,7 @@ splits execution across GitHub Actions and CNB (1:1 alignment with
 
 | Pipeline | Trigger | Unified CLI stages | Cache volumes & evidence |
 | --- | --- | --- | --- |
-| `validate` | `main` push, PR | `validate --scope static`, `--scope unit` (Py 3.14 + `testing:coverage` LCOV), `--scope docs`, `--scope unit` (Py 3.10) | `ci/.cache/downloads`; `validate-evidence.tar.gz` |
+| `validate` | `main` push, PR | `validate --scope static`, `--scope unit` (Py 3.14 + `testing:coverage` LCOV), `--scope docs`, `--scope unit` (Py 3.10) inside `qemu-matrix` image | `downloads`, `fixtures` (read-only); `validate-evidence.tar.gz` |
 | `mutation-pr` / `mutation-tier1` | PR `ifModify` / weekly cron (`cnb:apply`) & triggers | `mutation --changed --base auto` / `mutation --all` | `ci/.cache/downloads`; `mutation-*-evidence.tar.gz` |
 | `extension` | `main` push, PR | `extension --package` (+ VSIX attachment on push) | `ci/.cache/downloads`; `extension-evidence.tar.gz` |
 | `compat-gdb` | `main` push, PR `ifModify` | `compat-gdb gdb12` + bookworm/24.04/trixie/sid `gdb-api-apt.sh` | `sources`, `fixtures`, `downloads`; `compat-gdb-evidence.tar.gz` |

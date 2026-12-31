@@ -238,3 +238,33 @@ def test_mutation_gate_writes_json_report_on_noop_and_execution(tmp_path, monkey
     assert payload["passed"] is True
     assert payload["total_modules"] == 0
     assert payload["skipped_reason"]
+
+
+def test_sync_uv_env_isolates_explicit_python_versions_and_caches_downloads(
+    isolated_cache, monkeypatch
+):
+    from ci.testing import runner
+
+    env = runner.environment()
+    assert env["UV_LINK_MODE"] == "copy"
+    assert Path(env["UV_PYTHON_INSTALL_DIR"]).is_relative_to(
+        (isolated_cache / "downloads").resolve()
+    )
+
+    monkeypatch.setattr(checks, "ensure_uv", lambda _env: "/fake/uv")
+    captured: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(
+        checks,
+        "command",
+        lambda args, *, env, **_kw: captured.append(
+            (list(args), env["UV_PROJECT_ENVIRONMENT"])
+        ),
+    )
+
+    _uv1, _env1, venv314 = checks._sync_uv_env(env, groups=("dev",), python_bin="3.14")
+    _uv2, _env2, venv310 = checks._sync_uv_env(env, groups=("dev",), python_bin="3.10")
+    assert venv314 != venv310
+    assert venv314.name.endswith("-py314")
+    assert venv310.name.endswith("-py310")
+    assert captured[0][0][-2:] == ["--python", "3.14"]
+    assert captured[1][0][-2:] == ["--python", "3.10"]

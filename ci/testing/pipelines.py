@@ -45,12 +45,24 @@ PIPELINES: dict[str, PipelineSpec] = {
         bundle_scope="validate",
         stages=(
             PipelineStage(
-                "static-py314", "validate", ("validate", "--scope", "static")
+                "static-py314",
+                "qemu",
+                ("validate", "--scope", "static", "--python", "3.14"),
             ),
-            PipelineStage("unit-py314", "validate", ("validate", "--scope", "unit")),
-            PipelineStage("docs-py314", "validate", ("validate", "--scope", "docs")),
             PipelineStage(
-                "unit-py310", "validate-py310", ("validate", "--scope", "unit")
+                "unit-py314",
+                "qemu",
+                ("validate", "--scope", "unit", "--python", "3.14"),
+            ),
+            PipelineStage(
+                "docs-py314",
+                "qemu",
+                ("validate", "--scope", "docs", "--python", "3.14"),
+            ),
+            PipelineStage(
+                "unit-py310",
+                "qemu",
+                ("validate", "--scope", "unit", "--python", "3.10"),
             ),
         ),
     ),

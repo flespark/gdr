@@ -70,6 +70,14 @@
 .downloads-volumes-ro: &downloads-volumes-ro
   - main:./ci/.cache/downloads:copy-on-write-read-only
 
+.validate-volumes-rw: &validate-volumes-rw
+  - main:./ci/.cache/downloads:copy-on-write
+  - main:./ci/.cache/fixtures:copy-on-write-read-only
+
+.validate-volumes-ro: &validate-volumes-ro
+  - main:./ci/.cache/downloads:copy-on-write-read-only
+  - main:./ci/.cache/fixtures:copy-on-write-read-only
+
 .qemu-volumes-rw: &qemu-volumes-rw
   - main:./ci/.cache/sources:copy-on-write
   - main:./ci/.cache/fixtures:copy-on-write
@@ -93,13 +101,13 @@
 .validate: &validate
   name: validate
   docker:
-    image: python:3.14
-    volumes: *downloads-volumes-rw
+    build: *qemu-matrix-build
+    volumes: *validate-volumes-rw
   stages:
     - name: static checks (ruff, pyright, docs gate, Vale, hooks)
-      script: python3 ci/test.py validate --scope static
+      script: python3 ci/test.py validate --scope static --python 3.14
     - name: unit test coverage (Python 3.14)
-      script: python3 ci/test.py validate --scope unit
+      script: python3 ci/test.py validate --scope unit --python 3.14
     - name: report unit coverage
       type: testing:coverage
       options:
@@ -107,10 +115,9 @@
         allowExts: ".py"
         breakIfNoCoverage: true
     - name: docs build
-      script: python3 ci/test.py validate --scope docs
+      script: python3 ci/test.py validate --scope docs --python 3.14
     - name: unit test coverage (Python 3.10)
-      image: python:3.10
-      script: python3 ci/test.py validate --scope unit
+      script: python3 ci/test.py validate --scope unit --python 3.10
   endStages:
     - name: archive validate evidence
       script: python3 ci/test.py bundle validate --output ci/.cache/validate-evidence.tar.gz
@@ -537,8 +544,8 @@ main: # branch: main
   pull_request:
     - <<: *validate
       docker:
-        image: python:3.14
-        volumes: *downloads-volumes-ro
+        build: *qemu-matrix-build
+        volumes: *validate-volumes-ro
     - <<: *mutation-pr
       ifModify:
         - "src/**"

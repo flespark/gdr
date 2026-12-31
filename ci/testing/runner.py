@@ -73,7 +73,10 @@ def environment() -> dict[str, str]:
                 cache_root / "env" / host_id() / environment_id()
             ),
             "UV_CACHE_DIR": str(cache_root / "downloads" / "uv"),
-            "UV_PYTHON_INSTALL_DIR": str(cache_root / "tools" / host_id() / "python"),
+            "UV_PYTHON_INSTALL_DIR": str(
+                cache_root / "downloads" / "python" / host_id()
+            ),
+            "UV_LINK_MODE": "copy",
             "PRE_COMMIT_HOME": str(cache_root / "downloads" / "pre-commit"),
             "npm_config_cache": str(cache_root / "downloads" / "npm"),
             "TMPDIR": str(cache_root / "tmp"),

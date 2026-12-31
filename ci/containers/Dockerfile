@@ -59,7 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         curl \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -LsSf https://astral.sh/uv/0.5.11/install.sh | sh \
+    && curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh \
     && ln -sf /root/.local/bin/uv /usr/local/bin/uv \
     && python3 -m venv /opt/scons-venv \
     && /opt/scons-venv/bin/pip install --no-cache-dir "scons>=4.6,<5" \

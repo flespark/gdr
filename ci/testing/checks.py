@@ -58,6 +58,15 @@ def _venv_python(venv_dir: Path) -> str:
     return str(candidate) if candidate.is_file() else sys.executable
 
 
+def _python_tag(python_bin: str | None) -> str:
+    """Return a stable directory/report suffix for the requested Python runtime."""
+    if not python_bin:
+        return f"py{sys.version_info.major}{sys.version_info.minor}"
+    cleaned = Path(python_bin).name.lower().removeprefix("python")
+    digits = "".join(ch for ch in cleaned if ch.isalnum())
+    return f"py{digits}" if digits else "pycustom"
+
+
 def _sync_uv_env(
     env: dict[str, str],
     *,
@@ -67,7 +76,8 @@ def _sync_uv_env(
 ) -> tuple[str, dict[str, str], Path]:
     """Ensure ``uv`` and synchronize an isolated cached virtual environment."""
     uv_bin = ensure_uv(env)
-    env_name = f"{environment_id()}{venv_suffix}"
+    py_suffix = f"-{_python_tag(python_bin)}" if python_bin else ""
+    env_name = f"{environment_id()}{py_suffix}{venv_suffix}"
     venv_dir = CACHE.resolve() / "env" / host_id() / env_name
     scoped = dict(env)
     scoped["UV_PROJECT_ENVIRONMENT"] = str(venv_dir)
@@ -101,7 +111,7 @@ def run_validate(
 ) -> None:
     """Run host validation scopes (``static``, ``unit``, ``docs``, or ``all``)."""
     initialize(prompt=True)
-    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
+    py_tag = _python_tag(python_bin)
     run_dir = report_dir("validate", f"{scope}-{py_tag}")
     started = time.monotonic()
     steps: list[tuple[str, bool, float]] = []
@@ -165,7 +175,7 @@ def run_validate(
             )
             _step(
                 "docs-gate",
-                [sys.executable, str(ROOT / "ci/checks/docs_gate.py")],
+                [_venv_python(dev_venv), str(ROOT / "ci/checks/docs_gate.py")],
                 env=dev_env,
             )
             _step(
@@ -232,7 +242,7 @@ def run_validate(
             )
 
         if "docs" in scopes:
-            docs_uv, docs_env, _docs_venv = _sync_uv_env(
+            docs_uv, docs_env, docs_venv = _sync_uv_env(
                 base_env,
                 groups=("docs",),
                 venv_suffix="-docs",
@@ -240,7 +250,11 @@ def run_validate(
             )
             _step(
                 "gen-docs-check",
-                [sys.executable, str(ROOT / "ci/scripts/gen_docs.py"), "--check"],
+                [
+                    _venv_python(docs_venv),
+                    str(ROOT / "ci/scripts/gen_docs.py"),
+                    "--check",
+                ],
                 env=docs_env,
             )
             _step(
@@ -284,7 +298,8 @@ def run_validate(
             {
                 "passed": passed,
                 "mode": scope,
-                "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+                "python": python_bin
+                or f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
                 "duration_s": round(time.monotonic() - started, 3),
                 "steps": summarize_steps(steps),
                 "artifacts": artifacts,

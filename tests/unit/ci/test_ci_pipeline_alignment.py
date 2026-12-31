@@ -144,6 +144,15 @@ def test_cnb_validate_reports_lcov_coverage_and_pr_uses_readonly_volumes():
         cov_stages[0]["options"]["pattern"]
         == "ci/.cache/reports/validate/coverage.lcov"
     )
+    validate_vols = (validate_push.get("docker") or {}).get("volumes") or []
+    assert any(
+        _volume_path(entry) == "ci/.cache/fixtures"
+        and entry.endswith(":copy-on-write-read-only")
+        for entry in validate_vols
+    ), f"validate pipeline must mount fixtures read-only: {validate_vols}"
+    assert any(
+        _volume_path(entry) == "ci/.cache/downloads" for entry in validate_vols
+    ), f"validate pipeline must mount downloads cache: {validate_vols}"
 
     for ctx, pipe in _iter_cnb_pipelines(doc):
         if ctx != "main.pull_request":
