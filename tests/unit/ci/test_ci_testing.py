@@ -1233,3 +1233,39 @@ def test_rtthread_build_script_rewrites_custom_and_upstream_rtconfig_opt(
         assert snippet in updated
     for snippet in absent_snippets:
         assert snippet not in updated
+
+
+def test_rtthread_build_script_in_place_resets_and_cleans_source(tmp_path):
+    repo = tmp_path / "rtthread-v4.0.5"
+    repo.mkdir()
+    git = ["git", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "config", "user.email", "ci@example.com"], check=True)
+    subprocess.run([*git, "config", "user.name", "CI"], check=True)
+    (repo / "tracked.txt").write_text("pristine\n", encoding="utf-8")
+    subprocess.run([*git, "add", "tracked.txt"], check=True)
+    subprocess.run([*git, "commit", "-qm", "init"], check=True)
+    subprocess.run([*git, "tag", "v4.0.5"], check=True)
+
+    (repo / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+    (repo / "untracked.o").write_text("junk\n", encoding="utf-8")
+
+    build_sh = Path(__file__).resolve().parents[3] / "ci/fixture/rtthread/build.sh"
+    script = build_sh.read_text(encoding="utf-8")
+    start = script.index("reset_in_place()")
+    end = script.index("\napply_patches()")
+    helper = script[start:end]
+    cmd = (
+        f'BUILD_DIR="{repo}"\n'
+        'REF="v4.0.5"\n'
+        "IN_PLACE=1\n"
+        'die() { echo "$*" >&2; exit 1; }\n'
+        f"{helper}\n"
+        "checkout_source\n"
+    )
+    proc = subprocess.run(
+        ["bash", "-c", cmd], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (repo / "tracked.txt").read_text(encoding="utf-8") == "pristine\n"
+    assert not (repo / "untracked.o").exists()

@@ -120,17 +120,20 @@ def _host_id() -> str:
     return f"{sys.platform}-{platform.machine()}"
 
 
+_CONTAINER_ROOT = Path("/")
+
+
 def resolve_toolchain(family: CompilerFamily) -> ToolchainPaths:
     """Locate xPack GCC and objcopy for *family* from cache, container, or PATH."""
     prefix = "arm-none-eabi-" if family == "arm" else "riscv-none-elf-"
     cache_dir = ROOT / "ci" / ".cache" / "tools" / _host_id() / family
     container_glob = (
-        "/opt/xpack-arm-none-eabi-gcc-*/bin"
+        "opt/xpack-arm-none-eabi-gcc-*/bin"
         if family == "arm"
-        else "/opt/xpack-riscv-none-elf-gcc-*/bin"
+        else "opt/xpack-riscv-none-elf-gcc-*/bin"
     )
     candidates: list[Path] = [cache_dir]
-    candidates.extend(sorted(Path("/").glob(container_glob.lstrip("/"))))
+    candidates.extend(sorted(_CONTAINER_ROOT.glob(container_glob)))
 
     gcc_path: Path | None = None
     objcopy_path: Path | None = None

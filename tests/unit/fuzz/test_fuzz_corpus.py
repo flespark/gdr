@@ -168,6 +168,7 @@ def test_validate_elf_rejects_empty_text(tmp_path):
 def test_main_returns_nonzero_when_toolchain_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     monkeypatch.setattr(build, "ROOT", tmp_path)
+    monkeypatch.setattr(build, "_CONTAINER_ROOT", tmp_path)
     assert build.main(["--output", str(tmp_path / "out")]) == 1
 
 

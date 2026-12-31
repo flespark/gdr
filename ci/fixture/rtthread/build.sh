@@ -13,7 +13,9 @@
 #   --ref VERSION-REF       RT-Thread release tag or branch (default: v4.0.5)
 #   --bsp PATH              BSP path override
 #   --patch-dir DIR         directory of *.patch files (replaces auto selection)
-#   --build-dir DIR         working clone directory
+#   --build-dir DIR         working clone directory (omitted with --in-place)
+#   --in-place              reset/clean and build directly inside --repo, then
+#                           restore pristine --ref on exit
 #   --out-elf PATH          destination for rtthread.elf
 #   --out-bin PATH          destination for rtthread.bin (RISC-V)
 #   --toolchain-path DIR    directory containing the compiler binaries
@@ -155,7 +157,16 @@ collect_patch_dirs() {
     fi
 }
 
+reset_in_place() {
+    git -C "$BUILD_DIR" reset --hard --quiet "$REF"
+    git -C "$BUILD_DIR" clean -ffdx --quiet
+}
+
 checkout_source() {
+    if [[ "$IN_PLACE" == 1 ]]; then
+        reset_in_place
+        return
+    fi
     [[ ! -e "$BUILD_DIR" ]] || die "build source directory already exists: $BUILD_DIR"
     mkdir -p "$(dirname "$BUILD_DIR")"
     git clone --no-hardlinks --branch "$REF" "$REPO" "$BUILD_DIR"
@@ -357,6 +368,10 @@ parse_args() {
             BUILD_DIR="$2"
             shift 2
             ;;
+        --in-place)
+            IN_PLACE=1
+            shift
+            ;;
         --out-elf)
             OUT_ELF="$2"
             shift 2
@@ -411,6 +426,7 @@ main() {
     BSP_DIR=""
     PATCH_DIR=""
     BUILD_DIR="$DEFAULT_BUILD_DIR"
+    IN_PLACE=0
     OUT_ELF=""
     OUT_BIN=""
     TOOLCHAIN_PATH=""
@@ -422,7 +438,13 @@ main() {
 
     parse_args "$@"
     validate_opt_level
-    [[ -n "$BUILD_DIR" ]] || die "--build-dir is required; use python3 ci/test.py build"
+    if [[ "$IN_PLACE" == 1 ]]; then
+        [[ -d "$REPO/.git" ]] || die "--in-place requires a local git checkout in --repo: $REPO"
+        [[ -n "$OUT_ELF" ]] || die "--in-place requires --out-elf outside --repo"
+        BUILD_DIR="$REPO"
+    else
+        [[ -n "$BUILD_DIR" ]] || die "--build-dir is required; use python3 ci/test.py build"
+    fi
     resolve_target_defaults
     OUT_ELF="${OUT_ELF:-$BUILD_DIR/$BSP_DIR/rtthread.elf}"
     OUT_BIN="${OUT_BIN:-$BUILD_DIR/$BSP_DIR/rtthread.bin}"
@@ -432,7 +454,11 @@ main() {
     echo "[gdr-ci] RT-Thread repo: $REPO@$REF"
     echo "[gdr-ci] target: $TARGET ($BSP_DIR)"
     echo "[gdr-ci] toolchain: $TOOLCHAIN_PATH/${TOOLCHAIN_PREFIX}gcc"
-    echo "[gdr-ci] build dir: $BUILD_DIR"
+    if [[ "$IN_PLACE" == 1 ]]; then
+        echo "[gdr-ci] build dir: $BUILD_DIR (in-place)"
+    else
+        echo "[gdr-ci] build dir: $BUILD_DIR"
+    fi
     echo "[gdr-ci] variant: ${VARIANT:-<none>}"
     if [[ "$G3" == 1 ]]; then
         echo "[gdr-ci] debug macros: -g3 -gdwarf-4"
@@ -442,6 +468,9 @@ main() {
         echo "  $dir"
     done
 
+    if [[ "$IN_PLACE" == 1 ]]; then
+        trap reset_in_place EXIT
+    fi
     checkout_source
     apply_patches
     if [[ "$G3" == 1 ]]; then

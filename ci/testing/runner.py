@@ -570,11 +570,12 @@ def _build(lane: Lane, *, rebuild: bool = False) -> None:
             str(tool_dir),
         ]
     else:
+        source_dir = sources(lane)
         args = [
             "bash",
             str(ROOT / "ci/fixture/rtthread/build.sh"),
             "--repo",
-            str(sources(lane)),
+            str(source_dir),
             "--ref",
             lane.tag,
             "--target",
@@ -582,8 +583,7 @@ def _build(lane: Lane, *, rebuild: bool = False) -> None:
             "--variant",
             lane.variant,
             *(["--opt-level", lane.opt_flag] if lane.opt_flag else []),
-            "--build-dir",
-            str(work / "source"),
+            "--in-place",
             "--out-elf",
             str(work / "rtthread.elf"),
             "--out-bin",
@@ -594,7 +594,11 @@ def _build(lane: Lane, *, rebuild: bool = False) -> None:
             prefix,
             "--g3",
         ]
-    command(args, env=env, log=work / "build.log")
+    if lane.rtos == "rtthread":
+        with cache_lock(f"sources/{lane.rtos}/{lane.tag}", wait=True):
+            command(args, env=env, log=work / "build.log")
+    else:
+        command(args, env=env, log=work / "build.log")
     output = (
         work / "installed"
         if lane.rtos == "freertos" and lane.variant != "eh-frame"

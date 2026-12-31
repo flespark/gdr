@@ -3,10 +3,12 @@
 <!-- markdownlint-configure-file { "MD024": { "siblings_only": true } } -->
 
 Use the [shared CLI](../../README.md) to prepare and run firmware. `build.sh`
-is the internal builder: it receives an immutable tagged source checkout,
-creates a new private clone, applies the target/version patch set, and
-publishes `rtthread.elf` (plus `rtthread.bin` on RISC-V). It never resets or
-cleans an existing working tree.
+is the internal builder: it receives a tagged source checkout, prepares a clean
+tree (in-place via `--in-place` with `git reset --hard && git clean -ffdx`
+under the runner's per-source lock, or in a private clone via `--build-dir`),
+applies the target/version patch set, and publishes `rtthread.elf` (plus
+`rtthread.bin` on RISC-V). In-place runs also reset and clean the source
+checkout on exit.
 
 ## BSP and patch selection
 
@@ -47,10 +49,11 @@ optimization flag across both custom `gdr-*` BSPs (default `-O0`) and upstream
 below list baseline default flags overridden by `--opt`.
 
 GDB reads the ELF; the RISC-V QEMU machine boots its raw BIN sibling as BIOS.
-Build logs and patched private checkouts remain under the shared cache for
-inspection. CLI flags and `opt-<level>/` / `tc-<slug>/` cache isolation live in
-the [shared CLI guide](../../README.md); standing optimization lanes
-(`rtthread-opt`) are declared in `ci/testing/matrix.py`
+Build logs (and standalone `--build-dir` checkouts) remain under the shared
+cache for inspection; shared-runner `--in-place` builds reset and clean the
+cached source tree on exit. CLI flags and `opt-<level>/` / `tc-<slug>/` cache
+isolation live in the [shared CLI guide](../../README.md); standing optimization
+lanes (`rtthread-opt`) are declared in `ci/testing/matrix.py`
 (`python3 ci/test.py list rtthread-opt`) and summarized in
 [testing](../../../docs/dev/testing.md#rt-thread-testsintegrationrtthread).
 
