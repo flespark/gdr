@@ -1,0 +1,35 @@
+diff --git a/bsp/qemu-vexpress-a9/rtconfig.h b/bsp/qemu-vexpress-a9/rtconfig.h
+--- a/bsp/qemu-vexpress-a9/rtconfig.h
++++ b/bsp/qemu-vexpress-a9/rtconfig.h
+@@ -9,6 +9,7 @@
+ /* Reason: preserve the fixture's full mutex and timer names. */
+ #define RT_USING_SMP
+ #define RT_CPUS_NR 2
++#define RT_SMP_AUTO_BOOT
+ #define RT_ALIGN_SIZE 4
+ #define RT_THREAD_PRIORITY_32
+ #define RT_THREAD_PRIORITY_MAX 32
+diff --git a/bsp/qemu-vexpress-a9/drivers/secondary_cpu.c b/bsp/qemu-vexpress-a9/drivers/secondary_cpu.c
+--- a/bsp/qemu-vexpress-a9/drivers/secondary_cpu.c
++++ b/bsp/qemu-vexpress-a9/drivers/secondary_cpu.c
+@@ -26,6 +26,8 @@ static void rt_hw_timer2_isr(int vector, void *param)
+     timer_clear_pending(0);
+ }
+ 
++volatile uint32_t secondary_cpu_entry = 0;
++
+ void set_secondary_cpu_boot_address(void)
+ {
+     extern void secondary_cpu_start(void);
+@@ -36,8 +38,10 @@ void set_secondary_cpu_boot_address(void)
+ 
+ void rt_hw_secondary_cpu_up(void)
+ {
++    extern void secondary_cpu_start(void);
+     set_secondary_cpu_boot_address();
+-    __asm__ volatile ("dsb":::"memory");
++    secondary_cpu_entry = (uint32_t)&secondary_cpu_start;
++    __asm__ volatile ("dsb\n sev":::"memory");
+     rt_hw_ipi_send(0, 1 << 1);
+ }
+ 

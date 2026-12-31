@@ -16,18 +16,11 @@
  * to nothing (the SMP handshake globals do not exist there), so it can be
  * part of the board source list unconditionally.
  *
- * Cross-core preemption: the port's vInterruptCore is a weak no-op and this
- * board does not override it.  QEMU's SSE-200 does model two MHU doorbells,
- * but they sit in the shared container at 0x40003000/0x40004000 (the
- * 0x5000_0000 alias maps the per-CPU container, so the secure alias is not a
- * usable doorbell address), and delivering a cross-core interrupt into this
- * configRUN_FREERTOS_SECURE_ONLY 1 build was not validated.  A cross-core
- * yield request is therefore dropped and a blocked task's xTaskRunState can
- * park on taskTASK_SCHEDULED_TO_YIELD until its own tick.  main.c avoids
- * depending on this by pinning every ground-truth waiter task to core 0
- * (configNUMBER_OF_CORES > 1), so no shared assertion ever needs a cross-core
- * yield to be delivered.  This is a known fixture limitation (see
- * ci/fixture/freertos/README.md), not a GDR defect.
+ * Cross-core preemption: override FreeRTOS's weak vInterruptCore() using
+ * SSE-200 Secure MHU0 (0x50003000, IRQ 6 on both cores).  Without a real
+ * cross-core doorbell, a core marked taskTASK_SCHEDULED_TO_YIELD by the peer
+ * core can spin forever in prvCheckForRunStateChange() waiting for a PendSV
+ * that was never pended.
  */
 #include <stdint.h>
 
@@ -43,6 +36,49 @@
 
 /* CPU identity block of the executing core: 0 on CPU0, 1 on CPU1. */
 #define GDR_CORE_ID_REG 0x5001F000U
+
+/* SSE-200 Secure MHU0 doorbell (0x50003000, IRQ 6 on each core). */
+#define GDR_MHU0_BASE 0x50003000UL
+#define GDR_MHU0_CPU0_SET (*(volatile uint32_t *)(GDR_MHU0_BASE + 0x004UL))
+#define GDR_MHU0_CPU0_CLR (*(volatile uint32_t *)(GDR_MHU0_BASE + 0x008UL))
+#define GDR_MHU0_CPU1_SET (*(volatile uint32_t *)(GDR_MHU0_BASE + 0x014UL))
+#define GDR_MHU0_CPU1_CLR (*(volatile uint32_t *)(GDR_MHU0_BASE + 0x018UL))
+#define GDR_IRQ_MHU0 6U
+#define GDR_NVIC_ISER0 (*(volatile uint32_t *)0xE000E100UL)
+#define GDR_NVIC_ICPR0 (*(volatile uint32_t *)0xE000E280UL)
+#define GDR_NVIC_IPR ((volatile uint8_t *)0xE000E400UL)
+#define GDR_SCB_ICSR (*(volatile uint32_t *)0xE000ED04UL)
+#define GDR_PENDSVSET_BIT (1UL << 28)
+
+static void gdr_mhu0_enable_local(void)
+{
+    GDR_NVIC_ICPR0 = (1UL << GDR_IRQ_MHU0);
+    GDR_NVIC_IPR[GDR_IRQ_MHU0] = 0xFFU;
+    GDR_NVIC_ISER0 = (1UL << GDR_IRQ_MHU0);
+    __asm__ volatile("dsb\n\tisb" ::: "memory");
+}
+
+void vInterruptCore(uint8_t ucCoreID)
+{
+    if (ucCoreID == 0U) {
+        GDR_MHU0_CPU0_SET = 1U;
+    } else if (ucCoreID == 1U) {
+        GDR_MHU0_CPU1_SET = 1U;
+    }
+    __asm__ volatile("dsb" ::: "memory");
+}
+
+void MHU0_Handler(void)
+{
+    uint32_t core = *(volatile uint32_t *)GDR_CORE_ID_REG & 1U;
+    if (core == 0U) {
+        GDR_MHU0_CPU0_CLR = 0xFFFFFFFFU;
+    } else {
+        GDR_MHU0_CPU1_CLR = 0xFFFFFFFFU;
+    }
+    GDR_SCB_ICSR = GDR_PENDSVSET_BIT;
+    __asm__ volatile("dsb\n\tisb" ::: "memory");
+}
 
 /* Kernel-provided SMP handshake state (non-static in the SMP port build).
  * The ready-flags array is configNUMBER_OF_CORES - 1 = 1 on this 2-core
@@ -85,9 +121,18 @@ void gdr_secondary_core_entry(void)
     while (ucPrimaryCoreInitDoneFlag == 0U) {
     }
 
-    /* Step 2: per-core interrupt priorities (lowest-priority PendSV/SysTick,
-     * highest SVCall) and FPU enablement matching CPU0's prvSetupFPU(). */
+    /* Step 2: mask syscall-level IRQs (including MHU0/PendSV) until
+     * vRestoreContextOfFirstTask clears BASEPRI after entering the first task
+     * (without this, a peer MHU0 doorbell arriving before SVC #102 pends
+     * PendSV on MSP while pxCurrentTCBs[1] is unstarted), configure per-core
+     * interrupt priorities, enable MHU0, and enable CPU1 FPU. */
+    {
+        uint32_t mask = configMAX_SYSCALL_INTERRUPT_PRIORITY;
+        __asm__ volatile("msr basepri, %0\n\tdsb\n\tisb" ::"r"(mask)
+                         : "memory");
+    }
     vPortConfigureInterruptPriorities();
+    gdr_mhu0_enable_local();
 #if defined(configENABLE_FPU) && (configENABLE_FPU == 1)
     *(volatile uint32_t *)0xE000ED88U |= 0x00F00000U;
     *(volatile uint32_t *)0xE000EF34U |= 0xC0000000U;
@@ -95,9 +140,7 @@ void gdr_secondary_core_entry(void)
 #endif
 
     /* Step 3: signal the primary core that this secondary is online and
-     * ready (pdTRUE == 1).  The inter-core doorbell stays unconfigured
-     * (vInterruptCore is a weak no-op in the port), which only delays
-     * cross-core preemption requests -- never the boot itself. */
+     * ready (pdTRUE == 1). */
     ucSecondaryCoresReadyFlags[0] = 1U;
 
     /* Step 4: enter the scheduler via SVC #102 -> vRestoreContextOfFirstTask.
@@ -121,6 +164,9 @@ long ConfigWakeSecondaryCores(void)
         (volatile uint32_t *)GDR_SYSCTL_INITSVTOR1;
     volatile uint32_t *const cpuwait = (volatile uint32_t *)GDR_SYSCTL_CPUWAIT;
 
+    /* Enable CPU0's MHU0 doorbell before releasing CPU1 so cross-core yields
+     * work in both directions from the first scheduler tick. */
+    gdr_mhu0_enable_local();
     /* INITSVTOR1 reset value is already 0x10000000 (the image alias), so the
      * write is idempotent; keep it explicit and ordered before CPUWAIT. */
     *initsvtor1 = 0x10000000U;

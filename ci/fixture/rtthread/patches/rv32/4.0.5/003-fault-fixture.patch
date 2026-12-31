@@ -1,0 +1,132 @@
+diff --git a/bsp/gdr-rv32/board.c b/bsp/gdr-rv32/board.c
+--- a/bsp/gdr-rv32/board.c
++++ b/bsp/gdr-rv32/board.c
+@@ -43,11 +43,17 @@
+     __asm volatile("csrs mie, %0" :: "r"(0x80));
+ }
+ 
++extern int gdr_rv_fault_handle(rt_ubase_t cause, rt_ubase_t pc);
++
+ void handle_trap(rt_ubase_t cause, rt_ubase_t pc, void *stack)
+ {
+     (void)stack;
+     if (cause != 0x80000007u)
+     {
++        if (gdr_rv_fault_handle(cause, pc))
++        {
++            return;
++        }
+         rt_kprintf("unexpected trap: cause=%x pc=%x\n", cause, pc);
+         while (1) {}
+     }
+diff --git a/bsp/gdr-rv32/fault.c b/bsp/gdr-rv32/fault.c
+new file mode 100644
+--- /dev/null
++++ b/bsp/gdr-rv32/fault.c
+@@ -0,0 +1,89 @@
++/* Deterministic synchronous-fault fixture for the RT-Thread RV32 E310 port. */
++#include <rtthread.h>
++
++static volatile rt_uint32_t gdr_fault_done;
++static volatile rt_uint32_t gdr_fault_scenario;
++volatile rt_uint32_t gdr_fault_gate;
++
++enum
++{
++    GDR_FAULT_SCENARIO_ILLEGAL = 0,
++    GDR_FAULT_SCENARIO_LOAD = 1,
++};
++
++static struct rt_thread gdr_fault_thread;
++ALIGN(16) static rt_uint8_t gdr_fault_stack[2048];
++
++__attribute__((noinline, used)) static void gdr_fault_illegal_leaf(void)
++{
++    __asm volatile(
++        ".option push\n"
++        ".option norvc\n"
++        ".global gdr_fault_illegal_stop\n"
++        "gdr_fault_illegal_stop:\n"
++        "nop\n"
++        ".word 0x00000000\n"
++        "nop\n"
++        ".option pop\n"
++        ::: "memory");
++}
++
++__attribute__((noinline, used)) static void gdr_fault_load_leaf(void)
++{
++    __asm volatile(
++        ".option push\n"
++        ".option norvc\n"
++        ".global gdr_fault_load_stop\n"
++        "gdr_fault_load_stop:\n"
++        "nop\n"
++        "li t0, 0\n"
++        "lw t1, 0(t0)\n"
++        "nop\n"
++        ".option pop\n"
++        ::: "t0", "t1", "memory");
++}
++
++__attribute__((noinline, used)) int gdr_rv_fault_handle(rt_ubase_t cause,
++                                                        rt_ubase_t pc)
++{
++    if (!gdr_fault_gate || (cause & 0x80000000u) != 0u)
++    {
++        return 0;
++    }
++    __asm volatile(
++        ".global gdr_rv_fault_handler_stop\n"
++        "gdr_rv_fault_handler_stop:\n"
++        "nop\n"
++        ::: "memory");
++    /* E310 trap_entry returns via hardware mepc CSR on spurious_interrupt. */
++    __asm volatile("csrw mepc, %0" :: "r"(pc + 4u) : "memory");
++    gdr_fault_done++;
++    return 1;
++}
++
++static void gdr_fault_entry(void *parameter)
++{
++    (void)parameter;
++    while (1)
++    {
++        if (!gdr_fault_gate)
++        {
++            rt_thread_mdelay(20);
++            continue;
++        }
++        gdr_fault_scenario = GDR_FAULT_SCENARIO_ILLEGAL;
++        gdr_fault_illegal_leaf();
++        rt_thread_mdelay(100);
++        gdr_fault_scenario = GDR_FAULT_SCENARIO_LOAD;
++        gdr_fault_load_leaf();
++        rt_thread_mdelay(100);
++    }
++}
++
++void gdr_fault_fixture_start(void)
++{
++    RT_ASSERT(rt_thread_init(&gdr_fault_thread, "gdr_fault", gdr_fault_entry,
++                             RT_NULL, gdr_fault_stack, sizeof(gdr_fault_stack),
++                             20, 10) == RT_EOK);
++    RT_ASSERT(rt_thread_startup(&gdr_fault_thread) == RT_EOK);
++}
+diff --git a/bsp/gdr-rv32/main.c b/bsp/gdr-rv32/main.c
+--- a/bsp/gdr-rv32/main.c
++++ b/bsp/gdr-rv32/main.c
+@@ -1,4 +1,5 @@
+ #include <rtthread.h>
++extern void gdr_fault_fixture_start(void);
+ 
+ #define THREAD_STACK_SIZE 2048
+ #define MAILBOX_SIZE 4
+@@ -231,6 +232,7 @@
+     START_THREAD(worker9);
+     START_THREAD(worker10);
+     START_THREAD(worker11);
++    gdr_fault_fixture_start();
+     rt_thread_mdelay(20);
+     rt_kprintf("GDR test fixture ready.\n");
+     return 0;

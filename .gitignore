@@ -59,3 +59,7 @@ site/
 
 # Vale synced tree-sitter grammars (`uv run vale sync`)
 .vale/styles/config/grammars/
+
+# Preserve tracked fixture patch overlays when a host global gitignore ignores `patches`.
+!ci/fixture/rtthread/patches/
+!ci/fixture/rtthread/patches/**

@@ -1,0 +1,131 @@
+diff --git a/libcpu/risc-v/virt64/interrupt.c b/libcpu/risc-v/virt64/interrupt.c
+--- a/libcpu/risc-v/virt64/interrupt.c
++++ b/libcpu/risc-v/virt64/interrupt.c
+@@ -211,6 +211,13 @@ void handle_trap(rt_size_t xcause,rt_size_t xtval,rt_size_t xepc,struct rt_hw_st
+     }
+     else
+     {
++        extern int gdr_rv_fault_handle(rt_size_t cause, rt_size_t epc,
++                                       struct rt_hw_stack_frame *frame);
++        /* NOTE: 4.1.1 interrupt_gcc.S passes (mcause, mtval, mepc, s0). */
++        if (gdr_rv_fault_handle(xcause, xepc, sp))
++        {
++            return;
++        }
+         rt_thread_t tid;
+ #if defined(RT_USING_FINSH) && defined(MSH_USING_BUILT_IN_COMMANDS)
+         extern long list_thread();
+diff --git a/bsp/qemu-virt64-riscv/applications/fault.c b/bsp/qemu-virt64-riscv/applications/fault.c
+new file mode 100644
+--- /dev/null
++++ b/bsp/qemu-virt64-riscv/applications/fault.c
+@@ -0,0 +1,90 @@
++/* Deterministic synchronous-fault fixture for the RT-Thread RV64 virt64 port. */
++#include <rtthread.h>
++#include <stack.h>
++
++static volatile rt_uint32_t gdr_fault_done;
++static volatile rt_uint32_t gdr_fault_scenario;
++volatile rt_uint32_t gdr_fault_gate;
++
++enum
++{
++    GDR_FAULT_SCENARIO_ILLEGAL = 0,
++    GDR_FAULT_SCENARIO_LOAD = 1,
++};
++
++static struct rt_thread gdr_fault_thread;
++ALIGN(16) static rt_uint8_t gdr_fault_stack[2048];
++
++__attribute__((noinline, used)) static void gdr_fault_illegal_leaf(void)
++{
++    __asm volatile(
++        ".option push\n"
++        ".option norvc\n"
++        ".global gdr_fault_illegal_stop\n"
++        "gdr_fault_illegal_stop:\n"
++        "nop\n"
++        ".word 0x00000000\n"
++        "nop\n"
++        ".option pop\n"
++        ::: "memory");
++}
++
++__attribute__((noinline, used)) static void gdr_fault_load_leaf(void)
++{
++    __asm volatile(
++        ".option push\n"
++        ".option norvc\n"
++        ".global gdr_fault_load_stop\n"
++        "gdr_fault_load_stop:\n"
++        "nop\n"
++        "li t0, 0\n"
++        "lw t1, 0(t0)\n"
++        "nop\n"
++        ".option pop\n"
++        ::: "t0", "t1", "memory");
++}
++
++__attribute__((noinline, used)) int
++gdr_rv_fault_handle(rt_size_t cause, rt_size_t epc,
++                    struct rt_hw_stack_frame *frame)
++{
++    if (!gdr_fault_gate || (cause & (1UL << 63)) != 0UL)
++    {
++        return 0;
++    }
++    __asm volatile(
++        ".global gdr_rv_fault_handler_stop\n"
++        "gdr_rv_fault_handler_stop:\n"
++        "nop\n"
++        ::: "memory");
++    frame->epc = epc + 4UL;
++    gdr_fault_done++;
++    return 1;
++}
++
++static void gdr_fault_entry(void *parameter)
++{
++    (void)parameter;
++    while (1)
++    {
++        if (!gdr_fault_gate)
++        {
++            rt_thread_mdelay(20);
++            continue;
++        }
++        gdr_fault_scenario = GDR_FAULT_SCENARIO_ILLEGAL;
++        gdr_fault_illegal_leaf();
++        rt_thread_mdelay(100);
++        gdr_fault_scenario = GDR_FAULT_SCENARIO_LOAD;
++        gdr_fault_load_leaf();
++        rt_thread_mdelay(100);
++    }
++}
++
++void gdr_fault_fixture_start(void)
++{
++    RT_ASSERT(rt_thread_init(&gdr_fault_thread, "gdr_fault", gdr_fault_entry,
++                             RT_NULL, gdr_fault_stack, sizeof(gdr_fault_stack),
++                             20, 10) == RT_EOK);
++    RT_ASSERT(rt_thread_startup(&gdr_fault_thread) == RT_EOK);
++}
+diff --git a/bsp/qemu-virt64-riscv/applications/main.c b/bsp/qemu-virt64-riscv/applications/main.c
+--- a/bsp/qemu-virt64-riscv/applications/main.c
++++ b/bsp/qemu-virt64-riscv/applications/main.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include <rtthread.h>
++extern void gdr_fault_fixture_start(void);
+ 
+ #define THREAD_STACK_SIZE 1024
+ #define THREAD_PRIORITY   20
+@@ -387,6 +388,7 @@ int main(void)
+     rt_thread_startup(&worker10_thread);
+     rt_thread_startup(&worker11_thread);
+ 
++    gdr_fault_fixture_start();
+     /* Allow every waiter to reach its blocked state before announcing
+      * readiness. main() yields via mdelay so lower-priority workers run and
+      * block on their IPC objects first. */
