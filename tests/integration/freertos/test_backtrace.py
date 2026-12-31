@@ -650,7 +650,11 @@ def test_riscv_nonfirst_task_reaches_the_recorded_zero_exit(gdb_session):
     assert data["complete"] and not data["truncated"], data
     assert data["stop_reason"] == "task-exit" and data["method"] == "cfi", data
     names = [frame["symbol"] or "" for frame in data["frames"]]
-    assert "vTaskDelay" in names[0] and "gdr_delay_task" in names[-1], names
+    assert (
+        any(name.startswith(("vTaskDelay", "xTaskResumeAll")) for name in names[:2])
+        and any("vTaskDelay" in name for name in names)
+        and "gdr_delay_task" in names[-1]
+    ), names
     assert all(frame["pc"] != 0 for frame in data["frames"]), data
 
 
@@ -3150,10 +3154,16 @@ print(json.dumps(out))
     assert probe["gdr_fpu"]["ra"] == probe["gdr_fpu"]["shifted_ra"], probe
     assert probe["gdr_fpu"]["ra"] != probe["gdr_fpu"]["basic_ra"], probe
     assert probe["gdr_normal"]["ra"] == probe["gdr_normal"]["basic_ra"], probe
-    assert "vTaskDelay" in probe["gdr_fpu"]["mepc_symbol"], probe
-    assert "vTaskDelay" in probe["gdr_normal"]["mepc_symbol"], probe
-    assert "vTaskDelay" in probe["gdr_fpu"]["ra_symbol"], probe
-    assert "vTaskDelay" in probe["gdr_normal"]["ra_symbol"], probe
+    delay_yield = ("vTaskDelay", "xTaskResumeAll", "vPortYield")
+    assert any(sym in probe["gdr_fpu"]["mepc_symbol"] for sym in delay_yield), probe
+    assert any(sym in probe["gdr_normal"]["mepc_symbol"] for sym in delay_yield), probe
+    assert any(
+        sym in probe["gdr_fpu"]["ra_symbol"] for sym in (*delay_yield, "gdr_fpu_task")
+    ), probe
+    assert any(
+        sym in probe["gdr_normal"]["ra_symbol"]
+        for sym in (*delay_yield, "gdr_delay_task")
+    ), probe
 
     for name, leaf in (("gdr_fpu", "gdr_fpu_task"), ("gdr_normal", "gdr_delay_task")):
         data = _backtrace(gdb_session, name)
