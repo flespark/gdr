@@ -37,15 +37,16 @@ g_pfnVectors:
     .word 0
     .word PendSV_Handler
     .word SysTick_Handler
-    /* External IRQs 0..7: SSE-200 Secure APB timers 0/1 use IRQ 3/4 and the
-     * Secure MHU0 cross-core doorbell uses IRQ 6 (see cpu1_start.c). */
+    /* External IRQs 0..7: SSE-200 Secure APB timers 0/1 are wired to IRQ
+     * 3/4; the cross-core MHU doorbell interrupts are intentionally not
+     * wired (see cpu1_start.c). */
     .word 0
     .word 0
     .word 0
     .word Timer0_Handler
     .word Timer1_Handler
     .word 0
-    .word MHU0_Handler
+    .word 0
     .word 0
 
     .text
@@ -113,4 +114,3 @@ Default_Handler:
     weak_alias SysTick_Handler
     weak_alias Timer0_Handler
     weak_alias Timer1_Handler
-    weak_alias MHU0_Handler

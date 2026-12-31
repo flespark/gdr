@@ -1043,9 +1043,11 @@ int main(void)
      * Running(yielding) and its queue/semaphore waiter count reads 0, which
      * breaks the shared queue-family and state-coverage assertions.  Pinning
      * every such task to core 0 restores the single-core priority +
-     * creation-order semantics this fixture's assertions rely on while
-     * gdr_bound/gdr_fpu (core 1, genuine Affinity mask), gdr_ready (unbound),
-     * and the two idle tasks keep the lane genuinely dual-core. */
+     * creation-order semantics this fixture's assertions rely on, and because
+     * the cross-core doorbell (vInterruptCore) is a weak no-op on this board
+     * no shared assertion ever needs a cross-core yield to be delivered.
+     * gdr_bound (core 1, genuine Affinity mask) and the two idle tasks keep
+     * the lane genuinely dual-core. */
     vTaskCoreAffinitySet(gdr_mutex_hold_task, 0x1U);
     vTaskCoreAffinitySet(gdr_mutex_take_task, 0x1U);
     vTaskCoreAffinitySet(gdr_queue_recv_task, 0x1U);
@@ -1064,8 +1066,15 @@ int main(void)
 #if defined(configENABLE_FPU) && (configENABLE_FPU == 1)
     /* ARM SSE-200 (mps2-an521) equips only CPU1 with an FPU; pinning gdr_fpu
      * to core 1 executes real hardware VFP instructions and saves genuine
-     * extended frames into shared RAM without faulting on FPU-less CPU0. */
+     * extended frames into shared RAM without faulting on FPU-less CPU0.
+     * Disable preemption on gdr_fpu so CPU0 never schedules an undelivered
+     * cross-core yield onto it during its float loop (weak no-op
+     * vInterruptCore), which would park it before PendSV saves its extended
+     * frame. */
     vTaskCoreAffinitySet(gdr_fpu_task_handle, 0x2U);
+#if (configUSE_TASK_PREEMPTION_DISABLE == 1)
+    vTaskPreemptionDisable(gdr_fpu_task_handle);
+#endif
 #endif
     vTaskCoreAffinitySet(gdr_low_task, 0x1U);
     vTaskCoreAffinitySet(gdr_preempt_task, 0x1U);

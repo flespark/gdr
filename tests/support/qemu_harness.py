@@ -44,6 +44,7 @@ class QemuProfile:
     init_command: str | None = None
     serial_args: tuple[str, ...] = ("-serial", "{serial_log}")
     extra_env: dict[str, str] = field(default_factory=dict)
+    extra_inferiors: tuple[int, ...] = ()
 
     def with_paths(self, elf_path: Path, firmware_path: Path) -> QemuProfile:
         """Return this profile with paths resolved from environment overrides."""
@@ -63,6 +64,7 @@ class QemuProfile:
             init_command=self.init_command,
             serial_args=self.serial_args,
             extra_env=self.extra_env,
+            extra_inferiors=self.extra_inferiors,
         )
 
 
@@ -225,7 +227,22 @@ class GdbSession(GdbProcess):
         try:
             self.run(f"set architecture {self.profile.gdb_architecture}")
             self.run(f"file {self.profile.elf_path}")
-            self.run(f"target remote :{self._gdb_port}")
+            if self.profile.extra_inferiors:
+                # NOTE: QEMU multi-cluster machines (such as SSE-200 mps2-an521)
+                # expose secondary cores as separate GDB processes. Attaching
+                # them with schedule-multiple on ensures continue resumes every
+                # core instead of freezing a core that holds an SMP spinlock.
+                self.run(f"target extended-remote :{self._gdb_port}")
+                for inferior_pid in self.profile.extra_inferiors:
+                    self.run("add-inferior")
+                    self.run(f"inferior {inferior_pid}")
+                    self.run(f"file {self.profile.elf_path}")
+                    self.run(f"attach {inferior_pid}")
+                self.run("set schedule-multiple on")
+                self.run("set scheduler-locking step")
+                self.run("inferior 1")
+            else:
+                self.run(f"target remote :{self._gdb_port}")
             self._source_gdr()
             if self.profile.init_command:
                 self.run(self.profile.init_command, timeout=20)
@@ -233,3 +250,40 @@ class GdbSession(GdbProcess):
             raise RuntimeError(
                 f"GDB failed while connecting to {self.profile.target}: {exc}"
             ) from exc
+
+    def run_to_breakpoint(self, location: str, *, timeout: int = 30) -> tuple[str, str]:
+        """Set a temporary breakpoint on inferior 1, continue, and clean mirrors."""
+        if not self.profile.extra_inferiors:
+            bp_out = self.run(f"tbreak {location}")
+            return bp_out, self.run("continue", timeout=timeout)
+        if not location.startswith("*"):
+            cond = "$_inferior == 1"
+            if " if " in location:
+                loc, expr = location.split(" if ", 1)
+                bp_out = self.run(f"tbreak {loc} if ({cond}) && ({expr})")
+            else:
+                bp_out = self.run(f"tbreak {location} if {cond}")
+            return bp_out, self.run("continue", timeout=timeout)
+        # NOTE: GDB address breakpoints apply only to the current inferior,
+        # whereas QEMU traps every core at the physical address. Mirror a
+        # never-stopping breakpoint on each extra inferior so GDB steps
+        # secondary cores past the address instead of stopping with SIGTRAP.
+        loc = location.split(" if ", 1)[0]
+        for inferior_pid in self.profile.extra_inferiors:
+            self.run(f"inferior {inferior_pid}")
+            self.run(f"break {loc} if 0")
+        self.run("inferior 1")
+        bp_out = self.run(f"tbreak {location}")
+        try:
+            out = self.run("continue", timeout=timeout)
+        finally:
+            self.run_python(
+                """
+import gdb
+for bp in gdb.breakpoints() or ():
+    if bp.condition == "0":
+        bp.delete()
+"""
+            )
+            self.run("inferior 1")
+        return bp_out, out

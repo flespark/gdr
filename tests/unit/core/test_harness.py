@@ -13,6 +13,7 @@ from tests.support.loader import (
     parse_cached_fixture_path,
 )
 from tests.support.qemu_harness import (
+    GdbSession,
     QemuProfile,
     QemuSession,
 )
@@ -452,3 +453,93 @@ def test_orthogonal_opt_level_and_toolchain_fixture_dirs():
         root=CACHE / "fixtures",
     )
     assert parsed_rtt_default_opt == ("rtthread", "rv64", "4.1.1", "", "-Os")
+
+
+def test_gdb_session_attaches_extra_inferiors_with_schedule_multiple(
+    monkeypatch, tmp_path
+):
+    """Multi-cluster targets use extended-remote and schedule-multiple on."""
+    from dataclasses import replace
+
+    from tests.support.freertos_qemu_profiles import get_freertos_qemu_profile
+
+    smp_spec = load_integration_spec(
+        {
+            "GDR_RTOS": "freertos",
+            "GDR_QEMU_TARGET": "mps2-an521",
+            "GDR_VERSION": "11.3.1",
+            "GDR_FIXTURE_VARIANT": "smp",
+        }
+    )
+    smp_fpu_spec = load_integration_spec(
+        {
+            "GDR_RTOS": "freertos",
+            "GDR_QEMU_TARGET": "mps2-an521",
+            "GDR_VERSION": "11.3.1",
+            "GDR_FIXTURE_VARIANT": "smp-fpu",
+        }
+    )
+    mpu_spec = load_integration_spec(
+        {
+            "GDR_RTOS": "freertos",
+            "GDR_QEMU_TARGET": "mps2-an521",
+            "GDR_VERSION": "11.3.1",
+            "GDR_FIXTURE_VARIANT": "mpu",
+        }
+    )
+    assert get_freertos_qemu_profile(tmp_path, smp_spec).extra_inferiors == (2,)
+    assert get_freertos_qemu_profile(tmp_path, smp_fpu_spec).extra_inferiors == (2,)
+    assert get_freertos_qemu_profile(tmp_path, mpu_spec).extra_inferiors == ()
+
+    profile = replace(_profile(tmp_path), extra_inferiors=(2,))
+    assert profile.with_paths(
+        profile.elf_path, profile.firmware_path
+    ).extra_inferiors == (2,)
+    commands: list[str] = []
+    python_blocks: list[str] = []
+    session = GdbSession("/usr/bin/true", profile, 12345, tmp_path)
+    monkeypatch.setattr(session, "_require_embedded_python", lambda: None)
+    monkeypatch.setattr(session, "_spawn", lambda: None)
+    monkeypatch.setattr(session, "_source_gdr", lambda: None)
+    monkeypatch.setattr(
+        session,
+        "run",
+        lambda cmd, timeout=15: commands.append(cmd) or "",  # noqa: ARG005
+    )
+    monkeypatch.setattr(
+        session,
+        "run_python",
+        lambda code, timeout=15: python_blocks.append(code) or "",  # noqa: ARG005
+    )
+    session.start()
+    assert commands == [
+        "set architecture arm",
+        f"file {profile.elf_path}",
+        "target extended-remote :12345",
+        "add-inferior",
+        "inferior 2",
+        f"file {profile.elf_path}",
+        "attach 2",
+        "set schedule-multiple on",
+        "set scheduler-locking step",
+        "inferior 1",
+    ]
+
+    commands.clear()
+    session.run_to_breakpoint("gdr_irq_single_leaf", timeout=20)
+    assert commands == [
+        "tbreak gdr_irq_single_leaf if $_inferior == 1",
+        "continue",
+    ]
+
+    commands.clear()
+    session.run_to_breakpoint("*0x10003670", timeout=20)
+    assert commands == [
+        "inferior 2",
+        "break *0x10003670 if 0",
+        "inferior 1",
+        "tbreak *0x10003670",
+        "continue",
+        "inferior 1",
+    ]
+    assert len(python_blocks) == 1 and 'bp.condition == "0"' in python_blocks[0]

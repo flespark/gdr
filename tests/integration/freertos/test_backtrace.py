@@ -201,9 +201,8 @@ def _clear_breakpoints(session) -> None:
 
 
 def _stop_at(session, symbol: str) -> None:
-    bp_out = session.run(f"tbreak {symbol}")
+    bp_out, output = session.run_to_breakpoint(symbol, timeout=30)
     assert "Temporary breakpoint" in bp_out, bp_out
-    output = session.run("continue", timeout=30)
     assert "Temporary breakpoint" in output, output
 
 
@@ -317,8 +316,7 @@ def _with_gate(session, gate_name: str):
         _clear_breakpoints(session)
         _write_u32(session, gate_name, 0)
         if gate_name == "gdr_irq_gate":
-            session.run("tbreak gdr_irq_cycle_done")
-            output = session.run("continue", timeout=20)
+            _, output = session.run_to_breakpoint("gdr_irq_cycle_done", timeout=20)
             assert "breakpoint" in output.lower(), output
 
 
@@ -383,6 +381,8 @@ except gdb.error:
     pass
 """
     )
+    if session.profile.extra_inferiors:
+        session.run("inferior 1")
 
 
 def _state(session) -> dict:
@@ -392,8 +392,9 @@ def _state(session) -> dict:
 def _cross_switch_update(session, prof: SchedulerProfile) -> None:
     """Move past the proven switch barrier to its post-update instruction."""
     if SPEC.target == "mps2-an521":
-        session.run(f"tbreak *{prof.switch_after_update:#x}")
-        output = session.run("continue", timeout=30)
+        _, output = session.run_to_breakpoint(
+            f"*{prof.switch_after_update:#x}", timeout=30
+        )
         assert "breakpoint" in output.lower(), output
     else:
         session.run("stepi", timeout=10)
@@ -401,8 +402,7 @@ def _cross_switch_update(session, prof: SchedulerProfile) -> None:
 
 def _wait_stage(session, address: int, predicate, attempts: int = 40) -> dict:
     for _ in range(attempts):
-        session.run(f"tbreak *{address:#x}")
-        output = session.run("continue", timeout=30)
+        _, output = session.run_to_breakpoint(f"*{address:#x}", timeout=30)
         assert "breakpoint" in output.lower(), output
         state = _state(session)
         if predicate(state):
@@ -423,8 +423,7 @@ def _step_until_current(session, handle_key: str, limit: int = 96) -> dict:
 def _finish_cycle(session) -> dict:
     state: dict = {}
     for _ in range(4):
-        session.run("tbreak gdr_sched_cycle_done")
-        output = session.run("continue", timeout=30)
+        _, output = session.run_to_breakpoint("gdr_sched_cycle_done", timeout=30)
         assert "breakpoint" in output.lower(), output
         state = _state(session)
         if state["gate"] == 0:
@@ -512,7 +511,11 @@ _SeedSecondaryReady("xPortStartScheduler")
 def first_start_session():
     if not _HAS_FULL_BACKTRACE:
         pytest.skip("requires a FreeRTOS ARM M-profile full/fpu scheduler fixture lane")
-    profile = replace(get_freertos_qemu_profile(GDR_ROOT, SPEC), init_command=None)
+    profile = replace(
+        get_freertos_qemu_profile(GDR_ROOT, SPEC),
+        init_command=None,
+        extra_inferiors=(),
+    )
     check_tools(profile, SPEC.gdb)
     if not has_embedded_python(SPEC.gdb):
         pytest.skip("GDB has no embedded Python")
@@ -1421,8 +1424,7 @@ def test_restore_window_distinguishes_restored_cores_from_the_old_psp(gdb_sessio
             assert data["frames"][1]["method"] == "exception", data
             assert "stage=pendsv-psp-written" in " ".join(data["messages"]), data
 
-        gdb_session.run(f"tbreak *{prof.pendsv_exception_return:#x}")
-        gdb_session.run("continue", timeout=30)
+        gdb_session.run_to_breakpoint(f"*{prof.pendsv_exception_return:#x}", timeout=30)
         pending = _state(gdb_session)
         assert pending["pc"] == prof.pendsv_exception_return, pending
         if _PORT == "arm-cm0":
@@ -2224,7 +2226,11 @@ print(json.dumps({
 
 @contextlib.contextmanager
 def _paused_session():
-    profile = replace(get_freertos_qemu_profile(GDR_ROOT, SPEC), init_command=None)
+    profile = replace(
+        get_freertos_qemu_profile(GDR_ROOT, SPEC),
+        init_command=None,
+        extra_inferiors=(),
+    )
     check_tools(profile, SPEC.gdb)
     if not has_embedded_python(SPEC.gdb):
         pytest.skip("GDB has no embedded Python")

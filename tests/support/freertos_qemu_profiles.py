@@ -92,4 +92,9 @@ def get_freertos_qemu_profile(
         init_command=f"gdr init freertos {spec.version}",
         qemu_args=qemu_args,
         extra_env={"GDR_RTOS": "", "GDR_VERSION": ""},
+        extra_inferiors=(
+            (2,)
+            if spec.target == "mps2-an521" and spec.variant in {"smp", "smp-fpu"}
+            else ()
+        ),
     )

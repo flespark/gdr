@@ -7,9 +7,10 @@ gdr_bound (pinned to core 1 via vTaskCoreAffinitySet) and gdr_preempt
 (vTaskPreemptionDisable) under that variant.
 
 Only memory-derived facts are asserted: QEMU exposes the second core as a
-separate GDB inferior (per-CPU cluster -> separate process), which the
-RTOS-neutral harness never attaches to, so no test reads per-core
-registers.  Every user-visible SMP fact comes from shared memory
+separate GDB inferior (per-CPU cluster -> separate process), and the harness
+keeps inferior 1 (core 0) selected while attaching core 1 with
+``schedule-multiple on`` so resumes never freeze a spinlock holder.  No test
+reads per-core registers; every user-visible SMP fact comes from shared memory
 (pxCurrentTCBs[] and the TCBs themselves).
 """
 
